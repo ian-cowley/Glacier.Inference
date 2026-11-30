@@ -82,6 +82,12 @@ public sealed unsafe partial class Qwen2GpuModel
         bool vQ8 = CanUseQ8Gemv(lw.VType, _dim);
         LaunchAttnOrFfnNorm(lw.AttnNormWeight, qQ8 || kQ8 || vQ8, stream);
 
+        if (_useFusedQkvQ8 && qQ8 && lw.QType == GgufType.Q4_K && lw.KType == GgufType.Q4_K && lw.VType == GgufType.Q4_K)
+        {
+            LaunchQkvFusedQ8(lw, qDim, kvDim, stream);
+            return;
+        }
+
         CuDriver.Check(CuDriver.EventRecord(_eventNormDone, stream), "EventRecord(normDone)");
         CuDriver.Check(CuDriver.StreamWaitEvent(_streamK, _eventNormDone, 0), "StreamWaitEvent(streamK)");
         CuDriver.Check(CuDriver.StreamWaitEvent(_streamV, _eventNormDone, 0), "StreamWaitEvent(streamV)");
@@ -99,6 +105,38 @@ public sealed unsafe partial class Qwen2GpuModel
         CuDriver.Check(CuDriver.EventRecord(_eventVDone, _streamV), "EventRecord(vDone)");
         CuDriver.Check(CuDriver.StreamWaitEvent(stream, _eventKDone, 0), "StreamWaitEvent(kDone)");
         CuDriver.Check(CuDriver.StreamWaitEvent(stream, _eventVDone, 0), "StreamWaitEvent(vDone)");
+    }
+
+    private void LaunchQkvBatch(GpuLayerWeights lw, int qDim, int kvDim, int batchSize)
+    {
+        if (CanUseMmaQ8(lw.QType, _dim, batchSize) && CanUseMmaQ8(lw.KType, _dim, batchSize) && CanUseMmaQ8(lw.VType, _dim, batchSize))
+        {
+            LaunchQuantQ8_1Batch(_dNormXBatch, _dim, batchSize);
+            CuDriver.EventRecord(_eventNormDone, IntPtr.Zero);
+            CuDriver.StreamWaitEvent(_streamK, _eventNormDone, 0);
+            CuDriver.StreamWaitEvent(_streamV, _eventNormDone, 0);
+
+            LaunchGemmMmaQ8(lw.QType, _dQBatch, lw.QWeight, _dim, qDim, batchSize, lw.QBias);
+            LaunchGemmMmaQ8(lw.KType, _dKBatch, lw.KWeight, _dim, kvDim, batchSize, lw.KBias, hStream: _streamK);
+            LaunchGemmMmaQ8(lw.VType, _dVBatch, lw.VWeight, _dim, kvDim, batchSize, lw.VBias, hStream: _streamV);
+            CuDriver.EventRecord(_eventKDone, _streamK);
+            CuDriver.EventRecord(_eventVDone, _streamV);
+            CuDriver.StreamWaitEvent(IntPtr.Zero, _eventKDone, 0);
+            CuDriver.StreamWaitEvent(IntPtr.Zero, _eventVDone, 0);
+            return;
+        }
+
+        CuDriver.EventRecord(_eventNormDone, IntPtr.Zero);
+        CuDriver.StreamWaitEvent(_streamK, _eventNormDone, 0);
+        CuDriver.StreamWaitEvent(_streamV, _eventNormDone, 0);
+
+        LaunchGemmBatch(lw.QType, _dQBatch, _dNormXBatch, lw.QWeight, _dim, qDim, batchSize, lw.QBias);
+        LaunchGemmBatch(lw.KType, _dKBatch, _dNormXBatch, lw.KWeight, _dim, kvDim, batchSize, lw.KBias, hStream: _streamK);
+        LaunchGemmBatch(lw.VType, _dVBatch, _dNormXBatch, lw.VWeight, _dim, kvDim, batchSize, lw.VBias, hStream: _streamV);
+        CuDriver.EventRecord(_eventKDone, _streamK);
+        CuDriver.EventRecord(_eventVDone, _streamV);
+        CuDriver.StreamWaitEvent(IntPtr.Zero, _eventKDone, 0);
+        CuDriver.StreamWaitEvent(IntPtr.Zero, _eventVDone, 0);
     }
 
     private void LaunchFfnSingle(GpuLayerWeights lw, IntPtr stream = default)
@@ -154,6 +192,13 @@ public sealed unsafe partial class Qwen2GpuModel
         if (batchSize < 16 && lw.FfnGateType == GgufType.Q4_K && lw.FfnUpType == GgufType.Q4_K)
         {
             LaunchSwigluBatch(_dFfnActBatch, _dNormXBatch, lw.FfnGateWeight, lw.FfnUpWeight, _dim, _ffnDim, batchSize);
+        }
+        else if (CanUseMmaQ8(lw.FfnGateType, _dim, batchSize) && CanUseMmaQ8(lw.FfnUpType, _dim, batchSize))
+        {
+            LaunchQuantQ8_1Batch(_dNormXBatch, _dim, batchSize);
+            LaunchGemmMmaQ8(lw.FfnGateType, _dGateBatch, lw.FfnGateWeight, _dim, _ffnDim, batchSize);
+            LaunchGemmMmaQ8(lw.FfnUpType, _dUpBatch, lw.FfnUpWeight, _dim, _ffnDim, batchSize);
+            LaunchSwiglu(_dGateBatch, _dUpBatch, _dFfnActBatch, batchSize * _ffnDim);
         }
         else
         {
@@ -668,17 +713,7 @@ public sealed unsafe partial class Qwen2GpuModel
             var lw = _layerWeights[l];
 
             LaunchRmsNormBatch(_dXBatch, lw.AttnNormWeight, _dNormXBatch, _dim, _weights.RmsNormEps, batchSize);
-            CuDriver.EventRecord(_eventNormDone, IntPtr.Zero);
-            CuDriver.StreamWaitEvent(_streamK, _eventNormDone, 0);
-            CuDriver.StreamWaitEvent(_streamV, _eventNormDone, 0);
-
-            LaunchGemmBatch(lw.QType, _dQBatch, _dNormXBatch, lw.QWeight, _dim, qDim, batchSize, lw.QBias);
-            LaunchGemmBatch(lw.KType, _dKBatch, _dNormXBatch, lw.KWeight, _dim, kvDim, batchSize, lw.KBias, hStream: _streamK);
-            LaunchGemmBatch(lw.VType, _dVBatch, _dNormXBatch, lw.VWeight, _dim, kvDim, batchSize, lw.VBias, hStream: _streamV);
-            CuDriver.EventRecord(_eventKDone, _streamK);
-            CuDriver.EventRecord(_eventVDone, _streamV);
-            CuDriver.StreamWaitEvent(IntPtr.Zero, _eventKDone, 0);
-            CuDriver.StreamWaitEvent(IntPtr.Zero, _eventVDone, 0);
+            LaunchQkvBatch(lw, qDim, kvDim, batchSize);
 
             // Optional QK-Norm (Qwen 3 / Qwen 3.8)
             if (lw.AttnQNormWeight != IntPtr.Zero)
@@ -972,17 +1007,7 @@ public sealed unsafe partial class Qwen2GpuModel
             var lw = _layerWeights[l];
 
             LaunchRmsNormBatch(_dXBatch, lw.AttnNormWeight, _dNormXBatch, _dim, _weights.RmsNormEps, batchSize);
-            CuDriver.EventRecord(_eventNormDone, IntPtr.Zero);
-            CuDriver.StreamWaitEvent(_streamK, _eventNormDone, 0);
-            CuDriver.StreamWaitEvent(_streamV, _eventNormDone, 0);
-
-            LaunchGemmBatch(lw.QType, _dQBatch, _dNormXBatch, lw.QWeight, _dim, qDim, batchSize, lw.QBias);
-            LaunchGemmBatch(lw.KType, _dKBatch, _dNormXBatch, lw.KWeight, _dim, kvDim, batchSize, lw.KBias, hStream: _streamK);
-            LaunchGemmBatch(lw.VType, _dVBatch, _dNormXBatch, lw.VWeight, _dim, kvDim, batchSize, lw.VBias, hStream: _streamV);
-            CuDriver.EventRecord(_eventKDone, _streamK);
-            CuDriver.EventRecord(_eventVDone, _streamV);
-            CuDriver.StreamWaitEvent(IntPtr.Zero, _eventKDone, 0);
-            CuDriver.StreamWaitEvent(IntPtr.Zero, _eventVDone, 0);
+            LaunchQkvBatch(lw, qDim, kvDim, batchSize);
 
             if (lw.AttnQNormWeight != IntPtr.Zero)
                 LaunchRmsNormBatchHeads(_dQBatch, lw.AttnQNormWeight, _nHeads, _headDim, batchSize, _weights.RmsNormEps);

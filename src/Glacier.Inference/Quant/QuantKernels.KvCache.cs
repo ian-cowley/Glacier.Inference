@@ -702,7 +702,25 @@ public static unsafe partial class QuantKernels
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void DequantizeF16(Half* src, float* dst, int k)
     {
-        for (int i = 0; i < k; i++)
+        int i = 0;
+        ushort* srcU16 = (ushort*)src;
+        if (Vector512.IsHardwareAccelerated && k >= 16)
+        {
+            int limit = k - 16;
+            for (; i <= limit; i += 16)
+            {
+                ConvertF16ToF32_512(Vector256.Load(srcU16 + i)).Store(dst + i);
+            }
+        }
+        if (Vector256.IsHardwareAccelerated && (k - i) >= 8)
+        {
+            int limit = k - 8;
+            for (; i <= limit; i += 8)
+            {
+                ConvertF16ToF32_256(Vector128.Load(srcU16 + i)).Store(dst + i);
+            }
+        }
+        for (; i < k; i++)
         {
             dst[i] = (float)src[i];
         }
@@ -714,17 +732,30 @@ public static unsafe partial class QuantKernels
         if (weight == 0f) return;
 
         int i = 0;
-        if (Vector256.IsHardwareAccelerated && k >= 8)
+        ushort* srcU16 = (ushort*)src;
+        if (Vector512.IsHardwareAccelerated && Avx512F.IsSupported && k >= 16)
+        {
+            var vw = Vector512.Create(weight);
+            int limit = k - 16;
+            for (; i <= limit; i += 16)
+            {
+                var vv = ConvertF16ToF32_512(Vector256.Load(srcU16 + i));
+                var vo = Vector512.Load(dst + i);
+                Avx512F.FusedMultiplyAdd(vw, vv, vo).Store(dst + i);
+            }
+        }
+        if (Vector256.IsHardwareAccelerated && (k - i) >= 8)
         {
             var vw = Vector256.Create(weight);
             int limit = k - 8;
             for (; i <= limit; i += 8)
             {
-                var vv = Vector256.Create(
-                    (float)src[i + 0], (float)src[i + 1], (float)src[i + 2], (float)src[i + 3],
-                    (float)src[i + 4], (float)src[i + 5], (float)src[i + 6], (float)src[i + 7]);
+                var vv = ConvertF16ToF32_256(Vector128.Load(srcU16 + i));
                 var vo = Vector256.Load(dst + i);
-                (vo + vw * vv).Store(dst + i);
+                if (Fma.IsSupported)
+                    Fma.MultiplyAdd(vw, vv, vo).Store(dst + i);
+                else
+                    (vo + vw * vv).Store(dst + i);
             }
         }
         for (; i < k; i++)

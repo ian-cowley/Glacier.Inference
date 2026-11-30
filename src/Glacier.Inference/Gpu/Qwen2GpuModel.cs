@@ -30,12 +30,16 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     private readonly bool _useResidualScale;
     private readonly bool _useLogitScale;
     private readonly bool _useQ8Gemv;
+    private readonly bool _useMmaQ8;
+    private readonly bool _useFusedQkvQ8;
     private readonly int _maxSeqLen;
 
     private IntPtr _module;
     private IntPtr _fnQuantQ8_1;
+    private IntPtr _fnQuantQ8_1Batch;
     private IntPtr _fnRmsNormQ8_1;
     private IntPtr _fnGemvQ4KQ8;
+    private IntPtr _fnGemvQkvQ4KQ8;
     private IntPtr _fnGemvQ4KQ8Swiglu;
     private IntPtr _fnGemvQ5KQ8;
     private IntPtr _fnGemvQ6KQ8;
@@ -87,6 +91,10 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     private IntPtr _fnGemmQ4KMma;
     private IntPtr _fnGemmQ5KMma;
     private IntPtr _fnGemmQ6KMma;
+    private IntPtr _fnGemmQ4KMmaQ8;
+    private IntPtr _fnGemmQ5KMmaQ8;
+    private IntPtr _fnGemmQ6KMmaQ8;
+    private IntPtr _fnGemmQ8_0MmaQ8;
     private IntPtr _fnGemmQ4KBatch;
     private IntPtr _fnGemmQ5KBatch;
     private IntPtr _fnGemmQ3KBatch;
@@ -187,6 +195,8 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     private IntPtr _dUpBatch;
     private IntPtr _dFfnActBatch;
     private IntPtr _dFfnOutBatch;
+    private IntPtr _dBatchQ8Q;
+    private IntPtr _dBatchQ8DS;
     private float[] _hXBatch;
 
     // GPU VRAM KV Cache
@@ -297,6 +307,8 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
         _useResidualScale = weights.ResidualScale is > 0f and not 1f;
         _useLogitScale = weights.LogitScale is > 0f and not 1f;
         _useQ8Gemv = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_NO_CUDA_Q8_GEMV"), "1", StringComparison.Ordinal);
+        _useMmaQ8 = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_NO_CUDA_MMA_Q8"), "1", StringComparison.Ordinal);
+        _useFusedQkvQ8 = string.Equals(Environment.GetEnvironmentVariable("GLACIER_CUDA_FUSED_QKV"), "1", StringComparison.Ordinal);
         _maxSeqLen = maxSeqLen;
 
         if (kvPrecision == KvCachePrecision.Auto)
@@ -354,8 +366,10 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
 
             // 2. Retrieve kernel function handles (using fast vectorized + Q8_1 dp4a kernels)
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnQuantQ8_1, _module, "quantize_q8_1_vec"), "ModuleGetFunction(quantize_q8_1_vec)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnQuantQ8_1Batch, _module, "quantize_q8_1_batch"), "ModuleGetFunction(quantize_q8_1_batch)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnRmsNormQ8_1, _module, "rms_norm_q8_1_kernel"), "ModuleGetFunction(rms_norm_q8_1_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvQ4KQ8, _module, "gemv_q4_k_q8"), "ModuleGetFunction(gemv_q4_k_q8)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvQkvQ4KQ8, _module, "gemv_qkv_q4_k_q8"), "ModuleGetFunction(gemv_qkv_q4_k_q8)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvQ4KQ8Swiglu, _module, "gemv_q4_k_q8_swiglu"), "ModuleGetFunction(gemv_q4_k_q8_swiglu)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvQ5KQ8, _module, "gemv_q5_k_q8"), "ModuleGetFunction(gemv_q5_k_q8)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvQ6KQ8, _module, "gemv_q6_k_q8"), "ModuleGetFunction(gemv_q6_k_q8)");
@@ -419,6 +433,10 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmQ4KMma, _module, "gemm_q4_k_mma"), "ModuleGetFunction(gemm_q4_k_mma)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmQ5KMma, _module, "gemm_q5_k_mma"), "ModuleGetFunction(gemm_q5_k_mma)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmQ6KMma, _module, "gemm_q6_k_mma"), "ModuleGetFunction(gemm_q6_k_mma)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmQ4KMmaQ8, _module, "gemm_q4_k_mma_q8"), "ModuleGetFunction(gemm_q4_k_mma_q8)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmQ5KMmaQ8, _module, "gemm_q5_k_mma_q8"), "ModuleGetFunction(gemm_q5_k_mma_q8)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmQ6KMmaQ8, _module, "gemm_q6_k_mma_q8"), "ModuleGetFunction(gemm_q6_k_mma_q8)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmQ8_0MmaQ8, _module, "gemm_q8_0_mma_q8"), "ModuleGetFunction(gemm_q8_0_mma_q8)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmQ4KBatch, _module, "gemm_q4_k_batch"), "ModuleGetFunction(gemm_q4_k_batch)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmQ5KBatch, _module, "gemm_q5_k_batch"), "ModuleGetFunction(gemm_q5_k_batch)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmQ3KBatch, _module, "gemm_q3_k_batch"), "ModuleGetFunction(gemm_q3_k_batch)");
@@ -504,6 +522,8 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             _dUpBatch = _gpu.AllocateDevice((nuint)(MaxBatchSize * _ffnDim * sizeof(float)));
             _dFfnActBatch = _gpu.AllocateDevice((nuint)(MaxBatchSize * _ffnDim * sizeof(float)));
             _dFfnOutBatch = _gpu.AllocateDevice((nuint)(MaxBatchSize * _dim * sizeof(float)));
+            _dBatchQ8Q = _gpu.AllocateDevice((nuint)(MaxBatchSize * maxQ8K));
+            _dBatchQ8DS = _gpu.AllocateDevice((nuint)(MaxBatchSize * ((maxQ8K + 31) / 32) * 8));
 
             // 4. Allocate GPU VRAM KV Cache per layer with precision-specific byte footprint (skipped in PagedAttention pool mode)
             if (_allocateContiguousKvCache)
@@ -754,6 +774,8 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
                 _gpu.FreeDevice(_dUpBatch); _dUpBatch = IntPtr.Zero;
                 _gpu.FreeDevice(_dFfnActBatch); _dFfnActBatch = IntPtr.Zero;
                 _gpu.FreeDevice(_dFfnOutBatch); _dFfnOutBatch = IntPtr.Zero;
+                _gpu.FreeDevice(_dBatchQ8Q); _dBatchQ8Q = IntPtr.Zero;
+                _gpu.FreeDevice(_dBatchQ8DS); _dBatchQ8DS = IntPtr.Zero;
 
                 if (_dEmbdCache != IntPtr.Zero)
                 {

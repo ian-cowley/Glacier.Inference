@@ -326,7 +326,8 @@ public sealed unsafe partial class Qwen35CudaModel
         _ctx.MakeCurrent();
         int trlSz = Math.Max(_maxLayerK, _maxLayerN);
         long q8PerTokBytes = _hasQ2 && _fnGemvGgmlQ2_0Q8 != IntPtr.Zero ? (_maxLayerK + (_maxLayerK >> 5) * 4L) : 0L;
-        long perTokBytes = (long)(_dim * 3 + _ch * 2 + _inner * 2 + _nV * 2 + 2 * _qDim + _kvDim * 2 + _qDim * 3 + _ffn * 2 + trlSz * 3) * 4L + q8PerTokBytes;
+        long q81PerTokBytes = _useMmaQ8 && _fnGemmQ4KMmaQ8 != IntPtr.Zero ? (_maxLayerK + ((_maxLayerK + 31) >> 5) * 8L) : 0L;
+        long perTokBytes = (long)(_dim * 3 + _ch * 2 + _inner * 2 + _nV * 2 + 2 * _qDim + _kvDim * 2 + _qDim * 3 + _ffn * 2 + trlSz * 3) * 4L + q8PerTokBytes + q81PerTokBytes;
         var (freeBytes, _) = _ctx.GetMemoryInfo();
         _batchMax = freeBytes >= (ulong)(BatchMaxHigh * perTokBytes) + 256UL * 1024 * 1024
             ? BatchMaxHigh
@@ -365,6 +366,11 @@ public sealed unsafe partial class Qwen35CudaModel
         {
             _bQ8Q = Alloc((long)_batchMax * _maxLayerK);
             _bQ8D = Alloc((long)_batchMax * (_maxLayerK >> 5) * 4);
+        }
+        if (q81PerTokBytes > 0)
+        {
+            _bQ81Q = Alloc((long)_batchMax * _maxLayerK);
+            _bQ81DS = Alloc((long)_batchMax * ((_maxLayerK + 31) >> 5) * 8L);
         }
         _hostEmbBatch = new float[(long)_batchMax * _dim];
     }

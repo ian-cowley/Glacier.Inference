@@ -505,4 +505,102 @@ __global__ void __launch_bounds__(128) gemv_q8_0_q8(
     }
 }
 
+// =========================================================================
+// 7. Batched Q8_1 Activation Quantizer (Grid = ((nb32 + 31) / 32, batch_size, 1), Block = 256)
+// =========================================================================
+__global__ void quantize_q8_1_batch(
+    const float* __restrict__ X,
+    int8_t* __restrict__ xQ,
+    float2* __restrict__ xDS,
+    int k_cols,
+    int batch_size
+) {
+    int tid = (int)threadIdx.x;
+    int tok = (int)blockIdx.y;
+    int blk = (int)blockIdx.x * 32 + (tid >> 3);
+    int lane8 = tid & 7;
+    int nb32 = k_cols >> 5;
+    if (tok >= batch_size || blk >= nb32) return;
+
+    float4 v = ((const float4*)(X + (size_t)tok * k_cols))[(size_t)blk * 8 + lane8];
+    float d, s;
+    ((int*)(xQ + (size_t)tok * k_cols))[(size_t)blk * 8 + lane8] = q8_quantize_lane8_pack(v, d, s);
+    if (lane8 == 0) {
+        xDS[(size_t)tok * nb32 + blk] = make_float2(d, s);
+    }
+}
+
+// =========================================================================
+// 8. Fused Q/K/V GEMV Q4_K (Q8_1 dp4a, 1 row/warp, 4 rows/block)
+//    Eliminates 2 kernel launches + multi-stream event overhead per layer.
+// =========================================================================
+__global__ void __launch_bounds__(128) gemv_qkv_q4_k_q8(
+    float* __restrict__ y_q,
+    float* __restrict__ y_k,
+    float* __restrict__ y_v,
+    const int8_t* __restrict__ xQ,
+    const float2* __restrict__ xDS,
+    const BlockQ4_K* __restrict__ W_q,
+    const BlockQ4_K* __restrict__ W_k,
+    const BlockQ4_K* __restrict__ W_v,
+    const float* __restrict__ bias_q,
+    const float* __restrict__ bias_k,
+    const float* __restrict__ bias_v,
+    int k_cols,
+    int q_rows,
+    int kv_rows
+) {
+    int global_row = (blockIdx.x * blockDim.x + threadIdx.x) / WARP_SIZE;
+    int lane_id = threadIdx.x % WARP_SIZE;
+    int total_rows = q_rows + 2 * kv_rows;
+    if (global_row >= total_rows) return;
+
+    const BlockQ4_K* W;
+    float* y;
+    const float* bias;
+    int local_row;
+    if (global_row < q_rows) {
+        local_row = global_row;
+        W = W_q;
+        y = y_q;
+        bias = bias_q;
+    } else if (global_row < q_rows + kv_rows) {
+        local_row = global_row - q_rows;
+        W = W_k;
+        y = y_k;
+        bias = bias_k;
+    } else {
+        local_row = global_row - q_rows - kv_rows;
+        W = W_v;
+        y = y_v;
+        bias = bias_v;
+    }
+
+    int nb = k_cols / QK_K;
+    const BlockQ4_K* row_w = W + (size_t)local_row * nb;
+    float sum = 0.0f;
+
+    int chunk = lane_id >> 3;
+    int chunk_lane = lane_id & 7;
+    int x_offset1 = chunk * 64 + chunk_lane * 4;
+    int x_offset2 = x_offset1 + 32;
+
+    #pragma unroll 4
+    for (int b = 0; b < nb; b++) {
+        int x1 = *(const int*)(xQ + (size_t)b * QK_K + x_offset1);
+        int x2 = *(const int*)(xQ + (size_t)b * QK_K + x_offset2);
+        float2 ds1 = xDS[(size_t)b * 8 + 2 * chunk];
+        float2 ds2 = xDS[(size_t)b * 8 + 2 * chunk + 1];
+
+        sum += q4k_block_dp4a(&row_w[b], chunk, chunk_lane, lane_id, x1, x2, ds1, ds2);
+    }
+
+    sum = warp_reduce_sum(sum);
+
+    if (lane_id == 0) {
+        if (bias != nullptr) sum += bias[local_row];
+        y[local_row] = sum;
+    }
+}
+
 } // extern "C"

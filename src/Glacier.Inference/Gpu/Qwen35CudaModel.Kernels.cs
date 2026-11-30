@@ -114,6 +114,46 @@ public sealed unsafe partial class Qwen35CudaModel
         (m.RawK & 63) == 0 && m.RawK <= _maxLayerK &&
         _fnGemvQ4_0Q8 != IntPtr.Zero && _fnQuantQ8Soa != IntPtr.Zero && _dQ8Q != IntPtr.Zero;
 
+    private bool CanUseQ8_1Gemv(MatGpu m) =>
+        _useQ8Gemv && m.Trellis == null && m.Banded == null && !m.PrismHadamard &&
+        m.RawK <= _maxLayerK && _fnQuantQ8_1Vec != IntPtr.Zero && _q81Q != IntPtr.Zero &&
+        m.RawType switch
+        {
+            GgufType.Q4_K => (m.RawK & 255) == 0 && _fnGemvQ4KQ8 != IntPtr.Zero,
+            GgufType.Q5_K => (m.RawK & 255) == 0 && _fnGemvQ5KQ8 != IntPtr.Zero,
+            GgufType.Q6_K => (m.RawK & 255) == 0 && _fnGemvQ6KQ8 != IntPtr.Zero,
+            GgufType.Q8_0 => (m.RawK & 31) == 0 && _fnGemvQ8_0Q8 != IntPtr.Zero,
+            _ => false
+        };
+
+    private bool CanUseQ8_1Mma(MatGpu m, int rows) =>
+        _useMmaQ8 && rows >= 16 && m.Trellis == null && m.Banded == null && !m.PrismHadamard &&
+        m.RawK <= _maxLayerK && _fnQuantQ8_1Batch != IntPtr.Zero && _bQ81Q != IntPtr.Zero &&
+        m.RawType switch
+        {
+            GgufType.Q4_K => (m.RawK & 255) == 0 && _fnGemmQ4KMmaQ8 != IntPtr.Zero,
+            GgufType.Q5_K => (m.RawK & 255) == 0 && _fnGemmQ5KMmaQ8 != IntPtr.Zero,
+            GgufType.Q6_K => (m.RawK & 255) == 0 && _fnGemmQ6KMmaQ8 != IntPtr.Zero,
+            GgufType.Q8_0 => (m.RawK & 31) == 0 && _fnGemmQ8_0MmaQ8 != IntPtr.Zero,
+            _ => false
+        };
+
+    private void LaunchQuantQ8_1Vec(IntPtr x, IntPtr q8Q, IntPtr q8DS, int kCols, IntPtr stream)
+    {
+        IntPtr* args = stackalloc IntPtr[4];
+        args[0] = (IntPtr)(&x); args[1] = (IntPtr)(&q8Q); args[2] = (IntPtr)(&q8DS); args[3] = (IntPtr)(&kCols);
+        _ctx.Check(_ctx.LaunchKernel(_fnQuantQ8_1Vec, (uint)(((kCols >> 5) + 31) / 32), 1, 1, 256, 1, 1, 0, stream, (IntPtr)args, IntPtr.Zero), "quantize_q8_1_vec");
+    }
+
+    private void LaunchQuantQ8_1Batch(IntPtr x, int kCols, int rows)
+    {
+        IntPtr q8Q = _bQ81Q, q8DS = _bQ81DS;
+        IntPtr* args = stackalloc IntPtr[5];
+        args[0] = (IntPtr)(&x); args[1] = (IntPtr)(&q8Q); args[2] = (IntPtr)(&q8DS);
+        args[3] = (IntPtr)(&kCols); args[4] = (IntPtr)(&rows);
+        _ctx.Check(_ctx.LaunchKernel(_fnQuantQ8_1Batch, (uint)(((kCols >> 5) + 31) / 32), (uint)rows, 1, 256, 1, 1, 0, _stream, (IntPtr)args, IntPtr.Zero), "quantize_q8_1_batch");
+    }
+
     private void LaunchRawQ4_0Q8Mv(MatGpu m, IntPtr xQ, IntPtr xD, IntPtr y, IntPtr stream)
     {
         IntPtr w = m.RawPtr;
@@ -260,6 +300,28 @@ public sealed unsafe partial class Qwen35CudaModel
             LaunchRawQ4_0Q8Mv(m, q8QBuf, q8DBuf, y, stream);
             return;
         }
+        if (CanUseQ8_1Gemv(m))
+        {
+            IntPtr sQ = stream == _stream3 ? _q81Q3 : (stream == _stream2 ? _q81Q2 : _q81Q);
+            IntPtr sDS = stream == _stream3 ? _q81DS3 : (stream == _stream2 ? _q81DS2 : _q81DS);
+            LaunchQuantQ8_1Vec(x, sQ, sDS, m.RawK, stream);
+            IntPtr fnQ8 = m.RawType switch
+            {
+                GgufType.Q4_K => _fnGemvQ4KQ8,
+                GgufType.Q5_K => _fnGemvQ5KQ8,
+                GgufType.Q6_K => _fnGemvQ6KQ8,
+                GgufType.Q8_0 => _fnGemvQ8_0Q8,
+                _ => throw new NotSupportedException()
+            };
+            IntPtr wQ8 = m.RawPtr;
+            int kQ8 = m.RawK, nQ8 = m.RawN;
+            IntPtr bZero = IntPtr.Zero, rZero = IntPtr.Zero;
+            IntPtr* argsQ8 = stackalloc IntPtr[8];
+            argsQ8[0] = (IntPtr)(&y); argsQ8[1] = (IntPtr)(&sQ); argsQ8[2] = (IntPtr)(&sDS); argsQ8[3] = (IntPtr)(&wQ8);
+            argsQ8[4] = (IntPtr)(&kQ8); argsQ8[5] = (IntPtr)(&nQ8); argsQ8[6] = (IntPtr)(&bZero); argsQ8[7] = (IntPtr)(&rZero);
+            _ctx.Check(_ctx.LaunchKernel(fnQ8, (uint)((nQ8 + 3) / 4), 1, 1, 128, 1, 1, 0, stream, (IntPtr)argsQ8, IntPtr.Zero), $"gemv_{m.RawType}_q8");
+            return;
+        }
         IntPtr actIn = x;
         if (m.PrismHadamard && !skipRotate)
         {
@@ -302,6 +364,27 @@ public sealed unsafe partial class Qwen35CudaModel
             LaunchRawQ4_0Q8Small(m, _bQ8Q, _bQ8D, y, rows);
             return;
         }
+        if (CanUseQ8_1Mma(m, rows))
+        {
+            LaunchQuantQ8_1Batch(x, m.RawK, rows);
+            IntPtr fnMmaQ8 = m.RawType switch
+            {
+                GgufType.Q4_K => _fnGemmQ4KMmaQ8,
+                GgufType.Q5_K => _fnGemmQ5KMmaQ8,
+                GgufType.Q6_K => _fnGemmQ6KMmaQ8,
+                GgufType.Q8_0 => _fnGemmQ8_0MmaQ8,
+                _ => throw new NotSupportedException()
+            };
+            IntPtr q8Q = _bQ81Q, q8DS = _bQ81DS, wQ8 = m.RawPtr;
+            int kQ8 = m.RawK, nQ8 = m.RawN, rQ8 = rows;
+            IntPtr bZero = IntPtr.Zero, resZero = IntPtr.Zero;
+            IntPtr* mmaQ8Args = stackalloc IntPtr[9];
+            mmaQ8Args[0] = (IntPtr)(&y); mmaQ8Args[1] = (IntPtr)(&q8Q); mmaQ8Args[2] = (IntPtr)(&q8DS); mmaQ8Args[3] = (IntPtr)(&wQ8);
+            mmaQ8Args[4] = (IntPtr)(&kQ8); mmaQ8Args[5] = (IntPtr)(&nQ8); mmaQ8Args[6] = (IntPtr)(&rQ8);
+            mmaQ8Args[7] = (IntPtr)(&bZero); mmaQ8Args[8] = (IntPtr)(&resZero);
+            _ctx.Check(_ctx.LaunchKernel(fnMmaQ8, (uint)((nQ8 + 127) / 128), (uint)((rQ8 + 63) / 64), 1, 256, 1, 1, 0, _stream, (IntPtr)mmaQ8Args, IntPtr.Zero), $"gemm_{m.RawType}_mma_q8");
+            return;
+        }
         IntPtr actIn = x;
         if (m.PrismHadamard)
         {
@@ -319,6 +402,10 @@ public sealed unsafe partial class Qwen35CudaModel
                 mmaFn = _fnGemmGgmlQ2_0Mma;
             else if (m.RawType == GgufType.Q4_K && (k & 255) == 0 && _fnGemmQ4KMma != IntPtr.Zero)
                 mmaFn = _fnGemmQ4KMma;
+            else if (m.RawType == GgufType.Q5_K && (k & 255) == 0 && _fnGemmQ5KMma != IntPtr.Zero)
+                mmaFn = _fnGemmQ5KMma;
+            else if (m.RawType == GgufType.Q6_K && (k & 255) == 0 && _fnGemmQ6KMma != IntPtr.Zero)
+                mmaFn = _fnGemmQ6KMma;
             if (mmaFn != IntPtr.Zero)
             {
                 IntPtr* mmaArgs = stackalloc IntPtr[8];

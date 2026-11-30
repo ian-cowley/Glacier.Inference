@@ -6,6 +6,9 @@ All notable changes to Glacier.Inference are recorded here. Versions follow the 
 ## [1.10.2] - 2026-11-30
 
 ### Added
+- **INT8 Tensor Core `mma_q8` prefill & `9.3x` faster CPU `F16` SIMD (`gemm_mma_kquants_q8.cuh`, `gemv_q8.cuh`, `QuantKernels`):**
+  - Added double-buffered `128x64` INT8 Tensor Core prefill kernels (`gemm_q4_k_mma_q8`, `gemm_q5_k_mma_q8`, `gemm_q6_k_mma_q8`, `gemm_q8_0_mma_q8`) with `quantize_q8_1_batch` shared quantization across `QKV` / `Gate+Up` and full HIP `gfx1150` `wmma_i32_16x16x16_iu8_w32` parity, wired into both `Qwen2GpuModel` and `Qwen35CudaModel` (`TwIL-8B` RTX 3060 `Debug256` reaches **`771.67 tok/s`** pp, **15.1x** over baseline and **+17.1%** over FP16 MMA; `~404`-tok prefill reaches `717.64` vs `626.65 tok/s`; `Qwen2.5-7B` RTX 4060 reaches `1,088.6 tok/s` at 128 tok). Also added opt-in `gemv_qkv_q4_k_q8` (`GLACIER_CUDA_FUSED_QKV=1`) and `GLACIER_NO_CUDA_MMA_Q8=1` toggle.
+  - Replaced scalar `Half` loops in `VecDotF16`, `DequantizeF16`, and `AccumulateScaledF16` with branchless bit-exact AVX-512 / AVX2 IEEE-754 widening (`VecDotF16` at dim `3584` drops from `4,713.3 ns` to **`505.1 ns`**, **`9.3x`** faster with `0 B` allocated; verified against all `65,536` half-precision bit patterns).
 - **CUDA `Q8_1` decode & Tensor Core `Q5_K`/`Q6_K` prefill (`gemv_q8.cuh`, `gemm_mma_kquants.cuh`):**
   - Added fused `rms_norm_q8_1_kernel` plus 1-row/warp (4 rows/block) INT8 `dp4a` kernels (`gemv_q4_k_q8`, `gemv_q4_k_q8_swiglu`, `gemv_q5_k_q8`, `gemv_q6_k_q8`, `gemv_q8_0_q8`) with `uint4` `__ldg` header loads and warp-shuffle `qh` dedup (`Qwen2.5-7B` RTX 4060 full step down to `19.81–19.99 ms` / `50.0–50.5 tok/s`, `+10.3%` vs FP32; `TwIL-8B` RTX 3060 decode `43.0–47.1 tok/s`).
   - Added hardware `64x64x32` WMMA kernels `gemm_q5_k_mma` and `gemm_q6_k_mma` (`TwIL-8B` `Debug256` prompt read on RTX 3060 jumped from `51 tok/s` -> `294.4 tok/s` -> `644.1 tok/s`, `12.6x`).

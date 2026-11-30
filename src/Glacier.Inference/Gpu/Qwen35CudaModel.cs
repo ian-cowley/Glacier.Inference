@@ -81,12 +81,17 @@ public sealed unsafe partial class Qwen35CudaModel : ID3D12Model, IHiddenStateSo
     private readonly IntPtr _fnPrismHadamardFwd, _fnSwigluPrismHadamardFwd;
     private readonly IntPtr _fnConcat2Batch, _fnCopyRowDpos, _fnCopyRowsDpos;
     private readonly IntPtr _fnQuantQ8Soa, _fnPrismHadamardFwdQ8, _fnSwigluPrismHadamardFwdQ8;
+    private readonly IntPtr _fnQuantQ8_1Vec, _fnQuantQ8_1Batch;
     private readonly IntPtr _fnGemvGgmlQ2_0, _fnGemvGgmlQ2_0Q8, _fnGemvQ4_0, _fnGemvQ4_0Q8, _fnGemvQ8_0, _fnGemvQ4K, _fnGemvQ5K, _fnGemvQ6K, _fnGemvQ3K, _fnGemvQ2K, _fnGemvF16, _fnGemvBf16, _fnGemvF32;
+    private readonly IntPtr _fnGemvQ4KQ8, _fnGemvQ5KQ8, _fnGemvQ6KQ8, _fnGemvQ8_0Q8;
     private readonly IntPtr _fnGemmGgmlQ2_0B, _fnGemmGgmlQ2_0Q8B, _fnGemmGgmlQ2_0Q8B5, _fnGemmGgmlQ2_0Q8Small, _fnGemmQ4_0B, _fnGemmQ4_0Q8Small, _fnGemmQ8_0B, _fnGemmQ4KB, _fnGemmQ5KB, _fnGemmQ6KB, _fnGemmQ3KB, _fnGemmQ2KB, _fnGemmF16B, _fnGemmBf16B, _fnGemmF32B;
-    private readonly IntPtr _fnGemmGgmlQ2_0Mma, _fnGemmGgmlQ2_0MmaQ8, _fnGemmGgmlQ2_0MmaQ8B16, _fnGemmQ4KMma;
+    private readonly IntPtr _fnGemmGgmlQ2_0Mma, _fnGemmGgmlQ2_0MmaQ8, _fnGemmGgmlQ2_0MmaQ8B16, _fnGemmQ4KMma, _fnGemmQ5KMma, _fnGemmQ6KMma;
+    private readonly IntPtr _fnGemmQ4KMmaQ8, _fnGemmQ5KMmaQ8, _fnGemmQ6KMmaQ8, _fnGemmQ8_0MmaQ8;
     private readonly bool _useQ8Kv;
     private readonly bool _hasQ2;
     private readonly bool _useQ2B5Smem = string.Equals(Environment.GetEnvironmentVariable("GLACIER_Q2_B5_SMEM"), "1", StringComparison.Ordinal);
+    private readonly bool _useQ8Gemv = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_NO_CUDA_Q8_GEMV"), "1", StringComparison.Ordinal);
+    private readonly bool _useMmaQ8 = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_NO_CUDA_MMA_Q8"), "1", StringComparison.Ordinal);
     private readonly Dictionary<int, IntPtr>? _dPrismSigns;
 
     // Shared scratch buffers
@@ -102,6 +107,7 @@ public sealed unsafe partial class Qwen35CudaModel : ID3D12Model, IHiddenStateSo
     private readonly IntPtr _dTrlXRot3, _dTrlYRot3, _dTrlYScaled3;
     private readonly IntPtr _dPrismRot, _dPrismRot2, _dPrismRot3;
     private readonly IntPtr _dQ8Q, _dQ8D, _dQ8Q2, _dQ8D2, _dQ8Q3, _dQ8D3;
+    private readonly IntPtr _q81Q, _q81DS, _q81Q2, _q81DS2, _q81Q3, _q81DS3;
     private readonly TrellisCudaRunner.MmaWorkspace? _ws1, _ws2, _ws3;
     private readonly float[] _hostEmb;
 
@@ -112,7 +118,7 @@ public sealed unsafe partial class Qwen35CudaModel : ID3D12Model, IHiddenStateSo
     private int _maxOutK, _maxOutN;
     private IntPtr _bX, _bNorm, _bProj, _bQkv, _bZ, _bAlpha, _bBeta, _bConvOut, _bY;
     private IntPtr _bQFull, _bK, _bV, _bQ, _bGate, _bAttnOut, _bGateOut, _bUpOut, _bAct;
-    private IntPtr _bTrlXRot, _bTrlYRot, _bTrlYScaled, _bPrismRot, _bQ8Q, _bQ8D;
+    private IntPtr _bTrlXRot, _bTrlYRot, _bTrlYScaled, _bPrismRot, _bQ8Q, _bQ8D, _bQ81Q, _bQ81DS;
     private TrellisCudaRunner.MmaWorkspace? _bWs;
     private float[]? _hostEmbBatch;
 
@@ -358,12 +364,24 @@ public sealed unsafe partial class Qwen35CudaModel : ID3D12Model, IHiddenStateSo
             _ctx.ModuleGetFunction(out _fnGemmGgmlQ2_0Q8B5, _module, "gemm_ggml_q2_0_q8_b5");
             _ctx.ModuleGetFunction(out _fnGemmGgmlQ2_0Q8Small, _module, "gemm_ggml_q2_0_q8_small");
         }
+        _ctx.ModuleGetFunction(out _fnQuantQ8_1Vec, _module, "quantize_q8_1_vec");
+        _ctx.ModuleGetFunction(out _fnQuantQ8_1Batch, _module, "quantize_q8_1_batch");
+        _ctx.ModuleGetFunction(out _fnGemvQ4KQ8, _module, "gemv_q4_k_q8");
+        _ctx.ModuleGetFunction(out _fnGemvQ5KQ8, _module, "gemv_q5_k_q8");
+        _ctx.ModuleGetFunction(out _fnGemvQ6KQ8, _module, "gemv_q6_k_q8");
+        _ctx.ModuleGetFunction(out _fnGemvQ8_0Q8, _module, "gemv_q8_0_q8");
         if (!string.Equals(Environment.GetEnvironmentVariable("GLACIER_NO_CUDA_MMA"), "1", StringComparison.Ordinal))
         {
             _ctx.ModuleGetFunction(out _fnGemmGgmlQ2_0Mma, _module, "gemm_ggml_q2_0_mma");
             _ctx.ModuleGetFunction(out _fnGemmGgmlQ2_0MmaQ8, _module, "gemm_ggml_q2_0_mma_q8");
             _ctx.ModuleGetFunction(out _fnGemmGgmlQ2_0MmaQ8B16, _module, "gemm_ggml_q2_0_mma_q8_b16");
             _ctx.ModuleGetFunction(out _fnGemmQ4KMma, _module, "gemm_q4_k_mma");
+            _ctx.ModuleGetFunction(out _fnGemmQ5KMma, _module, "gemm_q5_k_mma");
+            _ctx.ModuleGetFunction(out _fnGemmQ6KMma, _module, "gemm_q6_k_mma");
+            _ctx.ModuleGetFunction(out _fnGemmQ4KMmaQ8, _module, "gemm_q4_k_mma_q8");
+            _ctx.ModuleGetFunction(out _fnGemmQ5KMmaQ8, _module, "gemm_q5_k_mma_q8");
+            _ctx.ModuleGetFunction(out _fnGemmQ6KMmaQ8, _module, "gemm_q6_k_mma_q8");
+            _ctx.ModuleGetFunction(out _fnGemmQ8_0MmaQ8, _module, "gemm_q8_0_mma_q8");
         }
 
         try
@@ -532,6 +550,16 @@ public sealed unsafe partial class Qwen35CudaModel : ID3D12Model, IHiddenStateSo
                 _dQ8D2 = Alloc(q8DBytes);
                 _dQ8Q3 = Alloc(q8QBytes);
                 _dQ8D3 = Alloc(q8DBytes);
+            }
+            if (_useQ8Gemv && _fnQuantQ8_1Vec != IntPtr.Zero)
+            {
+                long q81DsBytes = ((_maxLayerK + 31) >> 5) * 8L;
+                _q81Q = Alloc(_maxLayerK);
+                _q81DS = Alloc(q81DsBytes);
+                _q81Q2 = Alloc(_maxLayerK);
+                _q81DS2 = Alloc(q81DsBytes);
+                _q81Q3 = Alloc(_maxLayerK);
+                _q81DS3 = Alloc(q81DsBytes);
             }
             int maxDecodeK = _maxLayerK;
             int maxDecodeN = Math.Max(_maxLayerN, 20480);

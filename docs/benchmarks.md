@@ -30,7 +30,7 @@ dotnet run --project benchmarks/Glacier.Inference.Benchmarks/Glacier.Inference.B
 | `VecDotQ6_K` | 3584 | 612.4 ns | 1.99 ns | 4.45 | 0 B |
 | `VecDotMXFP4` | 3584 | 1,077.2 ns | 7.23 ns | 7.83 | 0 B |
 | `VecDotIQ4_XS` | 3584 | 1,508.9 ns | 17.37 ns | 10.96 | 0 B |
-| `VecDotF16` | 3584 | 4,713.3 ns | 58.23 ns | 34.25 | 0 B |
+| `VecDotF16` | 3584 | 505.1 ns | 7.67 ns | 3.67 | 0 B |
 | `RMSNorm` | 3584 | 432.0 ns | 1.79 ns | 3.14 | 0 B |
 | `VecDotF32` | 4096 | 155.3 ns | 0.82 ns | 1.00 | 0 B |
 | `VecDotQ8_0` | 4096 | 400.4 ns | 1.38 ns | 2.58 | 0 B |
@@ -39,7 +39,7 @@ dotnet run --project benchmarks/Glacier.Inference.Benchmarks/Glacier.Inference.B
 | `VecDotQ6_K` | 4096 | 700.0 ns | 1.24 ns | 4.51 | 0 B |
 | `VecDotMXFP4` | 4096 | 1,216.7 ns | 1.84 ns | 7.83 | 0 B |
 | `VecDotIQ4_XS` | 4096 | 1,736.1 ns | 16.12 ns | 11.18 | 0 B |
-| `VecDotF16` | 4096 | 5,339.7 ns | 34.44 ns | 34.39 | 0 B |
+| `VecDotF16` | 4096 | 570.6 ns | 2.94 ns | 3.67 | 0 B |
 | `RMSNorm` | 4096 | 520.5 ns | 2.23 ns | 3.35 | 0 B |
 
 ### Multithreaded GEMV & Batched GEMM (`GemvBenchmarks`)
@@ -128,6 +128,8 @@ All tuning and diagnostic switches active in `Gpu/` and `Gpu/Vulkan/` default to
 | `GLACIER_NO_CUDA_Q8_GEMV` | off (`Q8_1` ON) | Falls back to FP32 activation GEMV on CUDA `Qwen2GpuModel` |
 | `GLACIER_CUDA_NO_GRAPH` | off (Graph ON) | Disables CUDA Graph capture/replay |
 | `GLACIER_NO_CUDA_MMA` | off (MMA ON) | Disables CUDA Tensor Core prefill kernels |
+| `GLACIER_NO_CUDA_MMA_Q8` | off (`MMA_Q8` ON) | Disables INT8 Tensor Core `mma_q8` prefill (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`), falling back to FP16 MMA |
+| `GLACIER_CUDA_FUSED_QKV` | off (3-stream ON) | Opts into single-launch fused `Q4_K` `Q8_1` QKV GEMV (`gemv_qkv_q4_k_q8`) |
 | `GLACIER_NO_Q2_Q8` | off (`Q8` ON) | Disables Q8-quantized `GgmlQ2_0` CUDA GEMV/batch kernels |
 | `GLACIER_Q2_B5_SMEM` | off | Enables shared-memory `Q2` `b5` variant on `Qwen35CudaModel` |
 | `GLACIER_NO_WMMA_PREFILL` | off (WMMA ON) | Disables Vulkan cooperative-matrix prefill kernels |
@@ -148,23 +150,24 @@ All tuning and diagnostic switches active in `Gpu/` and `Gpu/Vulkan/` default to
 | Model & Suite Task | Engine Mode | Time to First Word | Prompt Read (`pp`) | Typing Speed (`tg`) | Total Answer Time | Full Wall Time | Output Notes |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
 | **`TwIL-8B` — `Code256`** | `Glacier` FP32 (`NO_CUDA_Q8_GEMV=1`) | `0.10 s` | `471.92 tok/s` | `38.52 tok/s` | `6.65 s` | `9.72 s` | Repeats `{"task": ...}` JSON prefix |
-| **`TwIL-8B` — `Code256`** | **`Glacier` `Q8_1` 1-row/warp** | **`0.10 s`** | **`476.14 tok/s`** | **`46.98 tok/s`** | **`5.45 s`** | **`8.53 s`** | Valid C# `LruCache<TKey, TValue>` after short `<extra_` tag before `</think>` |
+| **`TwIL-8B` — `Code256`** | **`Glacier` `Q8_1` + INT8 `MMA_Q8`** | **`0.10 s`** | **`495.16 tok/s`** | **`46.50 tok/s`** | **`5.60 s`** | — | Prior FP16 MMA run: `476.14 tok/s` pp / `46.98 tok/s` tg (`8.53 s` wall) |
 | **`TwIL-8B` — `Debug256`** | `Glacier` FP32 (`NO_CUDA_Q8_GEMV=1`) | `0.55 s` | `639.37 tok/s` | `35.84 tok/s` | `7.14 s` | `10.70 s` | Clean English concurrency review |
-| **`TwIL-8B` — `Debug256`** | **`Glacier` `Q8_1` + Q6_K MMA** | **`0.55 s`** | **`644.08 tok/s`** | **`42.99 tok/s`** | **`5.96 s`** | **`9.59 s`** | **12.6x** faster prompt read vs `51 tok/s` baseline; clean review |
-| **`TwIL-8B` — `QA200`** | **`Glacier` `Q8_1`** | **`0.10 s`** | **`311.47 tok/s`** | **`47.14 tok/s`** | **`4.24 s`** | **`7.28 s`** | Clean MVCC answer (`48.28 tok/s` on post-refactor 128-tok smoke) |
-| **`TwIL-8B` (30-task V2 suite)** | `llama.cpp` CUDA reference | — | `1,447.3 tok/s` | `51.6 tok/s` | — | — | Remaining `pp` gap comes from cuBLAS-style pipelined FP16 MMA |
-| **`Bonsai-2.5` (27B) — `Code256`** | **`Glacier` CUDA + MTP-4** | **`0.30 s`** | **`220.33 tok/s`** | **`56.56 tok/s`** | **`4.53 s`** | **`9.60 s`** | `60.0%` accept (`3.41x`), `0` fallbacks; `51.63 tok/s` on 128-tok post-refactor smoke |
+| **`TwIL-8B` — `Debug256`** | **`Glacier` `Q8_1` + INT8 `MMA_Q8`** | **`0.23 s`** | **`771.67 tok/s`** | **`45.29 tok/s`** | **`5.97 s`** | — | **15.1x** faster prompt read vs `51 tok/s` baseline (**+17.1%** vs `659.09 tok/s` FP16 MMA); long `~404`-tok prefill: `717.64` vs `626.65 tok/s` (`+14.5%`) |
+| **`TwIL-8B` — `QA200`** | **`Glacier` `Q8_1` + INT8 `MMA_Q8`** | **`0.10 s`** | **`320.59 tok/s`** | **`46.45 tok/s`** | **`4.40 s`** | — | Clean MVCC answer (prior run: `311.47 tok/s` pp / `47.14 tok/s` tg) |
+| **`TwIL-8B` (30-task V2 suite)** | `llama.cpp` CUDA reference | — | `1,447.3 tok/s` | `51.6 tok/s` | — | — | Remaining `pp` gap comes from cuBLAS-style pipelined MMA |
+| **`Bonsai-2.5` (27B) — `Code256`** | **`Glacier` CUDA + MTP-4** | **`0.31 s`** | **`216.73 tok/s`** | **`56.70 tok/s`** | **`4.83 s`** | **`9.60 s`** | `60.0%` accept (`3.41x`), `0` fallbacks; valid C# `LruCache<TKey, TValue>` |
 | **`Bonsai-2.5` (27B) (V2 suite)** | `llama.cpp` CUDA + MTP-4 ref | — | `410.8 tok/s` | `59.4 tok/s` | — | — | Reference from 30-task V2 suite |
 
 *Bare `TwIL-8B` (`granite`) prompts without a model-specific system message emit a brief `<extra_ {"task": ...}` header before `</think>` on `Code256`; both `Debug256` and `QA200` answer directly.*
 
 #### Machine B — NVIDIA RTX 4060 Laptop 8 GB (CUDA Kernel Profile & Determinism)
 
-`ProfileForwardPassBreakdown` (`Qwen2.5-7B-Instruct` `Q4_K_M`, 28 layers + 152K vocab LM head):
+`ProfileForwardPassBreakdown` & `ProfileBatchedPrefill` (`Qwen2.5-7B-Instruct` `Q4_K_M`, 28 layers + 152K vocab LM head):
 
 - **Before (`2-row/warp Q8_1`):** `23.68 ms/token` (`42.2 tok/s`) due to register pressure (`REG:48–64`) cutting occupancy.
 - **FP32 baseline (`GLACIER_NO_CUDA_Q8_GEMV=1`):** `21.81 ms/token` (`45.8 tok/s`).
-- **After (`1-row/warp Q8_1` + `uint4` `__ldg` headers + `block_reduce_sum` RMSNorm):** **`19.81–19.99 ms/token` (`50.0–50.5 tok/s`)**, `+10.3%` faster than FP32.
+- **After (`1-row/warp Q8_1` + `uint4` `__ldg` headers + `block_reduce_sum` RMSNorm):** **`19.59–19.99 ms/token` (`50.0–51.0 tok/s`)**, `+11.3%` faster than FP32 (`28` layers: `18.37 ms`).
+- **Batched prefill (`ProfileBatchedPrefill`):** `962.6 tok/s` (`66.49 ms`) at `64` tokens (`+6.6%` vs `903.3 tok/s` FP16 MMA) and **`1,088.6 tok/s`** (`117.58 ms`) at `128` tokens (`1,053.0 tok/s` baseline).
 - **Determinism fix:** Replacing non-deterministic `atomicAdd` inside all 5 RMSNorm CUDA kernels with tree-based `block_reduce_sum` removed warp-order `rintf` quantization flips across layers. Consecutive runs of `TestBatchedPromptPrefillVsSequential` now produce identical logits (`17.7767` sequential vs `17.7390` batched, `MaxDiff = 1.316406`).
 
 #### Machine C — AMD Radeon 890M (Fedora 43 Vulkan RADV `STRIX1`, `DPM: high`)

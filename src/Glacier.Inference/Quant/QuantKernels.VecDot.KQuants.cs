@@ -168,26 +168,114 @@ public static unsafe partial class QuantKernels
     /// Computes dot product between FP16 row and float vector x of length k.
     /// Hardware-accelerated with Vector512, Vector256 (Widen / ConvertToSingle), and scalar fallback.
     /// </summary>
+    /// <summary>
+    /// Converts 16 IEEE-754 half-precision floats to 16 single-precision floats using AVX-512.
+    /// Exact across all 65,536 bit patterns (normals, subnormals, +-0, +-Inf, NaN).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    internal static Vector512<float> ConvertF16ToF32_512(Vector256<ushort> h)
+    {
+        Vector512<uint> u = Avx512F.IsSupported
+            ? Avx512F.ConvertToVector512Int32(h).AsUInt32()
+            : Vector512.Create(
+                Vector256.Widen(h).Lower,
+                Vector256.Widen(h).Upper);
+
+        Vector512<uint> sign = (u & Vector512.Create(0x8000u)) << 16;
+        Vector512<uint> exp = u & Vector512.Create(0x7C00u);
+        Vector512<uint> expMant = (u & Vector512.Create(0x7FFFu)) << 13;
+
+        Vector512<uint> isZeroExp = Vector512.Equals(exp, Vector512<uint>.Zero);
+        Vector512<uint> isInfNan = Vector512.Equals(exp, Vector512.Create(0x7C00u));
+
+        const uint MagicBits = 113u << 23;
+        Vector512<uint> magic = Vector512.Create(MagicBits);
+        Vector512<uint> subBits = sign | (Vector512.AsSingle(magic | expMant) - Vector512.AsSingle(magic)).AsUInt32();
+
+        Vector512<uint> offset = Vector512.Create(112u << 23);
+        Vector512<uint> normalBits = sign | (expMant + offset + (isInfNan & offset));
+
+        return Vector512.ConditionalSelect(isZeroExp, subBits, normalBits).AsSingle();
+    }
+
+    /// <summary>
+    /// Converts 8 IEEE-754 half-precision floats to 8 single-precision floats using 256-bit SIMD.
+    /// Exact across all 65,536 bit patterns (normals, subnormals, +-0, +-Inf, NaN).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    internal static Vector256<float> ConvertF16ToF32_256(Vector128<ushort> h)
+    {
+        Vector256<uint> u;
+        if (Avx2.IsSupported)
+        {
+            u = Avx2.ConvertToVector256Int32(h).AsUInt32();
+        }
+        else
+        {
+            (Vector128<uint> lo, Vector128<uint> hi) = Vector128.Widen(h);
+            u = Vector256.Create(lo, hi);
+        }
+
+        Vector256<uint> sign = (u & Vector256.Create(0x8000u)) << 16;
+        Vector256<uint> exp = u & Vector256.Create(0x7C00u);
+        Vector256<uint> expMant = (u & Vector256.Create(0x7FFFu)) << 13;
+
+        Vector256<uint> isZeroExp = Vector256.Equals(exp, Vector256<uint>.Zero);
+        Vector256<uint> isInfNan = Vector256.Equals(exp, Vector256.Create(0x7C00u));
+
+        const uint MagicBits = 113u << 23;
+        Vector256<uint> magic = Vector256.Create(MagicBits);
+        Vector256<uint> subBits = sign | (Vector256.AsSingle(magic | expMant) - Vector256.AsSingle(magic)).AsUInt32();
+
+        Vector256<uint> offset = Vector256.Create(112u << 23);
+        Vector256<uint> normalBits = sign | (expMant + offset + (isInfNan & offset));
+
+        return Vector256.ConditionalSelect(isZeroExp, subBits, normalBits).AsSingle();
+    }
+
+    /// <summary>
+    /// Computes dot product between IEEE F16 row and float vector x of length k.
+    /// Hardware-accelerated with SIMD bit-exact F16-to-F32 widening (AVX-512 / AVX2 + FMA).
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static float VecDotF16(Half* row, float* x, int k)
     {
         float sum = 0f;
         int i = 0;
+        ushort* rowU16 = (ushort*)row;
 
-        if (Vector256.IsHardwareAccelerated && k >= 16)
+        if (Vector512.IsHardwareAccelerated && Avx512F.IsSupported && k >= 32)
+        {
+            var acc0 = Vector512<float>.Zero;
+            var acc1 = Vector512<float>.Zero;
+            int limit32 = k - 32;
+            for (; i <= limit32; i += 32)
+            {
+                var vr0 = ConvertF16ToF32_512(Vector256.Load(rowU16 + i));
+                var vr1 = ConvertF16ToF32_512(Vector256.Load(rowU16 + i + 16));
+                var vx0 = Vector512.Load(x + i);
+                var vx1 = Vector512.Load(x + i + 16);
+                acc0 = Avx512F.FusedMultiplyAdd(vx0, vr0, acc0);
+                acc1 = Avx512F.FusedMultiplyAdd(vx1, vr1, acc1);
+            }
+            if ((k - i) >= 16)
+            {
+                var vr = ConvertF16ToF32_512(Vector256.Load(rowU16 + i));
+                var vx = Vector512.Load(x + i);
+                acc0 = Avx512F.FusedMultiplyAdd(vx, vr, acc0);
+                i += 16;
+            }
+            sum += Vector512.Sum(acc0 + acc1);
+        }
+        else if (Vector256.IsHardwareAccelerated && k >= 16)
         {
             var acc0 = Vector256<float>.Zero;
             var acc1 = Vector256<float>.Zero;
             int limit16 = k - 16;
             for (; i <= limit16; i += 16)
             {
-                var vr0 = Vector256.Create(
-                    (float)row[i + 0], (float)row[i + 1], (float)row[i + 2], (float)row[i + 3],
-                    (float)row[i + 4], (float)row[i + 5], (float)row[i + 6], (float)row[i + 7]);
-                var vr1 = Vector256.Create(
-                    (float)row[i + 8], (float)row[i + 9], (float)row[i + 10], (float)row[i + 11],
-                    (float)row[i + 12], (float)row[i + 13], (float)row[i + 14], (float)row[i + 15]);
-
+                var vr0 = ConvertF16ToF32_256(Vector128.Load(rowU16 + i));
+                var vr1 = ConvertF16ToF32_256(Vector128.Load(rowU16 + i + 8));
                 var vx0 = Vector256.Load(x + i);
                 var vx1 = Vector256.Load(x + i + 8);
 
@@ -207,9 +295,7 @@ public static unsafe partial class QuantKernels
 
         if (Vector256.IsHardwareAccelerated && (k - i) >= 8)
         {
-            var vr = Vector256.Create(
-                (float)row[i + 0], (float)row[i + 1], (float)row[i + 2], (float)row[i + 3],
-                (float)row[i + 4], (float)row[i + 5], (float)row[i + 6], (float)row[i + 7]);
+            var vr = ConvertF16ToF32_256(Vector128.Load(rowU16 + i));
             var vx = Vector256.Load(x + i);
             sum += Vector256.Dot(vx, vr);
             i += 8;

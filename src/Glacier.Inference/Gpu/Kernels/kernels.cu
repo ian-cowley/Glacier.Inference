@@ -21,6 +21,7 @@
 #include "gemm_batch.cuh"
 #include "gemm_mma.cuh"
 #include "gemm_mma_kquants.cuh"
+#include "gemm_mma_kquants_q8.cuh"
 #include "trellis.cuh"
 #include "qwen35.cuh"
 #include "qwen35_attention.cuh"

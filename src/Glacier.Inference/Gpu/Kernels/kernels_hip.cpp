@@ -5,6 +5,7 @@
 
 #include "common.cuh"
 #include "gemv.cuh"
+#include "gemv_q8.cuh"
 #include "ops.cuh"
 #include "ops_kv_cache.cuh"
 #include "ops_diffusion.cuh"
@@ -12,5 +13,7 @@
 #include "attention_paged_train.cuh"
 #include "gemm_batch.cuh"
 #include "gemm_mma.cuh"
+#include "gemm_mma_kquants.cuh"
+#include "gemm_mma_kquants_q8.cuh"
 #include "qwen35.cuh"
 #include "qwen35_attention.cuh"

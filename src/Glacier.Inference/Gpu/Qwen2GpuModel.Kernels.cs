@@ -438,6 +438,123 @@ public sealed unsafe partial class Qwen2GpuModel
         };
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool CanUseMmaQ8(GgufType type, int kCols, int batchSize)
+    {
+        if (!_useMmaQ8 || batchSize < 16) return false;
+        return type switch
+        {
+            GgufType.Q4_K or GgufType.Q5_K or GgufType.Q6_K => (kCols & 255) == 0,
+            GgufType.Q8_0 => (kCols & 31) == 0,
+            _ => false
+        };
+    }
+
+    private void LaunchQuantQ8_1Batch(IntPtr dX, int kCols, int batchSize, IntPtr hStream = default)
+    {
+        uint blockSize = 256;
+        uint gridX = (uint)(((kCols >> 5) + 31) / 32);
+        IntPtr dQ = _dBatchQ8Q;
+        IntPtr dDS = _dBatchQ8DS;
+
+        void** pArgs = stackalloc void*[5];
+        pArgs[0] = &dX;
+        pArgs[1] = &dQ;
+        pArgs[2] = &dDS;
+        pArgs[3] = &kCols;
+        pArgs[4] = &batchSize;
+
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnQuantQ8_1Batch,
+            gridX, (uint)batchSize, 1,
+            blockSize, 1, 1,
+            0, hStream,
+            (IntPtr)pArgs,
+            IntPtr.Zero), "LaunchKernel(quantize_q8_1_batch)");
+    }
+
+    private void LaunchGemmMmaQ8(
+        GgufType type,
+        IntPtr dY,
+        IntPtr dW,
+        int kCols,
+        int mRows,
+        int batchSize,
+        IntPtr dBias = default,
+        IntPtr dResidual = default,
+        IntPtr hStream = default)
+    {
+        IntPtr fn = type switch
+        {
+            GgufType.Q4_K => _fnGemmQ4KMmaQ8,
+            GgufType.Q5_K => _fnGemmQ5KMmaQ8,
+            GgufType.Q6_K => _fnGemmQ6KMmaQ8,
+            GgufType.Q8_0 => _fnGemmQ8_0MmaQ8,
+            _ => throw new NotSupportedException($"GPU Q8 MMA GEMM does not support type {type}")
+        };
+
+        uint mmaGridX = (uint)((mRows + 127) / 128);
+        uint mmaGridY = (uint)((batchSize + 63) / 64);
+        IntPtr dQ = _dBatchQ8Q;
+        IntPtr dDS = _dBatchQ8DS;
+
+        void** pArgs = stackalloc void*[9];
+        pArgs[0] = &dY;
+        pArgs[1] = &dQ;
+        pArgs[2] = &dDS;
+        pArgs[3] = &dW;
+        pArgs[4] = &kCols;
+        pArgs[5] = &mRows;
+        pArgs[6] = &batchSize;
+        pArgs[7] = &dBias;
+        pArgs[8] = &dResidual;
+
+        CuDriver.Check(CuDriver.LaunchKernel(
+            fn,
+            mmaGridX, mmaGridY, 1,
+            256, 1, 1,
+            0, hStream,
+            (IntPtr)pArgs,
+            IntPtr.Zero), "LaunchKernel(gemm_mma_q8)");
+    }
+
+    private void LaunchQkvFusedQ8(GpuLayerWeights lw, int qDim, int kvDim, IntPtr hStream = default)
+    {
+        int totalRows = qDim + 2 * kvDim;
+        uint blockSize = 128;
+        uint gridSize = (uint)((totalRows + 3) / 4);
+        IntPtr dQ = _dQ8Q;
+        IntPtr dDS = _dQ8DS;
+        IntPtr dYq = _dQ, dYk = _dK, dYv = _dV;
+        IntPtr wQ = lw.QWeight, wK = lw.KWeight, wV = lw.VWeight;
+        IntPtr bQ = lw.QBias, bK = lw.KBias, bV = lw.VBias;
+        int kCols = _dim;
+
+        void** pArgs = stackalloc void*[14];
+        pArgs[0] = &dYq;
+        pArgs[1] = &dYk;
+        pArgs[2] = &dYv;
+        pArgs[3] = &dQ;
+        pArgs[4] = &dDS;
+        pArgs[5] = &wQ;
+        pArgs[6] = &wK;
+        pArgs[7] = &wV;
+        pArgs[8] = &bQ;
+        pArgs[9] = &bK;
+        pArgs[10] = &bV;
+        pArgs[11] = &kCols;
+        pArgs[12] = &qDim;
+        pArgs[13] = &kvDim;
+
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnGemvQkvQ4KQ8,
+            gridSize, 1, 1,
+            blockSize, 1, 1,
+            0, hStream,
+            (IntPtr)pArgs,
+            IntPtr.Zero), "LaunchKernel(gemv_qkv_q4_k_q8)");
+    }
+
     private void LaunchQuantQ8_1(IntPtr dX, int kCols, IntPtr hStream = default)
     {
         uint blockSize = 256;
@@ -707,6 +824,13 @@ public sealed unsafe partial class Qwen2GpuModel
         IntPtr dResidual = default,
         IntPtr hStream = default)
     {
+        if (CanUseMmaQ8(type, kCols, batchSize))
+        {
+            LaunchQuantQ8_1Batch(dX, kCols, batchSize, hStream);
+            LaunchGemmMmaQ8(type, dY, dW, kCols, mRows, batchSize, dBias, dResidual, hStream);
+            return;
+        }
+
         IntPtr fnMma = (batchSize >= 16 && (kCols & 255) == 0)
             ? type switch
             {

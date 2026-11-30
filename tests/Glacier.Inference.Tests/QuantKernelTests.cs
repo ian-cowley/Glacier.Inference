@@ -874,6 +874,94 @@ public unsafe class QuantKernelTests
             Assert.True(invFreq[i] < invFreq[i - 1], $"invFreq[{i}] was not strictly decreasing: {invFreq[i]} >= {invFreq[i - 1]}");
         }
     }
+
+    [Fact]
+    public void DequantizeF16_MatchesAll65536BitPatterns()
+    {
+        Half[] src = new Half[65536];
+        float[] dst = new float[65536];
+        for (int u = 0; u < 65536; u++)
+        {
+            src[u] = BitConverter.UInt16BitsToHalf((ushort)u);
+        }
+
+        fixed (Half* pSrc = src)
+        fixed (float* pDst = dst)
+        {
+            QuantKernels.DequantizeF16(pSrc, pDst, 65536);
+        }
+
+        for (int u = 0; u < 65536; u++)
+        {
+            float expected = (float)src[u];
+            if (float.IsNaN(expected))
+            {
+                Assert.True(float.IsNaN(dst[u]), $"Expected NaN for 0x{u:X4}, got {dst[u]}");
+            }
+            else
+            {
+                Assert.Equal(BitConverter.SingleToUInt32Bits(expected), BitConverter.SingleToUInt32Bits(dst[u]));
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(7)]
+    [InlineData(15)]
+    [InlineData(16)]
+    [InlineData(31)]
+    [InlineData(32)]
+    [InlineData(33)]
+    [InlineData(3584)]
+    public void VecDotF16_And_AccumulateScaledF16_MatchScalarReference(int k)
+    {
+        var rng = new Random(42 + k);
+        Half[] w = new Half[k];
+        float[] x = new float[k];
+        float[] dst = new float[k];
+        float[] dstRef = new float[k];
+        float weight = 0.375f;
+
+        for (int i = 0; i < k; i++)
+        {
+            float wVal = i switch
+            {
+                0 => 0.0f,
+                1 => -0.0f,
+                2 => (float)BitConverter.UInt16BitsToHalf(0x0001), // smallest subnormal
+                3 => (float)BitConverter.UInt16BitsToHalf(0x83FF), // largest negative subnormal
+                _ => (float)((rng.NextDouble() * 4.0) - 2.0)
+            };
+            w[i] = (Half)wVal;
+            x[i] = (float)((rng.NextDouble() * 4.0) - 2.0);
+            float init = (float)((rng.NextDouble() * 2.0) - 1.0);
+            dst[i] = init;
+            dstRef[i] = init;
+        }
+
+        float expectedDot = 0f;
+        for (int i = 0; i < k; i++)
+        {
+            expectedDot += (float)w[i] * x[i];
+            dstRef[i] += weight * (float)w[i];
+        }
+
+        float actualDot;
+        fixed (Half* pW = w)
+        fixed (float* pX = x, pDst = dst)
+        {
+            actualDot = QuantKernels.VecDotF16(pW, pX, k);
+            QuantKernels.AccumulateScaledF16(pW, weight, pDst, k);
+        }
+
+        float dotTol = Math.Max(1e-4f, MathF.Abs(expectedDot) * 1e-4f);
+        Assert.True(MathF.Abs(actualDot - expectedDot) <= dotTol, $"k={k}: actual={actualDot}, expected={expectedDot}");
+        for (int i = 0; i < k; i++)
+        {
+            Assert.True(MathF.Abs(dst[i] - dstRef[i]) <= 1e-5f, $"k={k} idx={i}: actual={dst[i]}, ref={dstRef[i]}");
+        }
+    }
 }
 
 
