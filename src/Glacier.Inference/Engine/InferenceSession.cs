@@ -203,21 +203,22 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
          _weights.ArchitectureFamily == UniversalArchitecture.HybridSsm ||
          (_pipelineSession != null && _weights.IsHybridSsm));
     public bool IsRamOffloadedMoe =>
-        _weights.IsMoe && (
-            (_cpuModel != null && !IsGpuAccelerated)
 #if !ANDROID
-            || (_d3d12Model is Qwen3HybridD3D12Model qh && qh.TieredMoe)
+        _weights.IsMoe && (
+            (_d3d12Model is Qwen3HybridD3D12Model qh && qh.TieredMoe)
             || (_d3d12Model is Qwen2D3D12Model q2 && q2.TieredMoe)
             || (_d3d12Model is Qwen35VulkanModel vk && vk.TieredMoe)
-#endif
         );
+#else
+        false;
+#endif
     public double ExpertVramHitRate =>
 #if !ANDROID
         _d3d12Model is Qwen3HybridD3D12Model qh ? (qh.TieredMoe ? qh.GpuExpertExecutionRatio : 1.0) :
         _d3d12Model is Qwen35VulkanModel vk ? vk.ExpertVramHitRate :
         _d3d12Model is Qwen2D3D12Model q2 ? (q2.TieredMoe ? 0.0 : 1.0) :
 #endif
-        (_weights.IsMoe && !IsGpuAccelerated ? 0.0 : 1.0);
+        1.0;
     public bool CanOverwriteKvFromPrefix =>
         !IsRingBufferEnabled && StateSnapshotBytes == 0 && !HasUnsnapshottableRecurrentState;
 

@@ -101,7 +101,9 @@ public sealed class InferenceCliDevicesParityTests
         Assert.Contains("15.5 GB NPU Cap", text, StringComparison.Ordinal);
         Assert.Contains("NPU Sidecar (FLM / Lemonade)", text, StringComparison.Ordinal);
         Assert.Contains("[ACTIVE: Native Driver (SASS/HIP)]", text, StringComparison.Ordinal);
-        Assert.Contains("* NPU Sidecar detected: run 'flm serve <model>' (FastFlowLM) or 'lemonade-server' and offload critic/RAG:", text, StringComparison.Ordinal);
+        Assert.Contains("* NPU Sidecar detected: run 'flm serve <model>' (FastFlowLM) or 'lemonade-server' and run NPU or speculative draft:", text, StringComparison.Ordinal);
+        Assert.Contains("glacier-ai bench --engine npusidecar -m qwen3.5:4b -n 64", text, StringComparison.Ordinal);
+        Assert.Contains("glacier-ai bench <model.gguf> --speculative npu --draft-model qwen3.5:0.8b", text, StringComparison.Ordinal);
         Assert.Contains("glacier-ai bounce --primary http://127.0.0.1:11434 --critic auto-npu", text, StringComparison.Ordinal);
     }
 
