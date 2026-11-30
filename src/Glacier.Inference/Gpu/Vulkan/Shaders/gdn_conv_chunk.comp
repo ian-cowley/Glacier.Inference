@@ -1,0 +1,36 @@
+#version 450
+// Chunked Gated DeltaNet depthwise causal conv (kernel 4) + SiLU across B tokens in a single dispatch.
+// Keeps rolling history [h0,h1,h2] and weights in registers and writes conv state once at the end.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer QKV { float qkv[]; };   // [B][channels]
+layout(std430, binding = 1) readonly buffer CW  { float cw[]; };    // [channels][4]
+layout(std430, binding = 2) buffer CS           { float cs[]; };    // [channels][3]
+layout(std430, binding = 3) writeonly buffer OUT { float o[]; };    // [B][channels]
+layout(push_constant) uniform PC { uint channels; uint B; } pc;
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= pc.channels) return;
+
+    float h0 = cs[c * 3u + 0u];
+    float h1 = cs[c * 3u + 1u];
+    float h2 = cs[c * 3u + 2u];
+    float w0 = cw[c * 4u + 0u];
+    float w1 = cw[c * 4u + 1u];
+    float w2 = cw[c * 4u + 2u];
+    float w3 = cw[c * 4u + 3u];
+
+    for (uint t = 0u; t < pc.B; t++) {
+        uint off = t * pc.channels + c;
+        float x = qkv[off];
+        float acc = h0 * w0 + h1 * w1 + h2 * w2 + x * w3;
+        o[off] = acc / (1.0 + exp(-acc));
+        h0 = h1;
+        h1 = h2;
+        h2 = x;
+    }
+
+    cs[c * 3u + 0u] = h0;
+    cs[c * 3u + 1u] = h1;
+    cs[c * 3u + 2u] = h2;
+}

@@ -1,0 +1,19 @@
+#version 450
+// Reduce Gemma 4 MoE expert outputs: outBuf[d] = sum_k down[k * dim + d] * tw[k] * (hasDownScale ? downScale[idx[k]] : 1.0)
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) writeonly buffer OutBuf { float outBuf[]; };
+layout(std430, binding = 1) readonly buffer Down { float down[]; };
+layout(std430, binding = 2) readonly buffer TW { float tw[]; };
+layout(std430, binding = 3) readonly buffer Idx { uint idx[]; };
+layout(std430, binding = 4) readonly buffer DS { float downScale[]; };
+layout(push_constant) uniform PC { uint dim; uint topK; uint hasDownScale; } pc;
+void main() {
+    uint d = gl_GlobalInvocationID.x;
+    if (d >= pc.dim) return;
+    float acc = 0.0;
+    for (uint k = 0u; k < pc.topK; k++) {
+        float sc = (pc.hasDownScale != 0u) ? downScale[idx[k]] : 1.0;
+        acc += down[k * pc.dim + d] * (tw[k] * sc);
+    }
+    outBuf[d] = acc;
+}

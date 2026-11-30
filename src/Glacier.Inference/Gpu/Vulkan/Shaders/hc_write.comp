@@ -1,0 +1,19 @@
+#version 450
+// Hyper-Connection residual write-back: r[c*dim + d] += (2.0 * sigmoid(inject[c] * inv_hc)) * sub_out[d].
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer R { float r[]; };
+layout(std430, binding = 1) readonly buffer SO { float sub_out[]; };
+layout(std430, binding = 2) readonly buffer INJ { float inject[]; };
+layout(push_constant) uniform PC { uint hc_count; uint dim; float inv_hc; } pc;
+void main() {
+    uint t = gl_WorkGroupID.y;
+    uint d = gl_GlobalInvocationID.x;
+    if (d >= pc.dim) return;
+    float sv = sub_out[t * pc.dim + d];
+    uint tok_hc = t * pc.hc_count * pc.dim;
+    uint inj_base = t * pc.hc_count;
+    for (uint c = 0u; c < pc.hc_count; c++) {
+        float w = 2.0 / (1.0 + exp(-(inject[inj_base + c] * pc.inv_hc)));
+        r[tok_hc + c * pc.dim + d] += w * sv;
+    }
+}

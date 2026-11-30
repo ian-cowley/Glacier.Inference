@@ -68,7 +68,9 @@ public sealed unsafe partial class Qwen2Model
                 }
             }
 
-            QuantKernels.RoPE(_q, _k, _nHeads, _nHeadsKv, _headDim, pos, _weights.RopeFreqBase, ropeFreqs: _weights.RopeFreqsWeight, ropeDim: _weights.RopeDimensionCount, invFreqTable: _yarnInvFreq, mscale: _yarnMscale);
+            bool isNeox = !string.Equals(_weights.Gguf.Architecture, "granite", StringComparison.OrdinalIgnoreCase)
+                && _weights.ArchitectureFamily is not UniversalArchitecture.Generic;
+            QuantKernels.RoPE(_q, _k, _nHeads, _nHeadsKv, _headDim, pos, _weights.RopeFreqBase, ropeFreqs: _weights.RopeFreqsWeight, ropeDim: _weights.RopeDimensionCount, invFreqTable: _yarnInvFreq, mscale: _yarnMscale, isNeox: isNeox);
             kvCache?.Store(stageLayer, pos, _k, _v);
 
             if (kvCache != null)
@@ -83,6 +85,7 @@ public sealed unsafe partial class Qwen2Model
                 LoraWeights.Apply(modelLayer, LoraProjection.AttnOut, _attnOut, _attnProj, qDim, _dim);
             }
             if (layer.AttnOutBias != null) AddVector(_attnProj, layer.AttnOutBias, _dim);
+            if (_weights.ResidualScale is > 0f and not 1f) ScaleVector(_attnProj, _weights.ResidualScale, _dim);
 
             AddVector(x, _attnProj, _dim);
         }
@@ -167,7 +170,9 @@ public sealed unsafe partial class Qwen2Model
                     }
                 }
 
-                QuantKernels.RoPE(q, k, _nHeads, _nHeadsKv, _headDim, pos, _weights.RopeFreqBase, ropeFreqs: _weights.RopeFreqsWeight, ropeDim: _weights.RopeDimensionCount, invFreqTable: _yarnInvFreq, mscale: _yarnMscale);
+                bool isNeox = !string.Equals(_weights.Gguf.Architecture, "granite", StringComparison.OrdinalIgnoreCase)
+                    && _weights.ArchitectureFamily is not UniversalArchitecture.Generic;
+                QuantKernels.RoPE(q, k, _nHeads, _nHeadsKv, _headDim, pos, _weights.RopeFreqBase, ropeFreqs: _weights.RopeFreqsWeight, ropeDim: _weights.RopeDimensionCount, invFreqTable: _yarnInvFreq, mscale: _yarnMscale, isNeox: isNeox);
                 kvCache?.Store(stageLayer, pos, k, v);
 
                 if (kvCache != null)
@@ -199,6 +204,7 @@ public sealed unsafe partial class Qwen2Model
 
             for (int t = 0; t < batchSize; t++)
             {
+                if (_weights.ResidualScale is > 0f and not 1f) ScaleVector(_attnProjBatch + t * _dim, _weights.ResidualScale, _dim);
                 AddVector(_xBatch + t * _dim, _attnProjBatch + t * _dim, _dim);
             }
         }

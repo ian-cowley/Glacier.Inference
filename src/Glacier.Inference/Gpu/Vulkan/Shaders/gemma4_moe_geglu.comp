@@ -1,0 +1,16 @@
+#version 450
+// Fused GeLU-GLU over Gemma 4 MoE stacked [topK][2 * moeF] output -> [topK][moeF]
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Fused { float fused[]; };
+layout(std430, binding = 1) writeonly buffer Act { float act[]; };
+layout(push_constant) uniform PC { uint moeF; uint topK; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.moeF * pc.topK) return;
+    uint slot = i / pc.moeF;
+    uint j = i - slot * pc.moeF;
+    float g = fused[slot * 2u * pc.moeF + j];
+    float u = fused[slot * 2u * pc.moeF + pc.moeF + j];
+    float gelu = 0.5 * g * (1.0 + tanh(0.7978845608 * (g + 0.044715 * g * g * g)));
+    act[i] = gelu * u;
+}

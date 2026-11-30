@@ -278,7 +278,8 @@ public static unsafe partial class QuantKernels
         float* ropeFreqs = null,
         int ropeDim = -1,
         float* invFreqTable = null,
-        float mscale = 1.0f)
+        float mscale = 1.0f,
+        bool isNeox = true)
     {
         if (ropeDim <= 0 || ropeDim > headDim) ropeDim = headDim;
         int halfDim = ropeDim / 2;
@@ -305,35 +306,74 @@ public static unsafe partial class QuantKernels
 
         fixed (float* pCos = cosTable, pSin = sinTable)
         {
-            // Apply to Q heads
-            for (int h = 0; h < nHeadsQ; h++)
+            if (isNeox)
             {
-                float* head = q + h * headDim;
-                for (int i = 0; i < halfDim; i++)
+                // Apply to Q heads (split-half NEOX layout)
+                for (int h = 0; h < nHeadsQ; h++)
                 {
-                    float c = pCos[i];
-                    float s = pSin[i];
-                    float v0 = head[i];
-                    float v1 = head[i + halfDim];
+                    float* head = q + h * headDim;
+                    for (int i = 0; i < halfDim; i++)
+                    {
+                        float c = pCos[i];
+                        float s = pSin[i];
+                        float v0 = head[i];
+                        float v1 = head[i + halfDim];
 
-                    head[i] = v0 * c - v1 * s;
-                    head[i + halfDim] = v0 * s + v1 * c;
+                        head[i] = v0 * c - v1 * s;
+                        head[i + halfDim] = v0 * s + v1 * c;
+                    }
+                }
+
+                // Apply to K heads (split-half NEOX layout)
+                for (int h = 0; h < nHeadsKv; h++)
+                {
+                    float* head = k + h * headDim;
+                    for (int i = 0; i < halfDim; i++)
+                    {
+                        float c = pCos[i];
+                        float s = pSin[i];
+                        float v0 = head[i];
+                        float v1 = head[i + halfDim];
+
+                        head[i] = v0 * c - v1 * s;
+                        head[i + halfDim] = v0 * s + v1 * c;
+                    }
                 }
             }
-
-            // Apply to K heads
-            for (int h = 0; h < nHeadsKv; h++)
+            else
             {
-                float* head = k + h * headDim;
-                for (int i = 0; i < halfDim; i++)
+                // Apply to Q heads (interleaved pairs: LLAMA_ROPE_TYPE_NORM)
+                for (int h = 0; h < nHeadsQ; h++)
                 {
-                    float c = pCos[i];
-                    float s = pSin[i];
-                    float v0 = head[i];
-                    float v1 = head[i + halfDim];
+                    float* head = q + h * headDim;
+                    for (int i = 0; i < halfDim; i++)
+                    {
+                        float c = pCos[i];
+                        float s = pSin[i];
+                        int idx = 2 * i;
+                        float v0 = head[idx];
+                        float v1 = head[idx + 1];
 
-                    head[i] = v0 * c - v1 * s;
-                    head[i + halfDim] = v0 * s + v1 * c;
+                        head[idx] = v0 * c - v1 * s;
+                        head[idx + 1] = v0 * s + v1 * c;
+                    }
+                }
+
+                // Apply to K heads (interleaved pairs: LLAMA_ROPE_TYPE_NORM)
+                for (int h = 0; h < nHeadsKv; h++)
+                {
+                    float* head = k + h * headDim;
+                    for (int i = 0; i < halfDim; i++)
+                    {
+                        float c = pCos[i];
+                        float s = pSin[i];
+                        int idx = 2 * i;
+                        float v0 = head[idx];
+                        float v1 = head[idx + 1];
+
+                        head[idx] = v0 * c - v1 * s;
+                        head[idx + 1] = v0 * s + v1 * c;
+                    }
                 }
             }
         }

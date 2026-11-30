@@ -251,6 +251,10 @@ public sealed unsafe class ModelWeights : IDisposable
     public int KeyLengthSwa => Gguf.KeyLengthSwa;
     public int ValueLengthSwa => Gguf.ValueLengthSwa;
     public int RopeDimensionCountSwa => Gguf.RopeDimensionCountSwa;
+    public float AttentionScale => Gguf.AttentionScale;
+    public float EmbeddingScale => Gguf.EmbeddingScale;
+    public float ResidualScale => Gguf.ResidualScale;
+    public float LogitScale => Gguf.LogitScale;
     public bool[]? SlidingWindowPattern => Gguf.SlidingWindowPattern;
     public int[]? HeadCountKvPattern => Gguf.HeadCountKvPattern;
 
@@ -276,6 +280,7 @@ public sealed unsafe class ModelWeights : IDisposable
     public int IndexerKeyLength => Gguf.IndexerKeyLength;
     public int IndexerTopK => Gguf.IndexerTopK;
     public PleHashConfig? PleHashConfig { get; }
+    public PrismHadamardConfig? PrismHadamard { get; }
     public int EmbeddedMtpBlockIndex { get; } = -1;
 
     private readonly List<IntPtr> _ownedFloatBuffers = new();
@@ -291,6 +296,7 @@ public sealed unsafe class ModelWeights : IDisposable
     public ModelWeights(GgufFile gguf)
     {
         Gguf = gguf;
+        PrismHadamard = PrismHadamardConfig.TryLoad(gguf);
         RegisterTrellisWeights(gguf);
 
         int embeddedMtpBlockIndex = -1;

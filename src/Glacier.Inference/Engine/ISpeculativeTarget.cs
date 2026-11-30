@@ -16,6 +16,8 @@ public interface ISpeculativeTarget : IDisposable
     int VocabSize => Tokenizer.VocabSize;
     bool SupportsLogitVerification => false;
     bool SupportsPerStepVerificationSnapshots => false;
+    bool SupportsDeviceVerificationSnapshots => false;
+    int MaxDeviceVerificationBatch => int.MaxValue;
     bool IsRingBufferEnabled => false;
     long StateSnapshotBytes => 0;
 
@@ -23,6 +25,16 @@ public interface ISpeculativeTarget : IDisposable
     /// True when the target holds recurrent/SSM state that cannot be saved and restored on draft rejection.
     /// </summary>
     bool HasUnsnapshottableRecurrentState => false;
+
+    /// <summary>
+    /// True when the target executes Mixture-of-Experts layers with routed experts offloaded to host RAM/CPU.
+    /// </summary>
+    bool IsRamOffloadedMoe => false;
+
+    /// <summary>
+    /// Observed or estimated fraction (0.0..1.0) of MoE expert lookups hitting GPU VRAM.
+    /// </summary>
+    double ExpertVramHitRate => 1.0;
 
     /// <summary>
     /// True when the target uses a pure positional causal KV cache where stale entries at positions &gt;= pos
@@ -56,4 +68,6 @@ public interface ISpeculativeTarget : IDisposable
 
     void SaveRecurrentState(Span<byte> destination) { }
     void RestoreRecurrentState(ReadOnlySpan<byte> snapshot) { }
+    void RestoreVerificationSnapshot(int stepIndex)
+        => throw new NotSupportedException("Target does not support device verification snapshots.");
 }

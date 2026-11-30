@@ -19,6 +19,9 @@ internal sealed unsafe class VulkanCompute : IDisposable
     private IntPtr _stagingBuf;
     private IntPtr _stagingMem;
     private ulong _stagingSize;
+    private IntPtr _downloadBuf;
+    private IntPtr _downloadMem;
+    private ulong _downloadSize;
     private readonly Dictionary<IntPtr, SetAccessInfo> _setAccess = new();
     private ulong[] _writtenBits = new ulong[16];
     private ulong[] _touchedBits = new ulong[16];
@@ -94,7 +97,7 @@ internal sealed unsafe class VulkanCompute : IDisposable
         ulong allocBytes = ((ulong)Math.Max(bytes, 16) + 3UL) & ~3UL;
         Ctx.CreateBufferPreferred(
             allocBytes,
-            VulkanDriver.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VulkanDriver.VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VulkanDriver.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VulkanDriver.VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VulkanDriver.VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             out var b,
             out var m,
             (deviceLocalHostCoherent, VulkanDriver.VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD),
@@ -137,7 +140,7 @@ internal sealed unsafe class VulkanCompute : IDisposable
         ulong allocBytes = ((ulong)Math.Max(bytes, 16) + 3UL) & ~3UL;
         Ctx.CreateBufferPreferred(
             allocBytes,
-            VulkanDriver.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VulkanDriver.VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VulkanDriver.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VulkanDriver.VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VulkanDriver.VK_BUFFER_USAGE_TRANSFER_DST_BIT,
             out var b,
             out var m,
             (VulkanDriver.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VulkanDriver.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT),
@@ -228,14 +231,15 @@ internal sealed unsafe class VulkanCompute : IDisposable
     }
 
     /// <summary>Loads a kernel from the SPIR-V embedded in this assembly (Gpu/Vulkan/Shaders/&lt;name&gt;.spv).</summary>
-    public Kernel LoadEmbedded(string name, int nBuf, uint pushBytes, uint writeBindingMask = ~0u)
+    public Kernel LoadEmbedded(string name, int nBuf, uint pushBytes, uint writeBindingMask = ~0u, uint requiredSubgroupSize = 0)
     {
         using Stream? s = typeof(VulkanCompute).Assembly.GetManifestResourceStream($"vkshader.{name}.spv");
         if (s == null) throw new FileNotFoundException($"Embedded Vulkan shader '{name}' was not found.");
         byte[] spirv = new byte[s.Length];
         s.ReadExactly(spirv);
         var k = new Kernel { NBuf = nBuf, PushBytes = pushBytes, WriteBindingMask = writeBindingMask };
-        VulkanComputePipeline.CreatePipeline(Ctx.DeviceHandle, spirv, (uint)nBuf, pushBytes, out k.Pipe, out k.Layout, out k.Dsl);
+        uint effReqSg = (requiredSubgroupSize > 0 && Ctx.SupportsRequiredSubgroupSize32) ? requiredSubgroupSize : 0u;
+        VulkanComputePipeline.CreatePipeline(Ctx.DeviceHandle, spirv, (uint)nBuf, pushBytes, out k.Pipe, out k.Layout, out k.Dsl, effReqSg);
         _kernels.Add(k);
         return k;
     }
@@ -428,6 +432,91 @@ internal sealed unsafe class VulkanCompute : IDisposable
         LastDispatchCount = 0;
     }
 
+    public void CopyBuffer(GBuf src, GBuf dst, ulong srcOffset = 0, ulong dstOffset = 0, ulong size = 0)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (src.Buf == IntPtr.Zero || dst.Buf == IntPtr.Zero || src.Size == 0 || dst.Size == 0) return;
+        ulong copySize = size == 0 ? Math.Min(src.Size - srcOffset, dst.Size - dstOffset) : size;
+        if (copySize == 0) return;
+        if (srcOffset + copySize > src.Size || dstOffset + copySize > dst.Size)
+            throw new ArgumentOutOfRangeException(nameof(size), "CopyBuffer region exceeds buffer bounds.");
+
+        var region = new VulkanDriver.VkBufferCopy
+        {
+            srcOffset = srcOffset,
+            dstOffset = dstOffset,
+            size = copySize
+        };
+        IntPtr cb = Cmd;
+
+        if (_recording)
+        {
+            if (TestBit(_writtenBits, src.Id) || TestBit(_writtenBits, dst.Id) || TestBit(_touchedBits, dst.Id))
+            {
+                var preBarrier = new VulkanDriver.VkMemoryBarrier
+                {
+                    sType = 46,
+                    srcAccessMask = VulkanDriver.VK_ACCESS_SHADER_READ_BIT | VulkanDriver.VK_ACCESS_SHADER_WRITE_BIT |
+                                    VulkanDriver.VK_ACCESS_TRANSFER_READ_BIT | VulkanDriver.VK_ACCESS_TRANSFER_WRITE_BIT,
+                    dstAccessMask = VulkanDriver.VK_ACCESS_TRANSFER_READ_BIT | VulkanDriver.VK_ACCESS_TRANSFER_WRITE_BIT
+                };
+                VulkanDriver.CmdPipelineBarrier(
+                    cb,
+                    VulkanDriver.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VulkanDriver.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VulkanDriver.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    0, 1, &preBarrier, 0, IntPtr.Zero, 0, IntPtr.Zero);
+                LastBarrierCount++;
+            }
+
+            VulkanDriver.CmdCopyBuffer(cb, src.Buf, dst.Buf, 1, &region);
+
+            var postBarrier = new VulkanDriver.VkMemoryBarrier
+            {
+                sType = 46,
+                srcAccessMask = VulkanDriver.VK_ACCESS_TRANSFER_WRITE_BIT | VulkanDriver.VK_ACCESS_TRANSFER_READ_BIT,
+                dstAccessMask = VulkanDriver.VK_ACCESS_SHADER_READ_BIT | VulkanDriver.VK_ACCESS_SHADER_WRITE_BIT |
+                                VulkanDriver.VK_ACCESS_TRANSFER_READ_BIT | VulkanDriver.VK_ACCESS_TRANSFER_WRITE_BIT |
+                                VulkanDriver.VK_ACCESS_HOST_READ_BIT
+            };
+            VulkanDriver.CmdPipelineBarrier(
+                cb,
+                VulkanDriver.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VulkanDriver.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VulkanDriver.VK_PIPELINE_STAGE_TRANSFER_BIT | VulkanDriver.VK_PIPELINE_STAGE_HOST_BIT,
+                0, 1, &postBarrier, 0, IntPtr.Zero, 0, IntPtr.Zero);
+            SetBit(_touchedBits, src.Id);
+            SetBit(_writtenBits, dst.Id);
+            SetBit(_touchedBits, dst.Id);
+            LastBarrierCount++;
+            return;
+        }
+
+        VulkanDriver.ResetCommandBuffer(cb, 0);
+        var begin = new VulkanDriver.VkCommandBufferBeginInfo { sType = VulkanDriver.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+        Check(VulkanDriver.BeginCommandBuffer(cb, ref begin), "vkBeginCommandBuffer(copy)");
+        VulkanDriver.CmdCopyBuffer(cb, src.Buf, dst.Buf, 1, &region);
+        var hostBarrier = new VulkanDriver.VkMemoryBarrier
+        {
+            sType = 46,
+            srcAccessMask = VulkanDriver.VK_ACCESS_TRANSFER_WRITE_BIT,
+            dstAccessMask = VulkanDriver.VK_ACCESS_SHADER_READ_BIT | VulkanDriver.VK_ACCESS_SHADER_WRITE_BIT | VulkanDriver.VK_ACCESS_HOST_READ_BIT
+        };
+        VulkanDriver.CmdPipelineBarrier(
+            cb,
+            VulkanDriver.VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VulkanDriver.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VulkanDriver.VK_PIPELINE_STAGE_HOST_BIT,
+            0, 1, &hostBarrier, 0, IntPtr.Zero, 0, IntPtr.Zero);
+        Check(VulkanDriver.EndCommandBuffer(cb), "vkEndCommandBuffer(copy)");
+
+        var submit = new VulkanDriver.VkSubmitInfo
+        {
+            sType = VulkanDriver.VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            commandBufferCount = 1,
+            pCommandBuffers = (IntPtr)(&cb)
+        };
+        Check(VulkanDriver.QueueSubmit(Ctx.ComputeQueueHandle, 1, ref submit, IntPtr.Zero), "vkQueueSubmit(copy)");
+        Ctx.Synchronize();
+    }
+
     public void Dispatch(Kernel k, IntPtr set, ReadOnlySpan<uint> push, uint gx, uint gy = 1, uint gz = 1)
     {
         bool needBarrier = false;
@@ -555,6 +644,83 @@ internal sealed unsafe class VulkanCompute : IDisposable
         }
     }
 
+    /// <summary>
+    /// Copies bytes from a storage buffer (including pure DEVICE_LOCAL buffers on discrete GPUs) to host memory.
+    /// </summary>
+    public void DownloadDeviceBuffer(GBuf src, void* dstHost, long bytes, ulong srcOffset = 0)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (bytes <= 0) return;
+        if (!Ctx.PreferDeviceLocalStaging)
+        {
+            Ctx.CopyFromBuffer((IntPtr)dstHost, src.Mem, (ulong)bytes, srcOffset);
+            return;
+        }
+
+        const ulong maxChunk = 32UL * 1024UL * 1024UL;
+        ulong wantStaging = Math.Min((ulong)bytes, maxChunk);
+        if (_downloadBuf == IntPtr.Zero || _downloadSize < wantStaging)
+        {
+            if (_downloadBuf != IntPtr.Zero)
+            {
+                Ctx.DestroyBuffer(_downloadBuf, _downloadMem);
+                _downloadBuf = IntPtr.Zero;
+                _downloadMem = IntPtr.Zero;
+                _downloadSize = 0;
+            }
+            ulong allocStaging = Math.Max(wantStaging, 4UL * 1024UL * 1024UL);
+            const uint hostCoherent = VulkanDriver.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VulkanDriver.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            Ctx.CreateBufferPreferred(
+                allocStaging,
+                VulkanDriver.VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                out _downloadBuf,
+                out _downloadMem,
+                (hostCoherent, VulkanDriver.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+                (hostCoherent, 0u));
+            _downloadSize = allocStaging;
+        }
+
+        byte* dstPtr = (byte*)dstHost;
+        ulong offset = 0;
+        ulong remaining = (ulong)bytes;
+        IntPtr cb = Cmd;
+
+        while (remaining > 0)
+        {
+            ulong chunk = Math.Min(remaining, _downloadSize);
+            VulkanDriver.ResetCommandBuffer(cb, 0);
+            var begin = new VulkanDriver.VkCommandBufferBeginInfo { sType = VulkanDriver.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+            Check(VulkanDriver.BeginCommandBuffer(cb, ref begin), "vkBeginCommandBuffer(download)");
+            var copy = new VulkanDriver.VkBufferCopy { srcOffset = srcOffset + offset, dstOffset = 0, size = chunk };
+            VulkanDriver.CmdCopyBuffer(cb, src.Buf, _downloadBuf, 1, &copy);
+            var hostBarrier = new VulkanDriver.VkMemoryBarrier
+            {
+                sType = 46,
+                srcAccessMask = VulkanDriver.VK_ACCESS_TRANSFER_WRITE_BIT,
+                dstAccessMask = VulkanDriver.VK_ACCESS_HOST_READ_BIT
+            };
+            VulkanDriver.CmdPipelineBarrier(
+                cb,
+                VulkanDriver.VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VulkanDriver.VK_PIPELINE_STAGE_HOST_BIT,
+                0, 1, &hostBarrier, 0, IntPtr.Zero, 0, IntPtr.Zero);
+            Check(VulkanDriver.EndCommandBuffer(cb), "vkEndCommandBuffer(download)");
+
+            var submit = new VulkanDriver.VkSubmitInfo
+            {
+                sType = VulkanDriver.VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                commandBufferCount = 1,
+                pCommandBuffers = (IntPtr)(&cb)
+            };
+            Check(VulkanDriver.QueueSubmit(Ctx.ComputeQueueHandle, 1, ref submit, IntPtr.Zero), "vkQueueSubmit(download)");
+            Ctx.Synchronize();
+
+            Ctx.CopyFromBuffer((IntPtr)(dstPtr + offset), _downloadMem, chunk);
+            offset += chunk;
+            remaining -= chunk;
+        }
+    }
+
     public static uint F(float v) => BitConverter.SingleToUInt32Bits(v);
 
     public void Dispose()
@@ -568,6 +734,13 @@ internal sealed unsafe class VulkanCompute : IDisposable
             _stagingBuf = IntPtr.Zero;
             _stagingMem = IntPtr.Zero;
             _stagingSize = 0;
+        }
+        if (_downloadBuf != IntPtr.Zero)
+        {
+            Ctx.DestroyBuffer(_downloadBuf, _downloadMem);
+            _downloadBuf = IntPtr.Zero;
+            _downloadMem = IntPtr.Zero;
+            _downloadSize = 0;
         }
         foreach (var (b, m) in _bufs) Ctx.DestroyBuffer(b, m);
         _bufs.Clear();

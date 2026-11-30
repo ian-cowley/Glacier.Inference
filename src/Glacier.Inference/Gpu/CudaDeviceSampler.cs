@@ -1,0 +1,271 @@
+namespace Glacier.Inference.Gpu;
+
+using System;
+using System.Buffers;
+using System.Collections.Generic;
+using Glacier.Inference.Sampling;
+
+/// <summary>
+/// GPU-side logits sampling and batch argmax reduction helper for CUDA runners (<see cref="Qwen35CudaModel"/>).
+/// Transfers only 4 bytes (greedy) or a compact thresholded candidate shortlist (non-greedy) over PCIe.
+/// </summary>
+internal sealed unsafe class CudaDeviceSampler : IDisposable
+{
+    private const int MaxSlots = 8;
+    private const int MaxRecent = 4096;
+    private const int MaxCand = 4096;
+
+    private readonly NativeGpuDriver _ctx;
+    private readonly IntPtr _stream;
+    private readonly IntPtr _fnRepPenalty, _fnArgmaxOffset, _fnShortlist;
+    private readonly List<IntPtr> _allocs = new();
+    private readonly int[] _uniqueBuf = new int[MaxRecent];
+    private readonly IntPtr _dRecent, _dBestIds, _dBestVals, _dHdr, _dCandIds, _dCandVals;
+    private bool _disposed;
+
+    public CudaDeviceSampler(GpuContext ctx, IntPtr module, IntPtr stream)
+        : this(NativeGpuDriver.WrapCuda(ctx), module, stream)
+    {
+    }
+
+    public CudaDeviceSampler(NativeGpuDriver ctx, IntPtr module, IntPtr stream)
+    {
+        _ctx = ctx ?? throw new ArgumentNullException(nameof(ctx));
+        _stream = stream;
+
+        _ctx.Check(_ctx.ModuleGetFunction(out _fnRepPenalty, module, "apply_repetition_penalty_sanitized_kernel"), "get(apply_repetition_penalty_sanitized_kernel)");
+        _ctx.Check(_ctx.ModuleGetFunction(out _fnArgmaxOffset, module, "argmax_offset_kernel"), "get(argmax_offset_kernel)");
+        _ctx.Check(_ctx.ModuleGetFunction(out _fnShortlist, module, "sample_shortlist_kernel"), "get(sample_shortlist_kernel)");
+
+        _dRecent = Alloc(MaxRecent * sizeof(int));
+        _dBestIds = Alloc(MaxSlots * sizeof(int));
+        _dBestVals = Alloc(MaxSlots * sizeof(float));
+        _dHdr = Alloc(2 * sizeof(uint));
+        _dCandIds = Alloc(MaxCand * sizeof(int));
+        _dCandVals = Alloc(MaxCand * sizeof(float));
+    }
+
+    private IntPtr Alloc(long bytes)
+    {
+        IntPtr p = _ctx.AllocateDevice((nuint)bytes);
+        _allocs.Add(p);
+        return p;
+    }
+
+    public int SampleToken(
+        IntPtr dLogits,
+        int vocabSize,
+        SamplingOptions options,
+        ReadOnlySpan<int> recentTokens,
+        Sampler fallbackSampler)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        Sampler.ValidateOptions(options);
+        if (vocabSize <= 0) throw new ArgumentOutOfRangeException(nameof(vocabSize));
+
+        _ctx.MakeCurrent();
+
+        Sampler.PrepareRepetitionPenaltyWindow(
+            options,
+            recentTokens,
+            vocabSize,
+            out float effectivePenalty,
+            _uniqueBuf,
+            out int repCount);
+
+        IntPtr* a = stackalloc IntPtr[8];
+        if (effectivePenalty != 1.0f && repCount > 0)
+        {
+            fixed (int* pUnique = _uniqueBuf)
+            {
+                _ctx.Check(_ctx.MemcpyHtoDAsync(_dRecent, (IntPtr)pUnique, (nuint)(repCount * sizeof(int)), _stream), "HtoD(rep_recent)");
+            }
+            IntPtr logitsP = dLogits, recP = _dRecent;
+            int cnt = repCount, vs = vocabSize;
+            float pen = effectivePenalty;
+            a[0] = (IntPtr)(&logitsP); a[1] = (IntPtr)(&recP); a[2] = (IntPtr)(&cnt); a[3] = (IntPtr)(&vs); a[4] = (IntPtr)(&pen);
+            _ctx.Check(_ctx.LaunchKernel(_fnRepPenalty, (uint)((repCount + 63) / 64), 1, 1, 64, 1, 1, 0, _stream, (IntPtr)a, IntPtr.Zero), "launch(rep_penalty)");
+        }
+
+        {
+            IntPtr logitsP = dLogits, outId = _dBestIds, outVal = _dBestVals;
+            int vs = vocabSize, baseOff = 0;
+            a[0] = (IntPtr)(&logitsP); a[1] = (IntPtr)(&vs); a[2] = (IntPtr)(&baseOff); a[3] = (IntPtr)(&outId); a[4] = (IntPtr)(&outVal);
+            _ctx.Check(_ctx.LaunchKernel(_fnArgmaxOffset, 1, 1, 1, 512, 1, 1, 0, _stream, (IntPtr)a, IntPtr.Zero), "launch(argmax_offset)");
+        }
+
+        bool isGreedy = options.Temperature <= Sampler.GreedyTemperatureThreshold || options.TopK == 1;
+        if (isGreedy)
+        {
+            int bestToken = 0;
+            _ctx.Check(_ctx.StreamSynchronize(_stream), "sync(argmax)");
+            _ctx.Check(_ctx.MemcpyDtoH((IntPtr)(&bestToken), _dBestIds, sizeof(int)), "DtoH(best_tok)");
+            return bestToken;
+        }
+
+        ulong zeroHdr = 0UL;
+        _ctx.Check(_ctx.MemcpyHtoDAsync(_dHdr, (IntPtr)(&zeroHdr), 2 * sizeof(uint), _stream), "HtoD(shortlist_hdr_zero)");
+        {
+            IntPtr logitsP = dLogits, maxP = _dBestVals, hdrP = _dHdr, idsP = _dCandIds, valsP = _dCandVals;
+            int vs = vocabSize, maxC = MaxCand;
+            float margin = MathF.Max(options.Temperature, 1e-4f) * 23.0f;
+            a[0] = (IntPtr)(&logitsP); a[1] = (IntPtr)(&vs); a[2] = (IntPtr)(&maxP); a[3] = (IntPtr)(&margin);
+            a[4] = (IntPtr)(&maxC); a[5] = (IntPtr)(&hdrP); a[6] = (IntPtr)(&idsP); a[7] = (IntPtr)(&valsP);
+            uint grid = (uint)Math.Clamp((vocabSize + 255) / 256, 1, 256);
+            _ctx.Check(_ctx.LaunchKernel(_fnShortlist, grid, 1, 1, 256, 1, 1, 0, _stream, (IntPtr)a, IntPtr.Zero), "launch(shortlist)");
+        }
+
+        uint* hdr = stackalloc uint[2];
+        _ctx.Check(_ctx.StreamSynchronize(_stream), "sync(shortlist)");
+        _ctx.Check(_ctx.MemcpyDtoH((IntPtr)hdr, _dHdr, 2 * sizeof(uint)), "DtoH(shortlist_hdr)");
+        int candCount = (int)hdr[0];
+        uint overflow = hdr[1];
+
+        if (overflow == 0 && candCount > 0 && candCount <= MaxCand)
+        {
+            int[]? rentedIds = null;
+            float[]? rentedVals = null;
+            Span<int> candIds = candCount <= 256
+                ? stackalloc int[candCount]
+                : (rentedIds = ArrayPool<int>.Shared.Rent(candCount)).AsSpan(0, candCount);
+            Span<float> candVals = candCount <= 256
+                ? stackalloc float[candCount]
+                : (rentedVals = ArrayPool<float>.Shared.Rent(candCount)).AsSpan(0, candCount);
+            try
+            {
+                fixed (int* pIds = candIds)
+                    _ctx.Check(_ctx.MemcpyDtoH((IntPtr)pIds, _dCandIds, (nuint)(candCount * sizeof(int))), "DtoH(cand_ids)");
+                fixed (float* pVals = candVals)
+                    _ctx.Check(_ctx.MemcpyDtoH((IntPtr)pVals, _dCandVals, (nuint)(candCount * sizeof(float))), "DtoH(cand_vals)");
+                return fallbackSampler.SampleFromShortlist(candIds, candVals, options);
+            }
+            finally
+            {
+                if (rentedIds != null) ArrayPool<int>.Shared.Return(rentedIds);
+                if (rentedVals != null) ArrayPool<float>.Shared.Return(rentedVals);
+            }
+        }
+
+        float[] fullLogits = ArrayPool<float>.Shared.Rent(vocabSize);
+        try
+        {
+            fixed (float* pFull = fullLogits)
+            {
+                _ctx.Check(_ctx.MemcpyDtoH((IntPtr)pFull, dLogits, (nuint)((long)vocabSize * sizeof(float))), "DtoH(full_logits_fallback)");
+            }
+            return fallbackSampler.Sample(fullLogits.AsSpan(0, vocabSize), options, ReadOnlySpan<int>.Empty);
+        }
+        finally
+        {
+            ArrayPool<float>.Shared.Return(fullLogits);
+        }
+    }
+
+    public void EnqueueArgMax(IntPtr dLogits, int vocabSize)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (vocabSize <= 0) throw new ArgumentOutOfRangeException(nameof(vocabSize));
+        IntPtr* a = stackalloc IntPtr[5];
+        IntPtr logitsP = dLogits, outId = _dBestIds, outVal = _dBestVals;
+        int vs = vocabSize, baseOff = 0;
+        a[0] = (IntPtr)(&logitsP); a[1] = (IntPtr)(&vs); a[2] = (IntPtr)(&baseOff); a[3] = (IntPtr)(&outId); a[4] = (IntPtr)(&outVal);
+        _ctx.Check(_ctx.LaunchKernel(_fnArgmaxOffset, 1, 1, 1, 512, 1, 1, 0, _stream, (IntPtr)a, IntPtr.Zero), "launch(argmax_offset_fused)");
+    }
+
+    public int ReadArgMaxResult()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        _ctx.MakeCurrent();
+        int bestToken = 0;
+        _ctx.Check(_ctx.StreamSynchronize(_stream), "sync(argmax_fused)");
+        _ctx.Check(_ctx.MemcpyDtoH((IntPtr)(&bestToken), _dBestIds, sizeof(int)), "DtoH(best_tok_fused)");
+        return bestToken;
+    }
+
+    public void EnqueueArgMaxBatch(IntPtr dBatchLogits, int batchCount, int vocabSize)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (batchCount <= 0 || batchCount > MaxSlots)
+            throw new ArgumentOutOfRangeException(nameof(batchCount), $"batchCount {batchCount} must be in [1, {MaxSlots}].");
+
+        IntPtr* a = stackalloc IntPtr[5];
+        for (int t = 0; t < batchCount; t++)
+        {
+            IntPtr logitsP = dBatchLogits;
+            IntPtr outId = _dBestIds + t * sizeof(int);
+            IntPtr outVal = _dBestVals + t * sizeof(float);
+            int vs = vocabSize, baseOff = t * vocabSize;
+            a[0] = (IntPtr)(&logitsP); a[1] = (IntPtr)(&vs); a[2] = (IntPtr)(&baseOff); a[3] = (IntPtr)(&outId); a[4] = (IntPtr)(&outVal);
+            _ctx.Check(_ctx.LaunchKernel(_fnArgmaxOffset, 1, 1, 1, 512, 1, 1, 0, _stream, (IntPtr)a, IntPtr.Zero), "launch(argmax_batch_fused)");
+        }
+    }
+
+    public void ReadArgMaxBatchResult(int batchCount, Span<int> predictedTokens)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (batchCount <= 0 || batchCount > MaxSlots)
+            throw new ArgumentOutOfRangeException(nameof(batchCount), $"batchCount {batchCount} must be in [1, {MaxSlots}].");
+        if (predictedTokens.Length < batchCount)
+            throw new ArgumentException("predictedTokens span is smaller than batchCount.", nameof(predictedTokens));
+
+        _ctx.MakeCurrent();
+        int* hostIds = stackalloc int[MaxSlots];
+        _ctx.Check(_ctx.StreamSynchronize(_stream), "sync(argmax_batch_fused)");
+        _ctx.Check(_ctx.MemcpyDtoH((IntPtr)hostIds, _dBestIds, (nuint)(batchCount * sizeof(int))), "DtoH(argmax_batch_fused)");
+        for (int t = 0; t < batchCount; t++)
+        {
+            predictedTokens[t] = hostIds[t];
+        }
+    }
+
+    public void ArgMaxBatch(IntPtr dBatchLogits, int batchCount, int vocabSize, Span<int> predictedTokens)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (batchCount <= 0) return;
+        if (predictedTokens.Length < batchCount)
+            throw new ArgumentException("predictedTokens span is smaller than batchCount.", nameof(predictedTokens));
+
+        _ctx.MakeCurrent();
+        IntPtr* a = stackalloc IntPtr[5];
+        int* hostIds = stackalloc int[MaxSlots];
+
+        for (int offset = 0; offset < batchCount; offset += MaxSlots)
+        {
+            int chunk = Math.Min(MaxSlots, batchCount - offset);
+            for (int t = 0; t < chunk; t++)
+            {
+                IntPtr logitsP = dBatchLogits;
+                IntPtr outId = _dBestIds + t * sizeof(int);
+                IntPtr outVal = _dBestVals + t * sizeof(float);
+                int vs = vocabSize, baseOff = (offset + t) * vocabSize;
+                a[0] = (IntPtr)(&logitsP); a[1] = (IntPtr)(&vs); a[2] = (IntPtr)(&baseOff); a[3] = (IntPtr)(&outId); a[4] = (IntPtr)(&outVal);
+                _ctx.Check(_ctx.LaunchKernel(_fnArgmaxOffset, 1, 1, 1, 512, 1, 1, 0, _stream, (IntPtr)a, IntPtr.Zero), "launch(argmax_batch)");
+            }
+            _ctx.Check(_ctx.StreamSynchronize(_stream), "sync(argmax_batch)");
+            _ctx.Check(_ctx.MemcpyDtoH((IntPtr)hostIds, _dBestIds, (nuint)(chunk * sizeof(int))), "DtoH(argmax_batch)");
+            for (int t = 0; t < chunk; t++)
+            {
+                predictedTokens[offset + t] = hostIds[t];
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        try
+        {
+            _ctx.MakeCurrent();
+            foreach (var p in _allocs)
+            {
+                if (p != IntPtr.Zero) _ctx.FreeDevice(p);
+            }
+        }
+        catch
+        {
+            // Dispose best-effort
+        }
+        _allocs.Clear();
+    }
+}

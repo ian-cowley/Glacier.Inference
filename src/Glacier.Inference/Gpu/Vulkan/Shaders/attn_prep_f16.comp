@@ -1,0 +1,78 @@
+#version 450
+// Full-attention prep with packed FP16 KV cache storage (headDim = 256 -> 128 uints per head):
+//   q heads  : split interleaved [q|gate] -> RMSNorm(qNormW) -> partial NEOX RoPE -> qOut ; gate -> gateOut
+//   k heads  : RMSNorm(kNormW) -> partial NEOX RoPE -> packHalf2x16 -> kCache[kvHead][pos]
+//   v heads  : packHalf2x16 -> vCache[kvHead][pos]
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer QF { float qFull[]; };   // [nQ][512]
+layout(std430, binding = 1) readonly buffer KR { float kRaw[]; };    // [nKv][256]
+layout(std430, binding = 2) readonly buffer VR { float vRaw[]; };    // [nKv][256]
+layout(std430, binding = 3) readonly buffer QN { float qNormW[]; };  // [256]
+layout(std430, binding = 4) readonly buffer KN { float kNormW[]; };  // [256]
+layout(std430, binding = 5) writeonly buffer QO { float qOut[]; };   // [nQ][256]
+layout(std430, binding = 6) writeonly buffer GO { float gateOut[]; };// [nQ][256]
+layout(std430, binding = 7) buffer KC { uint kCache[]; };            // [nKv][maxSeq][128]
+layout(std430, binding = 8) buffer VC { uint vCache[]; };            // [nKv][maxSeq][128]
+layout(push_constant) uniform PC { uint pos; uint nQ; uint nKv; uint maxSeq; uint ropeDim; float eps; float freqBase; } pc;
+shared float sh[256];
+shared float red[256];
+
+float rmsScale(float v) {
+    uint t = gl_LocalInvocationID.x;
+    red[t] = v * v;
+    barrier();
+    for (uint o = 128u; o > 0u; o >>= 1) { if (t < o) red[t] += red[t + o]; barrier(); }
+    float r = inversesqrt(red[0] / 256.0 + pc.eps);
+    barrier();
+    return r;
+}
+
+float ropeApply(uint d, uint pos) {
+    uint half_ = pc.ropeDim / 2u;
+    if (d >= pc.ropeDim) return sh[d];
+    uint i = d % half_;
+    float freq = 1.0 / pow(pc.freqBase, float(2u * i) / float(pc.ropeDim));
+    float theta = float(pos) * freq;
+    float c = cos(theta), s = sin(theta);
+    float a = sh[i], b = sh[i + half_];
+    return d < half_ ? a * c - b * s : a * s + b * c;
+}
+
+void main() {
+    uint w = gl_WorkGroupID.x;
+    uint b = gl_WorkGroupID.y;
+    uint pos = pc.pos + b;
+    uint d = gl_LocalInvocationID.x;
+    if (w < pc.nQ) {
+        uint qRawOff = (b * pc.nQ + w) * 512u;
+        uint qOutOff = (b * pc.nQ + w) * 256u;
+        float q = qFull[qRawOff + d];
+        gateOut[qOutOff + d] = qFull[qRawOff + 256u + d];
+        float r = rmsScale(q);
+        sh[d] = q * r * qNormW[d];
+        barrier();
+        qOut[qOutOff + d] = ropeApply(d, pos);
+    } else if (w < pc.nQ + pc.nKv) {
+        uint kh = w - pc.nQ;
+        uint kvRawOff = (b * pc.nKv + kh) * 256u;
+        float k = kRaw[kvRawOff + d];
+        float r = rmsScale(k);
+        sh[d] = k * r * kNormW[d];
+        barrier();
+        float kd = ropeApply(d, pos);
+        barrier();
+        sh[d] = kd;
+        barrier();
+        if (d < 128u) {
+            kCache[(kh * pc.maxSeq + pos) * 128u + d] = packHalf2x16(vec2(sh[2u * d], sh[2u * d + 1u]));
+        }
+    } else {
+        uint kh = w - pc.nQ - pc.nKv;
+        uint kvRawOff = (b * pc.nKv + kh) * 256u;
+        sh[d] = vRaw[kvRawOff + d];
+        barrier();
+        if (d < 128u) {
+            vCache[(kh * pc.maxSeq + pos) * 128u + d] = packHalf2x16(vec2(sh[2u * d], sh[2u * d + 1u]));
+        }
+    }
+}

@@ -426,6 +426,157 @@ public sealed unsafe partial class Qwen2GpuModel
             IntPtr.Zero), "LaunchKernel(gemv_q4_k_swiglu_fused)");
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool CanUseQ8Gemv(GgufType type, int kCols)
+    {
+        if (!_useQ8Gemv) return false;
+        return type switch
+        {
+            GgufType.Q4_K or GgufType.Q5_K or GgufType.Q6_K => (kCols & 255) == 0,
+            GgufType.Q8_0 => (kCols & 31) == 0,
+            _ => false
+        };
+    }
+
+    private void LaunchQuantQ8_1(IntPtr dX, int kCols, IntPtr hStream = default)
+    {
+        uint blockSize = 256;
+        uint gridSize = (uint)(((kCols >> 5) + 31) / 32);
+        IntPtr dQ = _dQ8Q;
+        IntPtr dDS = _dQ8DS;
+
+        void** pArgs = stackalloc void*[4];
+        pArgs[0] = &dX;
+        pArgs[1] = &dQ;
+        pArgs[2] = &dDS;
+        pArgs[3] = &kCols;
+
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnQuantQ8_1,
+            gridSize, 1, 1,
+            blockSize, 1, 1,
+            0, hStream,
+            (IntPtr)pArgs,
+            IntPtr.Zero), "LaunchKernel(quantize_q8_1_vec)");
+    }
+
+    private void LaunchRmsNormQ8_1(IntPtr dX, IntPtr dWeight, IntPtr dDst, int size, float eps, IntPtr hStream = default)
+    {
+        uint blockSize = 256;
+        uint gridSize = 1;
+        IntPtr dQ = _dQ8Q;
+        IntPtr dDS = _dQ8DS;
+
+        void** pArgs = stackalloc void*[7];
+        pArgs[0] = &dX;
+        pArgs[1] = &dWeight;
+        pArgs[2] = &dDst;
+        pArgs[3] = &dQ;
+        pArgs[4] = &dDS;
+        pArgs[5] = &size;
+        pArgs[6] = &eps;
+
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnRmsNormQ8_1,
+            gridSize, 1, 1,
+            blockSize, 1, 1,
+            0, hStream,
+            (IntPtr)pArgs,
+            IntPtr.Zero), "LaunchKernel(rms_norm_q8_1_kernel)");
+    }
+
+    private void LaunchGemvQ8(
+        GgufType type,
+        IntPtr dY,
+        IntPtr dW,
+        int kCols,
+        int mRows,
+        IntPtr dBias = default,
+        IntPtr dResidual = default,
+        IntPtr hStream = default)
+    {
+        IntPtr fn = type switch
+        {
+            GgufType.Q4_K => _fnGemvQ4KQ8,
+            GgufType.Q5_K => _fnGemvQ5KQ8,
+            GgufType.Q6_K => _fnGemvQ6KQ8,
+            GgufType.Q8_0 => _fnGemvQ8_0Q8,
+            _ => throw new NotSupportedException($"GPU Q8 GEMV does not support type {type}")
+        };
+
+        uint blockSize = 128;
+        uint rowsPerBlock = 4; // 4 warps/block x 1 row/warp
+        uint gridSize = (uint)((mRows + (int)rowsPerBlock - 1) / (int)rowsPerBlock);
+        IntPtr dQ = _dQ8Q;
+        IntPtr dDS = _dQ8DS;
+
+        void** pArgs = stackalloc void*[8];
+        pArgs[0] = &dY;
+        pArgs[1] = &dQ;
+        pArgs[2] = &dDS;
+        pArgs[3] = &dW;
+        pArgs[4] = &kCols;
+        pArgs[5] = &mRows;
+        pArgs[6] = &dBias;
+        pArgs[7] = &dResidual;
+
+        CuDriver.Check(CuDriver.LaunchKernel(
+            fn,
+            gridSize, 1, 1,
+            blockSize, 1, 1,
+            0, hStream,
+            (IntPtr)pArgs,
+            IntPtr.Zero), "LaunchKernel(gemv_q8)");
+    }
+
+    private void LaunchSwigluFusedQ8(IntPtr dDst, IntPtr dWGate, IntPtr dWUp, int kCols, int mRows, IntPtr hStream = default)
+    {
+        uint blockSize = 128;
+        uint rowsPerBlock = 4; // 4 warps/block x 1 row/warp
+        uint gridSize = (uint)((mRows + (int)rowsPerBlock - 1) / (int)rowsPerBlock);
+        IntPtr dQ = _dQ8Q;
+        IntPtr dDS = _dQ8DS;
+
+        void** pArgs = stackalloc void*[7];
+        pArgs[0] = &dDst;
+        pArgs[1] = &dQ;
+        pArgs[2] = &dDS;
+        pArgs[3] = &dWGate;
+        pArgs[4] = &dWUp;
+        pArgs[5] = &kCols;
+        pArgs[6] = &mRows;
+
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnGemvQ4KQ8Swiglu,
+            gridSize, 1, 1,
+            blockSize, 1, 1,
+            0, hStream,
+            (IntPtr)pArgs,
+            IntPtr.Zero), "LaunchKernel(gemv_q4_k_q8_swiglu)");
+    }
+
+    private void LaunchLinearSingle(
+        GgufType type,
+        IntPtr dY,
+        IntPtr dX,
+        IntPtr dW,
+        int kCols,
+        int mRows,
+        IntPtr dBias = default,
+        IntPtr dResidual = default,
+        IntPtr hStream = default)
+    {
+        if (CanUseQ8Gemv(type, kCols))
+        {
+            LaunchQuantQ8_1(dX, kCols, hStream);
+            LaunchGemvQ8(type, dY, dW, kCols, mRows, dBias, dResidual, hStream);
+        }
+        else
+        {
+            LaunchGemv(type, dY, dX, dW, kCols, mRows, dBias, dResidual, hStream);
+        }
+    }
+
     private void LaunchRmsNorm(IntPtr dX, IntPtr dWeight, IntPtr dDst, int size, float eps, IntPtr hStream = default)
     {
         uint blockSize = 256;
@@ -505,6 +656,45 @@ public sealed unsafe partial class Qwen2GpuModel
             IntPtr.Zero), "LaunchKernel(vec_add)");
     }
 
+    private void LaunchVecAddWeighted(IntPtr dA, IntPtr dB, float weight, int size, IntPtr hStream = default)
+    {
+        uint blockSize = 256;
+        uint gridSize = (uint)((size + (int)blockSize - 1) / (int)blockSize);
+
+        void** pArgs = stackalloc void*[4];
+        pArgs[0] = &dA;
+        pArgs[1] = &dB;
+        pArgs[2] = &weight;
+        pArgs[3] = &size;
+
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnVecAddWeighted,
+            gridSize, 1, 1,
+            blockSize, 1, 1,
+            0, hStream,
+            (IntPtr)pArgs,
+            IntPtr.Zero), "LaunchKernel(vec_add_weighted)");
+    }
+
+    private void LaunchVecScale(IntPtr dX, float scale, int size, IntPtr hStream = default)
+    {
+        uint blockSize = 256;
+        uint gridSize = (uint)((size + (int)blockSize - 1) / (int)blockSize);
+
+        void** pArgs = stackalloc void*[3];
+        pArgs[0] = &dX;
+        pArgs[1] = &scale;
+        pArgs[2] = &size;
+
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnVecScale,
+            gridSize, 1, 1,
+            blockSize, 1, 1,
+            0, hStream,
+            (IntPtr)pArgs,
+            IntPtr.Zero), "LaunchKernel(vec_scale)");
+    }
+
     private void LaunchGemmBatch(
         GgufType type,
         IntPtr dY,
@@ -517,7 +707,43 @@ public sealed unsafe partial class Qwen2GpuModel
         IntPtr dResidual = default,
         IntPtr hStream = default)
     {
-        if (type is not (GgufType.Q4_K or GgufType.Q6_K or GgufType.Q8_0 or GgufType.F32))
+        IntPtr fnMma = (batchSize >= 16 && (kCols & 255) == 0)
+            ? type switch
+            {
+                GgufType.Q4_K => _fnGemmQ4KMma,
+                GgufType.Q5_K => _fnGemmQ5KMma,
+                GgufType.Q6_K => _fnGemmQ6KMma,
+                _ => IntPtr.Zero
+            }
+            : IntPtr.Zero;
+
+        if (fnMma != IntPtr.Zero)
+        {
+            uint mmaGridX = (uint)((mRows + 63) / 64);
+            uint mmaGridY = (uint)((batchSize + 63) / 64);
+            void** pMmaArgs = stackalloc void*[8];
+            pMmaArgs[0] = &dY;
+            pMmaArgs[1] = &dX;
+            pMmaArgs[2] = &dW;
+            pMmaArgs[3] = &kCols;
+            pMmaArgs[4] = &mRows;
+            pMmaArgs[5] = &batchSize;
+            pMmaArgs[6] = &dBias;
+            pMmaArgs[7] = &dResidual;
+
+            CuDriver.Check(CuDriver.LaunchKernel(
+                fnMma,
+                mmaGridX, mmaGridY, 1,
+                128, 1, 1,
+                0, hStream,
+                (IntPtr)pMmaArgs,
+                IntPtr.Zero), "LaunchKernel(gemm_mma)");
+            return;
+        }
+
+        if (type is not (GgufType.Q4_K or GgufType.Q5_K or GgufType.Q3_K or GgufType.Q2_K
+            or GgufType.Q6_K or GgufType.Q8_0 or GgufType.Q4_0
+            or GgufType.F16 or GgufType.BF16 or GgufType.F32))
         {
             for (int t = 0; t < batchSize; t++)
             {
@@ -532,8 +758,14 @@ public sealed unsafe partial class Qwen2GpuModel
         IntPtr fn = type switch
         {
             GgufType.Q4_K => _fnGemmQ4KBatch,
+            GgufType.Q5_K => _fnGemmQ5KBatch,
+            GgufType.Q3_K => _fnGemmQ3KBatch,
+            GgufType.Q2_K => _fnGemmQ2KBatch,
             GgufType.Q6_K => _fnGemmQ6KBatch,
             GgufType.Q8_0 => _fnGemmQ8_0Batch,
+            GgufType.Q4_0 => _fnGemmQ4_0Batch,
+            GgufType.F16 => _fnGemmF16Batch,
+            GgufType.BF16 => _fnGemmBf16Batch,
             GgufType.F32 => _fnGemmFp32Batch,
             _ => throw new NotSupportedException($"GPU batch GEMM does not support type {type}")
         };
@@ -552,12 +784,7 @@ public sealed unsafe partial class Qwen2GpuModel
         else
         {
             gridX = (uint)((mRows + (int)numWarps - 1) / (int)numWarps);
-            int tileSize = type switch
-            {
-                GgufType.Q6_K => 8,
-                GgufType.Q8_0 => 8,
-                _ => 16
-            };
+            int tileSize = type == GgufType.Q4_K ? 16 : 8;
             gridY = (uint)((batchSize + tileSize - 1) / tileSize);
         }
 

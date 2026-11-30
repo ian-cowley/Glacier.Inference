@@ -2,9 +2,13 @@
 // Common block definitions, data structures, and warp reduction primitives
 #pragma once
 
+#ifdef __HIP_PLATFORM_AMD__
+#include "hip_compat.cuh"
+#else
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+#endif
 
 #define QK_K 256
 #define WARP_SIZE 32
@@ -54,6 +58,47 @@ struct __align__(2) BlockQ4_0 {
     uint8_t qs[16];
 };
 static_assert(sizeof(BlockQ4_0) == 18, "BlockQ4_0 must be 18 bytes");
+
+#define QK_GGML_Q2_0 64
+
+struct __align__(2) BlockGgmlQ2_0 {
+    half d;
+    uint8_t qs[16];
+};
+static_assert(sizeof(BlockGgmlQ2_0) == 18, "BlockGgmlQ2_0 must be 18 bytes");
+
+__device__ __forceinline__ int glacier_dp4a(int a, int b, int c) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    return __dp4a(a, b, c);
+#else
+    int s = c;
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        int8_t av = (int8_t)((uint32_t)a >> (i * 8));
+        int8_t bv = (int8_t)((uint32_t)b >> (i * 8));
+        s += (int)av * (int)bv;
+    }
+    return s;
+#endif
+}
+
+// Borrow-free byte-parallel unpack of 4 unsigned 2-bit quants in qb to signed int8 (q - 1) in {-1, 0, +1, +2}.
+__device__ __forceinline__ uint32_t unpack_ggml_q2_0_byte_s8x4(uint8_t qb) {
+    uint32_t q4 = ((uint32_t)(qb & 0x03u))
+                | ((uint32_t)(qb & 0x0Cu) << 6)
+                | ((uint32_t)(qb & 0x30u) << 12)
+                | ((uint32_t)(qb & 0xC0u) << 18);
+    return ((q4 | 0x80808080u) - 0x01010101u) ^ 0x80808080u;
+}
+
+__device__ __forceinline__ float load_f16_bytes(const uint8_t* p) {
+    uint16_t raw = (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+    __half h;
+    memcpy(&h, &raw, sizeof(uint16_t));
+    return __half2float(h);
+}
 
 // Unpack scales & mins for Q4_K and Q5_K
 __device__ __forceinline__ void get_scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {

@@ -1,0 +1,13 @@
+#version 450
+// Broadcast single residual vector x[dim] into multi-stream HC state r[hc_count][dim].
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) writeonly buffer R { float r[]; };
+layout(push_constant) uniform PC { uint hc_count; uint dim; } pc;
+void main() {
+    uint t = gl_WorkGroupID.y;
+    uint i = gl_GlobalInvocationID.x;
+    uint total = pc.hc_count * pc.dim;
+    if (i >= total) return;
+    r[t * total + i] = x[t * pc.dim + (i % pc.dim)];
+}

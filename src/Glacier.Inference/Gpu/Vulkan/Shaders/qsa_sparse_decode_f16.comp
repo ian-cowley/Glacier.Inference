@@ -1,0 +1,52 @@
+#version 450
+// Qwen Sparse Attention (QSA) decode reading packed FP16 KV cache (128 uints per head = 256 halves).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Q { float q[]; };
+layout(std430, binding = 1) readonly buffer G { float gate[]; };
+layout(std430, binding = 2) readonly buffer KC { uint kCache[]; };
+layout(std430, binding = 3) readonly buffer VC { uint vCache[]; };
+layout(std430, binding = 4) readonly buffer SEL { uint selectedIds[]; };
+layout(std430, binding = 5) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC { uint selectedCount; uint nHeads; uint nKv; uint maxSeq; float scale; } pc;
+shared float red[256];
+void main() {
+    uint h = gl_WorkGroupID.x;
+    if (h >= pc.nHeads) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint kvh = h / (pc.nHeads / pc.nKv);
+    float q_d = q[h * 256u + tid];
+
+    float m = -3.4e38;
+    float l = 0.0;
+    float acc = 0.0;
+    uint kb = kvh * pc.maxSeq * 128u;
+    uint sub = tid >> 1;
+    bool even = (tid & 1u) == 0u;
+
+    for (uint s_i = 0u; s_i < pc.selectedCount; s_i++) {
+        uint pos = selectedIds[s_i];
+        uint ko = kb + pos * 128u + sub;
+        vec2 kp = unpackHalf2x16(kCache[ko]);
+        vec2 vp = unpackHalf2x16(vCache[ko]);
+        float k_d = even ? kp.x : kp.y;
+        float v_d = even ? vp.x : vp.y;
+
+        red[tid] = q_d * k_d;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1) {
+            if (tid < s) red[tid] += red[tid + s];
+            barrier();
+        }
+        float s_t = red[0] * pc.scale;
+        float m_new = max(m, s_t);
+        float alpha = exp(m - m_new);
+        float w_t = exp(s_t - m_new);
+        acc = acc * alpha + w_t * v_d;
+        l = l * alpha + w_t;
+        m = m_new;
+        barrier();
+    }
+
+    float gv = gate[h * 256u + tid];
+    o[h * 256u + tid] = (l > 0.0 ? (acc / l) : 0.0) * (1.0 / (1.0 + exp(-gv)));
+}

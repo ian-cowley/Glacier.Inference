@@ -1,3 +1,5 @@
+using System;
+using System.Linq;
 using Glacier.Inference.Gguf;
 using Glacier.Inference.Model;
 
@@ -8,21 +10,73 @@ namespace Glacier.Inference.Gpu;
 /// </summary>
 public sealed unsafe class Gemma4VulkanModel : VulkanRunnerBase
 {
+    private sealed class LayerBatchRef
+    {
+        public int HeadDim, HeadsKv, QDim, KvDim;
+        public uint HasQkNorm, HasRopeFreqs, SlidingWindow, HasDownScale;
+        public float FreqBase, LayerOutputScale;
+        public bool HasMoe, HasLayerOutputScale;
+        public bool NeedsQ8AttnIn, NeedsQ8AttnOut, NeedsQ8FfnIn, NeedsQ8FfnDown, NeedsQ8MoeUp, NeedsQ8MoeDown;
+        public required VulkanCompute.GBuf AttnNorm, FfnNorm, QNorm, KNorm, QW, KW, AttnOutW, GateW, UpW, DownW, KCache, VCache;
+        public VulkanCompute.GBuf? VW, AttnPostNorm, FfnPostNorm1, FfnPreNorm2, RouterScale, Router, GateUpE, GateE, UpE, DownE, DownScale, FfnPostNorm2, FfnPostNorm;
+        public GgufType QType, KType, VType, AttnOutType, GateType, UpType, DownType, GateUpExpsType, GateExpsType, UpExpsType, DownExpsType;
+        public uint GateUpSlice, GateSlice, UpSlice, DownSlice;
+
+        public IntPtr AttnNormSet, QSet, KSet, VSet, GqaPrepSet, GqaDecSet, AttnOutSet, AttnPostNormSet;
+        public IntPtr FfnNormSet, GateSet, UpSet, DownSet, FfnPostNorm1Set;
+        public IntPtr MoePreNorm2Set, RouterScaleSet, RouterSet, GateUpExpSet, GateExpSet, UpExpSet, DownExpSet, MoeCombSet, FfnPostNorm2Set, FfnPostNormSet;
+    }
+
+    private readonly VulkanCompute.Kernel _pGeGlu, _pScale;
+    private readonly VulkanCompute.Kernel? _pMoeGeglu;
+    private readonly int _E, _nQ, _ffnDim, _maxHeadDim, _maxQDim, _maxKvDim, _nExp, _topK, _moeF;
+    private readonly float _eps;
+    private readonly bool _hasAnyMoe, _hasAnyGateUpExps, _hasAnySplitExps;
+    private readonly VulkanCompute.GBuf _dX, _dDummyNorm, _dRopeFreqs, _dEmbd;
+    private readonly List<LayerBatchRef> _batchLayers = new();
+
+    private bool _batchAlloc;
+    private int _batchMax;
+    private VulkanCompute.Kernel? _pGqaPrepB, _pGqaDecodeB, _pF32Mm, _pTopkB, _pMoeGroup, _pMoeCombB;
+    private VulkanCompute.GBuf? _dTokIds, _bX, _bNorm, _bQ, _bK, _bV, _bQOut, _bAttnOut, _bProj, _bGate, _bUp, _bMlpOut, _bQ8Q, _bQ8D;
+    private VulkanCompute.GBuf? _bMoeNorm, _bRouterIn, _bRouterLogits, _bIdx, _bTw, _bSortedPairs, _bSortedToks, _bGroupExpert, _bGroupStart, _bGroupCount, _bGroupMeta;
+    private VulkanCompute.GBuf? _bMoeFused, _bMoeGate, _bMoeUp, _bMoeAct, _bMoeDown, _bMoeOut, _bMoeQ8Q, _bMoeQ8D;
+    private IntPtr _bEmbedSet, _bEmbedScaleSet, _bCopyLastSet, _bAddProjSet, _bGegluSet, _bAddMoeSet, _bAddMlpSet, _bLayerScaleSet;
+    private IntPtr _bTopkSet, _bMoeGroupSet, _bMoeGegluSet, _bMoeSplitGegluSet, _bNormQ8Set, _bAttnQ8Set, _bGateQ8Set, _bMoeNormQ8Set, _bMoeActQ8Set;
+    private uint[]? _tokUpload;
+
     public static bool IsSupported(ModelWeights w, out string reason)
     {
         reason = "";
         if (w.ArchitectureFamily != UniversalArchitecture.Gemma4) { reason = "not a Gemma 4 model"; return false; }
-        if (w.HeadDim > 256 || w.ValueDim != w.HeadDim) { reason = $"unsupported head dim {w.HeadDim}/{w.ValueDim}"; return false; }
-        if (w.HeadCount % w.HeadCountKv != 0) { reason = "head count not divisible by KV head count"; return false; }
-
-        foreach (var l in w.Layers)
+        string arch = w.Gguf.Architecture;
+        if (w.Gguf.GetMetadataUInt32($"{arch}.embedding_length_per_layer_input", 0) > 0)
         {
+            reason = "per-layer inputs (PLE) are not yet supported on Gemma 4 Vulkan runner";
+            return false;
+        }
+        if (w.Gguf.GetMetadataUInt32($"{arch}.attention.shared_kv_layers", 0) > 0)
+        {
+            reason = "shared KV layers are not yet supported on Gemma 4 Vulkan runner";
+            return false;
+        }
+
+        for (int i = 0; i < w.Layers.Length; i++)
+        {
+            var l = w.Layers[i];
+            if (l.HeadDim > 512 || l.HeadDim <= 0) { reason = $"layer {i} unsupported head dim {l.HeadDim}"; return false; }
+            if (l.HeadsKv <= 0 || w.HeadCount % l.HeadsKv != 0) { reason = $"layer {i} head count {w.HeadCount} not divisible by KV head count {l.HeadsKv}"; return false; }
+            if (l.KWeight == null) { reason = $"layer {i} has no K projection (shared KV unsupported)"; return false; }
+
             (string Name, bool Present, GgufType T)[] mats =
             {
                 ("attn_q", l.QWeight != null, l.QType), ("attn_k", l.KWeight != null, l.KType),
                 ("attn_v", l.VWeight != null, l.VType), ("attn_output", l.AttnOutWeight != null, l.AttnOutType),
                 ("ffn_gate", l.FfnGateWeight != null, l.FfnGateType), ("ffn_up", l.FfnUpWeight != null, l.FfnUpType), ("ffn_down", l.FfnDownWeight != null, l.FfnDownType),
-                ("ffn_gate_exps", l.FfnGateExpsWeight != null, l.FfnGateExpsType), ("ffn_up_exps", l.FfnUpExpsWeight != null, l.FfnUpExpsType), ("ffn_down_exps", l.FfnDownExpsWeight != null, l.FfnDownExpsType),
+                ("ffn_gate_exps", l.FfnGateExpsWeight != null, l.FfnGateExpsType),
+                ("ffn_up_exps", l.FfnUpExpsWeight != null, l.FfnUpExpsType),
+                ("ffn_gate_up_exps", l.FfnGateUpExpsWeight != null, l.FfnGateUpExpsType),
+                ("ffn_down_exps", l.FfnDownExpsWeight != null, l.FfnDownExpsType),
             };
             foreach (var (name, present, t) in mats)
                 if (present && !IsKernelType(t)) { reason = $"tensor '{name}' uses unsupported weight type {t}"; return false; }
@@ -40,136 +94,271 @@ public sealed unsafe class Gemma4VulkanModel : VulkanRunnerBase
 
         try
         {
-            LoadBaseKernels(_w.IsMoe);
-            var pGeGlu = _vk.LoadEmbedded("elementwise_geglu", 3, 4);
-            var pScale = _vk.LoadEmbedded("gemma4_scale", 2, 12);
-            var pGqaPrep = _vk.LoadEmbedded("gqa_prep", 8, 40);
-            var pGqaDecode = _vk.LoadEmbedded("gqa_decode", 4, 24);
-            VulkanCompute.Kernel? pF32 = null, pTopk = null, pComb = null;
-            if (_w.IsMoe)
+            bool hasAnyMoe = _w.IsMoe || _w.Layers.Any(l => l.FfnGateInpWeight != null);
+            LoadBaseKernels(hasAnyMoe);
+            var pGeGlu = _vk.LoadEmbedded("elementwise_geglu", 3, 4, writeBindingMask: 1u << 2);
+            var pScale = _vk.LoadEmbedded("gemma4_scale", 2, 12, writeBindingMask: 1u << 1);
+            var pGqaPrep = _vk.LoadEmbedded("gemma4_gqa_prep", 9, 48, writeBindingMask: (1u << 6) | (1u << 7) | (1u << 8));
+            var pGqaDecode = _vk.LoadEmbedded("gemma4_gqa_decode", 4, 32, writeBindingMask: 1u << 3);
+
+            VulkanCompute.Kernel? pF32 = null, pTopk = null, pMoeGeglu = null, pMoeGateUpGegluQ0 = null, pMoeComb = null;
+            if (hasAnyMoe)
             {
-                pF32 = _vk.LoadEmbedded("f32_matvec", 3, 8);
-                pTopk = _vk.LoadEmbedded("moe_topk", 3, 12);
-                pComb = _vk.LoadEmbedded("moe_combine", 6, 12);
+                pF32 = _vk.LoadEmbedded("f32_matvec", 3, 8, writeBindingMask: 1u << 2);
+                pTopk = _vk.LoadEmbedded("moe_topk", 3, 12, writeBindingMask: (1u << 1) | (1u << 2));
+                pMoeGeglu = _vk.LoadEmbedded("gemma4_moe_geglu", 2, 8, writeBindingMask: 1u << 1);
+                if (string.Equals(Environment.GetEnvironmentVariable("GLACIER_ENABLE_FUSED_GEMMA4_MOE"), "1", StringComparison.Ordinal) &&
+                    HasEmbeddedShader("gemma4_moe_gate_up_geglu_q0"))
+                    pMoeGateUpGegluQ0 = _vk.LoadEmbedded("gemma4_moe_gate_up_geglu_q0", 4, 12, writeBindingMask: 1u << 2);
+                pMoeComb = _vk.LoadEmbedded("gemma4_moe_combine", 5, 12, writeBindingMask: 1u << 0);
             }
 
-            int E = _w.EmbeddingLength, nQ = _w.HeadCount, nKv = _w.HeadCountKv, hd = _w.HeadDim;
-            int qDim = nQ * hd, kvDim = nKv * hd, ffnDim = _w.FeedForwardLength;
+            int E = _w.EmbeddingLength, nQ = _w.HeadCount, ffnDim = _w.FeedForwardLength;
+            int maxHeadDim = _w.Layers.Max(l => l.HeadDim);
+            int maxQDim = nQ * maxHeadDim;
+            int maxKvDim = _w.Layers.Max(l => l.HeadsKv * l.HeadDim);
             float eps = _w.RmsNormEps;
 
             var dX = _vk.AllocDeviceOnly((long)E * 4);
             var dNorm = _vk.AllocDeviceOnly((long)E * 4);
-            var dQ = _vk.AllocDeviceOnly((long)qDim * 4);
-            var dK = _vk.AllocDeviceOnly((long)kvDim * 4);
-            var dV = _vk.AllocDeviceOnly((long)kvDim * 4);
-            var dQOut = _vk.AllocDeviceOnly((long)qDim * 4);
-            var dAttnOut = _vk.AllocDeviceOnly((long)qDim * 4);
+            var dQ = _vk.AllocDeviceOnly((long)maxQDim * 4);
+            var dK = _vk.AllocDeviceOnly((long)maxKvDim * 4);
+            var dV = _vk.AllocDeviceOnly((long)maxKvDim * 4);
+            var dQOut = _vk.AllocDeviceOnly((long)maxQDim * 4);
+            var dAttnOut = _vk.AllocDeviceOnly((long)maxQDim * 4);
             var dProj = _vk.AllocDeviceOnly((long)E * 4);
             var dGate = _vk.AllocDeviceOnly((long)ffnDim * 4);
             var dUp = _vk.AllocDeviceOnly((long)ffnDim * 4);
-            _dLogits = _vk.Alloc((long)_vocab * 4);
+            var dMlpOut = _vk.AllocDeviceOnly((long)E * 4);
+            _dLogits = _vk.AllocDeviceOnly((long)_vocab * 4);
             var dDummyNorm = AllocDeviceZero(4);
+            var dRopeFreqs = _w.RopeFreqsWeight != null ? UploadFloats(_w.RopeFreqsWeight, maxHeadDim / 2) : dDummyNorm;
 
             int nExp = _w.ExpertCount, topK = _w.ExpertUsedCount, moeF = _w.ExpertFeedForwardLength;
-            VulkanCompute.GBuf? dRouterLogits = null, dIdx = null, dTw = null;
-            VulkanCompute.GBuf? dMoeGate = null, dMoeUp = null, dMoeAct = null, dMoeDown = null, dZeroE = null;
-            if (_w.IsMoe)
+            VulkanCompute.GBuf? dMoeNorm = null, dRouterIn = null, dRouterLogits = null, dIdx = null, dTw = null;
+            VulkanCompute.GBuf? dMoeFused = null, dMoeGate = null, dMoeUp = null, dMoeAct = null, dMoeDown = null, dMoeOut = null;
+            if (hasAnyMoe)
             {
+                dMoeNorm = _vk.AllocDeviceOnly((long)E * 4);
+                dRouterIn = _vk.AllocDeviceOnly((long)E * 4);
                 dRouterLogits = _vk.AllocDeviceOnly((long)nExp * 4);
                 dIdx = _vk.AllocDeviceOnly((long)topK * 4);
                 dTw = _vk.AllocDeviceOnly((long)topK * 4);
-                dMoeGate = _vk.AllocDeviceOnly((long)topK * moeF * 4);
-                dMoeUp = _vk.AllocDeviceOnly((long)topK * moeF * 4);
+                if (_w.Layers.Any(l => l.FfnGateUpExpsWeight != null))
+                    dMoeFused = _vk.AllocDeviceOnly((long)topK * 2 * moeF * 4);
+                if (_w.Layers.Any(l => l.FfnGateExpsWeight != null))
+                {
+                    dMoeGate = _vk.AllocDeviceOnly((long)topK * moeF * 4);
+                    dMoeUp = _vk.AllocDeviceOnly((long)topK * moeF * 4);
+                }
                 dMoeAct = _vk.AllocDeviceOnly((long)topK * moeF * 4);
                 dMoeDown = _vk.AllocDeviceOnly((long)topK * E * 4);
-                dZeroE = AllocDeviceZero((long)E * 4);
+                dMoeOut = _vk.AllocDeviceOnly((long)E * 4);
             }
 
             var dEmbd = UploadBytes(_w.EmbdWeight, GgufTypeSize(_w.EmbdType, (long)_vocab * E));
             var dOutNorm = UploadFloats(_w.OutNormWeight, E);
             var dOutput = UploadBytes(_w.OutWeight, GgufTypeSize(_w.OutType, (long)_vocab * E));
+            VulkanCompute.GBuf? dQ8Q = null, dQ8D = null;
+            if (_enableVkQ8Gemv && _pQuantQ8_1 != null && _ctx.SupportsIntegerDotProduct)
+                (dQ8Q, dQ8D) = AllocQ8Pair(Math.Max(E, Math.Max(maxQDim, ffnDim)));
+
+            _pGeGlu = pGeGlu; _pScale = pScale; _pMoeGeglu = pMoeGeglu;
+            _E = E; _nQ = nQ; _ffnDim = ffnDim; _maxHeadDim = maxHeadDim; _maxQDim = maxQDim; _maxKvDim = maxKvDim;
+            _eps = eps; _nExp = nExp; _topK = topK; _moeF = moeF; _hasAnyMoe = hasAnyMoe;
+            _hasAnyGateUpExps = dMoeFused != null; _hasAnySplitExps = dMoeGate != null;
+            _dX = dX; _dDummyNorm = dDummyNorm; _dRopeFreqs = dRopeFreqs; _dEmbd = dEmbd;
 
             _embedOps.Add(new Op { K = _pEmbed[QIdx(_w.EmbdType)], Set = _vk.MakeSet(_pEmbed[QIdx(_w.EmbdType)], dEmbd, dX), Push = [(uint)E, 0u], Gx = (uint)((E + 255) / 256), Patch = Patch.Token });
             _embedOps.Add(new Op { K = pScale, Set = _vk.MakeSet(pScale, dX, dX), Push = [(uint)E, 0u, FBits(MathF.Sqrt(E))], Gx = (uint)((E + 255) / 256) });
 
-            long kvBytes = (long)nKv * _maxSeqLen * hd * 4;
+            float invSqrtE = 1.0f / MathF.Sqrt(E);
+            float[] routerScaleBuf = new float[E];
+
             for (int i = 0; i < _w.BlockCount; i++)
             {
                 var l = _w.Layers[i];
+                int hd = l.HeadDim;
+                int nKv = l.HeadsKv;
+                int qDim = nQ * hd;
+                int kvDim = nKv * hd;
+                long kvBytes = (long)nKv * _maxSeqLen * hd * 4;
+
                 var dAttnNorm = UploadFloats(l.AttnNormWeight, E);
                 var dFfnNorm = UploadFloats(l.FfnNormWeight, E);
                 var dQNorm = l.AttnQNormWeight != null ? UploadFloats(l.AttnQNormWeight, hd) : dDummyNorm;
                 var dKNorm = l.AttnKNormWeight != null ? UploadFloats(l.AttnKNormWeight, hd) : dDummyNorm;
                 var dQW = UploadBytes(l.QWeight, GgufTypeSize(l.QType, (long)qDim * E));
                 var dKW = UploadBytes(l.KWeight, GgufTypeSize(l.KType, (long)kvDim * E));
-                var dVW = l.VWeight != null ? UploadBytes(l.VWeight, GgufTypeSize(l.VType, (long)kvDim * E)) : dKW;
-                var vType = l.VWeight != null ? l.VType : l.KType;
                 var dAttnOutW = UploadBytes(l.AttnOutWeight, GgufTypeSize(l.AttnOutType, (long)E * qDim));
                 var dGateW = UploadBytes(l.FfnGateWeight, GgufTypeSize(l.FfnGateType, (long)ffnDim * E));
                 var dUpW = UploadBytes(l.FfnUpWeight, GgufTypeSize(l.FfnUpType, (long)ffnDim * E));
                 var dDownW = UploadBytes(l.FfnDownWeight, GgufTypeSize(l.FfnDownType, (long)E * ffnDim));
-                var kCache = _vk.AllocDeviceOnly(kvBytes);
-                var vCache = _vk.AllocDeviceOnly(kvBytes);
+                var kCache = AllocStateZero(kvBytes);
+                var vCache = AllocStateZero(kvBytes);
+
+                var bl = new LayerBatchRef
+                {
+                    HeadDim = hd, HeadsKv = nKv, QDim = qDim, KvDim = kvDim,
+                    AttnNorm = dAttnNorm, FfnNorm = dFfnNorm, QNorm = dQNorm, KNorm = dKNorm,
+                    QW = dQW, KW = dKW, AttnOutW = dAttnOutW, GateW = dGateW, UpW = dUpW, DownW = dDownW,
+                    KCache = kCache, VCache = vCache,
+                    QType = l.QType, KType = l.KType, VType = l.VType, AttnOutType = l.AttnOutType,
+                    GateType = l.FfnGateType, UpType = l.FfnUpType, DownType = l.FfnDownType,
+                };
 
                 AddRmsNorm(_layerOps, dX, dAttnNorm, dNorm, E, eps);
-                AddQmv(_layerOps, l.QType, dQW, dNorm, dQ, E, qDim);
-                AddQmv(_layerOps, l.KType, dKW, dNorm, dK, E, kvDim);
-                AddQmv(_layerOps, vType, dVW, dNorm, dV, E, kvDim);
+                if (CanUseQ8Gemv(l.QType, E) || CanUseQ8Gemv(l.KType, E) || (l.VWeight != null && CanUseQ8Gemv(l.VType, E)))
+                    AddQuantQ8(_layerOps, dNorm, dQ8Q!, dQ8D!, E);
+                AddQmv(_layerOps, l.QType, dQW, dNorm, dQ, E, qDim, dQ8Q, dQ8D);
+                AddQmv(_layerOps, l.KType, dKW, dNorm, dK, E, kvDim, dQ8Q, dQ8D);
+
+                var vInputBuf = dK;
+                if (l.VWeight != null)
+                {
+                    var dVW = UploadBytes(l.VWeight, GgufTypeSize(l.VType, (long)kvDim * E));
+                    bl.VW = dVW;
+                    AddQmv(_layerOps, l.VType, dVW, dNorm, dV, E, kvDim, dQ8Q, dQ8D);
+                    vInputBuf = dV;
+                }
 
                 uint hasQkNorm = (l.AttnQNormWeight != null && l.AttnKNormWeight != null) ? 1u : 0u;
+                uint hasRopeFreqs = (!l.IsSwa && _w.RopeFreqsWeight != null) ? 1u : 0u;
                 float freqBase = l.IsSwa && _w.RopeFreqBaseSwa > 0 ? _w.RopeFreqBaseSwa : _w.RopeFreqBase;
+                bl.HasQkNorm = hasQkNorm;
+                bl.HasRopeFreqs = hasRopeFreqs;
+                bl.FreqBase = freqBase;
                 _layerOps.Add(new Op
                 {
                     K = pGqaPrep,
-                    Set = _vk.MakeSet(pGqaPrep, dQ, dK, dV, dQNorm, dKNorm, dQOut, kCache, vCache),
-                    Push = [0u, (uint)nQ, (uint)nKv, (uint)_maxSeqLen, (uint)hd, (uint)_w.RopeDimensionCount, hasQkNorm, 1u, FBits(eps), FBits(freqBase)],
+                    Set = _vk.MakeSet(pGqaPrep, dQ, dK, vInputBuf, dQNorm, dKNorm, dRopeFreqs, dQOut, kCache, vCache),
+                    Push = [0u, (uint)nQ, (uint)nKv, (uint)_maxSeqLen, (uint)hd, (uint)hd, hasQkNorm, 1u, hasRopeFreqs, FBits(eps), FBits(freqBase), 0u],
                     Gx = (uint)(nQ + 2 * nKv),
                     Patch = Patch.Pos,
                 });
+                uint slidingWindow = (uint)(l.IsSwa && _w.SlidingWindow > 0 ? _w.SlidingWindow : 0);
+                bl.SlidingWindow = slidingWindow;
                 _layerOps.Add(new Op
                 {
                     K = pGqaDecode,
                     Set = _vk.MakeSet(pGqaDecode, dQOut, kCache, vCache, dAttnOut),
-                    Push = [0u, (uint)nQ, (uint)nKv, (uint)_maxSeqLen, (uint)hd, FBits(1.0f / MathF.Sqrt(hd))],
+                    Push = [0u, (uint)nQ, (uint)nKv, (uint)_maxSeqLen, (uint)hd, slidingWindow, FBits(1.0f), FBits(_w.AttnLogitSoftcapping)],
                     Gx = (uint)nQ,
                     Patch = Patch.KvLen,
                 });
 
-                AddQmv(_layerOps, l.AttnOutType, dAttnOutW, dAttnOut, dProj, qDim, E);
-                if (l.AttnPostNormWeight != null) AddRmsNorm(_layerOps, dProj, UploadFloats(l.AttnPostNormWeight, E), dProj, E, eps);
-                AddVec(_layerOps, _pAdd, dX, dProj, dX, E);
-
-                AddRmsNorm(_layerOps, dX, dFfnNorm, dNorm, E, eps);
-                AddQmv(_layerOps, l.FfnGateType, dGateW, dNorm, dGate, E, ffnDim);
-                AddQmv(_layerOps, l.FfnUpType, dUpW, dNorm, dUp, E, ffnDim);
-                AddVec(_layerOps, pGeGlu, dGate, dUp, dGate, ffnDim);
-                AddQmv(_layerOps, l.FfnDownType, dDownW, dGate, dProj, ffnDim, E);
-                if (l.FfnPostNormWeight != null) AddRmsNorm(_layerOps, dProj, UploadFloats(l.FfnPostNormWeight, E), dProj, E, eps);
-                else if (l.FfnPostNorm1Weight != null) AddRmsNorm(_layerOps, dProj, UploadFloats(l.FfnPostNorm1Weight, E), dProj, E, eps);
-                AddVec(_layerOps, _pAdd, dX, dProj, dX, E);
-
-                if (l.IsMoe)
+                if (CanUseQ8Gemv(l.AttnOutType, qDim)) AddQuantQ8(_layerOps, dAttnOut, dQ8Q!, dQ8D!, qDim);
+                AddQmv(_layerOps, l.AttnOutType, dAttnOutW, dAttnOut, dProj, qDim, E, dQ8Q, dQ8D);
+                if (l.AttnPostNormWeight != null)
                 {
-                    var dRouter = UploadFloats(l.FfnGateInpWeight, nExp * E);
-                    long gateSlice = GgufTypeSize(l.FfnGateExpsType, (long)moeF * E);
-                    long upSlice = GgufTypeSize(l.FfnUpExpsType, (long)moeF * E);
-                    long downSlice = GgufTypeSize(l.FfnDownExpsType, (long)E * moeF);
-                    var dGateE = UploadBytes(l.FfnGateExpsWeight, gateSlice * nExp);
-                    var dUpE = UploadBytes(l.FfnUpExpsWeight, upSlice * nExp);
-                    var dDownE = UploadBytes(l.FfnDownExpsWeight, downSlice * nExp);
-
-                    _layerOps.Add(new Op { K = pF32!, Set = _vk.MakeSet(pF32!, dRouter, dNorm, dRouterLogits!), Push = [(uint)E, (uint)nExp], Gx = (uint)((nExp + 3) / 4) });
-                    _layerOps.Add(new Op { K = pTopk!, Set = _vk.MakeSet(pTopk!, dRouterLogits!, dIdx!, dTw!), Push = [(uint)nExp, (uint)topK, _w.NormTopK ? 1u : 0u], Gx = 1 });
-                    AddMoeMv(_layerOps, l.FfnGateExpsType, dGateE, dIdx!, dNorm, dMoeGate!, E, moeF, gateSlice, 0, topK);
-                    AddMoeMv(_layerOps, l.FfnUpExpsType, dUpE, dIdx!, dNorm, dMoeUp!, E, moeF, upSlice, 0, topK);
-                    AddVec(_layerOps, pGeGlu, dMoeGate!, dMoeUp!, dMoeAct!, topK * moeF);
-                    AddMoeMv(_layerOps, l.FfnDownExpsType, dDownE, dIdx!, dMoeAct!, dMoeDown!, moeF, E, downSlice, moeF, topK);
-                    _layerOps.Add(new Op { K = pComb!, Set = _vk.MakeSet(pComb!, dX, dNorm, dDummyNorm, dMoeDown!, dTw!, dZeroE!), Push = [(uint)E, (uint)topK, 0u], Gx = 1 });
+                    var dAttnPostNorm = UploadFloats(l.AttnPostNormWeight, E);
+                    bl.AttnPostNorm = dAttnPostNorm;
+                    AddRmsNorm(_layerOps, dProj, dAttnPostNorm, dProj, E, eps);
                 }
+                AddVec(_layerOps, _pAdd, dX, dProj, dX, E);
+
+                // Shared MLP
+                AddRmsNorm(_layerOps, dX, dFfnNorm, dNorm, E, eps);
+                if (CanUseQ8Gemv(l.FfnGateType, E) || CanUseQ8Gemv(l.FfnUpType, E))
+                    AddQuantQ8(_layerOps, dNorm, dQ8Q!, dQ8D!, E);
+                AddQmv(_layerOps, l.FfnGateType, dGateW, dNorm, dGate, E, ffnDim, dQ8Q, dQ8D);
+                AddQmv(_layerOps, l.FfnUpType, dUpW, dNorm, dUp, E, ffnDim, dQ8Q, dQ8D);
+                AddVec(_layerOps, pGeGlu, dGate, dUp, dGate, ffnDim);
+                if (CanUseQ8Gemv(l.FfnDownType, ffnDim)) AddQuantQ8(_layerOps, dGate, dQ8Q!, dQ8D!, ffnDim);
+                AddQmv(_layerOps, l.FfnDownType, dDownW, dGate, dMlpOut, ffnDim, E, dQ8Q, dQ8D);
+                if (l.FfnPostNorm1Weight != null)
+                {
+                    var dFfnPostNorm1 = UploadFloats(l.FfnPostNorm1Weight, E);
+                    bl.FfnPostNorm1 = dFfnPostNorm1;
+                    AddRmsNorm(_layerOps, dMlpOut, dFfnPostNorm1, dMlpOut, E, eps);
+                }
+
+                if (l.FfnGateInpWeight != null && nExp > 0)
+                {
+                    bl.HasMoe = true;
+                    var dFfnPreNorm2 = l.FfnPreNorm2Weight != null ? UploadFloats(l.FfnPreNorm2Weight, E) : dFfnNorm;
+                    bl.FfnPreNorm2 = dFfnPreNorm2;
+                    AddRmsNorm(_layerOps, dX, dFfnPreNorm2, dMoeNorm!, E, eps);
+
+                    for (int j = 0; j < E; j++)
+                        routerScaleBuf[j] = (l.FfnGateInpScaleWeight != null ? l.FfnGateInpScaleWeight[j] : 1.0f) * invSqrtE;
+                    VulkanCompute.GBuf dRouterScale;
+                    fixed (float* pRs = routerScaleBuf) dRouterScale = UploadFloats(pRs, E);
+                    bl.RouterScale = dRouterScale;
+                    AddRmsNorm(_layerOps, dX, dRouterScale, dRouterIn!, E, eps);
+
+                    var dRouter = UploadFloats(l.FfnGateInpWeight, nExp * E);
+                    bl.Router = dRouter;
+                    _layerOps.Add(new Op { K = pF32!, Set = _vk.MakeSet(pF32!, dRouter, dRouterIn!, dRouterLogits!), Push = [(uint)E, (uint)nExp], Gx = (uint)((nExp + 3) / 4) });
+                    _layerOps.Add(new Op { K = pTopk!, Set = _vk.MakeSet(pTopk!, dRouterLogits!, dIdx!, dTw!), Push = [(uint)nExp, (uint)topK, 1u], Gx = 1 });
+
+                    if (l.FfnGateUpExpsWeight != null)
+                    {
+                        long gateUpSlice = GgufTypeSize(l.FfnGateUpExpsType, (long)(2 * moeF) * E);
+                        var dGateUpE = UploadBytes(l.FfnGateUpExpsWeight, gateUpSlice * nExp);
+                        bl.GateUpE = dGateUpE; bl.GateUpSlice = (uint)gateUpSlice; bl.GateUpExpsType = l.FfnGateUpExpsType;
+                        if (l.FfnGateUpExpsType == GgufType.Q4_K && pMoeGateUpGegluQ0 != null)
+                        {
+                            _layerOps.Add(new Op { K = pMoeGateUpGegluQ0, Set = _vk.MakeSet(pMoeGateUpGegluQ0, dGateUpE, dMoeNorm!, dMoeAct!, dIdx!), Push = [(uint)E, (uint)moeF, (uint)gateUpSlice], Gx = (uint)((moeF + 3) / 4), Gy = (uint)topK });
+                        }
+                        else
+                        {
+                            AddMoeMv(_layerOps, l.FfnGateUpExpsType, dGateUpE, dIdx!, dMoeNorm!, dMoeFused!, E, 2 * moeF, gateUpSlice, 0, topK);
+                            _layerOps.Add(new Op { K = pMoeGeglu!, Set = _vk.MakeSet(pMoeGeglu!, dMoeFused!, dMoeAct!), Push = [(uint)moeF, (uint)topK], Gx = (uint)((topK * moeF + 255) / 256) });
+                        }
+                    }
+                    else
+                    {
+                        long gateSlice = GgufTypeSize(l.FfnGateExpsType, (long)moeF * E);
+                        long upSlice = GgufTypeSize(l.FfnUpExpsType, (long)moeF * E);
+                        var dGateE = UploadBytes(l.FfnGateExpsWeight, gateSlice * nExp);
+                        var dUpE = UploadBytes(l.FfnUpExpsWeight, upSlice * nExp);
+                        bl.GateE = dGateE; bl.GateSlice = (uint)gateSlice; bl.GateExpsType = l.FfnGateExpsType;
+                        bl.UpE = dUpE; bl.UpSlice = (uint)upSlice; bl.UpExpsType = l.FfnUpExpsType;
+                        AddMoeMv(_layerOps, l.FfnGateExpsType, dGateE, dIdx!, dMoeNorm!, dMoeGate!, E, moeF, gateSlice, 0, topK);
+                        AddMoeMv(_layerOps, l.FfnUpExpsType, dUpE, dIdx!, dMoeNorm!, dMoeUp!, E, moeF, upSlice, 0, topK);
+                        AddVec(_layerOps, pGeGlu, dMoeGate!, dMoeUp!, dMoeAct!, topK * moeF);
+                    }
+
+                    long downSlice = GgufTypeSize(l.FfnDownExpsType, (long)E * moeF);
+                    var dDownE = UploadBytes(l.FfnDownExpsWeight, downSlice * nExp);
+                    bl.DownE = dDownE; bl.DownSlice = (uint)downSlice; bl.DownExpsType = l.FfnDownExpsType;
+                    AddMoeMv(_layerOps, l.FfnDownExpsType, dDownE, dIdx!, dMoeAct!, dMoeDown!, moeF, E, downSlice, moeF, topK);
+
+                    uint hasDownScale = l.FfnDownExpsScaleWeight != null ? 1u : 0u;
+                    var dDownScale = l.FfnDownExpsScaleWeight != null ? UploadFloats(l.FfnDownExpsScaleWeight, nExp) : dDummyNorm;
+                    bl.HasDownScale = hasDownScale; bl.DownScale = dDownScale;
+                    _layerOps.Add(new Op { K = pMoeComb!, Set = _vk.MakeSet(pMoeComb!, dMoeOut!, dMoeDown!, dTw!, dIdx!, dDownScale), Push = [(uint)E, (uint)topK, hasDownScale], Gx = (uint)((E + 255) / 256) });
+
+                    if (l.FfnPostNorm2Weight != null)
+                    {
+                        var dFfnPostNorm2 = UploadFloats(l.FfnPostNorm2Weight, E);
+                        bl.FfnPostNorm2 = dFfnPostNorm2;
+                        AddRmsNorm(_layerOps, dMoeOut!, dFfnPostNorm2, dMoeOut!, E, eps);
+                    }
+                    AddVec(_layerOps, _pAdd, dMlpOut, dMoeOut!, dMlpOut, E);
+                }
+
+                if (l.FfnPostNormWeight != null)
+                {
+                    var dFfnPostNorm = UploadFloats(l.FfnPostNormWeight, E);
+                    bl.FfnPostNorm = dFfnPostNorm;
+                    AddRmsNorm(_layerOps, dMlpOut, dFfnPostNorm, dMlpOut, E, eps);
+                }
+                AddVec(_layerOps, _pAdd, dX, dMlpOut, dX, E);
+
+                if (l.LayerOutputScaleWeight != null)
+                {
+                    bl.HasLayerOutputScale = true;
+                    bl.LayerOutputScale = l.LayerOutputScaleWeight[0];
+                    _layerOps.Add(new Op { K = pScale, Set = _vk.MakeSet(pScale, dX, dX), Push = [(uint)E, 0u, FBits(l.LayerOutputScaleWeight[0])], Gx = (uint)((E + 255) / 256) });
+                }
+                _batchLayers.Add(bl);
             }
 
             AddRmsNorm(_finalOps, dX, dOutNorm, dNorm, E, eps);
-            AddQmv(_finalOps, _w.OutType, dOutput, dNorm, _dLogits, E, _vocab);
+            if (CanUseQ8Gemv(_w.OutType, E)) AddQuantQ8(_finalOps, dNorm, dQ8Q!, dQ8D!, E);
+            AddQmv(_finalOps, _w.OutType, dOutput, dNorm, _dLogits, E, _vocab, dQ8Q, dQ8D);
             if (_w.FinalLogitSoftcapping > 0)
                 _finalOps.Add(new Op { K = pScale, Set = _vk.MakeSet(pScale, _dLogits, _dLogits), Push = [(uint)_vocab, 1u, FBits(_w.FinalLogitSoftcapping)], Gx = (uint)((_vocab + 255) / 256) });
         }
@@ -177,6 +366,270 @@ public sealed unsafe class Gemma4VulkanModel : VulkanRunnerBase
         {
             Dispose();
             throw;
+        }
+    }
+
+    private bool EnsureBatchResources()
+    {
+        if (_batchAlloc) return _pGqaPrepB != null;
+        _batchAlloc = true;
+        if (_batchLayers.Count == 0 || !HasEmbeddedShader("gemma4_gqa_prep_batch") || !HasEmbeddedShader("gemma4_gqa_decode_batch"))
+            return false;
+
+        LoadBatchKernels(_hasAnyMoe);
+        if (_pEmbedBatch[QIdx(_w.EmbdType)] == null)
+            return false;
+        if (_hasAnyMoe && (_nExp > 1024 || !HasEmbeddedShader("f32_matmat") || !HasEmbeddedShader("moe_topk_batch") ||
+            !HasEmbeddedShader("moe_group_tokens") || !HasEmbeddedShader("gemma4_moe_combine_batch")))
+            return false;
+
+        foreach (var m in _batchLayers)
+        {
+            if (_pQmm[QIdx(m.QType)] == null || _pQmm[QIdx(m.KType)] == null ||
+                (m.VW != null && _pQmm[QIdx(m.VType)] == null) ||
+                _pQmm[QIdx(m.AttnOutType)] == null || _pQmm[QIdx(m.GateType)] == null ||
+                _pQmm[QIdx(m.UpType)] == null || _pQmm[QIdx(m.DownType)] == null)
+                return false;
+            if (m.HasMoe)
+            {
+                if (m.GateUpE != null && _pQmmMoe[QIdx(m.GateUpExpsType)] == null) return false;
+                if (m.GateE != null && (_pQmmMoe[QIdx(m.GateExpsType)] == null || _pQmmMoe[QIdx(m.UpExpsType)] == null)) return false;
+                if (_pQmmMoe[QIdx(m.DownExpsType)] == null) return false;
+            }
+        }
+
+        _batchMax = _hasAnyMoe ? Math.Clamp(2048 / Math.Max(1, _topK), 1, 256) : 512;
+        _pGqaPrepB = _vk.LoadEmbedded("gemma4_gqa_prep_batch", 9, 48, writeBindingMask: (1u << 6) | (1u << 7) | (1u << 8));
+        _pGqaDecodeB = _vk.LoadEmbedded("gemma4_gqa_decode_batch", 4, 36, writeBindingMask: 1u << 3);
+
+        _dTokIds = _vk.Alloc(_batchMax * 4L);
+        _bX = _vk.AllocDeviceOnly((long)_batchMax * _E * 4);
+        _bNorm = _vk.AllocDeviceOnly((long)_batchMax * _E * 4);
+        _bQ = _vk.AllocDeviceOnly((long)_batchMax * _maxQDim * 4);
+        _bK = _vk.AllocDeviceOnly((long)_batchMax * _maxKvDim * 4);
+        _bV = _vk.AllocDeviceOnly((long)_batchMax * _maxKvDim * 4);
+        _bQOut = _vk.AllocDeviceOnly((long)_batchMax * _maxQDim * 4);
+        _bAttnOut = _vk.AllocDeviceOnly((long)_batchMax * _maxQDim * 4);
+        _bProj = _vk.AllocDeviceOnly((long)_batchMax * _E * 4);
+        _bGate = _vk.AllocDeviceOnly((long)_batchMax * _ffnDim * 4);
+        _bUp = _vk.AllocDeviceOnly((long)_batchMax * _ffnDim * 4);
+        _bMlpOut = _vk.AllocDeviceOnly((long)_batchMax * _E * 4);
+        if (_enableVkQ8Gemm && _pQuantQ8_1 != null && _ctx.HasCooperativeMatrixInt8Rdna3)
+        {
+            (_bQ8Q, _bQ8D) = AllocQ8Pair((long)_batchMax * Math.Max(_E, Math.Max(_maxQDim, _ffnDim)));
+            _bNormQ8Set = _vk.MakeSet(_pQuantQ8_1, _bNorm, _bQ8Q, _bQ8D);
+            _bAttnQ8Set = _vk.MakeSet(_pQuantQ8_1, _bAttnOut, _bQ8Q, _bQ8D);
+            _bGateQ8Set = _vk.MakeSet(_pQuantQ8_1, _bGate, _bQ8Q, _bQ8D);
+        }
+        _tokUpload = new uint[_batchMax];
+
+        _bEmbedSet = _vk.MakeSet(_pEmbedBatch[QIdx(_w.EmbdType)]!, _dEmbd, _bX, _dTokIds);
+        _bEmbedScaleSet = _vk.MakeSet(_pScale, _bX, _bX);
+        _bLayerScaleSet = _bEmbedScaleSet;
+        _bCopyLastSet = _vk.MakeSet(_pCopyF32!, _bX, _dX);
+        _bAddProjSet = _vk.MakeSet(_pAdd, _bX, _bProj, _bX);
+        _bGegluSet = _vk.MakeSet(_pGeGlu, _bGate, _bUp, _bGate);
+        _bAddMlpSet = _vk.MakeSet(_pAdd, _bX, _bMlpOut, _bX);
+
+        if (_hasAnyMoe)
+        {
+            int maxPairs = _batchMax * _topK;
+            _pF32Mm = _vk.LoadEmbedded("f32_matmat", 3, 12, writeBindingMask: 1u << 2);
+            _pTopkB = _vk.LoadEmbedded("moe_topk_batch", 3, 12, writeBindingMask: (1u << 1) | (1u << 2));
+            _pMoeGroup = _vk.LoadEmbedded("moe_group_tokens", 7, 8, writeBindingMask: 0x7Eu);
+            _pMoeCombB = _vk.LoadEmbedded("gemma4_moe_combine_batch", 5, 16, writeBindingMask: 1u << 0);
+
+            _bMoeNorm = _vk.AllocDeviceOnly((long)_batchMax * _E * 4);
+            _bRouterIn = _vk.AllocDeviceOnly((long)_batchMax * _E * 4);
+            _bRouterLogits = _vk.AllocDeviceOnly((long)_batchMax * _nExp * 4);
+            _bIdx = _vk.AllocDeviceOnly((long)maxPairs * 4);
+            _bTw = _vk.AllocDeviceOnly((long)maxPairs * 4);
+            _bSortedPairs = _vk.AllocDeviceOnly((long)maxPairs * 4);
+            _bSortedToks = _vk.AllocDeviceOnly((long)maxPairs * 4);
+            _bGroupExpert = _vk.AllocDeviceOnly((long)maxPairs * 4);
+            _bGroupStart = _vk.AllocDeviceOnly((long)maxPairs * 4);
+            _bGroupCount = _vk.AllocDeviceOnly((long)maxPairs * 4);
+            _bGroupMeta = _vk.AllocDeviceOnly(16);
+            if (_hasAnyGateUpExps) _bMoeFused = _vk.AllocDeviceOnly((long)maxPairs * 2 * _moeF * 4);
+            if (_hasAnySplitExps)
+            {
+                _bMoeGate = _vk.AllocDeviceOnly((long)maxPairs * _moeF * 4);
+                _bMoeUp = _vk.AllocDeviceOnly((long)maxPairs * _moeF * 4);
+            }
+            _bMoeAct = _vk.AllocDeviceOnly((long)maxPairs * _moeF * 4);
+            _bMoeDown = _vk.AllocDeviceOnly((long)maxPairs * _E * 4);
+            _bMoeOut = _vk.AllocDeviceOnly((long)_batchMax * _E * 4);
+            if (_enableVkQ8Gemm && _pQuantQ8_1 != null && _ctx.HasCooperativeMatrixInt8Rdna3)
+            {
+                (_bMoeQ8Q, _bMoeQ8D) = AllocQ8Pair(Math.Max((long)_batchMax * _E, (long)maxPairs * Math.Max(_moeF, 1)));
+                _bMoeNormQ8Set = _vk.MakeSet(_pQuantQ8_1, _bMoeNorm, _bMoeQ8Q, _bMoeQ8D);
+                _bMoeActQ8Set = _vk.MakeSet(_pQuantQ8_1, _bMoeAct, _bMoeQ8Q, _bMoeQ8D);
+            }
+
+            _bTopkSet = _vk.MakeSet(_pTopkB, _bRouterLogits, _bIdx, _bTw);
+            _bMoeGroupSet = _vk.MakeSet(_pMoeGroup, _bIdx, _bSortedPairs, _bSortedToks, _bGroupExpert, _bGroupStart, _bGroupCount, _bGroupMeta);
+            if (_hasAnyGateUpExps) _bMoeGegluSet = _vk.MakeSet(_pMoeGeglu!, _bMoeFused!, _bMoeAct);
+            if (_hasAnySplitExps) _bMoeSplitGegluSet = _vk.MakeSet(_pGeGlu, _bMoeGate!, _bMoeUp!, _bMoeAct);
+            _bAddMoeSet = _vk.MakeSet(_pAdd, _bMlpOut, _bMoeOut, _bMlpOut);
+        }
+
+        foreach (var m in _batchLayers)
+        {
+            m.AttnNormSet = _vk.MakeSet(_pRmsNorm, _bX, m.AttnNorm, _bNorm);
+            m.NeedsQ8AttnIn = CanUseQ8Wmma(m.QType, _E) || CanUseQ8Wmma(m.KType, _E) || (m.VW != null && CanUseQ8Wmma(m.VType, _E));
+            m.NeedsQ8AttnOut = CanUseQ8Wmma(m.AttnOutType, m.QDim);
+            m.NeedsQ8FfnIn = CanUseQ8Wmma(m.GateType, _E) || CanUseQ8Wmma(m.UpType, _E);
+            m.NeedsQ8FfnDown = CanUseQ8Wmma(m.DownType, _ffnDim);
+            m.QSet = MakeQmmSet(m.QType, m.QW, _bNorm, _bQ, _bQ8Q, _bQ8D);
+            m.KSet = MakeQmmSet(m.KType, m.KW, _bNorm, _bK, _bQ8Q, _bQ8D);
+            if (m.VW != null) m.VSet = MakeQmmSet(m.VType, m.VW, _bNorm, _bV, _bQ8Q, _bQ8D);
+            var vIn = m.VW != null ? _bV : _bK;
+            m.GqaPrepSet = _vk.MakeSet(_pGqaPrepB, _bQ, _bK, vIn, m.QNorm, m.KNorm, _dRopeFreqs, _bQOut, m.KCache, m.VCache);
+            m.GqaDecSet = _vk.MakeSet(_pGqaDecodeB, _bQOut, m.KCache, m.VCache, _bAttnOut);
+            m.AttnOutSet = MakeQmmSet(m.AttnOutType, m.AttnOutW, _bAttnOut, _bProj, _bQ8Q, _bQ8D);
+            if (m.AttnPostNorm != null) m.AttnPostNormSet = _vk.MakeSet(_pRmsNorm, _bProj, m.AttnPostNorm, _bProj);
+
+            m.FfnNormSet = _vk.MakeSet(_pRmsNorm, _bX, m.FfnNorm, _bNorm);
+            m.GateSet = MakeQmmSet(m.GateType, m.GateW, _bNorm, _bGate, _bQ8Q, _bQ8D);
+            m.UpSet = MakeQmmSet(m.UpType, m.UpW, _bNorm, _bUp, _bQ8Q, _bQ8D);
+            m.DownSet = MakeQmmSet(m.DownType, m.DownW, _bGate, _bMlpOut, _bQ8Q, _bQ8D);
+            if (m.FfnPostNorm1 != null) m.FfnPostNorm1Set = _vk.MakeSet(_pRmsNorm, _bMlpOut, m.FfnPostNorm1, _bMlpOut);
+
+            if (m.HasMoe)
+            {
+                m.MoePreNorm2Set = _vk.MakeSet(_pRmsNorm, _bX, m.FfnPreNorm2!, _bMoeNorm!);
+                m.RouterScaleSet = _vk.MakeSet(_pRmsNorm, _bX, m.RouterScale!, _bRouterIn!);
+                m.RouterSet = _vk.MakeSet(_pF32Mm!, m.Router!, _bRouterIn!, _bRouterLogits!);
+                m.NeedsQ8MoeUp = (m.GateUpE != null && CanUseMoeQ8Wmma(m.GateUpExpsType, _E)) ||
+                                 (m.GateE != null && (CanUseMoeQ8Wmma(m.GateExpsType, _E) || CanUseMoeQ8Wmma(m.UpExpsType, _E)));
+                m.NeedsQ8MoeDown = CanUseMoeQ8Wmma(m.DownExpsType, _moeF);
+                if (m.GateUpE != null)
+                    m.GateUpExpSet = MakeMoeGroupedQ8Set(m.GateUpExpsType, _bMoeQ8Q, _bMoeQ8D, m.GateUpE, _bMoeNorm!, _bMoeFused!, _bSortedPairs!, _bSortedToks!, _bGroupExpert!, _bGroupStart!, _bGroupCount!, _bGroupMeta!);
+                else
+                {
+                    m.GateExpSet = MakeMoeGroupedQ8Set(m.GateExpsType, _bMoeQ8Q, _bMoeQ8D, m.GateE!, _bMoeNorm!, _bMoeGate!, _bSortedPairs!, _bSortedToks!, _bGroupExpert!, _bGroupStart!, _bGroupCount!, _bGroupMeta!);
+                    m.UpExpSet = MakeMoeGroupedQ8Set(m.UpExpsType, _bMoeQ8Q, _bMoeQ8D, m.UpE!, _bMoeNorm!, _bMoeUp!, _bSortedPairs!, _bSortedToks!, _bGroupExpert!, _bGroupStart!, _bGroupCount!, _bGroupMeta!);
+                }
+                m.DownExpSet = MakeMoeGroupedQ8Set(m.DownExpsType, _bMoeQ8Q, _bMoeQ8D, m.DownE!, _bMoeAct!, _bMoeDown!, _bSortedPairs!, _bSortedToks!, _bGroupExpert!, _bGroupStart!, _bGroupCount!, _bGroupMeta!);
+                m.MoeCombSet = _vk.MakeSet(_pMoeCombB!, _bMoeOut!, _bMoeDown!, _bTw!, _bIdx!, m.DownScale!);
+                if (m.FfnPostNorm2 != null) m.FfnPostNorm2Set = _vk.MakeSet(_pRmsNorm, _bMoeOut!, m.FfnPostNorm2, _bMoeOut!);
+            }
+            if (m.FfnPostNorm != null) m.FfnPostNormSet = _vk.MakeSet(_pRmsNorm, _bMlpOut, m.FfnPostNorm, _bMlpOut);
+        }
+        return true;
+    }
+
+    public override void ForwardBatchDeviceOnly(ReadOnlySpan<int> tokens, int startPos, bool computeLogits = true)
+    {
+        if (tokens.Length <= 1 || !EnsureBatchResources())
+        {
+            base.ForwardBatchDeviceOnly(tokens, startPos, computeLogits);
+            return;
+        }
+        if ((uint)(startPos + tokens.Length - 1) >= (uint)_maxSeqLen)
+            throw new ArgumentOutOfRangeException(nameof(startPos), startPos, $"Sequence exceeds MaxSeqLen ({_maxSeqLen}).");
+
+        uint epsBits = FBits(_eps);
+        uint embedScaleBits = FBits(MathF.Sqrt(_E));
+        uint attnScaleBits = FBits(1.0f);
+        uint softcapBits = FBits(_w.AttnLogitSoftcapping);
+        var embK = _pEmbedBatch[QIdx(_w.EmbdType)]!;
+
+        for (int offset = 0; offset < tokens.Length; offset += _batchMax)
+        {
+            int b = Math.Min(_batchMax, tokens.Length - offset);
+            int chunkPos = startPos + offset;
+            bool isLastChunk = offset + b == tokens.Length;
+
+            for (int i = 0; i < b; i++)
+            {
+                int tok = tokens[offset + i];
+                if ((uint)tok >= (uint)_vocab)
+                    throw new ArgumentOutOfRangeException(nameof(tokens), tok, "Token id outside vocabulary.");
+                _tokUpload![i] = (uint)tok;
+            }
+            fixed (uint* pTok = _tokUpload)
+                _dTokIds!.UploadFrom(pTok, b * 4L);
+
+            _vk.Begin();
+            _vk.Dispatch(embK, _bEmbedSet, [(uint)_E, (uint)b], (uint)b);
+            uint gxBE = (uint)((b * _E + 255) / 256);
+            _vk.Dispatch(_pScale, _bEmbedScaleSet, [(uint)(b * _E), 0u, embedScaleBits], gxBE);
+
+            uint gxFfn = (uint)((b * _ffnDim + 255) / 256);
+            uint gyB8 = (uint)((b + 7) / 8);
+            uint pairCount = (uint)(b * _topK);
+            uint maxGroups = (uint)Math.Min((int)pairCount, Math.Max(1, _nExp));
+
+            foreach (var m in _batchLayers)
+            {
+                _vk.Dispatch(_pRmsNorm, m.AttnNormSet, [(uint)_E, (uint)b, epsBits], (uint)b);
+                if (b >= 16 && m.NeedsQ8AttnIn) DispatchQuantQ8(_bNormQ8Set, _E, b);
+                DispatchQmm(m.QType, m.QSet, _E, m.QDim, b);
+                DispatchQmm(m.KType, m.KSet, _E, m.KvDim, b);
+                if (m.VW != null) DispatchQmm(m.VType, m.VSet, _E, m.KvDim, b);
+
+                _vk.Dispatch(_pGqaPrepB!, m.GqaPrepSet,
+                    [(uint)chunkPos, (uint)_nQ, (uint)m.HeadsKv, (uint)_maxSeqLen, (uint)m.HeadDim, (uint)m.HeadDim, m.HasQkNorm, 1u, m.HasRopeFreqs, epsBits, FBits(m.FreqBase), (uint)b],
+                    (uint)(_nQ + 2 * m.HeadsKv), (uint)b);
+                _vk.Dispatch(_pGqaDecodeB!, m.GqaDecSet,
+                    [(uint)chunkPos, (uint)_nQ, (uint)m.HeadsKv, (uint)_maxSeqLen, (uint)m.HeadDim, m.SlidingWindow, attnScaleBits, softcapBits, (uint)b],
+                    (uint)_nQ, (uint)b);
+
+                if (b >= 16 && m.NeedsQ8AttnOut) DispatchQuantQ8(_bAttnQ8Set, m.QDim, b);
+                DispatchQmm(m.AttnOutType, m.AttnOutSet, m.QDim, _E, b);
+                if (m.AttnPostNorm != null) _vk.Dispatch(_pRmsNorm, m.AttnPostNormSet, [(uint)_E, (uint)b, epsBits], (uint)b);
+                _vk.Dispatch(_pAdd, _bAddProjSet, [(uint)(b * _E)], gxBE);
+
+                _vk.Dispatch(_pRmsNorm, m.FfnNormSet, [(uint)_E, (uint)b, epsBits], (uint)b);
+                if (b >= 16 && m.NeedsQ8FfnIn) DispatchQuantQ8(_bNormQ8Set, _E, b);
+                DispatchQmm(m.GateType, m.GateSet, _E, _ffnDim, b);
+                DispatchQmm(m.UpType, m.UpSet, _E, _ffnDim, b);
+                _vk.Dispatch(_pGeGlu, _bGegluSet, [(uint)(b * _ffnDim)], gxFfn);
+                if (b >= 16 && m.NeedsQ8FfnDown) DispatchQuantQ8(_bGateQ8Set, _ffnDim, b);
+                DispatchQmm(m.DownType, m.DownSet, _ffnDim, _E, b);
+                if (m.FfnPostNorm1 != null) _vk.Dispatch(_pRmsNorm, m.FfnPostNorm1Set, [(uint)_E, (uint)b, epsBits], (uint)b);
+
+                if (m.HasMoe)
+                {
+                    _vk.Dispatch(_pRmsNorm, m.MoePreNorm2Set, [(uint)_E, (uint)b, epsBits], (uint)b);
+                    _vk.Dispatch(_pRmsNorm, m.RouterScaleSet, [(uint)_E, (uint)b, epsBits], (uint)b);
+                    _vk.Dispatch(_pF32Mm!, m.RouterSet, [(uint)_E, (uint)_nExp, (uint)b], (uint)((_nExp + 3) / 4), gyB8);
+                    _vk.Dispatch(_pTopkB!, _bTopkSet, [(uint)_nExp, (uint)_topK, 1u], (uint)b);
+                    _vk.Dispatch(_pMoeGroup!, _bMoeGroupSet, [pairCount, (uint)_topK], 1u);
+
+                    if (pairCount >= 32u && m.NeedsQ8MoeUp) DispatchQuantQ8(_bMoeNormQ8Set, _E, b);
+                    if (m.GateUpE != null)
+                    {
+                        DispatchMoeGrouped(m.GateUpExpsType, m.GateUpExpSet, _E, 2 * _moeF, m.GateUpSlice, 0u, maxGroups, pairCount);
+                        _vk.Dispatch(_pMoeGeglu!, _bMoeGegluSet, [(uint)_moeF, pairCount], (uint)((pairCount * (uint)_moeF + 255u) / 256u));
+                    }
+                    else
+                    {
+                        DispatchMoeGrouped(m.GateExpsType, m.GateExpSet, _E, _moeF, m.GateSlice, 0u, maxGroups, pairCount);
+                        DispatchMoeGrouped(m.UpExpsType, m.UpExpSet, _E, _moeF, m.UpSlice, 0u, maxGroups, pairCount);
+                        _vk.Dispatch(_pGeGlu, _bMoeSplitGegluSet, [pairCount * (uint)_moeF], (uint)((pairCount * (uint)_moeF + 255u) / 256u));
+                    }
+
+                    if (pairCount >= 32u && m.NeedsQ8MoeDown) DispatchQuantQ8(_bMoeActQ8Set, _moeF, (int)pairCount);
+                    DispatchMoeGrouped(m.DownExpsType, m.DownExpSet, _moeF, _E, m.DownSlice, 1u, maxGroups, pairCount);
+                    _vk.Dispatch(_pMoeCombB!, m.MoeCombSet, [(uint)_E, (uint)_topK, m.HasDownScale, (uint)b], (uint)((_E + 255) / 256), (uint)b);
+                    if (m.FfnPostNorm2 != null) _vk.Dispatch(_pRmsNorm, m.FfnPostNorm2Set, [(uint)_E, (uint)b, epsBits], (uint)b);
+                    _vk.Dispatch(_pAdd, _bAddMoeSet, [(uint)(b * _E)], gxBE);
+                }
+
+                if (m.FfnPostNorm != null) _vk.Dispatch(_pRmsNorm, m.FfnPostNormSet, [(uint)_E, (uint)b, epsBits], (uint)b);
+                _vk.Dispatch(_pAdd, _bAddMlpSet, [(uint)(b * _E)], gxBE);
+                if (m.HasLayerOutputScale)
+                    _vk.Dispatch(_pScale, _bLayerScaleSet, [(uint)(b * _E), 0u, FBits(m.LayerOutputScale)], gxBE);
+            }
+
+            if (isLastChunk && computeLogits)
+            {
+                _vk.Dispatch(_pCopyF32!, _bCopyLastSet, [(uint)_E, (uint)((b - 1) * _E), 0u], (uint)((_E + 255) / 256));
+                RunFinalOps(chunkPos + b - 1);
+            }
+            _vk.SubmitAndWait();
         }
     }
 }

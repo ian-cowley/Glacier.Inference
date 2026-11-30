@@ -36,13 +36,15 @@ public enum InferenceDevice
 public sealed record GenerationMetrics
 {
     public int PromptTokens { get; init; }
+    public int CachedPromptTokens { get; init; }
+    public int EvaluatedPromptTokens => Math.Max(0, PromptTokens - CachedPromptTokens);
     public int GeneratedTokens { get; init; }
     public TimeSpan PromptEvalDuration { get; init; }
     public TimeSpan GenerationDuration { get; init; }
     public TimeSpan TotalDuration { get; init; }
 
     public double PromptTokensPerSecond =>
-        PromptEvalDuration.TotalSeconds > 0 ? PromptTokens / PromptEvalDuration.TotalSeconds : 0;
+        PromptEvalDuration.TotalSeconds > 0 ? EvaluatedPromptTokens / PromptEvalDuration.TotalSeconds : 0;
 
     public double GenerationTokensPerSecond =>
         GenerationDuration.TotalSeconds > 0 ? GeneratedTokens / GenerationDuration.TotalSeconds : 0;
@@ -76,7 +78,13 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
     private readonly BpeTokenizer _tokenizer;
     private readonly Sampler _sampler;
     private readonly float[] _logits;
+    private readonly PromptPrefixCache _prefixCache = new();
+    private LoraAdapterWeights? _lastPrefixLora;
+    private bool _deviceLogitsValid;
     private bool _disposed;
+
+    public bool EnablePrefixCache { get; set; } = true;
+    public int LastPrefillCachedTokens { get; private set; }
 
     public GgufFile Gguf => _gguf;
     public ModelWeights Weights => _weights;
@@ -111,17 +119,17 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
     public bool IsPipelineAccelerated => _pipelineSession != null;
     public PipelineSession? PipelineSession => _pipelineSession;
 
-    internal static string FormatVulkanModeDescription(UniversalArchitecture architecture, bool isHybridSsm, bool isMoe) =>
+    internal static string FormatVulkanModeDescription(UniversalArchitecture architecture, bool isHybridSsm, bool isMoe, bool tieredMoe = false) =>
         architecture == UniversalArchitecture.Mamba2
-            ? $"Mamba-2 Hybrid SSM{(isMoe ? " + MoE" : "")}"
+            ? $"Mamba-2 Hybrid SSM{(isMoe ? (tieredMoe ? " + Tiered MoE" : " + MoE") : "")}"
             : isHybridSsm
-                ? $"Qwen 3.5/3.6 Gated DeltaNet{(isMoe ? " + MoE" : "")}"
+                ? $"Qwen 3.5/3.6 Gated DeltaNet{(isMoe ? (tieredMoe ? " + Tiered MoE (GPU+CPU)" : " + MoE") : "")}"
                 : architecture == UniversalArchitecture.Gemma4
                     ? $"Gemma 4 ISWA{(isMoe ? " + Dual MoE" : "")}"
                     : $"Standard Dense{(isMoe ? " + MoE" : "")}";
 
-    internal static string FormatVulkanActiveDevice(string deviceName, UniversalArchitecture architecture, bool isHybridSsm, bool isMoe) =>
-        $"{deviceName} [Engine: Vulkan Compute ({FormatVulkanModeDescription(architecture, isHybridSsm, isMoe)}) | KV: FP32 | Arch: {architecture}]";
+    internal static string FormatVulkanActiveDevice(string deviceName, UniversalArchitecture architecture, bool isHybridSsm, bool isMoe, bool tieredMoe = false, KvCachePrecision kvPrecision = KvCachePrecision.Fp32) =>
+        $"{deviceName} [Engine: Vulkan Compute ({FormatVulkanModeDescription(architecture, isHybridSsm, isMoe, tieredMoe)}) | KV: {kvPrecision.ToDisplayName()} | Arch: {architecture}]";
     public KvCachePrecision KvPrecision =>
         _gpuModel?.KvPrecision
         ?? _d3d12Model?.KvPrecision
@@ -153,8 +161,22 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
 #if !ANDROID
         || (_d3d12Model is Qwen3HybridD3D12Model qhSnap && qhSnap.SupportsPerStepVerificationSnapshots)
         || (_d3d12Model is Qwen35VulkanModel vk35Snap && vk35Snap.SupportsPerStepVerificationSnapshots)
+        || (_d3d12Model is Qwen35CudaModel cudaSnap && cudaSnap.SupportsPerStepVerificationSnapshots)
 #endif
         ;
+    public bool SupportsDeviceVerificationSnapshots =>
+#if !ANDROID
+        (_d3d12Model is Qwen35VulkanModel vk35DevSnap && vk35DevSnap.SupportsDeviceVerificationSnapshots)
+        || (_d3d12Model is Qwen35CudaModel cudaDevSnap && cudaDevSnap.SupportsDeviceVerificationSnapshots);
+#else
+        false;
+#endif
+    public int MaxDeviceVerificationBatch =>
+#if !ANDROID
+        _d3d12Model is Qwen35VulkanModel vk35Dev ? vk35Dev.MaxDeviceVerificationBatch :
+        _d3d12Model is Qwen35CudaModel cudaDev ? cudaDev.MaxDeviceVerificationBatch :
+#endif
+        int.MaxValue;
     public int MoeTailSkipMinRank
     {
         get => _cpuModel?.MoeTailSkipMinRank ?? 0;
@@ -172,6 +194,7 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
 #if !ANDROID
         ?? (_d3d12Model as Qwen3HybridD3D12Model)?.StateSnapshotBytes
         ?? (_d3d12Model as Qwen35VulkanModel)?.StateSnapshotBytes
+        ?? (_d3d12Model as Qwen35CudaModel)?.StateSnapshotBytes
 #endif
         ?? 0;
     public bool HasUnsnapshottableRecurrentState =>
@@ -179,6 +202,22 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
         (_weights.IsHybridSsm ||
          _weights.ArchitectureFamily == UniversalArchitecture.HybridSsm ||
          (_pipelineSession != null && _weights.IsHybridSsm));
+    public bool IsRamOffloadedMoe =>
+        _weights.IsMoe && (
+            (_cpuModel != null && !IsGpuAccelerated)
+#if !ANDROID
+            || (_d3d12Model is Qwen3HybridD3D12Model qh && qh.TieredMoe)
+            || (_d3d12Model is Qwen2D3D12Model q2 && q2.TieredMoe)
+            || (_d3d12Model is Qwen35VulkanModel vk && vk.TieredMoe)
+#endif
+        );
+    public double ExpertVramHitRate =>
+#if !ANDROID
+        _d3d12Model is Qwen3HybridD3D12Model qh ? (qh.TieredMoe ? qh.GpuExpertExecutionRatio : 1.0) :
+        _d3d12Model is Qwen35VulkanModel vk ? vk.ExpertVramHitRate :
+        _d3d12Model is Qwen2D3D12Model q2 ? (q2.TieredMoe ? 0.0 : 1.0) :
+#endif
+        (_weights.IsMoe && !IsGpuAccelerated ? 0.0 : 1.0);
     public bool CanOverwriteKvFromPrefix =>
         !IsRingBufferEnabled && StateSnapshotBytes == 0 && !HasUnsnapshottableRecurrentState;
 
@@ -253,7 +292,20 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
             Engine = targetEngine;
 
 #if !ANDROID
-            if (!OperatingSystem.IsWindows() && targetDevice.Vendor != GpuVendor.Cpu && targetEngine != InferenceEngineType.Cpu && VulkanContext.IsSupported)
+#pragma warning disable GLACIER_EXP001
+            bool willRouteHip = !OperatingSystem.IsWindows()
+                && _weights.IsHybridSsm
+                && !_weights.IsMoe
+                && targetDevice.Vendor == GpuVendor.Amd
+                && targetEngine != InferenceEngineType.Cpu
+                && targetEngine != InferenceEngineType.Vulkan
+                && targetEngine != InferenceEngineType.DirectML
+                && (targetEngine == InferenceEngineType.BareMetal || (targetEngine == InferenceEngineType.Auto && _weights.PrismHadamard != null))
+                && HipContext.IsSupported
+                && Qwen35CudaModel.IsSupported(_weights, out _, allowHip: true);
+#pragma warning restore GLACIER_EXP001
+
+            if (!OperatingSystem.IsWindows() && !willRouteHip && targetDevice.Vendor != GpuVendor.Cpu && targetEngine != InferenceEngineType.Cpu && VulkanContext.IsSupported)
             {
                 if (_weights.ArchitectureFamily == UniversalArchitecture.Mamba2)
                 {
@@ -356,8 +408,65 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
                     ActiveDevice = $"{Device.Name} [Fallback from Bare-Metal | Arch: {_weights.ArchitectureFamily}]";
                 }
             }
+            else if (_weights.IsHybridSsm && !_weights.IsMoe &&
+                     targetDevice.Vendor == GpuVendor.Nvidia &&
+                     targetEngine != InferenceEngineType.Cpu &&
+                     targetEngine != InferenceEngineType.Vulkan &&
+                     targetEngine != InferenceEngineType.DirectML &&
+                     GpuContext.IsSupported &&
+                     Qwen35CudaModel.IsSupported(_weights, out _))
+            {
+                var cudaModel = new Qwen35CudaModel(_weights, maxSeqLen, targetDevice.Index, kvPrecision);
+                _d3d12Model = cudaModel;
+                _kvCache = null;
+                Engine = InferenceEngineType.BareMetal;
+                string cudaQuantTag = _weights.HasTrellisWeights
+                    ? "NariQ"
+                    : (_weights.PrismHadamard != null ? $"{_weights.OutType}+PrismHadamard" : _weights.OutType.ToString());
+                ActiveDevice = $"{cudaModel.DeviceName} [Engine: Pure C# Bare-Metal CUDA SASS (Qwen 3.5/3.8 Gated DeltaNet + {cudaQuantTag}) | KV: {cudaModel.KvPrecision.ToDisplayName()} | Arch: HybridSsm]";
+            }
+#pragma warning disable GLACIER_EXP001
+            else if (!OperatingSystem.IsWindows() &&
+                     _weights.IsHybridSsm && !_weights.IsMoe &&
+                     targetDevice.Vendor == GpuVendor.Amd &&
+                     targetEngine != InferenceEngineType.Cpu &&
+                     targetEngine != InferenceEngineType.Vulkan &&
+                     targetEngine != InferenceEngineType.DirectML &&
+                     (targetEngine == InferenceEngineType.BareMetal || (targetEngine == InferenceEngineType.Auto && _weights.PrismHadamard != null)) &&
+                     HipContext.IsSupported &&
+                     Qwen35CudaModel.IsSupported(_weights, out _, allowHip: true))
+            {
+                try
+                {
+                    var hipModel = new Qwen35CudaModel(_weights, maxSeqLen, targetDevice.Index, kvPrecision, useHip: true);
+                    _d3d12Model = hipModel;
+                    _kvCache = null;
+                    Engine = InferenceEngineType.BareMetal;
+                    string hipQuantTag = _weights.PrismHadamard != null ? $"{_weights.OutType}+PrismHadamard" : _weights.OutType.ToString();
+                    string archTag = hipModel.ArchString.Split(':')[0];
+                    ActiveDevice = $"{hipModel.DeviceName} [Engine: Pure C# Bare-Metal ROCm HIP ({archTag} Wave32 | Qwen 3.5/3.8 Gated DeltaNet + {hipQuantTag}) | KV: {hipModel.KvPrecision.ToDisplayName()} | Arch: HybridSsm]";
+                }
+                catch (Exception ex)
+                {
+                    GlacierDiagnostics.LogWarning($"ROCm HIP init failed: {ex.GetType().FullName}: {ex.Message}", ex);
+                    FallbackException = ex;
+                    var settings = GlacierSettings.Load();
+                    if (!settings.FallbackToCpu)
+                        throw new InvalidOperationException($"Failed to initialize ROCm HIP inference on {targetDevice.Name}: {ex.Message}", ex);
+
+                    _d3d12Model?.Dispose();
+                    _d3d12Model = null;
+                    EnsureHostExpertArenaIfNeeded();
+                    _kvCache = new KVCache(_weights.BlockCount, _weights.HeadCountKv, _weights.HeadDim, maxSeqLen, _weights.ValueDim, precision: kvPrecision);
+                    _cpuModel = CpuModelFactory.Create(_weights, maxSeqLen, pleIoMode: resolvedPleIo, kvPrecision: kvPrecision);
+                    Device = DeviceManager.ResolveDevice("cpu");
+                    Engine = InferenceEngineType.Cpu;
+                    ActiveDevice = $"{Device.Name} [Fallback from ROCm HIP | Arch: {_weights.ArchitectureFamily}]";
+                }
+            }
+#pragma warning restore GLACIER_EXP001
 #if !ANDROID
-            else if (!_weights.HasTrellisWeights && !_weights.IsMla && (_weights.IsHybridSsm || _weights.ArchitectureFamily == UniversalArchitecture.HybridSsm || !_weights.Layers[0].HasFusedQkv) && (targetEngine == InferenceEngineType.BareMetal || targetEngine == InferenceEngineType.DirectML) &&
+            else if (!_weights.HasTrellisWeights && _weights.PrismHadamard == null && !_weights.IsMla && (_weights.IsHybridSsm || _weights.ArchitectureFamily == UniversalArchitecture.HybridSsm || !_weights.Layers[0].HasFusedQkv) && (targetEngine == InferenceEngineType.BareMetal || targetEngine == InferenceEngineType.DirectML) &&
                      (targetDevice.Vendor == GpuVendor.Amd || targetDevice.Vendor == GpuVendor.Nvidia || targetDevice.Vendor == GpuVendor.Intel) && OperatingSystem.IsWindows())
             {
                 try
@@ -443,39 +552,35 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
                 }
             }
 #endif
-            else if (_weights.HasTrellisWeights && _weights.IsHybridSsm && !_weights.IsMoe &&
-                     targetDevice.Vendor == GpuVendor.Nvidia && targetEngine != InferenceEngineType.Cpu &&
-                     targetEngine != InferenceEngineType.Vulkan && GpuContext.IsSupported &&
-                     Qwen35CudaModel.IsSupported(_weights, out _))
-            {
-                var cudaModel = new Qwen35CudaModel(_weights, maxSeqLen, targetDevice.Index);
-                _d3d12Model = cudaModel;
-                _kvCache = null;
-                Engine = InferenceEngineType.BareMetal;
-                ActiveDevice = $"{cudaModel.DeviceName} [Engine: Pure C# Bare-Metal CUDA SASS (Qwen 3.5/3.8 Gated DeltaNet + NariQ) | KV: FP32 | Arch: HybridSsm]";
-            }
-            else if ((!OperatingSystem.IsWindows() || _weights.HasTrellisWeights) && targetDevice.Vendor != GpuVendor.Cpu && targetEngine != InferenceEngineType.Cpu &&
-                     _weights.HyperConnectionCount == 0 && _weights.PleHashConfig == null &&
+            else if ((!OperatingSystem.IsWindows() || targetEngine == InferenceEngineType.Vulkan || _weights.HasTrellisWeights) && targetDevice.Vendor != GpuVendor.Cpu && targetEngine != InferenceEngineType.Cpu &&
                      VulkanContext.IsSupported &&
                      (Mamba2VulkanModel.IsSupported(_weights, out _) || Qwen35VulkanModel.IsSupported(_weights, out _) || Gemma4VulkanModel.IsSupported(_weights, out _) || Qwen2VulkanModel.IsSupported(_weights, out _)) &&
                      Qwen35VulkanModel.FindVulkanDevice(targetDevice.Name) >= 0)
             {
                 try
                 {
+                    if (_weights.IsMoe && _weights.IsHybridSsm && tieredMoe == true)
+                    {
+                        EnsureHostExpertArenaIfNeeded();
+                    }
                     int devIdx = Qwen35VulkanModel.FindVulkanDevice(targetDevice.Name);
                     ID3D12Model vkModel = _weights.ArchitectureFamily == UniversalArchitecture.Mamba2
                         ? new Mamba2VulkanModel(_weights, maxSeqLen, devIdx)
                         : _weights.IsHybridSsm
-                            ? new Qwen35VulkanModel(_weights, maxSeqLen, devIdx)
+                            ? new Qwen35VulkanModel(_weights, maxSeqLen, devIdx, tieredMoe, resolvedPleIo)
                             : _weights.ArchitectureFamily == UniversalArchitecture.Gemma4
                                 ? new Gemma4VulkanModel(_weights, maxSeqLen, devIdx)
                                 : new Qwen2VulkanModel(_weights, maxSeqLen, devIdx);
+                    if (vkModel is Qwen35VulkanModel vk35Check && vk35Check.TieredMoe && _weights.ExpertArena == null)
+                    {
+                        EnsureHostExpertArenaIfNeeded();
+                    }
                     _d3d12Model = vkModel;
                     _kvCache = null; // GPU maintains all KV / recurrent states in device-visible memory
                     Engine = InferenceEngineType.Vulkan;
-                    string modeDesc = FormatVulkanModeDescription(_weights.ArchitectureFamily, _weights.IsHybridSsm, _weights.IsMoe);
+                    bool vkTiered = vkModel is Qwen35VulkanModel vk35 && vk35.TieredMoe;
                     string vkName = vkModel is VulkanRunnerBase vrb ? vrb.DeviceName : vkModel is Qwen35VulkanModel m35 ? m35.DeviceName : targetDevice.Name;
-                    ActiveDevice = FormatVulkanActiveDevice(vkName, _weights.ArchitectureFamily, _weights.IsHybridSsm, _weights.IsMoe);
+                    ActiveDevice = FormatVulkanActiveDevice(vkName, _weights.ArchitectureFamily, _weights.IsHybridSsm, _weights.IsMoe, vkTiered, vkModel.KvPrecision);
                 }
                 catch (Exception ex)
                 {
@@ -640,41 +745,11 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
 
         ValidatePositionRange(0, promptTokens.Length, nameof(prompt));
 
-        // Reset KV cache and recurrent model state
-        ResetKvCache();
-
         var totalStopwatch = Stopwatch.StartNew();
         var promptStopwatch = Stopwatch.StartNew();
 
-        // 2. Prefill prompt tokens
-        if (_pipelineSession != null)
-        {
-            _pipelineSession.ForwardBatch(promptTokens, 0, _logits.AsSpan(), computeLogits: true);
-        }
-        else if (_gpuModel != null)
-        {
-            _gpuModel.ForwardBatch(promptTokens, 0, _logits.AsSpan(), computeLogits: true);
-        }
-        else if (_d3d12Model != null)
-        {
-            _d3d12Model.ForwardBatch(promptTokens, 0, _logits.AsSpan(), computeLogits: true);
-        }
-        else if (_cpuModel != null && _kvCache != null)
-        {
-            _cpuModel.ForwardBatch(promptTokens, 0, _logits.AsSpan(), _kvCache, computeLogits: true);
-        }
-        else
-        {
-            for (int i = 0; i < promptTokens.Length - 1; i++)
-            {
-                ct.ThrowIfCancellationRequested();
-                ForwardToken(promptTokens[i], i, computeLogits: false);
-            }
-
-            // Forward last prompt token to get first logits
-            int lastPromptIdx = promptTokens.Length - 1;
-            ForwardToken(promptTokens[lastPromptIdx], lastPromptIdx, computeLogits: true);
-        }
+        // 2. Prefill prompt tokens (reusing live KV / SSM prefix cache when available)
+        PrefillWithPrefixCache(promptTokens, ct);
         promptStopwatch.Stop();
 
 
@@ -712,6 +787,10 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
             else if (_gpuModel != null && step > 0)
             {
                 nextToken = _gpuModel.SampleToken(options, CollectionsMarshal.AsSpan(recentTokens));
+            }
+            else if (_d3d12Model is { SupportsDeviceSampling: true } devModel && _deviceLogitsValid)
+            {
+                nextToken = devModel.SampleDeviceToken(options, CollectionsMarshal.AsSpan(recentTokens), _sampler);
             }
             else
             {
@@ -816,6 +895,7 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
 
         genStopwatch.Stop();
         totalStopwatch.Stop();
+        TrySavePrefixCheckpoint();
 
         return new GenerationResult
         {
@@ -824,6 +904,7 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
             Metrics = new GenerationMetrics
             {
                 PromptTokens = promptTokens.Length,
+                CachedPromptTokens = LastPrefillCachedTokens,
                 GeneratedTokens = recentTokens.Count,
                 PromptEvalDuration = promptStopwatch.Elapsed,
                 GenerationDuration = genStopwatch.Elapsed,
@@ -832,11 +913,135 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
         };
     }
 
+    public void ClearPrefixCache()
+    {
+        _prefixCache.ClearAll();
+        LastPrefillCachedTokens = 0;
+        _lastPrefixLora = _cpuModel?.LoraWeights;
+    }
+
+    internal void TruncateLivePrefix(int count) => _prefixCache.TruncateLiveTokens(count);
+
+    internal void TrySavePrefixCheckpoint()
+    {
+        if (!EnablePrefixCache || IsRingBufferEnabled || _pipelineSession != null || HasUnsnapshottableRecurrentState)
+            return;
+
+        long snapBytes = StateSnapshotBytes;
+        if (snapBytes <= 0 || snapBytes > _prefixCache.MaxBytes || _prefixCache.LiveTokenCount == 0)
+            return;
+
+        byte[] snapshot = new byte[snapBytes];
+        SaveRecurrentState(snapshot);
+        _prefixCache.SaveCheckpoint(snapshot);
+    }
+
+    private void ForwardBatchRange(ReadOnlySpan<int> tokens, int startPos, bool computeLogits, CancellationToken ct)
+    {
+        if (tokens.IsEmpty) return;
+
+        if (_pipelineSession != null)
+        {
+            _pipelineSession.ForwardBatch(tokens, startPos, _logits.AsSpan(), computeLogits: computeLogits);
+            _prefixCache.RecordLiveTokens(startPos, tokens);
+        }
+        else if (_gpuModel != null)
+        {
+            _gpuModel.ForwardBatch(tokens, startPos, _logits.AsSpan(), computeLogits: computeLogits);
+            _prefixCache.RecordLiveTokens(startPos, tokens);
+        }
+        else if (_d3d12Model != null)
+        {
+            if (_d3d12Model.SupportsDeviceSampling)
+            {
+                _d3d12Model.ForwardBatchDeviceOnly(tokens, startPos, computeLogits: computeLogits);
+                _deviceLogitsValid = computeLogits;
+            }
+            else
+            {
+                _d3d12Model.ForwardBatch(tokens, startPos, _logits.AsSpan(), computeLogits: computeLogits);
+                _deviceLogitsValid = false;
+            }
+            _prefixCache.RecordLiveTokens(startPos, tokens);
+        }
+        else if (_cpuModel != null && _kvCache != null)
+        {
+            _cpuModel.ForwardBatch(tokens, startPos, _logits.AsSpan(), _kvCache, computeLogits: computeLogits);
+            _prefixCache.RecordLiveTokens(startPos, tokens);
+        }
+        else
+        {
+            for (int i = 0; i < tokens.Length; i++)
+            {
+                ct.ThrowIfCancellationRequested();
+                bool last = i == tokens.Length - 1;
+                ForwardToken(tokens[i], startPos + i, computeLogits: last && computeLogits);
+            }
+        }
+    }
+
+    private void PrefillWithPrefixCache(ReadOnlySpan<int> promptTokens, CancellationToken ct)
+    {
+        LastPrefillCachedTokens = 0;
+        var currentLora = _cpuModel?.LoraWeights;
+        if (!ReferenceEquals(currentLora, _lastPrefixLora))
+        {
+            _prefixCache.ClearAll();
+            _lastPrefixLora = currentLora;
+        }
+
+        long snapBytes = StateSnapshotBytes;
+        bool canReuse = EnablePrefixCache
+            && !IsRingBufferEnabled
+            && _pipelineSession == null
+            && !HasUnsnapshottableRecurrentState
+            && promptTokens.Length >= 2;
+
+        int reuseLen = 0;
+        if (canReuse)
+        {
+            reuseLen = _prefixCache.ComputeReusePlan(promptTokens, snapBytes, out var ckpt);
+            if (reuseLen > 0)
+            {
+                if (ckpt != null)
+                {
+                    RestoreRecurrentState(ckpt.RecurrentState);
+                }
+                _prefixCache.TruncateLiveTokens(reuseLen);
+            }
+            else
+            {
+                ResetKvCache();
+            }
+        }
+        else
+        {
+            ResetKvCache();
+        }
+
+        LastPrefillCachedTokens = reuseLen;
+        if (EnablePrefixCache && snapBytes > 0 && snapBytes <= _prefixCache.MaxBytes && _pipelineSession == null)
+        {
+            int boundary = PromptPrefixCache.FindSystemBoundary(promptTokens, _tokenizer);
+            if (boundary > reuseLen && boundary < promptTokens.Length)
+            {
+                ForwardBatchRange(promptTokens.Slice(reuseLen, boundary - reuseLen), reuseLen, computeLogits: false, ct);
+                TrySavePrefixCheckpoint();
+                ForwardBatchRange(promptTokens.Slice(boundary), boundary, computeLogits: true, ct);
+                return;
+            }
+        }
+
+        ForwardBatchRange(promptTokens.Slice(reuseLen), reuseLen, computeLogits: true, ct);
+    }
+
     /// <summary>
     /// Resets the key-value cache and any recurrent model state across all active backends.
     /// </summary>
     public void ResetKvCache()
     {
+        _deviceLogitsValid = false;
+        _prefixCache.ClearLiveTokens();
         _pipelineSession?.ResetKvCache();
         _kvCache?.Reset();
         _cpuModel?.ResetState();
@@ -851,32 +1056,7 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
     {
         if (promptTokens.IsEmpty) return;
         ValidatePositionRange(0, promptTokens.Length, nameof(promptTokens));
-        ResetKvCache();
-
-        if (_pipelineSession != null)
-        {
-            _pipelineSession.ForwardBatch(promptTokens, 0, _logits.AsSpan(), computeLogits: true);
-        }
-        else if (_gpuModel != null)
-        {
-            _gpuModel.ForwardBatch(promptTokens, 0, _logits.AsSpan(), computeLogits: true);
-        }
-        else if (_d3d12Model != null)
-        {
-            _d3d12Model.ForwardBatch(promptTokens, 0, _logits.AsSpan(), computeLogits: true);
-        }
-        else if (_cpuModel != null && _kvCache != null)
-        {
-            _cpuModel.ForwardBatch(promptTokens, 0, _logits.AsSpan(), _kvCache, computeLogits: true);
-        }
-        else
-        {
-            for (int i = 0; i < promptTokens.Length - 1; i++)
-            {
-                ForwardToken(promptTokens[i], i, computeLogits: false);
-            }
-            ForwardToken(promptTokens[^1], promptTokens.Length - 1, computeLogits: true);
-        }
+        PrefillWithPrefixCache(promptTokens, CancellationToken.None);
     }
 
     /// <summary>
@@ -887,9 +1067,13 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
         if (_pipelineSession != null)
             return _pipelineSession.SampleToken(options, recentTokens, _logits.AsSpan(), _sampler);
 
-        return _gpuModel != null
-            ? _gpuModel.SampleToken(options, recentTokens)
-            : _sampler.Sample(_logits.AsSpan(), options, recentTokens);
+        if (_gpuModel != null)
+            return _gpuModel.SampleToken(options, recentTokens);
+
+        if (_d3d12Model is { SupportsDeviceSampling: true } devModel && _deviceLogitsValid)
+            return devModel.SampleDeviceToken(options, recentTokens, _sampler);
+
+        return _sampler.Sample(_logits.AsSpan(), options, recentTokens);
     }
 
     /// <summary>
@@ -904,6 +1088,7 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
     {
         if (tokens.IsEmpty) return;
         ValidatePositionRange(startPos, tokens.Length, nameof(startPos));
+        _deviceLogitsValid = false;
 
         if (_pipelineSession != null)
         {
@@ -927,6 +1112,10 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
         {
             vk35Verify.VerifyBatch(tokens, startPos, predictedTokens, perStepSnapshots);
         }
+        else if (_d3d12Model is Qwen35CudaModel cudaVerify)
+        {
+            cudaVerify.VerifyBatch(tokens, startPos, predictedTokens, perStepSnapshots);
+        }
         else if (_cpuModel is { SupportsBatchVerification: true })
         {
             _cpuModel.VerifyBatch(tokens, startPos, predictedTokens, _kvCache, perStepSnapshots);
@@ -938,7 +1127,9 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
                 ForwardToken(tokens[t], startPos + t, computeLogits: true);
                 predictedTokens[t] = _sampler.Sample(_logits.AsSpan(), SamplingOptions.Greedy);
             }
+            return;
         }
+        _prefixCache.RecordLiveTokens(startPos, tokens);
     }
 
     public void CopyCurrentLogits(Span<float> destination)
@@ -949,6 +1140,10 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
         if (_gpuModel != null)
         {
             _gpuModel.CopyLogitsToHost(destination);
+        }
+        else if (_d3d12Model is { SupportsDeviceSampling: true } devModel && _deviceLogitsValid)
+        {
+            devModel.CopyDeviceLogitsToHost(destination);
         }
         else
         {
@@ -963,6 +1158,7 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
     {
         if (tokens.IsEmpty) return;
         ValidatePositionRange(startPos, tokens.Length, nameof(startPos));
+        _deviceLogitsValid = false;
         if (batchLogitsOut.Length < tokens.Length * _weights.VocabSize)
             throw new ArgumentException("batchLogitsOut buffer is too small.", nameof(batchLogitsOut));
 
@@ -980,6 +1176,10 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
         {
             vk35Logits.VerifyBatchLogits(tokens, startPos, batchLogitsOut, _weights.VocabSize, perStepSnapshots);
         }
+        else if (_d3d12Model is Qwen35CudaModel cudaLogits)
+        {
+            cudaLogits.VerifyBatchLogits(tokens, startPos, batchLogitsOut, _weights.VocabSize, perStepSnapshots);
+        }
         else if (_cpuModel is { SupportsBatchVerification: true })
         {
             _cpuModel.VerifyBatchLogits(tokens, startPos, batchLogitsOut, _weights.VocabSize, _kvCache, perStepSnapshots);
@@ -991,7 +1191,9 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
                 ForwardToken(tokens[t], startPos + t, computeLogits: true);
                 _logits.AsSpan(0, _weights.VocabSize).CopyTo(batchLogitsOut.Slice(t * _weights.VocabSize, _weights.VocabSize));
             }
+            return;
         }
+        _prefixCache.RecordLiveTokens(startPos, tokens);
     }
 
     public void SaveRecurrentState(Span<byte> destination)
@@ -1009,6 +1211,10 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
         else if (_d3d12Model is Qwen35VulkanModel vk35)
         {
             vk35.SaveRecurrentState(destination);
+        }
+        else if (_d3d12Model is Qwen35CudaModel cuda)
+        {
+            cuda.SaveRecurrentState(destination);
         }
     }
 
@@ -1028,6 +1234,26 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
         {
             vk35.RestoreRecurrentState(snapshot);
         }
+        else if (_d3d12Model is Qwen35CudaModel cuda)
+        {
+            cuda.RestoreRecurrentState(snapshot);
+        }
+    }
+
+    public void RestoreVerificationSnapshot(int stepIndex)
+    {
+        if (_d3d12Model is Qwen35VulkanModel vk35)
+        {
+            vk35.RestoreVerificationSnapshot(stepIndex);
+        }
+        else if (_d3d12Model is Qwen35CudaModel cuda)
+        {
+            cuda.RestoreVerificationSnapshot(stepIndex);
+        }
+        else
+        {
+            throw new NotSupportedException("Active model does not support device verification snapshots.");
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1044,12 +1270,22 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
         }
         else if (_d3d12Model != null)
         {
-            _d3d12Model.Forward(token, pos, computeLogits ? _logits.AsSpan() : Span<float>.Empty, computeLogits);
+            if (_d3d12Model.SupportsDeviceSampling)
+            {
+                _d3d12Model.ForwardDeviceOnly(token, pos, computeLogits);
+                _deviceLogitsValid = computeLogits;
+            }
+            else
+            {
+                _d3d12Model.Forward(token, pos, computeLogits ? _logits.AsSpan() : Span<float>.Empty, computeLogits);
+                _deviceLogitsValid = false;
+            }
         }
         else
         {
             _cpuModel!.Forward(token, pos, _kvCache!, _logits.AsSpan(), computeLogits);
         }
+        _prefixCache.RecordLiveTokens(pos, new ReadOnlySpan<int>(ref token));
     }
 
     public void AttachLora(string loraPath)

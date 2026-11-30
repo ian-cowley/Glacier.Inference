@@ -96,6 +96,13 @@ public sealed class TieredRunnerOptions
     /// <summary>Optional VRAM expert cache slot count override (null uses WDDM-safe headroom sizing).</summary>
     public int? VramExpertSlotCount { get; set; } = null;
 
+    /// <summary>
+    /// Minimum active VRAM expert slot count required before enabling dynamic PCIe/LRU caching.
+    /// Null auto-enables an 8-slot anti-thrash floor for real multi-layer production MoE models when
+    /// <see cref="VramExpertSlotCount"/> is not explicitly overridden.
+    /// </summary>
+    public int? MinEffectiveVramExpertSlots { get; set; } = null;
+
     /// <summary>Optional file path to load/save the <see cref="ExpertRoutingProfile"/>.</summary>
     public string? RoutingProfilePath { get; set; } = null;
 
@@ -286,6 +293,27 @@ public sealed class TieredMoERunner : ISpeculativeTarget
     public int VocabSize => VocabularySize;
     public bool SupportsLogitVerification => true;
     public bool CanOverwriteKvFromPrefix => _weights == null || !_weights.IsHybridSsm;
+    private int ResolveMinEffectiveVramSlots()
+    {
+        if (_options.MinEffectiveVramExpertSlots.HasValue)
+            return Math.Max(0, _options.MinEffectiveVramExpertSlots.Value);
+
+        if (_weights != null && _syntheticLayers == null && !_options.VramExpertSlotCount.HasValue &&
+            _weights.BlockCount * Math.Max(1, _weights.ExpertCount) >= 32)
+        {
+            return 8;
+        }
+
+        return 0;
+    }
+
+    public bool IsRamOffloadedMoe =>
+        _resolvedPolicy == TieringExecutionPolicy.HybridGpuHostRam ||
+        _resolvedPolicy == TieringExecutionPolicy.DistributedCluster;
+    public double ExpertVramHitRate =>
+        _slotManager != null && (_slotManager.HitCount + _slotManager.MissCount) > 0
+            ? _slotManager.HitRatio
+            : (_slotManager != null && _slotManager.ActiveSlotCount > 0 ? 1.0 : 0.0);
 
     /// <summary>Queries live WDDM VRAM headroom honoring <see cref="TieredRunnerOptions.VramReserveMb"/>.</summary>
     public VramHeadroomSnapshot QueryVramHeadroom()
@@ -720,7 +748,8 @@ public sealed class TieredMoERunner : ISpeculativeTarget
             _routingProfile,
             _slotManager,
             _coScheduler,
-            HostArena);
+            HostArena,
+            minEffectiveVramSlots: ResolveMinEffectiveVramSlots());
 
         long expertBytes = TieredMoEMissSplitter.EstimateExpertByteSize(lw, dim, expertFfnDim);
 
@@ -999,7 +1028,8 @@ public sealed class TieredMoERunner : ISpeculativeTarget
             layerSupportsGpu ? _slotManager : null,
             _coScheduler,
             HostArena,
-            maxPcieTransfers: layerSupportsGpu ? (_pcieStagingCapacity > 0 ? _pcieStagingCapacity : int.MaxValue) : 0);
+            maxPcieTransfers: layerSupportsGpu ? (_pcieStagingCapacity > 0 ? _pcieStagingCapacity : int.MaxValue) : 0,
+            minEffectiveVramSlots: ResolveMinEffectiveVramSlots());
 
         AccumulateLayerSplit(in split);
 
@@ -1300,7 +1330,8 @@ public sealed class TieredMoERunner : ISpeculativeTarget
             _slotManager,
             _coScheduler,
             HostArena,
-            maxPcieTransfers: 0);
+            maxPcieTransfers: 0,
+            minEffectiveVramSlots: ResolveMinEffectiveVramSlots());
 
         AccumulateLayerSplit(in split);
 

@@ -1,7 +1,7 @@
 // Shared dequantisation for GGML block formats on a raw byte-addressed uint buffer `w`.
 // The including shader must declare `uint w[]` first and define QTYPE:
 //   0 = Q4_K | 1 = Q5_K | 2 = Q6_K | 3 = Q8_0 | 4 = IQ4_XS | 5 = MXFP4
-//   6 = Q3_K | 7 = IQ4_NL | 8 = Q2_K | 9 = Q4_0 | 10 = F16
+//   6 = Q3_K | 7 = IQ4_NL | 8 = Q2_K | 9 = Q4_0 | 10 = F16 | 11 = BF16 | 12 = GgmlQ2_0 | 13 = Q5_0 | 14 = Q5_1
 #if QTYPE == 0
   #define BLK 256u
   #define BYTES 144u
@@ -38,6 +38,15 @@
 #elif QTYPE == 11
   #define BLK 1u
   #define BYTES 2u
+#elif QTYPE == 12
+  #define BLK 64u
+  #define BYTES 18u
+#elif QTYPE == 13
+  #define BLK 32u
+  #define BYTES 22u
+#elif QTYPE == 14
+  #define BLK 32u
+  #define BYTES 24u
 #else
   #define BLK 32u
   #define BYTES 34u
@@ -172,6 +181,31 @@ float dq(uint b, uint e) {
 #elif QTYPE == 11
     // BF16: 16-bit brain float
     return bf16At(b + e * 2u);
+#elif QTYPE == 12
+    // GgmlQ2_0 (Type 42): 64 elements in 18 bytes (f16 d, uint8 qs[16], values {-1, 0, +1, +2} * d)
+    float d = halfAt(b);
+    uint qb = byteAt(b + 2u + (e >> 2));
+    int q = int((qb >> ((e & 3u) * 2u)) & 3u) - 1;
+    return d * float(q);
+#elif QTYPE == 13
+    // Q5_0: 32 elements in 22 bytes (f16 d, uint32 qh, uint8 qs[16])
+    float d = halfAt(b);
+    uint qh = byteAt(b + 2u) | (byteAt(b + 3u) << 8) | (byteAt(b + 4u) << 16) | (byteAt(b + 5u) << 24);
+    uint l = e & 15u;
+    uint qb = byteAt(b + 6u + l);
+    uint lo4 = (e < 16u) ? (qb & 0xFu) : (qb >> 4);
+    uint hb = ((qh >> e) & 1u) << 4;
+    return d * float(int(lo4 | hb) - 16);
+#elif QTYPE == 14
+    // Q5_1: 32 elements in 24 bytes (f16 d, f16 m, uint32 qh, uint8 qs[16])
+    float d = halfAt(b);
+    float m = halfAt(b + 2u);
+    uint qh = byteAt(b + 4u) | (byteAt(b + 5u) << 8) | (byteAt(b + 6u) << 16) | (byteAt(b + 7u) << 24);
+    uint l = e & 15u;
+    uint qb = byteAt(b + 8u + l);
+    uint lo4 = (e < 16u) ? (qb & 0xFu) : (qb >> 4);
+    uint hb = ((qh >> e) & 1u) << 4;
+    return d * float(lo4 | hb) + m;
 #else
     return halfAt(b) * float(sbyteAt(b + 2u + e));
 #endif

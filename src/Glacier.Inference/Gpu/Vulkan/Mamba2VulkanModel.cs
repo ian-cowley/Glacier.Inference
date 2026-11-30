@@ -69,7 +69,7 @@ public sealed unsafe class Mamba2VulkanModel : VulkanRunnerBase
             var dProj = _vk.AllocDeviceOnly((long)E * 4);
             var dGate = _vk.AllocDeviceOnly((long)ffnDim * 4);
             var dUp = _vk.AllocDeviceOnly((long)ffnDim * 4);
-            _dLogits = _vk.Alloc((long)_vocab * 4);
+            _dLogits = _vk.AllocDeviceOnly((long)_vocab * 4);
             var dDummyNorm = AllocDeviceZero(4);
 
             int nExp = _w.ExpertCount, topK = _w.ExpertUsedCount, moeF = _w.ExpertFeedForwardLength;

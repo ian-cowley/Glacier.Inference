@@ -221,4 +221,22 @@ public class ChatFormattingTests
         Assert.False(tokenizer.TryGetTokenId("<non_existent_token>", out int notFoundId));
         Assert.Equal(0, notFoundId);
     }
+
+    [Fact]
+    public void FormatConversation_ChatML_WithThinkTokens_RespectsThinkingMode()
+    {
+        var vocab = new[] { "<|im_start|>", "<|im_end|>", "<think>", "</think>", "system", "user", "assistant" };
+        var tokenizer = new BpeTokenizer(vocab, eosTokenId: 1, bosTokenId: 0);
+        var messages = new List<(string Role, string Content)>
+        {
+            ("user", "What is 17 * 23?")
+        };
+
+        string nonThinking = tokenizer.FormatConversation(messages, thinkingMode: false);
+        Assert.EndsWith("<|im_start|>assistant\n<think>\n\n</think>\n\n", nonThinking);
+
+        string thinking = tokenizer.FormatConversation(messages, thinkingMode: true);
+        Assert.EndsWith("<|im_start|>assistant\n", thinking);
+        Assert.DoesNotContain("</think>", thinking);
+    }
 }

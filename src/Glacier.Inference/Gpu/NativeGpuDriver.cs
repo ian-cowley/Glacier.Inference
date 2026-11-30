@@ -1,0 +1,203 @@
+namespace Glacier.Inference.Gpu;
+
+using System;
+using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
+
+/// <summary>
+/// Zero-overhead dispatch abstraction unifying NVIDIA CUDA (<see cref="GpuContext"/> / <see cref="CuDriver"/>)
+/// and AMD ROCm HIP (<see cref="HipContext"/> / <see cref="HipDriver"/>) for <see cref="Qwen35CudaModel"/>
+/// and <see cref="CudaDeviceSampler"/>. Separate sealed implementations prevent CoreCLR from eagerly resolving
+/// <c>nvcuda.dll</c> <c>[SuppressGCTransition]</c> P/Invokes during AMD HIP JIT compilation (and vice versa).
+/// </summary>
+#pragma warning disable GLACIER_EXP001
+internal abstract class NativeGpuDriver : IDisposable
+{
+    public static NativeGpuDriver CreateCuda(int deviceOrdinal = 0) => new CudaGpuDriver(new GpuContext(deviceOrdinal), ownsContext: true);
+    public static NativeGpuDriver WrapCuda(GpuContext cuda) => new CudaGpuDriver(cuda, ownsContext: false);
+    public static NativeGpuDriver CreateHip(int deviceOrdinal = 0) => new HipGpuDriver(new HipContext(deviceOrdinal), ownsContext: true);
+
+    public abstract bool IsHip { get; }
+    public abstract GpuContext? CudaContext { get; }
+    public abstract string DeviceName { get; }
+    public abstract string ArchString { get; }
+
+    public abstract void MakeCurrent();
+    public abstract IntPtr AllocateDevice(nuint bytes);
+    public abstract void FreeDevice(IntPtr ptr);
+    public abstract (ulong FreeBytes, ulong TotalBytes) GetMemoryInfo();
+    public abstract void Check(int res, string op);
+
+    public abstract int ModuleLoadData(out IntPtr module, byte[] image);
+    public abstract int ModuleUnload(IntPtr hmod);
+    public abstract int ModuleGetFunction(out IntPtr hfunc, IntPtr hmod, string name);
+
+    public abstract int LaunchKernel(
+        IntPtr f,
+        uint gridDimX, uint gridDimY, uint gridDimZ,
+        uint blockDimX, uint blockDimY, uint blockDimZ,
+        uint sharedMemBytes, IntPtr hStream,
+        IntPtr kernelParams, IntPtr extra);
+
+    public abstract int MemsetD8(IntPtr dstDevice, byte uc, nuint count);
+    public abstract int MemHostAlloc(out IntPtr pp, nuint bytesize, uint flags);
+    public abstract int MemFreeHost(IntPtr p);
+
+    public abstract int MemcpyHtoD(IntPtr dstDevice, IntPtr srcHost, nuint byteCount);
+    public abstract int MemcpyHtoDAsync(IntPtr dstDevice, IntPtr srcHost, nuint byteCount, IntPtr hStream);
+    public abstract int MemcpyDtoH(IntPtr dstHost, IntPtr srcDevice, nuint byteCount);
+    public abstract int MemcpyDtoHAsync(IntPtr dstHost, IntPtr srcDevice, nuint byteCount, IntPtr hStream);
+    public abstract int MemcpyDtoDAsync(IntPtr dstDevice, IntPtr srcDevice, nuint byteCount, IntPtr hStream);
+
+    public abstract int StreamCreate(out IntPtr phStream, uint flags);
+    public abstract int StreamSynchronize(IntPtr hStream);
+    public abstract int StreamDestroy(IntPtr hStream);
+    public abstract int StreamWaitEvent(IntPtr hStream, IntPtr hEvent, uint flags);
+
+    public abstract int EventCreate(out IntPtr phEvent, uint flags);
+    public abstract int EventRecord(IntPtr hEvent, IntPtr hStream);
+    public abstract int EventSynchronize(IntPtr hEvent);
+    public abstract int EventElapsedTime(out float pMilliseconds, IntPtr hStart, IntPtr hEnd);
+    public abstract int EventDestroy(IntPtr hEvent);
+
+    public abstract int StreamBeginCapture(IntPtr hStream, uint mode);
+    public abstract int StreamEndCapture(IntPtr hStream, out IntPtr phGraph);
+    public abstract int GraphInstantiateWithFlags(out IntPtr phGraphExec, IntPtr hGraph, ulong flags);
+    public abstract int GraphLaunch(IntPtr hGraphExec, IntPtr hStream);
+    public abstract int GraphExecDestroy(IntPtr hGraphExec);
+    public abstract int GraphDestroy(IntPtr hGraph);
+
+    public abstract void Dispose();
+
+    private sealed class CudaGpuDriver(GpuContext ctx, bool ownsContext) : NativeGpuDriver
+    {
+        private readonly GpuContext _ctx = ctx ?? throw new ArgumentNullException(nameof(ctx));
+
+        public override bool IsHip => false;
+        public override GpuContext? CudaContext => _ctx;
+        public override string DeviceName => _ctx.DeviceName;
+        public override string ArchString => _ctx.ArchString;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public override void MakeCurrent() => _ctx.MakeCurrent();
+        public override IntPtr AllocateDevice(nuint bytes) => _ctx.AllocateDevice(bytes);
+        public override void FreeDevice(IntPtr ptr) => _ctx.FreeDevice(ptr);
+        public override (ulong FreeBytes, ulong TotalBytes) GetMemoryInfo() => _ctx.GetMemoryInfo();
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public override void Check(int res, string op) => CuDriver.Check(res, op);
+        public override int ModuleLoadData(out IntPtr module, byte[] image) => CuDriver.ModuleLoadData(out module, image);
+        public override int ModuleUnload(IntPtr hmod) => CuDriver.ModuleUnload(hmod);
+        public override int ModuleGetFunction(out IntPtr hfunc, IntPtr hmod, string name) => CuDriver.ModuleGetFunction(out hfunc, hmod, name);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public override int LaunchKernel(IntPtr f, uint gx, uint gy, uint gz, uint bx, uint by, uint bz, uint shmem, IntPtr stream, IntPtr kp, IntPtr extra) =>
+            CuDriver.LaunchKernel(f, gx, gy, gz, bx, by, bz, shmem, stream, kp, extra);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public override int MemsetD8(IntPtr dst, byte uc, nuint count) => CuDriver.MemsetD8(dst, uc, count);
+        public override int MemHostAlloc(out IntPtr pp, nuint bytesize, uint flags) => CuDriver.MemHostAlloc(out pp, bytesize, flags);
+        public override int MemFreeHost(IntPtr p) => CuDriver.MemFreeHost(p);
+        public override int MemcpyHtoD(IntPtr dst, IntPtr src, nuint bytes) => CuDriver.MemcpyHtoD(dst, src, bytes);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public override int MemcpyHtoDAsync(IntPtr dst, IntPtr src, nuint bytes, IntPtr stream) => CuDriver.MemcpyHtoDAsync(dst, src, bytes, stream);
+        public override int MemcpyDtoH(IntPtr dst, IntPtr src, nuint bytes) => CuDriver.MemcpyDtoH(dst, src, bytes);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public override int MemcpyDtoHAsync(IntPtr dst, IntPtr src, nuint bytes, IntPtr stream) => CuDriver.MemcpyDtoHAsync(dst, src, bytes, stream);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public override int MemcpyDtoDAsync(IntPtr dst, IntPtr src, nuint bytes, IntPtr stream) => CuDriver.MemcpyDtoDAsync(dst, src, bytes, stream);
+
+        public override int StreamCreate(out IntPtr phStream, uint flags) => CuDriver.StreamCreate(out phStream, flags);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public override int StreamSynchronize(IntPtr hStream) => CuDriver.StreamSynchronize(hStream);
+        public override int StreamDestroy(IntPtr hStream) => CuDriver.StreamDestroy(hStream);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public override int StreamWaitEvent(IntPtr hStream, IntPtr hEvent, uint flags) => CuDriver.StreamWaitEvent(hStream, hEvent, flags);
+
+        public override int EventCreate(out IntPtr phEvent, uint flags) => CuDriver.EventCreate(out phEvent, flags);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public override int EventRecord(IntPtr hEvent, IntPtr hStream) => CuDriver.EventRecord(hEvent, hStream);
+        public override int EventSynchronize(IntPtr hEvent) => CuDriver.EventSynchronize(hEvent);
+        public override int EventElapsedTime(out float pMilliseconds, IntPtr hStart, IntPtr hEnd) => CuDriver.EventElapsedTime(out pMilliseconds, hStart, hEnd);
+        public override int EventDestroy(IntPtr hEvent) => CuDriver.EventDestroy(hEvent);
+
+        public override int StreamBeginCapture(IntPtr hStream, uint mode) => CuDriver.StreamBeginCapture(hStream, mode);
+        public override int StreamEndCapture(IntPtr hStream, out IntPtr phGraph) => CuDriver.StreamEndCapture(hStream, out phGraph);
+        public override int GraphInstantiateWithFlags(out IntPtr phGraphExec, IntPtr hGraph, ulong flags) => CuDriver.GraphInstantiateWithFlags(out phGraphExec, hGraph, flags);
+        public override int GraphLaunch(IntPtr hGraphExec, IntPtr hStream) => CuDriver.GraphLaunch(hGraphExec, hStream);
+        public override int GraphExecDestroy(IntPtr hGraphExec) => CuDriver.GraphExecDestroy(hGraphExec);
+        public override int GraphDestroy(IntPtr hGraph) => CuDriver.GraphDestroy(hGraph);
+
+        public override void Dispose()
+        {
+            if (ownsContext) _ctx.Dispose();
+        }
+    }
+
+    private sealed class HipGpuDriver(HipContext ctx, bool ownsContext) : NativeGpuDriver
+    {
+        private readonly HipContext _ctx = ctx ?? throw new ArgumentNullException(nameof(ctx));
+
+        public override bool IsHip => true;
+        public override GpuContext? CudaContext => null;
+        public override string DeviceName => _ctx.DeviceName;
+        public override string ArchString => _ctx.ArchString;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public override void MakeCurrent() => _ctx.MakeCurrent();
+        public override IntPtr AllocateDevice(nuint bytes) => _ctx.AllocateDevice(bytes);
+        public override void FreeDevice(IntPtr ptr) => _ctx.FreeDevice(ptr);
+        public override (ulong FreeBytes, ulong TotalBytes) GetMemoryInfo() => _ctx.GetMemoryInfo();
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public override void Check(int res, string op) => HipDriver.Check(res, op);
+        public override int ModuleLoadData(out IntPtr module, byte[] image) => HipDriver.ModuleLoadData(out module, image);
+        public override int ModuleUnload(IntPtr hmod) => HipDriver.ModuleUnload(hmod);
+        public override int ModuleGetFunction(out IntPtr hfunc, IntPtr hmod, string name) => HipDriver.ModuleGetFunction(out hfunc, hmod, name);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public override int LaunchKernel(IntPtr f, uint gx, uint gy, uint gz, uint bx, uint by, uint bz, uint shmem, IntPtr stream, IntPtr kp, IntPtr extra) =>
+            HipDriver.LaunchKernel(f, gx, gy, gz, bx, by, bz, shmem, stream, kp, extra);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public override int MemsetD8(IntPtr dst, byte uc, nuint count) => HipDriver.MemsetD8(dst, uc, count);
+        public override int MemHostAlloc(out IntPtr pp, nuint bytesize, uint flags) => HipDriver.MemHostAlloc(out pp, bytesize, flags);
+        public override int MemFreeHost(IntPtr p) => HipDriver.MemFreeHost(p);
+        public override int MemcpyHtoD(IntPtr dst, IntPtr src, nuint bytes) => HipDriver.MemcpyHtoD(dst, src, bytes);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public override int MemcpyHtoDAsync(IntPtr dst, IntPtr src, nuint bytes, IntPtr stream) => HipDriver.MemcpyHtoDAsync(dst, src, bytes, stream);
+        public override int MemcpyDtoH(IntPtr dst, IntPtr src, nuint bytes) => HipDriver.MemcpyDtoH(dst, src, bytes);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public override int MemcpyDtoHAsync(IntPtr dst, IntPtr src, nuint bytes, IntPtr stream) => HipDriver.MemcpyDtoHAsync(dst, src, bytes, stream);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public override int MemcpyDtoDAsync(IntPtr dst, IntPtr src, nuint bytes, IntPtr stream) => HipDriver.MemcpyDtoDAsync(dst, src, bytes, stream);
+
+        public override int StreamCreate(out IntPtr phStream, uint flags) => HipDriver.StreamCreate(out phStream);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public override int StreamSynchronize(IntPtr hStream) => HipDriver.StreamSynchronize(hStream);
+        public override int StreamDestroy(IntPtr hStream) => HipDriver.StreamDestroy(hStream);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public override int StreamWaitEvent(IntPtr hStream, IntPtr hEvent, uint flags) => HipDriver.StreamWaitEvent(hStream, hEvent, flags);
+
+        public override int EventCreate(out IntPtr phEvent, uint flags) => HipDriver.EventCreateWithFlags(out phEvent, flags);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public override int EventRecord(IntPtr hEvent, IntPtr hStream) => HipDriver.EventRecord(hEvent, hStream);
+        public override int EventSynchronize(IntPtr hEvent) => HipDriver.EventSynchronize(hEvent);
+        public override int EventElapsedTime(out float pMilliseconds, IntPtr hStart, IntPtr hEnd) => HipDriver.EventElapsedTime(out pMilliseconds, hStart, hEnd);
+        public override int EventDestroy(IntPtr hEvent) => HipDriver.EventDestroy(hEvent);
+
+        public override int StreamBeginCapture(IntPtr hStream, uint mode) => HipDriver.StreamBeginCapture(hStream, mode);
+        public override int StreamEndCapture(IntPtr hStream, out IntPtr phGraph) => HipDriver.StreamEndCapture(hStream, out phGraph);
+        public override int GraphInstantiateWithFlags(out IntPtr phGraphExec, IntPtr hGraph, ulong flags) => HipDriver.GraphInstantiateWithFlags(out phGraphExec, hGraph, flags);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public override int GraphLaunch(IntPtr hGraphExec, IntPtr hStream) => HipDriver.GraphLaunch(hGraphExec, hStream);
+        public override int GraphExecDestroy(IntPtr hGraphExec) => HipDriver.GraphExecDestroy(hGraphExec);
+        public override int GraphDestroy(IntPtr hGraph) => HipDriver.GraphDestroy(hGraph);
+
+        public override void Dispose()
+        {
+            if (ownsContext) _ctx.Dispose();
+        }
+    }
+}
+#pragma warning restore GLACIER_EXP001

@@ -1,0 +1,514 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+
+// Pre-quantized Q8_1 Cooperative Matrix GEMM for RDNA3/3.5 Wave32 (128x128x64 or 64x128x64):
+//   Y[b, row] = sum_k W[row, k] * X[b, k]
+// Uses 32-bit packed uint32_t LDS (zero byte-store serialization), L2/Infinity-Cache swizzled tiling,
+// and direct Wave32 coopmat<int8_t> register accumulation (zero coopMatStore / subgroupBarrier / sOut).
+// Compile with -DBM=128 or -DBM=64 and -DQTYPE=0 (Q4_K), 1 (Q5_K), 2 (Q6_K), 3 (Q8_0), 9 (Q4_0), 12 (GgmlQ2_0).
+// Dispatch: gx = (B + BM - 1) / BM, gy = (N + 127) / 128, gz = 1, local_size_x = 256.
+#ifndef BM
+#define BM 128u
+#endif
+#define BN 128u
+#define QPITCH 20u // 16 uint32_t (64 int8) + 4 uint32_t bank-conflict padding
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, binding = 1) readonly buffer XQ { uint xQ[]; };
+layout(std430, binding = 2) readonly buffer XDS { vec2 xDS[]; };
+layout(std430, binding = 3) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC { uint K; uint N; uint B; } pc;
+
+shared uint sXQ[BM * QPITCH];
+shared uint sWQ[BN * QPITCH];
+shared vec2 sXDS[2][BM];
+#if QTYPE == 2
+shared float sWScale[4][BN];
+#else
+shared vec2 sWDM[2][BN];
+#endif
+
+uint u32at(uint o) {
+    uint i = o >> 2, s = (o & 3u) * 8u;
+    uint a = w[i];
+    return s == 0u ? a : ((a >> s) | (w[i + 1u] << (32u - s)));
+}
+float halfAt(uint o) {
+    uint i = o >> 2, rem = o & 3u;
+    uint a = w[i];
+    uint v = rem <= 2u ? (a >> (rem * 8u)) : ((a >> 24) | (w[i + 1u] << 8));
+    return unpackHalf2x16(v & 0xFFFFu).x;
+}
+
+#if QTYPE == 0 || QTYPE == 1
+uint sbk(uint j, uint s0, uint s1, uint s2) {
+    uint word = j < 4u ? s0 : (j < 8u ? s1 : s2);
+    return (word >> ((j & 3u) * 8u)) & 0xFFu;
+}
+void scaleMinK(uint j, uint s0, uint s1, uint s2, out float sc, out float mn) {
+    if (j < 4u) {
+        sc = float(sbk(j, s0, s1, s2) & 63u);
+        mn = float(sbk(j + 4u, s0, s1, s2) & 63u);
+    } else {
+        sc = float((sbk(j + 4u, s0, s1, s2) & 0x0Fu) | ((sbk(j - 4u, s0, s1, s2) >> 6) << 4));
+        mn = float((sbk(j + 4u, s0, s1, s2) >> 4) | ((sbk(j, s0, s1, s2) >> 6) << 4));
+    }
+}
+#endif
+
+#if QTYPE == 12
+uint unpackQ2Byte(uint qb) {
+    uint q4 = (qb & 0x03u)
+            | ((qb & 0x0Cu) << 6)
+            | ((qb & 0x30u) << 12)
+            | ((qb & 0xC0u) << 18);
+    return ((q4 | 0x80808080u) - 0x01010101u) ^ 0x80808080u;
+}
+#endif
+
+void loadXTile64(uint kBase, uint t, uint bBase, uint k4, uint nb32) {
+#if BM == 128
+    uint tok = t >> 1;      // 0..127
+    uint halfX = t & 1u;    // 0..1 (32 cols = 8 uint32_t)
+    uint blk32 = (kBase >> 5) + halfX;
+    uint dst = tok * QPITCH + halfX * 8u;
+    if (bBase + tok < pc.B) {
+        uint src = (bBase + tok) * k4 + (kBase >> 2) + halfX * 8u;
+        sXQ[dst + 0u] = xQ[src + 0u];
+        sXQ[dst + 1u] = xQ[src + 1u];
+        sXQ[dst + 2u] = xQ[src + 2u];
+        sXQ[dst + 3u] = xQ[src + 3u];
+        sXQ[dst + 4u] = xQ[src + 4u];
+        sXQ[dst + 5u] = xQ[src + 5u];
+        sXQ[dst + 6u] = xQ[src + 6u];
+        sXQ[dst + 7u] = xQ[src + 7u];
+        sXDS[halfX][tok] = xDS[(bBase + tok) * nb32 + blk32];
+    } else {
+        for (uint i = 0u; i < 8u; i++) sXQ[dst + i] = 0u;
+        sXDS[halfX][tok] = vec2(0.0);
+    }
+#else
+    uint tok = t >> 2;      // 0..63
+    uint q4 = t & 3u;       // 0..3 (16 cols = 4 uint32_t)
+    uint halfX = q4 >> 1;
+    uint dst = tok * QPITCH + q4 * 4u;
+    if (bBase + tok < pc.B) {
+        uint src = (bBase + tok) * k4 + (kBase >> 2) + q4 * 4u;
+        sXQ[dst + 0u] = xQ[src + 0u];
+        sXQ[dst + 1u] = xQ[src + 1u];
+        sXQ[dst + 2u] = xQ[src + 2u];
+        sXQ[dst + 3u] = xQ[src + 3u];
+        if ((q4 & 1u) == 0u) {
+            sXDS[halfX][tok] = xDS[(bBase + tok) * nb32 + (kBase >> 5) + halfX];
+        }
+    } else {
+        sXQ[dst + 0u] = 0u;
+        sXQ[dst + 1u] = 0u;
+        sXQ[dst + 2u] = 0u;
+        sXQ[dst + 3u] = 0u;
+        if ((q4 & 1u) == 0u) {
+            sXDS[halfX][tok] = vec2(0.0);
+        }
+    }
+#endif
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint blocksB = (pc.B + BM - 1u) / BM;
+    uint blocksN = (pc.N + BN - 1u) / BN;
+
+    // L2/Infinity-Cache swizzled workgroup mapping (keeps nearby N tiles close in X & W)
+    uint groupB = clamp(4u, 1u, blocksB);
+    uint tilesPerGroup = groupB * blocksN;
+    uint lin = gl_WorkGroupID.y * blocksB + gl_WorkGroupID.x;
+    uint groupId = lin / tilesPerGroup;
+    uint firstB = groupId * groupB;
+    uint gSize = min(blocksB - firstB, groupB);
+    uint inGroup = lin - groupId * tilesPerGroup;
+    uint ib = firstB + (inGroup % gSize);
+    uint ir = inGroup / gSize;
+
+    uint bBase = ib * BM;
+    uint rowBase = ir * BN;
+    if (bBase >= pc.B || rowBase >= pc.N) return;
+
+    uint k4 = pc.K >> 2;
+    uint nb32 = pc.K >> 5;
+    uint rLoc = t >> 1;   // 0..127 rows
+    uint halfK = t & 1u;  // 0..1
+    uint row = rowBase + rLoc;
+
+    // 8 Wave32 subgroups: sgB = sg & 1 (2 B-halves), sgN = sg >> 1 (4 N-quarters of 32 rows)
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint sgB = sg & 1u;
+    uint sgN = sg >> 1;
+
+    const uint B_TILES = (BM == 128u) ? 4u : 2u; // per sgB -> BM/2 rows total across 2 sgB halves
+    uint bTileStart = sgB * B_TILES;
+    uint nTile0 = sgN * 2u;
+    uint nTile1 = nTile0 + 1u;
+
+    uint col = lane & 15u;
+    uint rowHalf = lane >> 4;
+    uint rL0 = nTile0 * 16u + col;
+    uint rL1 = nTile1 * 16u + col;
+
+#if BM == 128
+    float acc[4][2][8];
+    for (uint m = 0u; m < 4u; m++) {
+        for (uint n = 0u; n < 2u; n++) {
+            for (uint e = 0u; e < 8u; e++) acc[m][n][e] = 0.0;
+        }
+    }
+#else
+    float acc[2][2][8];
+    for (uint m = 0u; m < 2u; m++) {
+        for (uint n = 0u; n < 2u; n++) {
+            for (uint e = 0u; e < 8u; e++) acc[m][n][e] = 0.0;
+        }
+    }
+#endif
+
+#if QTYPE == 0 || QTYPE == 1
+#define ACC_M_TERM(H_IDX, TOKL, M_IDX, WM0, WM1)                                                 \
+    {                                                                                            \
+        float xs = sXDS[(H_IDX)][(TOKL)].y;                                                      \
+        acc[(M_IDX)][0][e] = fma(xs, (WM0), acc[(M_IDX)][0][e]);                                 \
+        acc[(M_IDX)][1][e] = fma(xs, (WM1), acc[(M_IDX)][1][e]);                                 \
+    }
+#else
+#define ACC_M_TERM(H_IDX, TOKL, M_IDX, WM0, WM1)
+#endif
+
+#if QTYPE == 2
+// Q6_K has 16-element scale granularity (2 scales per 32-element half), so keep 16-K coopmat accumulators separate.
+#define RUN_HALF_WMMA_Q6K(H_IDX)                                                                 \
+    {                                                                                            \
+        uint kOff4 = (H_IDX) * 8u;                                                               \
+        uint sb0 = (H_IDX) * 2u;                                                                 \
+        uint sb1 = sb0 + 1u;                                                                     \
+        float wd0a = sWScale[sb0][rL0], wd1a = sWScale[sb0][rL1];                                \
+        float wd0b = sWScale[sb1][rL0], wd1b = sWScale[sb1][rL1];                                \
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB0a, mB1a, mB0b, mB1b;         \
+        coopMatLoad(mB0a, sWQ, nTile0 * 16u * QPITCH + kOff4, QPITCH, gl_CooperativeMatrixLayoutColumnMajor);      \
+        coopMatLoad(mB1a, sWQ, nTile1 * 16u * QPITCH + kOff4, QPITCH, gl_CooperativeMatrixLayoutColumnMajor);      \
+        coopMatLoad(mB0b, sWQ, nTile0 * 16u * QPITCH + kOff4 + 4u, QPITCH, gl_CooperativeMatrixLayoutColumnMajor); \
+        coopMatLoad(mB1b, sWQ, nTile1 * 16u * QPITCH + kOff4 + 4u, QPITCH, gl_CooperativeMatrixLayoutColumnMajor); \
+        for (uint m = 0u; m < B_TILES; m++) {                                                    \
+            uint bt = bTileStart + m;                                                            \
+            coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c0a =            \
+                coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);          \
+            coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c1a =            \
+                coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);          \
+            coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c0b =            \
+                coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);          \
+            coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c1b =            \
+                coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);          \
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mAa, mAb;                   \
+            coopMatLoad(mAa, sXQ, bt * 16u * QPITCH + kOff4, QPITCH, gl_CooperativeMatrixLayoutRowMajor);      \
+            coopMatLoad(mAb, sXQ, bt * 16u * QPITCH + kOff4 + 4u, QPITCH, gl_CooperativeMatrixLayoutRowMajor); \
+            c0a = coopMatMulAdd(mAa, mB0a, c0a);                                                 \
+            c1a = coopMatMulAdd(mAa, mB1a, c1a);                                                 \
+            c0b = coopMatMulAdd(mAb, mB0b, c0b);                                                 \
+            c1b = coopMatMulAdd(mAb, mB1b, c1b);                                                 \
+            for (uint e = 0u; e < 8u; e++) {                                                     \
+                uint tokL = bt * 16u + rowHalf + 2u * e;                                         \
+                float xd = sXDS[(H_IDX)][tokL].x;                                                \
+                acc[m][0][e] = fma(float(c0a[e]), xd * wd0a, acc[m][0][e]);                      \
+                acc[m][1][e] = fma(float(c1a[e]), xd * wd1a, acc[m][1][e]);                      \
+                acc[m][0][e] = fma(float(c0b[e]), xd * wd0b, acc[m][0][e]);                      \
+                acc[m][1][e] = fma(float(c1b[e]), xd * wd1b, acc[m][1][e]);                      \
+            }                                                                                    \
+        }                                                                                        \
+    }
+#else
+#define RUN_HALF_WMMA(H_IDX)                                                                     \
+    {                                                                                            \
+        uint kOff4 = (H_IDX) * 8u;                                                               \
+        vec2 wdm0 = sWDM[(H_IDX)][rL0];                                                          \
+        vec2 wdm1 = sWDM[(H_IDX)][rL1];                                                          \
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB0a, mB1a, mB0b, mB1b;         \
+        coopMatLoad(mB0a, sWQ, nTile0 * 16u * QPITCH + kOff4, QPITCH, gl_CooperativeMatrixLayoutColumnMajor);      \
+        coopMatLoad(mB1a, sWQ, nTile1 * 16u * QPITCH + kOff4, QPITCH, gl_CooperativeMatrixLayoutColumnMajor);      \
+        coopMatLoad(mB0b, sWQ, nTile0 * 16u * QPITCH + kOff4 + 4u, QPITCH, gl_CooperativeMatrixLayoutColumnMajor); \
+        coopMatLoad(mB1b, sWQ, nTile1 * 16u * QPITCH + kOff4 + 4u, QPITCH, gl_CooperativeMatrixLayoutColumnMajor); \
+        for (uint m = 0u; m < B_TILES; m++) {                                                    \
+            uint bt = bTileStart + m;                                                            \
+            coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> ci0 =            \
+                coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);          \
+            coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> ci1 =            \
+                coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);          \
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mAa, mAb;                   \
+            coopMatLoad(mAa, sXQ, bt * 16u * QPITCH + kOff4, QPITCH, gl_CooperativeMatrixLayoutRowMajor);      \
+            coopMatLoad(mAb, sXQ, bt * 16u * QPITCH + kOff4 + 4u, QPITCH, gl_CooperativeMatrixLayoutRowMajor); \
+            ci0 = coopMatMulAdd(mAa, mB0a, ci0);                                                 \
+            ci1 = coopMatMulAdd(mAa, mB1a, ci1);                                                 \
+            ci0 = coopMatMulAdd(mAb, mB0b, ci0);                                                 \
+            ci1 = coopMatMulAdd(mAb, mB1b, ci1);                                                 \
+            for (uint e = 0u; e < 8u; e++) {                                                     \
+                uint tokL = bt * 16u + rowHalf + 2u * e;                                         \
+                float xd = sXDS[(H_IDX)][tokL].x;                                                \
+                acc[m][0][e] = fma(float(ci0[e]), xd * wdm0.x, acc[m][0][e]);                    \
+                acc[m][1][e] = fma(float(ci1[e]), xd * wdm1.x, acc[m][1][e]);                    \
+                ACC_M_TERM((H_IDX), tokL, m, wdm0.y, wdm1.y);                                    \
+            }                                                                                    \
+        }                                                                                        \
+    }
+#endif
+
+#if QTYPE == 0
+    uint nb = pc.K >> 8;
+    for (uint blk = 0u; blk < nb; blk++) {
+        uint wi4 = ((row * nb + blk) * 144u) >> 2;
+        vec2 dm = (row < pc.N) ? unpackHalf2x16(w[wi4]) : vec2(0.0);
+        uint s0 = (row < pc.N) ? w[wi4 + 1u] : 0u;
+        uint s1 = (row < pc.N) ? w[wi4 + 2u] : 0u;
+        uint s2 = (row < pc.N) ? w[wi4 + 3u] : 0u;
+
+        for (uint g = 0u; g < 4u; g++) {
+            loadXTile64(blk * 256u + g * 64u, t, bBase, k4, nb32);
+            uint wDst0 = rLoc * QPITCH + halfK * 4u;
+            uint wDst1 = wDst0 + 8u;
+            if (row < pc.N) {
+                uint qOff = wi4 + 4u + g * 8u + halfK * 4u;
+                uint q0 = w[qOff + 0u], q1 = w[qOff + 1u], q2 = w[qOff + 2u], q3 = w[qOff + 3u];
+                sWQ[wDst0 + 0u] = q0 & 0x0F0F0F0Fu;
+                sWQ[wDst0 + 1u] = q1 & 0x0F0F0F0Fu;
+                sWQ[wDst0 + 2u] = q2 & 0x0F0F0F0Fu;
+                sWQ[wDst0 + 3u] = q3 & 0x0F0F0F0Fu;
+                sWQ[wDst1 + 0u] = (q0 >> 4) & 0x0F0F0F0Fu;
+                sWQ[wDst1 + 1u] = (q1 >> 4) & 0x0F0F0F0Fu;
+                sWQ[wDst1 + 2u] = (q2 >> 4) & 0x0F0F0F0Fu;
+                sWQ[wDst1 + 3u] = (q3 >> 4) & 0x0F0F0F0Fu;
+                if (halfK == 0u) {
+                    float sc0, mn0, sc1, mn1;
+                    scaleMinK(2u * g, s0, s1, s2, sc0, mn0);
+                    scaleMinK(2u * g + 1u, s0, s1, s2, sc1, mn1);
+                    sWDM[0][rLoc] = vec2(dm.x * sc0, -(dm.y * mn0));
+                    sWDM[1][rLoc] = vec2(dm.x * sc1, -(dm.y * mn1));
+                }
+            } else {
+                for (uint z = 0u; z < 4u; z++) { sWQ[wDst0 + z] = 0u; sWQ[wDst1 + z] = 0u; }
+                if (halfK == 0u) { sWDM[0][rLoc] = vec2(0.0); sWDM[1][rLoc] = vec2(0.0); }
+            }
+            barrier();
+            RUN_HALF_WMMA(0u);
+            RUN_HALF_WMMA(1u);
+            barrier();
+        }
+    }
+#elif QTYPE == 1
+    uint nb = pc.K >> 8;
+    for (uint blk = 0u; blk < nb; blk++) {
+        uint wi4 = ((row * nb + blk) * 176u) >> 2;
+        vec2 dm = (row < pc.N) ? unpackHalf2x16(w[wi4]) : vec2(0.0);
+        uint s0 = (row < pc.N) ? w[wi4 + 1u] : 0u;
+        uint s1 = (row < pc.N) ? w[wi4 + 2u] : 0u;
+        uint s2 = (row < pc.N) ? w[wi4 + 3u] : 0u;
+        uint hb0 = (row < pc.N) ? w[wi4 + 4u + halfK * 4u + 0u] : 0u;
+        uint hb1 = (row < pc.N) ? w[wi4 + 4u + halfK * 4u + 1u] : 0u;
+        uint hb2 = (row < pc.N) ? w[wi4 + 4u + halfK * 4u + 2u] : 0u;
+        uint hb3 = (row < pc.N) ? w[wi4 + 4u + halfK * 4u + 3u] : 0u;
+
+        for (uint g = 0u; g < 4u; g++) {
+            loadXTile64(blk * 256u + g * 64u, t, bBase, k4, nb32);
+            uint wDst0 = rLoc * QPITCH + halfK * 4u;
+            uint wDst1 = wDst0 + 8u;
+            if (row < pc.N) {
+                uint qOff = wi4 + 12u + g * 8u + halfK * 4u;
+                uint q0 = w[qOff + 0u], q1 = w[qOff + 1u], q2 = w[qOff + 2u], q3 = w[qOff + 3u];
+                uint sl = 2u * g, sh = 2u * g + 1u;
+                sWQ[wDst0 + 0u] = (q0 & 0x0F0F0F0Fu) | (((hb0 >> sl) & 0x01010101u) << 4);
+                sWQ[wDst0 + 1u] = (q1 & 0x0F0F0F0Fu) | (((hb1 >> sl) & 0x01010101u) << 4);
+                sWQ[wDst0 + 2u] = (q2 & 0x0F0F0F0Fu) | (((hb2 >> sl) & 0x01010101u) << 4);
+                sWQ[wDst0 + 3u] = (q3 & 0x0F0F0F0Fu) | (((hb3 >> sl) & 0x01010101u) << 4);
+                sWQ[wDst1 + 0u] = ((q0 >> 4) & 0x0F0F0F0Fu) | (((hb0 >> sh) & 0x01010101u) << 4);
+                sWQ[wDst1 + 1u] = ((q1 >> 4) & 0x0F0F0F0Fu) | (((hb1 >> sh) & 0x01010101u) << 4);
+                sWQ[wDst1 + 2u] = ((q2 >> 4) & 0x0F0F0F0Fu) | (((hb2 >> sh) & 0x01010101u) << 4);
+                sWQ[wDst1 + 3u] = ((q3 >> 4) & 0x0F0F0F0Fu) | (((hb3 >> sh) & 0x01010101u) << 4);
+                if (halfK == 0u) {
+                    float sc0, mn0, sc1, mn1;
+                    scaleMinK(2u * g, s0, s1, s2, sc0, mn0);
+                    scaleMinK(2u * g + 1u, s0, s1, s2, sc1, mn1);
+                    sWDM[0][rLoc] = vec2(dm.x * sc0, -(dm.y * mn0));
+                    sWDM[1][rLoc] = vec2(dm.x * sc1, -(dm.y * mn1));
+                }
+            } else {
+                for (uint z = 0u; z < 4u; z++) { sWQ[wDst0 + z] = 0u; sWQ[wDst1 + z] = 0u; }
+                if (halfK == 0u) { sWDM[0][rLoc] = vec2(0.0); sWDM[1][rLoc] = vec2(0.0); }
+            }
+            barrier();
+            RUN_HALF_WMMA(0u);
+            RUN_HALF_WMMA(1u);
+            barrier();
+        }
+    }
+#elif QTYPE == 2
+    uint nb = pc.K >> 8;
+    for (uint blk = 0u; blk < nb; blk++) {
+        uint bo = (row * nb + blk) * 210u;
+        float d = (row < pc.N) ? halfAt(bo + 208u) : 0.0;
+        for (uint n = 0u; n < 2u; n++) {
+            uint scB = bo + 192u + n * 8u;
+            uint scW0 = (row < pc.N) ? u32at(scB) : 0u;
+            uint scW1 = (row < pc.N) ? u32at(scB + 4u) : 0u;
+            uint qhB = bo + 128u + n * 32u + halfK * 16u;
+            uint qh0 = (row < pc.N) ? u32at(qhB + 0u) : 0u;
+            uint qh1 = (row < pc.N) ? u32at(qhB + 4u) : 0u;
+            uint qh2 = (row < pc.N) ? u32at(qhB + 8u) : 0u;
+            uint qh3 = (row < pc.N) ? u32at(qhB + 12u) : 0u;
+            uint qlB0 = bo + n * 64u + halfK * 16u;
+            uint qlB1 = qlB0 + 32u;
+            uint qlA0 = (row < pc.N) ? u32at(qlB0 + 0u) : 0u;
+            uint qlA1 = (row < pc.N) ? u32at(qlB0 + 4u) : 0u;
+            uint qlA2 = (row < pc.N) ? u32at(qlB0 + 8u) : 0u;
+            uint qlA3 = (row < pc.N) ? u32at(qlB0 + 12u) : 0u;
+            uint qlC0 = (row < pc.N) ? u32at(qlB1 + 0u) : 0u;
+            uint qlC1 = (row < pc.N) ? u32at(qlB1 + 4u) : 0u;
+            uint qlC2 = (row < pc.N) ? u32at(qlB1 + 8u) : 0u;
+            uint qlC3 = (row < pc.N) ? u32at(qlB1 + 12u) : 0u;
+
+            for (uint hi = 0u; hi < 2u; hi++) {
+                loadXTile64(blk * 256u + n * 128u + hi * 64u, t, bBase, k4, nb32);
+                uint wDst0 = rLoc * QPITCH + halfK * 4u;
+                uint wDst1 = wDst0 + 8u;
+                if (row < pc.N) {
+                    uint nibS = hi * 4u;
+                    uint qhs0 = hi * 4u;
+                    uint qhs1 = hi * 4u + 2u;
+                    uint v00 = ((qlA0 >> nibS) & 0x0F0F0F0Fu) | (((qh0 >> qhs0) & 0x03030303u) << 4);
+                    uint v01 = ((qlA1 >> nibS) & 0x0F0F0F0Fu) | (((qh1 >> qhs0) & 0x03030303u) << 4);
+                    uint v02 = ((qlA2 >> nibS) & 0x0F0F0F0Fu) | (((qh2 >> qhs0) & 0x03030303u) << 4);
+                    uint v03 = ((qlA3 >> nibS) & 0x0F0F0F0Fu) | (((qh3 >> qhs0) & 0x03030303u) << 4);
+                    sWQ[wDst0 + 0u] = ((v00 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                    sWQ[wDst0 + 1u] = ((v01 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                    sWQ[wDst0 + 2u] = ((v02 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                    sWQ[wDst0 + 3u] = ((v03 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+
+                    uint v10 = ((qlC0 >> nibS) & 0x0F0F0F0Fu) | (((qh0 >> qhs1) & 0x03030303u) << 4);
+                    uint v11 = ((qlC1 >> nibS) & 0x0F0F0F0Fu) | (((qh1 >> qhs1) & 0x03030303u) << 4);
+                    uint v12 = ((qlC2 >> nibS) & 0x0F0F0F0Fu) | (((qh2 >> qhs1) & 0x03030303u) << 4);
+                    uint v13 = ((qlC3 >> nibS) & 0x0F0F0F0Fu) | (((qh3 >> qhs1) & 0x03030303u) << 4);
+                    sWQ[wDst1 + 0u] = ((v10 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                    sWQ[wDst1 + 1u] = ((v11 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                    sWQ[wDst1 + 2u] = ((v12 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                    sWQ[wDst1 + 3u] = ((v13 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+
+                    uint scW = (hi == 0u) ? scW0 : scW1;
+                    sWScale[halfK][rLoc]      = d * float(bitfieldExtract(int(scW), int(halfK * 8u), 8));
+                    sWScale[2u + halfK][rLoc] = d * float(bitfieldExtract(int(scW), int((2u + halfK) * 8u), 8));
+                } else {
+                    for (uint z = 0u; z < 4u; z++) { sWQ[wDst0 + z] = 0u; sWQ[wDst1 + z] = 0u; }
+                    sWScale[halfK][rLoc] = 0.0;
+                    sWScale[2u + halfK][rLoc] = 0.0;
+                }
+                barrier();
+                RUN_HALF_WMMA_Q6K(0u);
+                RUN_HALF_WMMA_Q6K(1u);
+                barrier();
+            }
+        }
+    }
+#elif QTYPE == 3
+    for (uint kBase = 0u; kBase < pc.K; kBase += 64u) {
+        loadXTile64(kBase, t, bBase, k4, nb32);
+        uint blk = (kBase >> 5) + halfK;
+        uint wDst = rLoc * QPITCH + halfK * 8u;
+        if (row < pc.N) {
+            uint bo = (row * nb32 + blk) * 34u;
+            sWDM[halfK][rLoc] = vec2(halfAt(bo), 0.0);
+            for (uint z = 0u; z < 8u; z++) {
+                sWQ[wDst + z] = u32at(bo + 2u + z * 4u);
+            }
+        } else {
+            sWDM[halfK][rLoc] = vec2(0.0);
+            for (uint z = 0u; z < 8u; z++) sWQ[wDst + z] = 0u;
+        }
+        barrier();
+        RUN_HALF_WMMA(0u);
+        RUN_HALF_WMMA(1u);
+        barrier();
+    }
+#elif QTYPE == 9
+    for (uint kBase = 0u; kBase < pc.K; kBase += 64u) {
+        loadXTile64(kBase, t, bBase, k4, nb32);
+        uint blk = (kBase >> 5) + halfK;
+        uint wDst = rLoc * QPITCH + halfK * 8u;
+        if (row < pc.N) {
+            uint bo = (row * nb32 + blk) * 18u;
+            sWDM[halfK][rLoc] = vec2(halfAt(bo), 0.0);
+            for (uint z = 0u; z < 4u; z++) {
+                uint qw = u32at(bo + 2u + z * 4u);
+                uint lo = qw & 0x0F0F0F0Fu;
+                uint hi = (qw >> 4) & 0x0F0F0F0Fu;
+                sWQ[wDst + z]      = ((lo | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+                sWQ[wDst + 4u + z] = ((hi | 0x80808080u) - 0x08080808u) ^ 0x80808080u;
+            }
+        } else {
+            sWDM[halfK][rLoc] = vec2(0.0);
+            for (uint z = 0u; z < 8u; z++) sWQ[wDst + z] = 0u;
+        }
+        barrier();
+        RUN_HALF_WMMA(0u);
+        RUN_HALF_WMMA(1u);
+        barrier();
+    }
+#elif QTYPE == 12
+    uint nb64 = pc.K >> 6;
+    for (uint blk = 0u; blk < nb64; blk++) {
+        loadXTile64(blk * 64u, t, bBase, k4, nb32);
+        uint wDst = rLoc * QPITCH + halfK * 8u;
+        if (row < pc.N) {
+            uint bo = (row * nb64 + blk) * 18u;
+            if (halfK == 0u) {
+                float d = halfAt(bo);
+                sWDM[0][rLoc] = vec2(d, 0.0);
+                sWDM[1][rLoc] = vec2(d, 0.0);
+            }
+            uint qOff = bo + 2u + halfK * 8u;
+            uint qw0 = u32at(qOff);
+            uint qw1 = u32at(qOff + 4u);
+            sWQ[wDst + 0u] = unpackQ2Byte(qw0);
+            sWQ[wDst + 1u] = unpackQ2Byte(qw0 >> 8);
+            sWQ[wDst + 2u] = unpackQ2Byte(qw0 >> 16);
+            sWQ[wDst + 3u] = unpackQ2Byte(qw0 >> 24);
+            sWQ[wDst + 4u] = unpackQ2Byte(qw1);
+            sWQ[wDst + 5u] = unpackQ2Byte(qw1 >> 8);
+            sWQ[wDst + 6u] = unpackQ2Byte(qw1 >> 16);
+            sWQ[wDst + 7u] = unpackQ2Byte(qw1 >> 24);
+        } else {
+            if (halfK == 0u) { sWDM[0][rLoc] = vec2(0.0); sWDM[1][rLoc] = vec2(0.0); }
+            for (uint z = 0u; z < 8u; z++) sWQ[wDst + z] = 0u;
+        }
+        barrier();
+        RUN_HALF_WMMA(0u);
+        RUN_HALF_WMMA(1u);
+        barrier();
+    }
+#endif
+
+#undef RUN_HALF_WMMA
+#undef RUN_HALF_WMMA_Q6K
+#undef ACC_M_TERM
+
+    uint r0 = rowBase + rL0;
+    uint r1 = rowBase + rL1;
+    for (uint m = 0u; m < B_TILES; m++) {
+        uint bt = bBase + (bTileStart + m) * 16u;
+        for (uint e = 0u; e < 8u; e++) {
+            uint tok = bt + rowHalf + 2u * e;
+            if (tok < pc.B) {
+                if (r0 < pc.N) y[tok * pc.N + r0] = acc[m][0][e];
+                if (r1 < pc.N) y[tok * pc.N + r1] = acc[m][1][e];
+            }
+        }
+    }
+}

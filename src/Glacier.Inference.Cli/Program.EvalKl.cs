@@ -154,8 +154,14 @@ public static partial class Program
         }
 
         InferenceEngineType engine = InferenceEngineType.Auto;
-        if (!string.IsNullOrWhiteSpace(engineStr) && Enum.TryParse<InferenceEngineType>(engineStr, ignoreCase: true, out var parsedEngine))
-            engine = parsedEngine;
+        if (!string.IsNullOrWhiteSpace(engineStr))
+        {
+            string trimmed = engineStr.Trim().ToLowerInvariant();
+            if (trimmed is "rocm" or "hip" or "cuda" or "sass")
+                engine = InferenceEngineType.BareMetal;
+            else if (Enum.TryParse<InferenceEngineType>(engineStr, ignoreCase: true, out var parsedEngine))
+                engine = parsedEngine;
+        }
 
         if (!TryParseKvPrecisionArg(kvPrecisionStr, out var kvPrecision, out var kvError))
         {

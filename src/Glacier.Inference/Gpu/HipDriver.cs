@@ -26,6 +26,21 @@ public static partial class HipDriver
         NativeDriverResolver.EnsureRegistered();
     }
 
+    private static bool TryLoadLinuxHipLib(out IntPtr handle)
+    {
+        if (NativeLibrary.TryLoad("libamdhip64.so", out handle) ||
+            NativeLibrary.TryLoad("libamdhip64.so.7", out handle) ||
+            NativeLibrary.TryLoad("libamdhip64.so.6", out handle) ||
+            NativeLibrary.TryLoad("/usr/lib64/libamdhip64.so.7", out handle) ||
+            NativeLibrary.TryLoad("/opt/rocm/lib/libamdhip64.so", out handle) ||
+            NativeLibrary.TryLoad("/usr/local/lib/ollama/rocm/libamdhip64.so.7", out handle))
+        {
+            return handle != IntPtr.Zero;
+        }
+        handle = IntPtr.Zero;
+        return false;
+    }
+
     private static readonly Lazy<bool> _isAvailable = new(() =>
     {
         try
@@ -36,12 +51,12 @@ public static partial class HipDriver
                     return true;
                 if (NativeLibrary.TryLoad("amdhip64_6.dll", out handle) && handle != IntPtr.Zero)
                     return true;
+                if (NativeLibrary.TryLoad("amdhip64_7.dll", out handle) && handle != IntPtr.Zero)
+                    return true;
             }
             else if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
             {
-                if ((NativeLibrary.TryLoad("libamdhip64.so", out IntPtr handle) ||
-                     NativeLibrary.TryLoad("libamdhip64.so.6", out handle) ||
-                     NativeLibrary.TryLoad("/opt/rocm/lib/libamdhip64.so", out handle)) && handle != IntPtr.Zero)
+                if (TryLoadLinuxHipLib(out _))
                 {
                     return true;
                 }
@@ -140,6 +155,10 @@ public static partial class HipDriver
     public static partial int MemcpyHtoDAsync(IntPtr dstDevice, IntPtr srcHost, nuint byteCount, IntPtr hStream);
 
     [SuppressGCTransition]
+    [LibraryImport(HipLib, EntryPoint = "hipMemcpyDtoHAsync")]
+    public static partial int MemcpyDtoHAsync(IntPtr dstHost, IntPtr srcDevice, nuint byteCount, IntPtr hStream);
+
+    [SuppressGCTransition]
     [LibraryImport(HipLib, EntryPoint = "hipMemsetD8")]
     public static partial int MemsetD8(IntPtr dstDevice, byte uc, nuint count);
 
@@ -164,6 +183,9 @@ public static partial class HipDriver
     [LibraryImport(HipLib, EntryPoint = "hipEventCreate")]
     public static partial int EventCreate(out IntPtr phEvent);
 
+    [LibraryImport(HipLib, EntryPoint = "hipEventCreateWithFlags")]
+    public static partial int EventCreateWithFlags(out IntPtr phEvent, uint flags);
+
     [SuppressGCTransition]
     [LibraryImport(HipLib, EntryPoint = "hipEventRecord")]
     public static partial int EventRecord(IntPtr hEvent, IntPtr hStream);
@@ -181,6 +203,25 @@ public static partial class HipDriver
     [SuppressGCTransition]
     [LibraryImport(HipLib, EntryPoint = "hipStreamWaitEvent")]
     public static partial int StreamWaitEvent(IntPtr hStream, IntPtr hEvent, uint flags);
+
+    [LibraryImport(HipLib, EntryPoint = "hipStreamBeginCapture")]
+    public static partial int StreamBeginCapture(IntPtr hStream, uint mode);
+
+    [LibraryImport(HipLib, EntryPoint = "hipStreamEndCapture")]
+    public static partial int StreamEndCapture(IntPtr hStream, out IntPtr phGraph);
+
+    [LibraryImport(HipLib, EntryPoint = "hipGraphInstantiateWithFlags")]
+    public static partial int GraphInstantiateWithFlags(out IntPtr phGraphExec, IntPtr hGraph, ulong flags);
+
+    [SuppressGCTransition]
+    [LibraryImport(HipLib, EntryPoint = "hipGraphLaunch")]
+    public static partial int GraphLaunch(IntPtr hGraphExec, IntPtr hStream);
+
+    [LibraryImport(HipLib, EntryPoint = "hipGraphExecDestroy")]
+    public static partial int GraphExecDestroy(IntPtr hGraphExec);
+
+    [LibraryImport(HipLib, EntryPoint = "hipGraphDestroy")]
+    public static partial int GraphDestroy(IntPtr hGraph);
 
     public static string GetDeviceName(int device)
     {
@@ -201,11 +242,7 @@ public static partial class HipDriver
             }
             else if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
             {
-                if (!NativeLibrary.TryLoad("libamdhip64.so", out lib) || lib == IntPtr.Zero)
-                {
-                    if (!NativeLibrary.TryLoad("libamdhip64.so.6", out lib) || lib == IntPtr.Zero)
-                        NativeLibrary.TryLoad("/opt/rocm/lib/libamdhip64.so", out lib);
-                }
+                TryLoadLinuxHipLib(out lib);
             }
 
             if (lib == IntPtr.Zero)

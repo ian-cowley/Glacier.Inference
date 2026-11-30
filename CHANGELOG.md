@@ -3,6 +3,21 @@
 All notable changes to Glacier.Inference are recorded here. Versions follow the package version in
 `src/Glacier.Inference/Glacier.Inference.csproj`.
 
+## [1.10.2] - 2026-11-30
+
+### Added
+- **CUDA `Q8_1` decode & Tensor Core `Q5_K`/`Q6_K` prefill (`gemv_q8.cuh`, `gemm_mma_kquants.cuh`):**
+  - Added fused `rms_norm_q8_1_kernel` plus 1-row/warp (4 rows/block) INT8 `dp4a` kernels (`gemv_q4_k_q8`, `gemv_q4_k_q8_swiglu`, `gemv_q5_k_q8`, `gemv_q6_k_q8`, `gemv_q8_0_q8`) with `uint4` `__ldg` header loads and warp-shuffle `qh` dedup (`Qwen2.5-7B` RTX 4060 full step down to `19.81–19.99 ms` / `50.0–50.5 tok/s`, `+10.3%` vs FP32; `TwIL-8B` RTX 3060 decode `43.0–47.1 tok/s`).
+  - Added hardware `64x64x32` WMMA kernels `gemm_q5_k_mma` and `gemm_q6_k_mma` (`TwIL-8B` `Debug256` prompt read on RTX 3060 jumped from `51 tok/s` -> `294.4 tok/s` -> `644.1 tok/s`, `12.6x`).
+- **Generic/Granite transformer parity on CUDA & Vulkan KV precision inheritance:**
+  - Wired `AttentionScale`, `EmbeddingScale`, `ResidualScale`, `LogitScale`, and interleaved RoPE across `Qwen2GpuModel`; fixed `Qwen2VulkanModel.KvPrecision` override (`public override`) and unlocked Wave32 Q8 MoE WMMA prefill (`MoeQ8Wmma=3`) plus `4096` MoE batch pair cap in `Qwen35VulkanModel` (`Qwen3.6-35B-A3B` Fedora RADV STRIX1 reaches `34.1–43.8 tok/s` with MTP-3).
+
+### Fixed
+- **Deterministic RMSNorm across CUDA kernels (`ops.cuh`, `gemv_q8.cuh`):** Replaced warp-order `atomicAdd` reductions in all 5 RMSNorm kernels with tree-based `block_reduce_sum` and scoped the 8-lane shuffle mask in `q8_quantize_lane8_pack`, eliminating run-to-run `rintf` jitter under `Q8_1` (`TestBatchedPromptPrefillVsSequential` matches bit-for-bit across runs).
+
+### Changed
+- **Zero-behavior-change GPU source & kernel split:** Split oversized `.cuh` headers (`ops_kv_cache.cuh`, `ops_diffusion.cuh`, `attention_paged_train.cuh`, `qwen35_attention.cuh`) and C# partial classes (`Qwen35VulkanModel.*.cs`, `Qwen35CudaModel.*.cs`, `Qwen3HybridD3D12Model.*.cs`) with 100% identical CUDA symbol exports (`1,010/1,010`), clean ROCm `hipcc` compile (`740 KB`), `0` build warnings across `net10.0` + `net10.0-android`, and verified remote runs on RTX 3060 + Radeon 890M.
+
 ## [1.10.0] - 2026-11-26
 
 ### Added

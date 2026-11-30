@@ -263,6 +263,7 @@ public abstract unsafe class CpuModelBase : ICpuModel, IHiddenStateSource
         if (StartLayer == 0)
         {
             QuantKernels.ExtractEmbedding(_weights.EmbdType, _weights.EmbdWeight, token, _x, _dim);
+            if (_weights.EmbeddingScale is > 0f and not 1f) ScaleVector(_x, _weights.EmbeddingScale, _dim);
         }
         else
         {
@@ -316,6 +317,7 @@ public abstract unsafe class CpuModelBase : ICpuModel, IHiddenStateSource
                 fixed (float* pLogits = logits)
                 {
                     QuantKernels.MatVecMul(_weights.OutType, _weights.OutWeight, _normX, pLogits, _dim, _weights.VocabSize, _normXSums);
+                    if (_weights.LogitScale is > 0f and not 1f) ScaleVector(pLogits, 1.0f / _weights.LogitScale, _weights.VocabSize);
                 }
             }
             else if (outputX.Length >= _dim)
@@ -339,6 +341,7 @@ public abstract unsafe class CpuModelBase : ICpuModel, IHiddenStateSource
     protected void ForwardFfn(int l, int modelLayer, int* selectedIndices, float* selectedWeights)
     {
         ExecuteSingleTokenFfn(modelLayer, _normX, _normXSums, _ffnOut, selectedIndices, selectedWeights);
+        if (_weights.ResidualScale is > 0f and not 1f) ScaleVector(_ffnOut, _weights.ResidualScale, _dim);
         AddVector(_x, _ffnOut, _dim);
     }
 
@@ -966,6 +969,7 @@ public abstract unsafe class CpuModelBase : ICpuModel, IHiddenStateSource
             for (int t = 0; t < batchSize; t++)
             {
                 QuantKernels.ExtractEmbedding(_weights.EmbdType, _weights.EmbdWeight, chunkTokens[t], _xBatch + t * _dim, _dim);
+                if (_weights.EmbeddingScale is > 0f and not 1f) ScaleVector(_xBatch + t * _dim, _weights.EmbeddingScale, _dim);
             }
         }
         else
@@ -1072,6 +1076,10 @@ public abstract unsafe class CpuModelBase : ICpuModel, IHiddenStateSource
                     if (allTokensLogitsStride == vocabSize)
                     {
                         QuantKernels.MatMulBatch(_weights.OutType, _weights.OutWeight, _normXBatch, pAll, _dim, vocabSize, batchSize, _normXSumBatch);
+                        if (_weights.LogitScale is > 0f and not 1f)
+                        {
+                            for (int t = 0; t < batchSize; t++) ScaleVector(pAll + t * allTokensLogitsStride, 1.0f / _weights.LogitScale, vocabSize);
+                        }
                     }
                     else
                     {
@@ -1079,6 +1087,7 @@ public abstract unsafe class CpuModelBase : ICpuModel, IHiddenStateSource
                         QuantKernels.MatMulBatch(_weights.OutType, _weights.OutWeight, _normXBatch, tmpLogits, _dim, vocabSize, batchSize, _normXSumBatch);
                         for (int t = 0; t < batchSize; t++)
                         {
+                            if (_weights.LogitScale is > 0f and not 1f) ScaleVector(tmpLogits + t * vocabSize, 1.0f / _weights.LogitScale, vocabSize);
                             Buffer.MemoryCopy(tmpLogits + t * vocabSize, pAll + t * allTokensLogitsStride, (ulong)(vocabSize * sizeof(float)), (ulong)(vocabSize * sizeof(float)));
                         }
                     }
@@ -1099,6 +1108,7 @@ public abstract unsafe class CpuModelBase : ICpuModel, IHiddenStateSource
                 fixed (float* pLogits = lastTokenLogits)
                 {
                     QuantKernels.MatVecMul(_weights.OutType, _weights.OutWeight, _normX, pLogits, _dim, _weights.VocabSize, _normXSums);
+                    if (_weights.LogitScale is > 0f and not 1f) ScaleVector(pLogits, 1.0f / _weights.LogitScale, _weights.VocabSize);
                 }
             }
             else if (outputXBatch.Length >= batchSize * _dim)
@@ -1188,6 +1198,7 @@ public abstract unsafe class CpuModelBase : ICpuModel, IHiddenStateSource
         ComputeBatchChunkFfnOut(modelLayer, batchSize, allowTailSkip);
         for (int t = 0; t < batchSize; t++)
         {
+            if (_weights.ResidualScale is > 0f and not 1f) ScaleVector(_ffnOutBatch + t * _dim, _weights.ResidualScale, _dim);
             AddVector(_xBatch + t * _dim, _ffnOutBatch + t * _dim, _dim);
         }
     }
@@ -1326,6 +1337,26 @@ public abstract unsafe class CpuModelBase : ICpuModel, IHiddenStateSource
         for (; i < count; i++)
         {
             a[i] += b[i];
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining | MethodImplOptions.AggressiveOptimization)]
+    protected static void ScaleVector(float* a, float scale, int count)
+    {
+        int i = 0;
+        if (System.Runtime.Intrinsics.Vector256.IsHardwareAccelerated)
+        {
+            var vs = System.Runtime.Intrinsics.Vector256.Create(scale);
+            int limit = count - 8;
+            for (; i <= limit; i += 8)
+            {
+                var va = System.Runtime.Intrinsics.Vector256.Load(a + i);
+                (va * vs).Store(a + i);
+            }
+        }
+        for (; i < count; i++)
+        {
+            a[i] *= scale;
         }
     }
 

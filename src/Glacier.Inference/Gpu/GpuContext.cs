@@ -15,6 +15,7 @@ public sealed class GpuContext : IDisposable
     public ulong TotalVramBytes { get; }
     public int DeviceOrdinal { get; }
     public (int Major, int Minor) ComputeCapability { get; }
+    public int MultiprocessorCount { get; }
     public string ArchString { get; }
     public IntPtr Handle => _ctx;
 
@@ -67,6 +68,9 @@ public sealed class GpuContext : IDisposable
         }
         ComputeCapability = (major, minor);
         ArchString = $"sm_{major}{minor}";
+        MultiprocessorCount = CuDriver.DeviceGetAttribute(out int smCount, CuDriver.CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev) == 0 && smCount > 0
+            ? smCount
+            : 28;
 
         CuDriver.Check(CuDriver.DeviceTotalMem(out nuint totalBytes, dev), "cuDeviceTotalMem");
         TotalVramBytes = (ulong)totalBytes;

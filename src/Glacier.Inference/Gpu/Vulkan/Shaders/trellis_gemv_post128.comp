@@ -1,0 +1,225 @@
+#version 450
+#ifdef USE_DP4A
+#extension GL_EXT_integer_dot_product : require
+#endif
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+// NariQ Trellis 16x16 Fused GEMV + 128-pt Block Sylvester Post-RHT + Post Scale:
+//   y_out[out_offset + gi] = (T_128^T(W_rotated * x_rot))[gi] * post[gi]
+// 256 threads = 8 warps x 32 lanes = 128 output rows per workgroup (1 full RHT-128 block).
+// Eliminates the separate trellis_post_rht_128 dispatch, barrier, and y_rot global roundtrip.
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer BufCode { uint code_words[]; };
+layout(std430, binding = 1) readonly buffer BufX    { vec2 x_rot2[]; };
+layout(std430, binding = 2) readonly buffer BufPost { float post[]; };
+layout(std430, binding = 3) writeonly buffer BufY   { float y_out[]; };
+
+layout(push_constant) uniform PC {
+    int K;
+    int N;
+    int bits;
+    int out_offset;
+};
+
+shared float s_acc0[8][32];
+shared float s_acc1[8][32];
+shared float s128[128];
+
+float decode_val(uint st) {
+    uint xv = st * 0x83DCD12Du;
+#ifdef USE_DP4A
+    uint d4 = dotPacked4x8EXT(xv & 0xFCFCFCFCu, 0x01010101u);
+    return uintBitsToFloat(0x4B000000u + d4) - 8389112.0;
+#else
+    uint byteSum = (((xv >> 2) & 0x3F3F3F3Fu) * 0x01010101u) >> 24;
+    return uintBitsToFloat(0x4B000000u + byteSum) - 8388734.0;
+#endif
+}
+
+void main() {
+    int tid = int(gl_LocalInvocationID.x); // 0..255
+    int warp_id = tid >> 5;                // 0..7
+    int lane = tid & 31;                   // 0..31
+    int J = int(gl_WorkGroupID.x) * 8 + warp_id;
+
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+
+    if (J * 16 < N) {
+        int kt = K >> 4;
+        int cb2 = lane & 3;
+        int tile_row_base = J * kt;
+
+        if (bits == 2) {
+            int start0 = (16 * lane + 498) & 511;
+            int w0 = start0 >> 5;
+            int w1 = (w0 + 1) & 15;
+            bool odd_lane = (lane & 1) != 0;
+
+            for (int i = 0; i < kt; i++) {
+                int base_w = (tile_row_base + i) << 4;
+                uint u0 = code_words[base_w + w0];
+                uint u1 = code_words[base_w + w1];
+                uint hi = odd_lane ? (u0 << 2) : ((u0 << 18) | (u1 >> 14));
+
+                int xb2 = (i << 3) + cb2;
+                vec2 xa = x_rot2[xb2];
+                vec2 xb = x_rot2[xb2 + 4];
+
+                acc0 = fma(decode_val(hi >> 16),                   xa.x, acc0);
+                acc0 = fma(decode_val(bitfieldExtract(hi, 14, 16)), xa.y, acc0);
+                acc0 = fma(decode_val(bitfieldExtract(hi, 12, 16)), xb.x, acc0);
+                acc0 = fma(decode_val(bitfieldExtract(hi, 10, 16)), xb.y, acc0);
+
+                acc1 = fma(decode_val(bitfieldExtract(hi,  8, 16)), xa.x, acc1);
+                acc1 = fma(decode_val(bitfieldExtract(hi,  6, 16)), xa.y, acc1);
+                acc1 = fma(decode_val(bitfieldExtract(hi,  4, 16)), xb.x, acc1);
+                acc1 = fma(decode_val(bitfieldExtract(hi,  2, 16)), xb.y, acc1);
+            }
+        } else if (bits == 3) {
+            int start0 = ((8 * lane + 1) * 3 - 16 + 768) % 768;
+            int w0 = start0 >> 5;
+            int w1 = (w0 == 23) ? 0 : (w0 + 1);
+            int o0 = start0 & 31;
+            int o0_comp = 32 - o0;
+
+            for (int i = 0; i < kt; i++) {
+                int base_w = (tile_row_base + i) * 24;
+                uint u0 = code_words[base_w + w0];
+                uint u1 = code_words[base_w + w1];
+                uint hi = (u0 << o0) | (u1 >> o0_comp);
+                uint mid = u1 << o0;
+
+                int xb2 = (i << 3) + cb2;
+                vec2 xa = x_rot2[xb2];
+                vec2 xb = x_rot2[xb2 + 4];
+
+                acc0 = fma(decode_val(hi >> 16),                   xa.x, acc0);
+                acc0 = fma(decode_val(bitfieldExtract(hi, 13, 16)), xa.y, acc0);
+                acc0 = fma(decode_val(bitfieldExtract(hi, 10, 16)), xb.x, acc0);
+                acc0 = fma(decode_val(bitfieldExtract(hi,  7, 16)), xb.y, acc0);
+
+                acc1 = fma(decode_val(bitfieldExtract(hi,  4, 16)), xa.x, acc1);
+                acc1 = fma(decode_val(bitfieldExtract(hi,  1, 16)), xa.y, acc1);
+                acc1 = fma(decode_val(((hi << 2) & 0xFFFFu) | (mid >> 30)), xb.x, acc1);
+                acc1 = fma(decode_val(((hi << 5) & 0xFFFFu) | (mid >> 27)), xb.y, acc1);
+            }
+        } else if (bits == 4) {
+            int w0 = (lane + 31) & 31;
+            int w1 = lane;
+
+            for (int i = 0; i < kt; i++) {
+                int base_w = (tile_row_base + i) << 5;
+                uint u0 = code_words[base_w + w0];
+                uint u1 = code_words[base_w + w1];
+                uint hi = (u0 << 20) | (u1 >> 12);
+
+                int xb2 = (i << 3) + cb2;
+                vec2 xa = x_rot2[xb2];
+                vec2 xb = x_rot2[xb2 + 4];
+
+                acc0 = fma(decode_val(hi >> 16),                   xa.x, acc0);
+                acc0 = fma(decode_val(bitfieldExtract(hi, 12, 16)), xa.y, acc0);
+                acc0 = fma(decode_val(bitfieldExtract(hi,  8, 16)), xb.x, acc0);
+                acc0 = fma(decode_val(u1 >> 16),                   xb.y, acc0);
+
+                acc1 = fma(decode_val(bitfieldExtract(u1, 12, 16)), xa.x, acc1);
+                acc1 = fma(decode_val(bitfieldExtract(u1,  8, 16)), xa.y, acc1);
+                acc1 = fma(decode_val(bitfieldExtract(u1,  4, 16)), xb.x, acc1);
+                acc1 = fma(decode_val(u1 & 0xFFFFu),               xb.y, acc1);
+            }
+        } else {
+            int nw = 8 * bits;
+            int total = 256 * bits;
+            int start0 = ((8 * lane + 1) * bits - 16 + total) % total;
+            int w0 = start0 >> 5;
+            int w1 = (w0 + 1) % nw;
+            int w2 = (w0 + 2) % nw;
+            int o0 = start0 & 31;
+            int o0_comp = 32 - o0;
+            int bits_comp = 32 - bits;
+            bool need_u2 = (o0 + 7 * bits + 16) > 64;
+
+            for (int i = 0; i < kt; i++) {
+                int base_w = (tile_row_base + i) * nw;
+                uint u0 = code_words[base_w + w0];
+                uint u1 = code_words[base_w + w1];
+
+                uint hi, mid;
+                if (o0 == 0) {
+                    hi = u0;
+                    mid = u1;
+                } else if (!need_u2) {
+                    hi = (u0 << o0) | (u1 >> o0_comp);
+                    mid = u1 << o0;
+                } else {
+                    uint u2 = code_words[base_w + w2];
+                    hi = (u0 << o0) | (u1 >> o0_comp);
+                    mid = (u1 << o0) | (u2 >> o0_comp);
+                }
+
+                int xb2 = (i << 3) + cb2;
+                vec2 xa = x_rot2[xb2];
+                vec2 xb = x_rot2[xb2 + 4];
+
+                acc0 = fma(decode_val(hi >> 16), xa.x, acc0); hi = (hi << bits) | (mid >> bits_comp); mid <<= bits;
+                acc0 = fma(decode_val(hi >> 16), xa.y, acc0); hi = (hi << bits) | (mid >> bits_comp); mid <<= bits;
+                acc0 = fma(decode_val(hi >> 16), xb.x, acc0); hi = (hi << bits) | (mid >> bits_comp); mid <<= bits;
+                acc0 = fma(decode_val(hi >> 16), xb.y, acc0); hi = (hi << bits) | (mid >> bits_comp); mid <<= bits;
+
+                acc1 = fma(decode_val(hi >> 16), xa.x, acc1); hi = (hi << bits) | (mid >> bits_comp); mid <<= bits;
+                acc1 = fma(decode_val(hi >> 16), xa.y, acc1); hi = (hi << bits) | (mid >> bits_comp); mid <<= bits;
+                acc1 = fma(decode_val(hi >> 16), xb.x, acc1); hi = (hi << bits) | (mid >> bits_comp); mid <<= bits;
+                acc1 = fma(decode_val(hi >> 16), xb.y, acc1);
+            }
+        }
+    }
+
+#ifdef USE_DP4A
+    acc0 *= 0.25;
+    acc1 *= 0.25;
+#endif
+
+    s_acc0[warp_id][lane] = acc0;
+    s_acc1[warp_id][lane] = acc1;
+    barrier();
+
+    if (lane < 8) {
+        int b = lane << 2;
+        int r0 = (warp_id << 4) + lane;
+        s128[r0]      = s_acc0[warp_id][b] + s_acc0[warp_id][b + 1] + s_acc0[warp_id][b + 2] + s_acc0[warp_id][b + 3];
+        s128[r0 + 8]  = s_acc1[warp_id][b] + s_acc1[warp_id][b + 1] + s_acc1[warp_id][b + 2] + s_acc1[warp_id][b + 3];
+    }
+    barrier();
+
+    // 128-pt block Sylvester FWHT across threads 0..127 (keep barriers uniform across all 256 threads).
+    float v = (tid < 128) ? s128[tid] : 0.0;
+    uint sg = gl_SubgroupSize;
+    for (uint h = 1u; h < 128u && h < sg; h <<= 1u) {
+        if (tid < 128) {
+            float p = subgroupShuffleXor(v, h);
+            v = ((uint(tid) & h) == 0u) ? (v + p) : (p - v);
+        }
+    }
+    for (uint h = sg; h < 128u; h <<= 1u) {
+        if (tid < 128) {
+            s128[tid] = v;
+        }
+        barrier();
+        if (tid < 128) {
+            float p = s128[tid ^ int(h)];
+            v = ((uint(tid) & h) == 0u) ? (v + p) : (p - v);
+        }
+        if ((h << 1u) < 128u) {
+            barrier();
+        }
+    }
+
+    if (tid < 128) {
+        int gi = int(gl_WorkGroupID.x) * 128 + tid;
+        if (gi < N) {
+            y_out[out_offset + gi] = (v * inversesqrt(128.0)) * post[gi];
+        }
+    }
+}

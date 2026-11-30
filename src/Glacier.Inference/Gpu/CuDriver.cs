@@ -16,8 +16,12 @@ public static partial class CuDriver
     public const uint CU_MEMHOSTALLOC_DEVICEMAP = 0x02;
     public const uint CU_MEMHOSTALLOC_WRITECOMBINED = 0x04;
 
+    public const int CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT = 16;
     public const int CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75;
     public const int CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = 76;
+
+    public const int CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_MEMORY_SIZE = 8;
+    public const int CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVE_OUT = 9;
 
     static CuDriver()
     {
@@ -107,6 +111,9 @@ public static partial class CuDriver
     [LibraryImport(CudaLib, EntryPoint = "cuModuleGetGlobal_v2", StringMarshalling = StringMarshalling.Utf8)]
     public static partial int ModuleGetGlobal(out IntPtr dptr, out nuint bytes, IntPtr hmod, string name);
 
+    [LibraryImport(CudaLib, EntryPoint = "cuFuncSetAttribute")]
+    public static partial int FuncSetAttribute(IntPtr hfunc, int attrib, int value);
+
     [LibraryImport(CudaLib, EntryPoint = "cuMemAlloc_v2")]
     public static partial int MemAlloc(out IntPtr dptr, nuint bytesize);
 
@@ -145,6 +152,10 @@ public static partial class CuDriver
     [SuppressGCTransition]
     [LibraryImport(CudaLib, EntryPoint = "cuMemcpyHtoDAsync_v2")]
     public static partial int MemcpyHtoDAsync(IntPtr dstDevice, IntPtr srcHost, nuint byteCount, IntPtr hStream);
+
+    [SuppressGCTransition]
+    [LibraryImport(CudaLib, EntryPoint = "cuMemcpyDtoHAsync_v2")]
+    public static partial int MemcpyDtoHAsync(IntPtr dstHost, IntPtr srcDevice, nuint byteCount, IntPtr hStream);
 
     [SuppressGCTransition]
     [LibraryImport(CudaLib, EntryPoint = "cuMemsetD8_v2")]

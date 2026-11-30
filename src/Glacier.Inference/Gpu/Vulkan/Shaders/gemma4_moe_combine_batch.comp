@@ -1,0 +1,23 @@
+#version 450
+// Batched Gemma 4 MoE expert reduction:
+// outBuf[b * dim + d] = sum_k down[(b * topK + k) * dim + d] * tw[b * topK + k] * (hasDownScale ? downScale[idx[b * topK + k]] : 1.0)
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) writeonly buffer OutBuf { float outBuf[]; };
+layout(std430, binding = 1) readonly buffer Down { float down[]; };
+layout(std430, binding = 2) readonly buffer TW { float tw[]; };
+layout(std430, binding = 3) readonly buffer Idx { uint idx[]; };
+layout(std430, binding = 4) readonly buffer DS { float downScale[]; };
+layout(push_constant) uniform PC { uint dim; uint topK; uint hasDownScale; uint B; } pc;
+void main() {
+    uint d = gl_GlobalInvocationID.x;
+    uint b = gl_WorkGroupID.y;
+    if (d >= pc.dim || b >= pc.B) return;
+    uint pairBase = b * pc.topK;
+    float acc = 0.0;
+    for (uint k = 0u; k < pc.topK; k++) {
+        uint pair = pairBase + k;
+        float sc = (pc.hasDownScale != 0u) ? downScale[idx[pair]] : 1.0;
+        acc += down[pair * pc.dim + d] * (tw[pair] * sc);
+    }
+    outBuf[b * pc.dim + d] = acc;
+}

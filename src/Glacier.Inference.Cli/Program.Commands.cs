@@ -22,8 +22,20 @@ public static partial class Program
 
         var devices = DeviceManager.GetDevices();
         var (activeDevice, activeEngine) = GlacierSettings.ResolveTarget(null, null);
+        NpuSidecarEndpoint? activeSidecar = null;
+        if (devices.Any(d => d.IsNpu))
+        {
+            try
+            {
+                activeSidecar = NpuSidecarDiscovery.ProbeAsync(perEndpointTimeout: TimeSpan.FromMilliseconds(250)).GetAwaiter().GetResult();
+            }
+            catch
+            {
+                // Keep device enumeration resilient if loopback probe fails
+            }
+        }
 
-        WriteDevicesReport(devices, activeDevice, activeEngine, Console.Out, useColors: true);
+        WriteDevicesReport(devices, activeDevice, activeEngine, Console.Out, useColors: true, activeSidecar: activeSidecar);
         return 0;
     }
 
@@ -49,7 +61,8 @@ public static partial class Program
         DeviceInfo activeDevice,
         InferenceEngineType activeEngine,
         TextWriter output,
-        bool useColors = false)
+        bool useColors = false,
+        NpuSidecarEndpoint? activeSidecar = null)
     {
         if (useColors) Console.ForegroundColor = ConsoleColor.Cyan;
         output.WriteLine("============================================================================================================");
@@ -77,8 +90,23 @@ public static partial class Program
         output.WriteLine(new string('-', 108));
         if (devices.Any(d => d.IsNpu))
         {
-            if (useColors) Console.ForegroundColor = ConsoleColor.Cyan;
-            output.WriteLine("* NPU Sidecar detected: run 'flm serve <model>' (FastFlowLM) or 'lemonade-server' and offload critic/RAG:");
+            if (useColors) Console.ForegroundColor = activeSidecar != null ? ConsoleColor.Green : ConsoleColor.Cyan;
+            if (activeSidecar != null)
+            {
+                string modelSummary = activeSidecar.Models.Count > 0
+                    ? string.Join(", ", activeSidecar.Models.Take(6))
+                    : "(none loaded yet)";
+                string draftExample = activeSidecar.PrimaryModel ?? "qwen3.5:0.8b";
+                output.WriteLine($"* NPU Sidecar ONLINE: {activeSidecar.Runtime} @ {activeSidecar.BaseUrl} ({activeSidecar.LatencyMs:F1} ms) | Models: {modelSummary}");
+                output.WriteLine($"  glacier-ai bench --engine npusidecar -m {draftExample} -n 64");
+                output.WriteLine($"  glacier-ai bench <model.gguf> --speculative npu --draft-model {draftExample} --draft-tokens 4");
+            }
+            else
+            {
+                output.WriteLine("* NPU Sidecar detected: run 'flm serve <model>' (FastFlowLM) or 'lemonade-server' and run NPU or speculative draft:");
+                output.WriteLine("  glacier-ai bench --engine npusidecar -m qwen3.5:4b -n 64");
+                output.WriteLine("  glacier-ai bench <model.gguf> --speculative npu --draft-model qwen3.5:0.8b");
+            }
             output.WriteLine("  glacier-ai bounce --primary http://127.0.0.1:11434 --critic auto-npu");
             if (useColors) Console.ResetColor();
         }

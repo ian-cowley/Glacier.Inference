@@ -1,0 +1,276 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_integer_dot_product : require
+
+// NariQ Trellis Dual-Tile 16x16x16 Cooperative Matrix GEMM (RDNA 3.5 WMMA / wave64):
+// Computes two 16-row output tiles per workgroup (Gx = (N + 31) / 32, Gy = (B + 15) / 16):
+//   - Half-wave 0 (tid 0..31) decodes weight tile J0 -> sW[0]
+//   - Half-wave 1 (tid 32..63) simultaneously decodes weight tile J1 -> sW[1]
+//   - All 64 lanes load x_rot once into sX (scaled by 16x to prevent FP16 subnormal flush) and reuse it across both tiles.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer BufCode { uint code_words[]; };
+layout(set = 0, binding = 1) readonly buffer BufX    { float x_rot[]; };
+layout(set = 0, binding = 2) writeonly buffer BufY   { float y_rot[]; };
+
+layout(push_constant) uniform PC {
+    int K;
+    int N;
+    int bits;
+    int B;
+};
+
+shared float16_t sW[2][256];
+shared float16_t sX[256];
+shared float sC0[256];
+shared float sC1[256];
+
+float16_t decode_val_f16(uint st) {
+    uint xv = st * 0x83DCD12Du;
+    uint d4 = dotPacked4x8EXT(xv & 0xFCFCFCFCu, 0x01010101u);
+    return float16_t((uintBitsToFloat(0x4B000000u + d4) - 8389112.0) * 0.25);
+}
+
+void store_tile_weights(int tileIdx, int lane, float16_t w0, float16_t w1, float16_t w2, float16_t w3,
+                        float16_t w4, float16_t w5, float16_t w6, float16_t w7) {
+    int r = lane >> 2;
+    int k0 = (lane & 3) << 1;
+    int row0 = r * 16 + k0;
+    int row8 = (r + 8) * 16 + k0;
+    sW[tileIdx][row0]     = w0;
+    sW[tileIdx][row0 + 1] = w1;
+    sW[tileIdx][row0 + 8] = w2;
+    sW[tileIdx][row0 + 9] = w3;
+    sW[tileIdx][row8]     = w4;
+    sW[tileIdx][row8 + 1] = w5;
+    sW[tileIdx][row8 + 8] = w6;
+    sW[tileIdx][row8 + 9] = w7;
+}
+
+void main() {
+    int tid = int(gl_LocalInvocationID.x);
+    int warpTile = tid >> 5; // 0 for J0, 1 for J1
+    int lane = tid & 31;
+    int J0 = int(gl_WorkGroupID.x) * 2;
+    int J1 = J0 + 1;
+    int bBase = int(gl_WorkGroupID.y) * 16;
+    int bCnt = min(16, B - bBase);
+    if (J0 * 16 >= N || bCnt <= 0) return;
+
+    bool hasJ1 = (J1 * 16) < N;
+    int myJ = (warpTile == 0) ? J0 : J1;
+    bool activeW = (myJ * 16) < N;
+    int kt = K >> 4;
+    int tile_row_base = myJ * kt;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mC0 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mC1 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    if (bits == 2) {
+        int start0 = (16 * lane + 498) & 511;
+        int w0_idx = start0 >> 5;
+        int w1_idx = (w0_idx + 1) & 15;
+        bool odd_lane = (lane & 1) != 0;
+
+        for (int i = 0; i < kt; i++) {
+            if (activeW) {
+                int base_w = (tile_row_base + i) << 4;
+                uint u0 = code_words[base_w + w0_idx];
+                uint u1 = code_words[base_w + w1_idx];
+                uint hi = odd_lane ? (u0 << 2) : ((u0 << 18) | (u1 >> 14));
+                store_tile_weights(
+                    warpTile, lane,
+                    decode_val_f16(hi >> 16),
+                    decode_val_f16(bitfieldExtract(hi, 14, 16)),
+                    decode_val_f16(bitfieldExtract(hi, 12, 16)),
+                    decode_val_f16(bitfieldExtract(hi, 10, 16)),
+                    decode_val_f16(bitfieldExtract(hi,  8, 16)),
+                    decode_val_f16(bitfieldExtract(hi,  6, 16)),
+                    decode_val_f16(bitfieldExtract(hi,  4, 16)),
+                    decode_val_f16(bitfieldExtract(hi,  2, 16)));
+            }
+            for (int m = 0; m < 4; m++) {
+                int idx = tid + 64 * m;
+                int tok = idx >> 4;
+                int kk = idx & 15;
+                sX[idx] = (tok < bCnt) ? float16_t(x_rot[(bBase + tok) * K + (i << 4) + kk] * 16.0) : float16_t(0.0);
+            }
+            barrier();
+
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB;
+            coopMatLoad(mB, sX, 0u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(mA, sW[0], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            mC0 = coopMatMulAdd(mA, mB, mC0);
+            if (hasJ1) {
+                coopMatLoad(mA, sW[1], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                mC1 = coopMatMulAdd(mA, mB, mC1);
+            }
+            barrier();
+        }
+    } else if (bits == 3) {
+        int start0 = ((8 * lane + 1) * 3 - 16 + 768) % 768;
+        int w0_idx = start0 >> 5;
+        int w1_idx = (w0_idx == 23) ? 0 : (w0_idx + 1);
+        int o0 = start0 & 31;
+        int o0_comp = 32 - o0;
+
+        for (int i = 0; i < kt; i++) {
+            if (activeW) {
+                int base_w = (tile_row_base + i) * 24;
+                uint u0 = code_words[base_w + w0_idx];
+                uint u1 = code_words[base_w + w1_idx];
+                uint hi = (u0 << o0) | (u1 >> o0_comp);
+                uint mid = u1 << o0;
+                store_tile_weights(
+                    warpTile, lane,
+                    decode_val_f16(hi >> 16),
+                    decode_val_f16(bitfieldExtract(hi, 13, 16)),
+                    decode_val_f16(bitfieldExtract(hi, 10, 16)),
+                    decode_val_f16(bitfieldExtract(hi,  7, 16)),
+                    decode_val_f16(bitfieldExtract(hi,  4, 16)),
+                    decode_val_f16(bitfieldExtract(hi,  1, 16)),
+                    decode_val_f16(((hi << 2) & 0xFFFFu) | (mid >> 30)),
+                    decode_val_f16(((hi << 5) & 0xFFFFu) | (mid >> 27)));
+            }
+            for (int m = 0; m < 4; m++) {
+                int idx = tid + 64 * m;
+                int tok = idx >> 4;
+                int kk = idx & 15;
+                sX[idx] = (tok < bCnt) ? float16_t(x_rot[(bBase + tok) * K + (i << 4) + kk] * 16.0) : float16_t(0.0);
+            }
+            barrier();
+
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB;
+            coopMatLoad(mB, sX, 0u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(mA, sW[0], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            mC0 = coopMatMulAdd(mA, mB, mC0);
+            if (hasJ1) {
+                coopMatLoad(mA, sW[1], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                mC1 = coopMatMulAdd(mA, mB, mC1);
+            }
+            barrier();
+        }
+    } else if (bits == 4) {
+        int w0_idx = (lane + 31) & 31;
+        int w1_idx = lane;
+
+        for (int i = 0; i < kt; i++) {
+            if (activeW) {
+                int base_w = (tile_row_base + i) << 5;
+                uint u0 = code_words[base_w + w0_idx];
+                uint u1 = code_words[base_w + w1_idx];
+                uint hi = (u0 << 20) | (u1 >> 12);
+                store_tile_weights(
+                    warpTile, lane,
+                    decode_val_f16(hi >> 16),
+                    decode_val_f16(bitfieldExtract(hi, 12, 16)),
+                    decode_val_f16(bitfieldExtract(hi,  8, 16)),
+                    decode_val_f16(u1 >> 16),
+                    decode_val_f16(bitfieldExtract(u1, 12, 16)),
+                    decode_val_f16(bitfieldExtract(u1,  8, 16)),
+                    decode_val_f16(bitfieldExtract(u1,  4, 16)),
+                    decode_val_f16(u1 & 0xFFFFu));
+            }
+            for (int m = 0; m < 4; m++) {
+                int idx = tid + 64 * m;
+                int tok = idx >> 4;
+                int kk = idx & 15;
+                sX[idx] = (tok < bCnt) ? float16_t(x_rot[(bBase + tok) * K + (i << 4) + kk] * 16.0) : float16_t(0.0);
+            }
+            barrier();
+
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB;
+            coopMatLoad(mB, sX, 0u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(mA, sW[0], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            mC0 = coopMatMulAdd(mA, mB, mC0);
+            if (hasJ1) {
+                coopMatLoad(mA, sW[1], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                mC1 = coopMatMulAdd(mA, mB, mC1);
+            }
+            barrier();
+        }
+    } else {
+        int nw = 8 * bits;
+        int total = 256 * bits;
+        int start0 = ((8 * lane + 1) * bits - 16 + total) % total;
+        int w0_idx = start0 >> 5;
+        int w1_idx = (w0_idx + 1) % nw;
+        int w2_idx = (w0_idx + 2) % nw;
+        int o0 = start0 & 31;
+        int o0_comp = 32 - o0;
+        int bits_comp = 32 - bits;
+        bool need_u2 = (o0 + 7 * bits + 16) > 64;
+
+        for (int i = 0; i < kt; i++) {
+            if (activeW) {
+                int base_w = (tile_row_base + i) * nw;
+                uint u0 = code_words[base_w + w0_idx];
+                uint u1 = code_words[base_w + w1_idx];
+                uint hi, mid;
+                if (o0 == 0) {
+                    hi = u0;
+                    mid = u1;
+                } else if (!need_u2) {
+                    hi = (u0 << o0) | (u1 >> o0_comp);
+                    mid = u1 << o0;
+                } else {
+                    uint u2 = code_words[base_w + w2_idx];
+                    hi = (u0 << o0) | (u1 >> o0_comp);
+                    mid = (u1 << o0) | (u2 >> o0_comp);
+                }
+                float16_t wt0 = decode_val_f16(hi >> 16); hi = (hi << bits) | (mid >> bits_comp); mid <<= bits;
+                float16_t wt1 = decode_val_f16(hi >> 16); hi = (hi << bits) | (mid >> bits_comp); mid <<= bits;
+                float16_t wt2 = decode_val_f16(hi >> 16); hi = (hi << bits) | (mid >> bits_comp); mid <<= bits;
+                float16_t wt3 = decode_val_f16(hi >> 16); hi = (hi << bits) | (mid >> bits_comp); mid <<= bits;
+                float16_t wt4 = decode_val_f16(hi >> 16); hi = (hi << bits) | (mid >> bits_comp); mid <<= bits;
+                float16_t wt5 = decode_val_f16(hi >> 16); hi = (hi << bits) | (mid >> bits_comp); mid <<= bits;
+                float16_t wt6 = decode_val_f16(hi >> 16); hi = (hi << bits) | (mid >> bits_comp); mid <<= bits;
+                float16_t wt7 = decode_val_f16(hi >> 16);
+                store_tile_weights(warpTile, lane, wt0, wt1, wt2, wt3, wt4, wt5, wt6, wt7);
+            }
+            for (int m = 0; m < 4; m++) {
+                int idx = tid + 64 * m;
+                int tok = idx >> 4;
+                int kk = idx & 15;
+                sX[idx] = (tok < bCnt) ? float16_t(x_rot[(bBase + tok) * K + (i << 4) + kk] * 16.0) : float16_t(0.0);
+            }
+            barrier();
+
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB;
+            coopMatLoad(mB, sX, 0u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(mA, sW[0], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            mC0 = coopMatMulAdd(mA, mB, mC0);
+            if (hasJ1) {
+                coopMatLoad(mA, sW[1], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+                mC1 = coopMatMulAdd(mA, mB, mC1);
+            }
+            barrier();
+        }
+    }
+
+    coopMatStore(mC0, sC0, 0u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+    if (hasJ1) coopMatStore(mC1, sC1, 0u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+    barrier();
+    for (int m = 0; m < 4; m++) {
+        int idx = tid + 64 * m;
+        int tok = idx >> 4;
+        int r = idx & 15;
+        if (tok < bCnt) {
+            int row0 = J0 * 16 + r;
+            if (row0 < N) y_rot[(bBase + tok) * N + row0] = sC0[idx] * 0.0625;
+            if (hasJ1) {
+                int row1 = J1 * 16 + r;
+                if (row1 < N) y_rot[(bBase + tok) * N + row1] = sC1[idx] * 0.0625;
+            }
+        }
+    }
+}

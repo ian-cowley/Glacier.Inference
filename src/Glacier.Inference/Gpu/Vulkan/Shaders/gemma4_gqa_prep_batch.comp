@@ -1,0 +1,106 @@
+#version 450
+// Batched Gemma 4 GQA attention prep for B tokens: supports headDim <= 512, Q/K weighted RMSNorm,
+// unweighted V RMSNorm, NEOX RoPE with optional proportional ropeFreqs.
+// Grid: gl_WorkGroupID.x in [0, nQ + 2*nKv), gl_WorkGroupID.y = token b in [0, B).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer QR { float qRaw[]; };     // [B][nQ][headDim]
+layout(std430, binding = 1) readonly buffer KR { float kRaw[]; };     // [B][nKv][headDim]
+layout(std430, binding = 2) readonly buffer VR { float vRaw[]; };     // [B][nKv][headDim]
+layout(std430, binding = 3) readonly buffer QN { float qNormW[]; };   // [headDim]
+layout(std430, binding = 4) readonly buffer KN { float kNormW[]; };   // [headDim]
+layout(std430, binding = 5) readonly buffer RF { float ropeFreqs[]; };// [headDim/2]
+layout(std430, binding = 6) writeonly buffer QO { float qOut[]; };    // [B][nQ][headDim]
+layout(std430, binding = 7) buffer KC { float kCache[]; };            // [nKv][maxSeq][headDim]
+layout(std430, binding = 8) buffer VC { float vCache[]; };            // [nKv][maxSeq][headDim]
+layout(push_constant) uniform PC {
+    uint startPos; uint nQ; uint nKv; uint maxSeq;
+    uint headDim; uint ropeDim; uint hasQkNorm; uint hasVNorm;
+    uint hasRopeFreqs; float eps; float freqBase; uint B;
+} pc;
+
+shared float sh[512];
+shared float red[256];
+
+float rmsScale2(float v0, float v1, uint d0, uint d1) {
+    uint t = gl_LocalInvocationID.x;
+    float s = (d0 < pc.headDim ? v0 * v0 : 0.0) + (d1 < pc.headDim ? v1 * v1 : 0.0);
+    red[t] = s;
+    barrier();
+    for (uint o = 128u; o > 0u; o >>= 1) { if (t < o) red[t] += red[t + o]; barrier(); }
+    float r = inversesqrt(red[0] / float(pc.headDim) + pc.eps);
+    barrier();
+    return r;
+}
+
+float ropeApply(uint d, uint pos) {
+    if (d >= pc.ropeDim) return sh[d];
+    uint half_ = pc.ropeDim / 2u;
+    uint i = d % half_;
+    float baseFreq = 1.0 / pow(pc.freqBase, float(2u * i) / float(pc.ropeDim));
+    float freq = baseFreq;
+    if (pc.hasRopeFreqs != 0u) {
+        float rf = ropeFreqs[i];
+        freq = (isinf(rf) || rf <= 0.0) ? 0.0 : (baseFreq / rf);
+    }
+    float theta = float(pos) * freq;
+    float c = cos(theta), s = sin(theta);
+    float a = sh[i], b = sh[i + half_];
+    return d < half_ ? a * c - b * s : a * s + b * c;
+}
+
+void main() {
+    uint w = gl_WorkGroupID.x;
+    uint b = gl_WorkGroupID.y;
+    if (b >= pc.B) return;
+    uint pos = pc.startPos + b;
+    uint d0 = gl_LocalInvocationID.x;
+    uint d1 = d0 + 256u;
+
+    if (w < pc.nQ) {
+        uint base = (b * pc.nQ + w) * pc.headDim;
+        float v0 = (d0 < pc.headDim) ? qRaw[base + d0] : 0.0;
+        float v1 = (d1 < pc.headDim) ? qRaw[base + d1] : 0.0;
+        if (pc.hasQkNorm != 0u) {
+            float r = rmsScale2(v0, v1, d0, d1);
+            if (d0 < pc.headDim) sh[d0] = v0 * r * qNormW[d0];
+            if (d1 < pc.headDim) sh[d1] = v1 * r * qNormW[d1];
+        } else {
+            if (d0 < pc.headDim) sh[d0] = v0;
+            if (d1 < pc.headDim) sh[d1] = v1;
+        }
+        barrier();
+        if (d0 < pc.headDim) qOut[base + d0] = ropeApply(d0, pos);
+        if (d1 < pc.headDim) qOut[base + d1] = ropeApply(d1, pos);
+    } else if (w < pc.nQ + pc.nKv) {
+        uint kh = w - pc.nQ;
+        uint base = (b * pc.nKv + kh) * pc.headDim;
+        uint dst = (kh * pc.maxSeq + pos) * pc.headDim;
+        float v0 = (d0 < pc.headDim) ? kRaw[base + d0] : 0.0;
+        float v1 = (d1 < pc.headDim) ? kRaw[base + d1] : 0.0;
+        if (pc.hasQkNorm != 0u) {
+            float r = rmsScale2(v0, v1, d0, d1);
+            if (d0 < pc.headDim) sh[d0] = v0 * r * kNormW[d0];
+            if (d1 < pc.headDim) sh[d1] = v1 * r * kNormW[d1];
+        } else {
+            if (d0 < pc.headDim) sh[d0] = v0;
+            if (d1 < pc.headDim) sh[d1] = v1;
+        }
+        barrier();
+        if (d0 < pc.headDim) kCache[dst + d0] = ropeApply(d0, pos);
+        if (d1 < pc.headDim) kCache[dst + d1] = ropeApply(d1, pos);
+    } else {
+        uint kh = w - pc.nQ - pc.nKv;
+        uint base = (b * pc.nKv + kh) * pc.headDim;
+        uint dst = (kh * pc.maxSeq + pos) * pc.headDim;
+        float v0 = (d0 < pc.headDim) ? vRaw[base + d0] : 0.0;
+        float v1 = (d1 < pc.headDim) ? vRaw[base + d1] : 0.0;
+        if (pc.hasVNorm != 0u) {
+            float r = rmsScale2(v0, v1, d0, d1);
+            if (d0 < pc.headDim) vCache[dst + d0] = v0 * r;
+            if (d1 < pc.headDim) vCache[dst + d1] = v1 * r;
+        } else {
+            if (d0 < pc.headDim) vCache[dst + d0] = v0;
+            if (d1 < pc.headDim) vCache[dst + d1] = v1;
+        }
+    }
+}

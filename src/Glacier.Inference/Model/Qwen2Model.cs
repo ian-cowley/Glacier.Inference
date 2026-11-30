@@ -119,14 +119,14 @@ public sealed unsafe partial class Qwen2Model : CpuModelBase
             else
             {
                 _yarnMscale = QuantKernels.ComputeYarnMscale(factor, mscale: 1.0f, mscaleAllDim: logMul / 0.1f);
-                _attnScale = 1.0f / MathF.Sqrt(_headDim);
+                _attnScale = weights.AttentionScale > 0f ? weights.AttentionScale : (1.0f / MathF.Sqrt(_headDim));
             }
         }
         else
         {
             _yarnInvFreq = null;
             _yarnMscale = 1.0f;
-            _attnScale = 1.0f / MathF.Sqrt(_headDim);
+            _attnScale = weights.AttentionScale > 0f ? weights.AttentionScale : (1.0f / MathF.Sqrt(_headDim));
         }
 
         // Batch attention scratch buffers

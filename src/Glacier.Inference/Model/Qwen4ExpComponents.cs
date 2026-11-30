@@ -335,6 +335,26 @@ public sealed unsafe class PleLayerProcessor : IDisposable
         ((long)_prevTokens.Length * sizeof(int)) +
         ((long)_pleLayerCount * _historySlots * _hcDim * sizeof(float));
 
+    public void SavePreviousTokens(Span<byte> destination)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        int prevBytes = _prevTokens.Length * sizeof(int);
+        if (destination.Length < prevBytes)
+            throw new ArgumentException($"Destination too small ({destination.Length} < {prevBytes}).", nameof(destination));
+        if (prevBytes > 0)
+            MemoryMarshal.AsBytes(_prevTokens.AsSpan()).CopyTo(destination);
+    }
+
+    public void RestorePreviousTokens(ReadOnlySpan<byte> source)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        int prevBytes = _prevTokens.Length * sizeof(int);
+        if (source.Length < prevBytes)
+            throw new ArgumentException($"Source too small ({source.Length} < {prevBytes}).", nameof(source));
+        if (prevBytes > 0)
+            source.Slice(0, prevBytes).CopyTo(MemoryMarshal.AsBytes(_prevTokens.AsSpan()));
+    }
+
     /// <summary>
     /// Populates the oldest-first n-gram predecessor window after pushing <paramref name="tokensConsumed"/>
     /// leading tokens from <paramref name="batchTokens"/> onto <paramref name="initialPrev"/>.

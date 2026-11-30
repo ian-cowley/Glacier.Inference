@@ -1,0 +1,202 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+
+// Cooperative-matrix quantised GEMM (pre-packed/on-the-fly dequant -> 16x16x16 FP16->FP32 MMA):
+//   Y[b, row] = sum_k W[row, k] * X[b, k]
+// Compile with -DQTYPE=0 (Q4_K), 2 (Q6_K), 3 (Q8_0), 9 (Q4_0), 12 (GgmlQ2_0).
+// Dispatch: gx = (B + 15) / 16, gy = (N + 31) / 32, local_size_x = 64 (1 wave64 subgroup).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, binding = 1) readonly buffer X { float x[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC { uint K; uint N; uint B; } pc;
+
+shared float16_t sX[256];
+shared float16_t sW0[256];
+shared float16_t sW1[256];
+shared float sC0[256];
+shared float sC1[256];
+
+const float ACT_SCALE = 16.0;
+const float INV_ACT_SCALE = 0.0625;
+
+uint u32at(uint o) {
+    uint i = o >> 2, s = (o & 3u) * 8u;
+    uint a = w[i];
+    return s == 0u ? a : ((a >> s) | (w[i + 1u] << (32u - s)));
+}
+float halfAt(uint o) {
+    uint i = o >> 2, rem = o & 3u;
+    uint a = w[i];
+    uint v = rem <= 2u ? (a >> (rem * 8u)) : ((a >> 24) | (w[i + 1u] << 8));
+    return unpackHalf2x16(v & 0xFFFFu).x;
+}
+
+#if QTYPE == 0
+uint sbk(uint j, uint s0, uint s1, uint s2) {
+    uint word = j < 4u ? s0 : (j < 8u ? s1 : s2);
+    return (word >> ((j & 3u) * 8u)) & 0xFFu;
+}
+void scaleMinK(uint j, uint s0, uint s1, uint s2, out float sc, out float mn) {
+    if (j < 4u) {
+        sc = float(sbk(j, s0, s1, s2) & 63u);
+        mn = float(sbk(j + 4u, s0, s1, s2) & 63u);
+    } else {
+        sc = float((sbk(j + 4u, s0, s1, s2) & 0x0Fu) | ((sbk(j - 4u, s0, s1, s2) >> 6) << 4));
+        mn = float((sbk(j + 4u, s0, s1, s2) >> 4) | ((sbk(j, s0, s1, s2) >> 6) << 4));
+    }
+}
+#endif
+
+vec4 dequant4(uint row, uint k) {
+    if (row >= pc.N) return vec4(0.0);
+#if QTYPE == 0
+    uint nb = pc.K >> 8;
+    uint blk = k >> 8;
+    uint e = k & 255u;
+    uint g = e >> 6;
+    uint hi = (e >> 5) & 1u;
+    uint l = e & 31u;
+    uint wi4 = ((row * nb + blk) * 144u) >> 2;
+    vec2 dm = unpackHalf2x16(w[wi4]);
+    float sc, mn;
+    scaleMinK(2u * g + hi, w[wi4 + 1u], w[wi4 + 2u], w[wi4 + 3u], sc, mn);
+    float dl = dm.x * sc;
+    float ml = dm.y * mn;
+    uint q = w[wi4 + 4u + g * 8u + (l >> 2)];
+    vec4 qv = hi == 0u
+        ? vec4(float(q & 15u), float((q >> 8) & 15u), float((q >> 16) & 15u), float((q >> 24) & 15u))
+        : vec4(float((q >> 4) & 15u), float((q >> 12) & 15u), float((q >> 20) & 15u), float((q >> 28) & 15u));
+    return dl * qv - vec4(ml);
+#elif QTYPE == 2
+    uint nb = pc.K >> 8;
+    uint blk = k >> 8;
+    uint e = k & 255u;
+    uint n = e >> 7;
+    uint r = e & 127u;
+    uint qd = r >> 5;
+    uint l = r & 31u;
+    uint is = l >> 4;
+    uint bo = (row * nb + blk) * 210u;
+    float d = halfAt(bo + 208u);
+    uint qlB = bo + n * 64u + ((qd & 1u) != 0u ? 32u : 0u);
+    uint qhB = bo + 128u + n * 32u;
+    uint sci = is + qd * 2u;
+    uint scB = bo + 192u + n * 8u;
+    uint qlWord = u32at(qlB + l);
+    uint qhWord = u32at(qhB + l);
+    int sc = bitfieldExtract(int(u32at(scB + (sci & ~3u))), int((sci & 3u) * 8u), 8);
+    uint qhShift = qd * 2u;
+    uint nibShift = (qd < 2u) ? 0u : 4u;
+    vec4 qv = vec4(
+        float(int((((qlWord >> 0u) >> nibShift) & 15u) | (((qhWord >> (0u + qhShift)) & 3u) << 4)) - 32),
+        float(int((((qlWord >> 8u) >> nibShift) & 15u) | (((qhWord >> (8u + qhShift)) & 3u) << 4)) - 32),
+        float(int((((qlWord >> 16u) >> nibShift) & 15u) | (((qhWord >> (16u + qhShift)) & 3u) << 4)) - 32),
+        float(int((((qlWord >> 24u) >> nibShift) & 15u) | (((qhWord >> (24u + qhShift)) & 3u) << 4)) - 32));
+    return (d * float(sc)) * qv;
+#elif QTYPE == 3
+    uint nb = pc.K >> 5;
+    uint blk = k >> 5;
+    uint j = (k & 31u) >> 2;
+    uint bo = (row * nb + blk) * 34u;
+    float d = halfAt(bo);
+    uint q = u32at(bo + 2u + 4u * j);
+    return d * vec4(bitfieldExtract(int(q), 0, 8), bitfieldExtract(int(q), 8, 8),
+                    bitfieldExtract(int(q), 16, 8), bitfieldExtract(int(q), 24, 8));
+#elif QTYPE == 9
+    uint nb = pc.K >> 5;
+    uint blk = k >> 5;
+    uint j = (k & 31u) >> 2;
+    uint bo = (row * nb + blk) * 18u;
+    float d = halfAt(bo);
+    uint qword = u32at(bo + 2u + (j & 3u) * 4u);
+    vec4 qv = j < 4u
+        ? vec4(float(int(qword & 0xFu) - 8), float(int((qword >> 8) & 0xFu) - 8), float(int((qword >> 16) & 0xFu) - 8), float(int((qword >> 24) & 0xFu) - 8))
+        : vec4(float(int((qword >> 4) & 0xFu) - 8), float(int((qword >> 12) & 0xFu) - 8), float(int((qword >> 20) & 0xFu) - 8), float(int((qword >> 28) & 0xFu) - 8));
+    return d * qv;
+#elif QTYPE == 12
+    uint nb = pc.K >> 6;
+    uint blk = k >> 6;
+    uint j = (k & 63u) >> 2;
+    uint bo = (row * nb + blk) * 18u;
+    float d = halfAt(bo);
+    uint qbyte = (u32at(bo + 2u + (j & ~3u)) >> ((j & 3u) * 8u)) & 0xFFu;
+    return d * vec4(float(int(qbyte & 3u) - 1), float(int((qbyte >> 2) & 3u) - 1),
+                    float(int((qbyte >> 4) & 3u) - 1), float(int((qbyte >> 6) & 3u) - 1));
+#endif
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint bBase = gl_WorkGroupID.x * 16u;
+    uint rowBase = gl_WorkGroupID.y * 32u;
+    if (bBase >= pc.B || rowBase >= pc.N) return;
+
+    uint rLoc = t & 15u;
+    uint kQuad = t >> 4;
+    uint kOff = kQuad * 4u;
+    uint sWBase = rLoc * 16u + kOff;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc0 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc1 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    for (uint kBase = 0u; kBase < pc.K; kBase += 16u) {
+        // Load 16x16 X tile (4 elements per thread)
+        for (uint c = 0u; c < 4u; c++) {
+            uint idx = t + c * 64u;
+            uint tok = idx >> 4;
+            uint kk = idx & 15u;
+            float xv = (bBase + tok < pc.B) ? x[(bBase + tok) * pc.K + kBase + kk] : 0.0;
+            sX[idx] = float16_t(clamp(xv * ACT_SCALE, -65000.0, 65000.0));
+        }
+
+        // Dequantize 4 K-elements for row0 and row16 into sW0 and sW1
+        uint k = kBase + kOff;
+        vec4 w0 = dequant4(rowBase + rLoc, k);
+        sW0[sWBase + 0u] = float16_t(w0.x);
+        sW0[sWBase + 1u] = float16_t(w0.y);
+        sW0[sWBase + 2u] = float16_t(w0.z);
+        sW0[sWBase + 3u] = float16_t(w0.w);
+
+        vec4 w1 = dequant4(rowBase + 16u + rLoc, k);
+        sW1[sWBase + 0u] = float16_t(w1.x);
+        sW1[sWBase + 1u] = float16_t(w1.y);
+        sW1[sWBase + 2u] = float16_t(w1.z);
+        sW1[sWBase + 3u] = float16_t(w1.w);
+
+        barrier();
+
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB0;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB1;
+        coopMatLoad(mA, sX, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(mB0, sW0, 0u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(mB1, sW1, 0u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+        acc0 = coopMatMulAdd(mA, mB0, acc0);
+        acc1 = coopMatMulAdd(mA, mB1, acc1);
+
+        barrier();
+    }
+
+    coopMatStore(acc0, sC0, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(acc1, sC1, 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+
+    for (uint c = 0u; c < 4u; c++) {
+        uint idx = t + c * 64u;
+        uint tok = idx >> 4;
+        uint rLocOut = idx & 15u;
+        if (bBase + tok < pc.B) {
+            if (rowBase + rLocOut < pc.N)
+                y[(bBase + tok) * pc.N + rowBase + rLocOut] = sC0[idx] * INV_ACT_SCALE;
+            if (rowBase + 16u + rLocOut < pc.N)
+                y[(bBase + tok) * pc.N + rowBase + 16u + rLocOut] = sC1[idx] * INV_ACT_SCALE;
+        }
+    }
+}

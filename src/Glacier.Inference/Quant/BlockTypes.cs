@@ -35,6 +35,18 @@ public unsafe struct BlockQ5_0
 }
 
 /// <summary>
+/// Q5_1 quantization block: 32 elements in 24 bytes (FP16 scale, FP16 min, uint32 high bits, 16 bytes 4-bit nibbles).
+/// </summary>
+[StructLayout(LayoutKind.Sequential, Pack = 1)]
+public unsafe struct BlockQ5_1
+{
+    public Half Delta;
+    public Half Min;
+    public uint Qh;
+    public fixed byte Qs[16];
+}
+
+/// <summary>
 /// Q4_K quantization super-block: 256 elements in 144 bytes.
 /// Contains scales, offsets, and 4-bit weights for 8 sub-blocks of 32.
 /// </summary>
@@ -279,6 +291,27 @@ public unsafe struct BlockQ8NVFP4
     public fixed sbyte Qs[64];   // [s0_lo(8), s1_lo(8), s2_lo(8), s3_lo(8), s0_hi(8), s1_hi(8), s2_hi(8), s3_hi(8)]
     public fixed float Dx[16];   // [dx0,dx0, dx1,dx1, dx2,dx2, dx3,dx3, dx0,dx0, dx1,dx1, dx2,dx2, dx3,dx3]
     public fixed float Bias[16]; // [12*sum0,0, 12*sum1,0, 12*sum2,0, 12*sum3,0, 0..0]
+}
+
+/// <summary>
+/// Pre-quantized 64-element Q8 activation block (two 32-element sub-blocks + four 16-element sum buckets)
+/// shared across <c>Q4_K</c>, <c>Q6_K</c>, <c>Q8_0</c>, <c>Q4_0</c>, <c>Q2_0</c>, and <c>GgmlQ2_0</c>
+/// for zero-hsum AVX-512 VNNI (<c>VPDPBUSD</c>) and AVX2 (<c>VPMADDUBSW</c>) GEMV/GEMM.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+public unsafe struct BlockQ8Act64
+{
+    public fixed sbyte Qs[64]; // quantized activations clamped strictly to [-127, 127]
+    public float ScaleLo;      // amax(0..31) / 127.0f
+    public float ScaleHi;      // amax(32..63) / 127.0f
+    public float SumXLo;       // exact FP32 sum of x[0..31]
+    public float SumXHi;       // exact FP32 sum of x[32..63]
+    public short SumQ0;        // exact sum of Qs[0..15]
+    public short SumQ1;        // exact sum of Qs[16..31]
+    public short SumQ2;        // exact sum of Qs[32..47]
+    public short SumQ3;        // exact sum of Qs[48..63]
+    public int SumQLo32;       // SumQ0 + SumQ1
+    public int SumQHi32;       // SumQ2 + SumQ3
 }
 
 

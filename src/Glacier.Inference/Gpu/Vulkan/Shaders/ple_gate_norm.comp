@@ -1,0 +1,102 @@
+#version 450
+// GPU-resident PLE gating + RMSNorms:
+//   K = grouped_rms_norm(KIn, NormKey), Q = grouped_rms_norm(R, NormQuery)
+//   s = dot(K, Q) / sqrt(dim), gate = sigmoid(copysign(sqrt(max(|s|, 1e-6)), s))
+//   Gated = VIn * gate, NormOut = grouped_rms_norm(Gated, NormConv)
+// Dispatch: Gx = hcCount, Gy = B.
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer RIn        { float rState[]; };
+layout(std430, binding = 1) readonly buffer KIn        { float kIn[]; };
+layout(std430, binding = 2) readonly buffer VIn        { float vIn[]; };
+layout(std430, binding = 3) readonly buffer NormKey    { float normKey[]; };
+layout(std430, binding = 4) readonly buffer NormQuery  { float normQuery[]; };
+layout(std430, binding = 5) readonly buffer NormConv   { float normConv[]; };
+layout(std430, binding = 6) writeonly buffer GatedOut  { float gatedOut[]; };
+layout(std430, binding = 7) writeonly buffer NormOut   { float normOut[]; };
+
+layout(push_constant) uniform PC {
+    uint dim;
+    uint hcCount;
+    uint epsBits;
+    uint flags; // bit0=hasNormKey, bit1=hasNormQuery, bit2=hasNormConv
+};
+
+shared float sRed0[256];
+shared float sRed1[256];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint c = gl_WorkGroupID.x;
+    uint b = gl_WorkGroupID.y;
+    if (c >= hcCount) return;
+
+    float eps = uintBitsToFloat(epsBits);
+    uint cOff = c * dim;
+    uint hcOff = (b * hcCount + c) * dim;
+    uint vOff = b * dim;
+
+    // 1. RMS norms for K and Q
+    float ssK = 0.0;
+    float ssQ = 0.0;
+    for (uint d = t; d < dim; d += 256u) {
+        float kv = kIn[hcOff + d];
+        float qv = rState[hcOff + d];
+        ssK += kv * kv;
+        ssQ += qv * qv;
+    }
+    sRed0[t] = ssK;
+    sRed1[t] = ssQ;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (t < s) {
+            sRed0[t] += sRed0[t + s];
+            sRed1[t] += sRed1[t + s];
+        }
+        barrier();
+    }
+    float invK = inversesqrt(sRed0[0] / float(dim) + eps);
+    float invQ = inversesqrt(sRed1[0] / float(dim) + eps);
+    barrier();
+
+    // 2. Normalized dot(K, Q) -> signed-sqrt sigmoid gate
+    float dotKQ = 0.0;
+    bool hasNK = (flags & 1u) != 0u;
+    bool hasNQ = (flags & 2u) != 0u;
+    bool hasNC = (flags & 4u) != 0u;
+    for (uint d = t; d < dim; d += 256u) {
+        float kn = kIn[hcOff + d] * invK * (hasNK ? normKey[cOff + d] : 1.0);
+        float qn = rState[hcOff + d] * invQ * (hasNQ ? normQuery[cOff + d] : 1.0);
+        dotKQ += kn * qn;
+    }
+    sRed0[t] = dotKQ;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (t < s) sRed0[t] += sRed0[t + s];
+        barrier();
+    }
+    float sc = sRed0[0] * inversesqrt(float(dim));
+    float mag = sqrt(max(abs(sc), 1e-6));
+    float signedSqrt = (sc < 0.0) ? -mag : mag;
+    float gate = 1.0 / (1.0 + exp(-signedSqrt));
+    barrier();
+
+    // 3. Gated = V * gate + RMSNorm(Gated, NormConv)
+    float ssG = 0.0;
+    for (uint d = t; d < dim; d += 256u) {
+        float g = vIn[vOff + d] * gate;
+        gatedOut[hcOff + d] = g;
+        ssG += g * g;
+    }
+    sRed0[t] = ssG;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (t < s) sRed0[t] += sRed0[t + s];
+        barrier();
+    }
+    float invG = inversesqrt(sRed0[0] / float(dim) + eps);
+    for (uint d = t; d < dim; d += 256u) {
+        float g = vIn[vOff + d] * gate;
+        normOut[hcOff + d] = g * invG * (hasNC ? normConv[cOff + d] : 1.0);
+    }
+}

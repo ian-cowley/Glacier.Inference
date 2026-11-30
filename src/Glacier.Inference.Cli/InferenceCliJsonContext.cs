@@ -82,13 +82,42 @@ public sealed class OllamaGenerateResponse
     public long? EvalDuration { get; init; }
 }
 
+public sealed class OpenAiToolCallDto
+{
+    [JsonPropertyName("index")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? Index { get; init; }
+
+    [JsonPropertyName("id")]
+    public required string Id { get; init; }
+
+    [JsonPropertyName("type")]
+    public string Type { get; init; } = "function";
+
+    [JsonPropertyName("function")]
+    public required OpenAiToolCallFunctionDto Function { get; init; }
+}
+
+public sealed class OpenAiToolCallFunctionDto
+{
+    [JsonPropertyName("name")]
+    public required string Name { get; init; }
+
+    [JsonPropertyName("arguments")]
+    public required string Arguments { get; init; }
+}
+
 public sealed class OllamaChatMessageDto
 {
     [JsonPropertyName("role")]
     public required string Role { get; init; }
 
     [JsonPropertyName("content")]
-    public required string Content { get; init; }
+    public string? Content { get; init; }
+
+    [JsonPropertyName("tool_calls")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<OpenAiToolCallDto>? ToolCalls { get; init; }
 }
 
 public sealed class OllamaChatResponse
@@ -169,6 +198,34 @@ public sealed class OpenAiChatCompletionResponse
 
     [JsonPropertyName("usage")]
     public required OpenAiUsage Usage { get; init; }
+
+    [JsonPropertyName("timings")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public OpenAiTimings? Timings { get; init; }
+}
+
+public sealed class OpenAiTimings
+{
+    [JsonPropertyName("cache_n")]
+    public int CacheN { get; init; }
+
+    [JsonPropertyName("prompt_n")]
+    public int PromptN { get; init; }
+
+    [JsonPropertyName("prompt_ms")]
+    public double PromptMs { get; init; }
+
+    [JsonPropertyName("prompt_per_second")]
+    public double PromptPerSecond { get; init; }
+
+    [JsonPropertyName("predicted_n")]
+    public int PredictedN { get; init; }
+
+    [JsonPropertyName("predicted_ms")]
+    public double PredictedMs { get; init; }
+
+    [JsonPropertyName("predicted_per_second")]
+    public double PredictedPerSecond { get; init; }
 }
 
 public sealed class OpenAiChatChoice
@@ -238,6 +295,10 @@ public sealed class OpenAiChatDelta
     [JsonPropertyName("content")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? Content { get; init; }
+
+    [JsonPropertyName("tool_calls")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<OpenAiToolCallDto>? ToolCalls { get; init; }
 }
 
 public sealed class OllamaBenchRequest
@@ -325,7 +386,11 @@ public sealed class KlDivergenceCliReport
 [JsonSerializable(typeof(OllamaChatResponse))]
 [JsonSerializable(typeof(OpenAiModelsResponse))]
 [JsonSerializable(typeof(OpenAiChatCompletionResponse))]
+[JsonSerializable(typeof(OpenAiTimings))]
 [JsonSerializable(typeof(OpenAiChatChunkResponse))]
+[JsonSerializable(typeof(OpenAiToolCallDto))]
+[JsonSerializable(typeof(OpenAiToolCallFunctionDto))]
+[JsonSerializable(typeof(List<OpenAiToolCallDto>))]
 [JsonSerializable(typeof(OllamaBenchRequest))]
 [JsonSerializable(typeof(KlDivergenceCliReport))]
 public partial class InferenceCliJsonContext : JsonSerializerContext

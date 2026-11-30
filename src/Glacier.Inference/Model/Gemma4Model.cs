@@ -317,7 +317,7 @@ public sealed unsafe class Gemma4Model : CpuModelBase
         _maxTopK = Math.Max(16, _expertUsedCount);
         _slidingWindow = weights.SlidingWindow > 0 ? weights.SlidingWindow : 1024;
         _finalLogitSoftcapping = weights.FinalLogitSoftcapping;
-        _attnLogitSoftcapping = weights.AttnLogitSoftcapping > 0f ? weights.AttnLogitSoftcapping : (weights.Gguf.Architecture.StartsWith("gemma", StringComparison.OrdinalIgnoreCase) ? 50.0f : 0f);
+        _attnLogitSoftcapping = weights.AttnLogitSoftcapping;
         _embeddingScale = MathF.Sqrt(_dim);
 
         // Preallocate unmanaged attention buffers
@@ -593,8 +593,8 @@ public sealed unsafe class Gemma4Model : CpuModelBase
             float* qHead = _q + h * headDim;
             float* attnOutHead = _attnOut + h * headDim;
 
-            // Attention scores: dot(Q, K) with attention_scale = 1.0 / sqrt(headDim) and optional softcapping
-            float attnScale = headDim > 0 ? (1.0f / MathF.Sqrt(headDim)) : 1.0f;
+            // Attention scores: Gemma 4 uses f_attention_scale = 1.0 (QK-norm already normalizes scale)
+            float attnScale = 1.0f;
             for (int p = windowStart; p <= pos; p++)
             {
                 float score = _gemmaKvCache.DotKey(modelLayer, kvHead, p, qHead) * attnScale;

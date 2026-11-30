@@ -24,4 +24,25 @@ public interface ID3D12Model : IDisposable
         }
     }
     void ResetKvCache();
+
+    /// <summary>
+    /// True when this backend keeps logits in device memory and can perform repetition-penalty,
+    /// argmax, and candidate shortlisting on GPU without copying the full vocabulary to host memory.
+    /// </summary>
+    bool SupportsDeviceSampling => false;
+
+    void ForwardDeviceOnly(int token, int pos, bool computeLogits = true)
+        => throw new NotSupportedException("Backend does not support device-resident sampling.");
+
+    void ForwardBatchDeviceOnly(ReadOnlySpan<int> tokens, int startPos, bool computeLogits = true)
+        => throw new NotSupportedException("Backend does not support device-resident sampling.");
+
+    int SampleDeviceToken(
+        Glacier.Inference.Sampling.SamplingOptions options,
+        ReadOnlySpan<int> recentTokens,
+        Glacier.Inference.Sampling.Sampler fallbackSampler)
+        => throw new NotSupportedException("Backend does not support device-resident sampling.");
+
+    void CopyDeviceLogitsToHost(Span<float> destination)
+        => throw new NotSupportedException("Backend does not support device-resident logits copy.");
 }

@@ -41,6 +41,159 @@ public sealed unsafe partial class Qwen2GpuModel
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void ExtractScaledEmbedding(int token, float* dst)
+    {
+        QuantKernels.ExtractEmbedding(_weights.EmbdType, _weights.EmbdWeight, token, dst, _dim);
+        if (_useEmbeddingScale)
+        {
+            float scale = _weights.EmbeddingScale;
+            for (int i = 0; i < _dim; i++)
+            {
+                dst[i] *= scale;
+            }
+        }
+    }
+
+    private void ExtractScaledEmbeddingsBatch(ReadOnlySpan<int> tokens, float* dstBatch, int batchSize)
+    {
+        for (int t = 0; t < batchSize; t++)
+        {
+            ExtractScaledEmbedding(tokens[t], dstBatch + t * _dim);
+        }
+    }
+
+    private void LaunchAttnOrFfnNorm(IntPtr dNormWeight, bool needQ8, IntPtr stream = default)
+    {
+        if (needQ8)
+        {
+            LaunchRmsNormQ8_1(_dX, dNormWeight, _dNormX, _dim, _weights.RmsNormEps, stream);
+        }
+        else
+        {
+            LaunchRmsNorm(_dX, dNormWeight, _dNormX, _dim, _weights.RmsNormEps, hStream: stream);
+        }
+    }
+
+    private void LaunchQkvSingle(GpuLayerWeights lw, int qDim, int kvDim, IntPtr stream = default)
+    {
+        bool qQ8 = CanUseQ8Gemv(lw.QType, _dim);
+        bool kQ8 = CanUseQ8Gemv(lw.KType, _dim);
+        bool vQ8 = CanUseQ8Gemv(lw.VType, _dim);
+        LaunchAttnOrFfnNorm(lw.AttnNormWeight, qQ8 || kQ8 || vQ8, stream);
+
+        CuDriver.Check(CuDriver.EventRecord(_eventNormDone, stream), "EventRecord(normDone)");
+        CuDriver.Check(CuDriver.StreamWaitEvent(_streamK, _eventNormDone, 0), "StreamWaitEvent(streamK)");
+        CuDriver.Check(CuDriver.StreamWaitEvent(_streamV, _eventNormDone, 0), "StreamWaitEvent(streamV)");
+
+        if (qQ8) LaunchGemvQ8(lw.QType, _dQ, lw.QWeight, _dim, qDim, lw.QBias, hStream: stream);
+        else LaunchGemv(lw.QType, _dQ, _dNormX, lw.QWeight, _dim, qDim, lw.QBias, hStream: stream);
+
+        if (kQ8) LaunchGemvQ8(lw.KType, _dK, lw.KWeight, _dim, kvDim, lw.KBias, hStream: _streamK);
+        else LaunchGemv(lw.KType, _dK, _dNormX, lw.KWeight, _dim, kvDim, lw.KBias, hStream: _streamK);
+
+        if (vQ8) LaunchGemvQ8(lw.VType, _dV, lw.VWeight, _dim, kvDim, lw.VBias, hStream: _streamV);
+        else LaunchGemv(lw.VType, _dV, _dNormX, lw.VWeight, _dim, kvDim, lw.VBias, hStream: _streamV);
+
+        CuDriver.Check(CuDriver.EventRecord(_eventKDone, _streamK), "EventRecord(kDone)");
+        CuDriver.Check(CuDriver.EventRecord(_eventVDone, _streamV), "EventRecord(vDone)");
+        CuDriver.Check(CuDriver.StreamWaitEvent(stream, _eventKDone, 0), "StreamWaitEvent(kDone)");
+        CuDriver.Check(CuDriver.StreamWaitEvent(stream, _eventVDone, 0), "StreamWaitEvent(vDone)");
+    }
+
+    private void LaunchFfnSingle(GpuLayerWeights lw, IntPtr stream = default)
+    {
+        if (lw.FfnGateType == GgufType.Q4_K && lw.FfnUpType == GgufType.Q4_K)
+        {
+            bool fusedQ8 = CanUseQ8Gemv(GgufType.Q4_K, _dim);
+            LaunchAttnOrFfnNorm(lw.FfnNormWeight, fusedQ8, stream);
+            if (fusedQ8)
+            {
+                LaunchSwigluFusedQ8(_dFfnAct, lw.FfnGateWeight, lw.FfnUpWeight, _dim, _ffnDim, stream);
+            }
+            else
+            {
+                LaunchSwigluFused(_dFfnAct, _dNormX, lw.FfnGateWeight, lw.FfnUpWeight, _dim, _ffnDim, stream);
+            }
+            return;
+        }
+
+        bool gateQ8 = CanUseQ8Gemv(lw.FfnGateType, _dim);
+        bool upQ8 = CanUseQ8Gemv(lw.FfnUpType, _dim);
+        LaunchAttnOrFfnNorm(lw.FfnNormWeight, gateQ8 || upQ8, stream);
+
+        CuDriver.Check(CuDriver.EventRecord(_eventNormDone, stream), "EventRecord(ffnNormDone)");
+        CuDriver.Check(CuDriver.StreamWaitEvent(_streamK, _eventNormDone, 0), "StreamWaitEvent(streamK, ffn)");
+
+        if (gateQ8) LaunchGemvQ8(lw.FfnGateType, _dGate, lw.FfnGateWeight, _dim, _ffnDim, hStream: stream);
+        else LaunchGemv(lw.FfnGateType, _dGate, _dNormX, lw.FfnGateWeight, _dim, _ffnDim, hStream: stream);
+
+        if (upQ8) LaunchGemvQ8(lw.FfnUpType, _dUp, lw.FfnUpWeight, _dim, _ffnDim, hStream: _streamK);
+        else LaunchGemv(lw.FfnUpType, _dUp, _dNormX, lw.FfnUpWeight, _dim, _ffnDim, hStream: _streamK);
+
+        CuDriver.Check(CuDriver.EventRecord(_eventKDone, _streamK), "EventRecord(ffnUpDone)");
+        CuDriver.Check(CuDriver.StreamWaitEvent(stream, _eventKDone, 0), "StreamWaitEvent(ffnUpDone)");
+        LaunchSwiglu(_dGate, _dUp, _dFfnAct, _ffnDim, hStream: stream);
+    }
+
+    private void LaunchResidualProjSingle(GgufType type, IntPtr dIn, IntPtr dW, IntPtr dScratch, int kCols, IntPtr stream = default)
+    {
+        if (_useResidualScale)
+        {
+            LaunchLinearSingle(type, dScratch, dIn, dW, kCols, _dim, IntPtr.Zero, IntPtr.Zero, stream);
+            LaunchVecAddWeighted(_dX, dScratch, _weights.ResidualScale, _dim, stream);
+        }
+        else
+        {
+            LaunchLinearSingle(type, IntPtr.Zero, dIn, dW, kCols, _dim, IntPtr.Zero, _dX, stream);
+        }
+    }
+
+    private void LaunchFfnBatch(GpuLayerWeights lw, int batchSize)
+    {
+        if (batchSize < 16 && lw.FfnGateType == GgufType.Q4_K && lw.FfnUpType == GgufType.Q4_K)
+        {
+            LaunchSwigluBatch(_dFfnActBatch, _dNormXBatch, lw.FfnGateWeight, lw.FfnUpWeight, _dim, _ffnDim, batchSize);
+        }
+        else
+        {
+            LaunchGemmBatch(lw.FfnGateType, _dGateBatch, _dNormXBatch, lw.FfnGateWeight, _dim, _ffnDim, batchSize);
+            LaunchGemmBatch(lw.FfnUpType, _dUpBatch, _dNormXBatch, lw.FfnUpWeight, _dim, _ffnDim, batchSize);
+            LaunchSwiglu(_dGateBatch, _dUpBatch, _dFfnActBatch, batchSize * _ffnDim);
+        }
+    }
+
+    private void LaunchResidualProjBatch(GgufType type, IntPtr dInBatch, IntPtr dW, IntPtr dScratchBatch, int kCols, int batchSize)
+    {
+        if (_useResidualScale)
+        {
+            LaunchGemmBatch(type, dScratchBatch, dInBatch, dW, kCols, _dim, batchSize);
+            LaunchVecAddWeighted(_dXBatch, dScratchBatch, _weights.ResidualScale, batchSize * _dim);
+        }
+        else
+        {
+            LaunchGemmBatch(type, IntPtr.Zero, dInBatch, dW, kCols, _dim, batchSize, IntPtr.Zero, _dXBatch);
+        }
+    }
+
+    private void LaunchLmHeadAndScale(IntPtr dXSrc, IntPtr stream = default)
+    {
+        if (CanUseQ8Gemv(_weights.OutType, _dim))
+        {
+            LaunchRmsNormQ8_1(dXSrc, _dOutNormWeight, _dNormX, _dim, _weights.RmsNormEps, stream);
+            LaunchGemvQ8(_weights.OutType, _dLogits, _dOutWeight, _dim, _weights.VocabSize, hStream: stream);
+        }
+        else
+        {
+            LaunchRmsNorm(dXSrc, _dOutNormWeight, _dNormX, _dim, _weights.RmsNormEps, hStream: stream);
+            LaunchGemv(_weights.OutType, _dLogits, _dNormX, _dOutWeight, _dim, _weights.VocabSize, hStream: stream);
+        }
+        if (_useLogitScale)
+        {
+            LaunchVecScale(_dLogits, 1.0f / _weights.LogitScale, _weights.VocabSize, stream);
+        }
+    }
+
     /// <summary>
     /// Executes transformer forward pass directly on NVIDIA GPU with zero intermediate PCIe round-trips.
     /// RoPE, GQA Attention, RMSNorm, GEMV, SwiGLU, and residual additions all execute in-VRAM.
@@ -83,7 +236,7 @@ public sealed unsafe partial class Qwen2GpuModel
             {
                 fixed (float* pX = _hX)
                 {
-                    QuantKernels.ExtractEmbedding(_weights.EmbdType, _weights.EmbdWeight, token, pX, _dim);
+                    ExtractScaledEmbedding(token, pX);
                     CuDriver.Check(CuDriver.MemcpyHtoDAsync(_dX, (IntPtr)pX, (nuint)(_dim * sizeof(float)), _streamMain), "MemcpyHtoDAsync(emb)");
                 }
 
@@ -164,23 +317,8 @@ public sealed unsafe partial class Qwen2GpuModel
         {
             var lw = _layerWeights[l];
 
-            // Attention pre-norm in VRAM
-            LaunchRmsNorm(_dX, lw.AttnNormWeight, _dNormX, _dim, _weights.RmsNormEps, hStream: stream);
-
-            // Fork to _streamK and _streamV for concurrent Q || K || V projections inside the CUDA Graph
-            CuDriver.Check(CuDriver.EventRecord(_eventNormDone, stream), "EventRecord(normDone)");
-            CuDriver.Check(CuDriver.StreamWaitEvent(_streamK, _eventNormDone, 0), "StreamWaitEvent(streamK)");
-            CuDriver.Check(CuDriver.StreamWaitEvent(_streamV, _eventNormDone, 0), "StreamWaitEvent(streamV)");
-
-            LaunchGemv(lw.QType, _dQ, _dNormX, lw.QWeight, _dim, qDim, lw.QBias, hStream: stream);
-            LaunchGemv(lw.KType, _dK, _dNormX, lw.KWeight, _dim, kvDim, lw.KBias, hStream: _streamK);
-            LaunchGemv(lw.VType, _dV, _dNormX, lw.VWeight, _dim, kvDim, lw.VBias, hStream: _streamV);
-
-            // Join _streamK and _streamV back into stream before RoPE and KV cache storage
-            CuDriver.Check(CuDriver.EventRecord(_eventKDone, _streamK), "EventRecord(kDone)");
-            CuDriver.Check(CuDriver.EventRecord(_eventVDone, _streamV), "EventRecord(vDone)");
-            CuDriver.Check(CuDriver.StreamWaitEvent(stream, _eventKDone, 0), "StreamWaitEvent(kDone)");
-            CuDriver.Check(CuDriver.StreamWaitEvent(stream, _eventVDone, 0), "StreamWaitEvent(vDone)");
+            // Fused Attention pre-norm (+ Q8_1 when eligible) + Concurrent Q || K || V projections
+            LaunchQkvSingle(lw, qDim, kvDim, stream);
 
             // Optional QK-Norm (Qwen 3 / Qwen 3.8)
             if (lw.AttnQNormWeight != IntPtr.Zero)
@@ -197,38 +335,20 @@ public sealed unsafe partial class Qwen2GpuModel
             LaunchKvStoreDpos(l, _dPos, hStream: stream);
             LaunchAttentionDpos(l, _dPos, hStream: stream);
 
-            // Attention out projection (fused residual accumulation directly into _dX: _dX += attnProj)
-            LaunchGemv(lw.AttnOutType, IntPtr.Zero, _dAttnOut, lw.AttnOutWeight, qDim, _dim, IntPtr.Zero, _dX, hStream: stream);
+            // Attention out projection + residual
+            LaunchResidualProjSingle(lw.AttnOutType, _dAttnOut, lw.AttnOutWeight, _dAttnProj, qDim, stream);
 
-            // FFN pre-norm
-            LaunchRmsNorm(_dX, lw.FfnNormWeight, _dNormX, _dim, _weights.RmsNormEps, hStream: stream);
+            // Fused FFN pre-norm (+ Q8_1 when eligible) + SwiGLU FFN projections on GPU
+            LaunchFfnSingle(lw, stream);
 
-            // SwiGLU FFN projections on GPU
-            if (lw.FfnGateType == GgufType.Q4_K && lw.FfnUpType == GgufType.Q4_K)
-            {
-                LaunchSwigluFused(_dFfnAct, _dNormX, lw.FfnGateWeight, lw.FfnUpWeight, _dim, _ffnDim, hStream: stream);
-            }
-            else
-            {
-                // Overlap Gate (stream) || Up (_streamK) inside the CUDA Graph
-                CuDriver.Check(CuDriver.EventRecord(_eventNormDone, stream), "EventRecord(ffnNormDone)");
-                CuDriver.Check(CuDriver.StreamWaitEvent(_streamK, _eventNormDone, 0), "StreamWaitEvent(streamK, ffn)");
-                LaunchGemv(lw.FfnGateType, _dGate, _dNormX, lw.FfnGateWeight, _dim, _ffnDim, hStream: stream);
-                LaunchGemv(lw.FfnUpType, _dUp, _dNormX, lw.FfnUpWeight, _dim, _ffnDim, hStream: _streamK);
-                CuDriver.Check(CuDriver.EventRecord(_eventKDone, _streamK), "EventRecord(ffnUpDone)");
-                CuDriver.Check(CuDriver.StreamWaitEvent(stream, _eventKDone, 0), "StreamWaitEvent(ffnUpDone)");
-                LaunchSwiglu(_dGate, _dUp, _dFfnAct, _ffnDim, hStream: stream);
-            }
-
-            // FFN down projection (fused residual accumulation directly into _dX: _dX += ffnDown)
-            LaunchGemv(lw.FfnDownType, IntPtr.Zero, _dFfnAct, lw.FfnDownWeight, _ffnDim, _dim, IntPtr.Zero, _dX, hStream: stream);
+            // FFN down projection + residual
+            LaunchResidualProjSingle(lw.FfnDownType, _dFfnAct, lw.FfnDownWeight, _dFfnOut, _ffnDim, stream);
         }
 
         if (wantHead)
         {
-            // Final RMSNorm + Output projection (LM Head)
-            LaunchRmsNorm(_dX, _dOutNormWeight, _dNormX, _dim, _weights.RmsNormEps, hStream: stream);
-            LaunchGemv(_weights.OutType, _dLogits, _dNormX, _dOutWeight, _dim, _weights.VocabSize, hStream: stream);
+            // Final RMSNorm + Output projection (LM Head) + optional LogitScale
+            LaunchLmHeadAndScale(_dX, stream);
         }
     }
 
@@ -359,8 +479,7 @@ public sealed unsafe partial class Qwen2GpuModel
         for (int t = 0; t < batchSize; t++)
         {
             IntPtr dXt = _dXBatch + t * _dim * sizeof(float);
-            LaunchRmsNorm(dXt, _dOutNormWeight, _dNormX, _dim, _weights.RmsNormEps);
-            LaunchGemv(_weights.OutType, _dLogits, _dNormX, _dOutWeight, _dim, _weights.VocabSize);
+            LaunchLmHeadAndScale(dXt);
             predictedTokens[t] = SampleGreedy();
         }
     }
@@ -400,8 +519,7 @@ public sealed unsafe partial class Qwen2GpuModel
             for (int t = 0; t < chunkSize; t++)
             {
                 IntPtr dXt = _dXBatch + t * _dim * sizeof(float);
-                LaunchRmsNorm(dXt, _dOutNormWeight, _dNormX, _dim, _weights.RmsNormEps);
-                LaunchGemv(_weights.OutType, _dLogits, _dNormX, _dOutWeight, _dim, _weights.VocabSize);
+                LaunchLmHeadAndScale(dXt);
                 fixed (float* pDst = batchLogitsOut.Slice((offset + t) * _weights.VocabSize, _weights.VocabSize))
                 {
                     _gpu.CopyToHost((IntPtr)pDst, _dLogits, (nuint)(_weights.VocabSize * sizeof(float)));
@@ -532,10 +650,7 @@ public sealed unsafe partial class Qwen2GpuModel
             ValidateTokenIds(chunkTokens, nameof(chunkTokens));
             fixed (float* pXBatch = _hXBatch)
             {
-                for (int t = 0; t < batchSize; t++)
-                {
-                    QuantKernels.ExtractEmbedding(_weights.EmbdType, _weights.EmbdWeight, chunkTokens[t], pXBatch + t * _dim, _dim);
-                }
+                ExtractScaledEmbeddingsBatch(chunkTokens, pXBatch, batchSize);
                 _gpu.CopyToDevice(_dXBatch, (IntPtr)pXBatch, (nuint)(batchSize * _dim * sizeof(float)));
             }
         }
@@ -580,27 +695,13 @@ public sealed unsafe partial class Qwen2GpuModel
 
             LaunchAttentionBatch(l, chunkStartPos, batchSize);
 
-            LaunchGemmBatch(lw.AttnOutType, IntPtr.Zero, _dAttnOutBatch, lw.AttnOutWeight, qDim, _dim, batchSize, IntPtr.Zero, _dXBatch);
+            LaunchResidualProjBatch(lw.AttnOutType, _dAttnOutBatch, lw.AttnOutWeight, _dAttnProjBatch, qDim, batchSize);
 
             LaunchRmsNormBatch(_dXBatch, lw.FfnNormWeight, _dNormXBatch, _dim, _weights.RmsNormEps, batchSize);
 
-            if (lw.FfnGateType == GgufType.Q4_K && lw.FfnUpType == GgufType.Q4_K)
-            {
-                LaunchSwigluBatch(_dFfnActBatch, _dNormXBatch, lw.FfnGateWeight, lw.FfnUpWeight, _dim, _ffnDim, batchSize);
-            }
-            else
-            {
-                for (int t = 0; t < batchSize; t++)
-                {
-                    IntPtr dNorm = _dNormXBatch + t * _dim * sizeof(float);
-                    IntPtr dAct = _dFfnActBatch + t * _ffnDim * sizeof(float);
-                    LaunchGemv(lw.FfnGateType, _dGate, dNorm, lw.FfnGateWeight, _dim, _ffnDim);
-                    LaunchGemv(lw.FfnUpType, _dUp, dNorm, lw.FfnUpWeight, _dim, _ffnDim);
-                    LaunchSwiglu(_dGate, _dUp, dAct, _ffnDim);
-                }
-            }
+            LaunchFfnBatch(lw, batchSize);
 
-            LaunchGemmBatch(lw.FfnDownType, IntPtr.Zero, _dFfnActBatch, lw.FfnDownWeight, _ffnDim, _dim, batchSize, IntPtr.Zero, _dXBatch);
+            LaunchResidualProjBatch(lw.FfnDownType, _dFfnActBatch, lw.FfnDownWeight, _dFfnOutBatch, _ffnDim, batchSize);
         }
 
         if (IsLastStage)
@@ -611,11 +712,8 @@ public sealed unsafe partial class Qwen2GpuModel
                 int lastTokenIdx = batchSize - 1;
                 IntPtr dXLast = _dXBatch + lastTokenIdx * _dim * sizeof(float);
 
-                // Final RMSNorm
-                LaunchRmsNorm(dXLast, _dOutNormWeight, _dNormX, _dim, _weights.RmsNormEps);
-
-                // Output projection (LM Head) on GPU
-                LaunchGemv(_weights.OutType, _dLogits, _dNormX, _dOutWeight, _dim, _weights.VocabSize);
+                // Final RMSNorm + LM Head + optional LogitScale
+                LaunchLmHeadAndScale(dXLast);
 
                 // Copy logits from GPU to CPU
                 if (!logits.IsEmpty)
@@ -729,7 +827,7 @@ public sealed unsafe partial class Qwen2GpuModel
         {
             fixed (float* pX = _hX)
             {
-                QuantKernels.ExtractEmbedding(_weights.EmbdType, _weights.EmbdWeight, token, pX, _dim);
+                ExtractScaledEmbedding(token, pX);
                 _gpu.CopyToDevice(_dX, (IntPtr)pX, (nuint)(_dim * sizeof(float)));
             }
 
@@ -755,19 +853,7 @@ public sealed unsafe partial class Qwen2GpuModel
             int modelLayer = StartLayer + l;
             var lw = _layerWeights[l];
 
-            LaunchRmsNorm(_dX, lw.AttnNormWeight, _dNormX, _dim, _weights.RmsNormEps);
-            CuDriver.EventRecord(_eventNormDone, IntPtr.Zero);
-            CuDriver.StreamWaitEvent(_streamK, _eventNormDone, 0);
-            CuDriver.StreamWaitEvent(_streamV, _eventNormDone, 0);
-
-            LaunchGemv(lw.QType, _dQ, _dNormX, lw.QWeight, _dim, qDim, lw.QBias);
-            LaunchGemv(lw.KType, _dK, _dNormX, lw.KWeight, _dim, kvDim, lw.KBias, hStream: _streamK);
-            LaunchGemv(lw.VType, _dV, _dNormX, lw.VWeight, _dim, kvDim, lw.VBias, hStream: _streamV);
-
-            CuDriver.EventRecord(_eventKDone, _streamK);
-            CuDriver.EventRecord(_eventVDone, _streamV);
-            CuDriver.StreamWaitEvent(IntPtr.Zero, _eventKDone, 0);
-            CuDriver.StreamWaitEvent(IntPtr.Zero, _eventVDone, 0);
+            LaunchQkvSingle(lw, qDim, kvDim);
 
             if (lw.AttnQNormWeight != IntPtr.Zero)
                 LaunchRmsNormHeads(_dQ, lw.AttnQNormWeight, _nHeads, _headDim, _weights.RmsNormEps);
@@ -778,27 +864,16 @@ public sealed unsafe partial class Qwen2GpuModel
             LaunchPagedKvStore(dKPool, dVPool, dBlockTable, pos, modelLayer, numLayers, blockSize, resolvedPrecision);
             LaunchPagedAttention(dKPool, dVPool, dBlockTable, pos, modelLayer, numLayers, blockSize, resolvedPrecision);
 
-            LaunchGemv(lw.AttnOutType, IntPtr.Zero, _dAttnOut, lw.AttnOutWeight, qDim, _dim, IntPtr.Zero, _dX);
-            LaunchRmsNorm(_dX, lw.FfnNormWeight, _dNormX, _dim, _weights.RmsNormEps);
+            LaunchResidualProjSingle(lw.AttnOutType, _dAttnOut, lw.AttnOutWeight, _dAttnProj, qDim);
 
-            if (lw.FfnGateType == GgufType.Q4_K && lw.FfnUpType == GgufType.Q4_K)
-            {
-                LaunchSwigluFused(_dFfnAct, _dNormX, lw.FfnGateWeight, lw.FfnUpWeight, _dim, _ffnDim);
-            }
-            else
-            {
-                LaunchGemv(lw.FfnGateType, _dGate, _dNormX, lw.FfnGateWeight, _dim, _ffnDim);
-                LaunchGemv(lw.FfnUpType, _dUp, _dNormX, lw.FfnUpWeight, _dim, _ffnDim);
-                LaunchSwiglu(_dGate, _dUp, _dFfnAct, _ffnDim);
-            }
+            LaunchFfnSingle(lw);
 
-            LaunchGemv(lw.FfnDownType, IntPtr.Zero, _dFfnAct, lw.FfnDownWeight, _ffnDim, _dim, IntPtr.Zero, _dX);
+            LaunchResidualProjSingle(lw.FfnDownType, _dFfnAct, lw.FfnDownWeight, _dFfnOut, _ffnDim);
         }
 
         if (IsLastStage && computeLogits)
         {
-            LaunchRmsNorm(_dX, _dOutNormWeight, _dNormX, _dim, _weights.RmsNormEps);
-            LaunchGemv(_weights.OutType, _dLogits, _dNormX, _dOutWeight, _dim, _weights.VocabSize);
+            LaunchLmHeadAndScale(_dX);
             if (!logits.IsEmpty)
             {
                 CopyLogitsToHost(logits);
@@ -887,10 +962,7 @@ public sealed unsafe partial class Qwen2GpuModel
         ValidateTokenIds(chunkTokens, nameof(chunkTokens));
         fixed (float* pXBatch = _hXBatch)
         {
-            for (int t = 0; t < batchSize; t++)
-            {
-                QuantKernels.ExtractEmbedding(_weights.EmbdType, _weights.EmbdWeight, chunkTokens[t], pXBatch + t * _dim, _dim);
-            }
+            ExtractScaledEmbeddingsBatch(chunkTokens, pXBatch, batchSize);
             _gpu.CopyToDevice(_dXBatch, (IntPtr)pXBatch, (nuint)(batchSize * _dim * sizeof(float)));
         }
 
@@ -921,34 +993,19 @@ public sealed unsafe partial class Qwen2GpuModel
             LaunchPagedKvStoreBatch(dKPool, dVPool, dBlockTable, chunkStartPos, batchSize, modelLayer, numLayers, blockSize, kvPrecision);
             LaunchPagedAttentionBatch(dKPool, dVPool, dBlockTable, chunkStartPos, batchSize, modelLayer, numLayers, blockSize, kvPrecision);
 
-            LaunchGemmBatch(lw.AttnOutType, IntPtr.Zero, _dAttnOutBatch, lw.AttnOutWeight, qDim, _dim, batchSize, IntPtr.Zero, _dXBatch);
+            LaunchResidualProjBatch(lw.AttnOutType, _dAttnOutBatch, lw.AttnOutWeight, _dAttnProjBatch, qDim, batchSize);
             LaunchRmsNormBatch(_dXBatch, lw.FfnNormWeight, _dNormXBatch, _dim, _weights.RmsNormEps, batchSize);
 
-            if (lw.FfnGateType == GgufType.Q4_K && lw.FfnUpType == GgufType.Q4_K)
-            {
-                LaunchSwigluBatch(_dFfnActBatch, _dNormXBatch, lw.FfnGateWeight, lw.FfnUpWeight, _dim, _ffnDim, batchSize);
-            }
-            else
-            {
-                for (int t = 0; t < batchSize; t++)
-                {
-                    IntPtr dNorm = _dNormXBatch + t * _dim * sizeof(float);
-                    IntPtr dAct = _dFfnActBatch + t * _ffnDim * sizeof(float);
-                    LaunchGemv(lw.FfnGateType, _dGate, dNorm, lw.FfnGateWeight, _dim, _ffnDim);
-                    LaunchGemv(lw.FfnUpType, _dUp, dNorm, lw.FfnUpWeight, _dim, _ffnDim);
-                    LaunchSwiglu(_dGate, _dUp, dAct, _ffnDim);
-                }
-            }
+            LaunchFfnBatch(lw, batchSize);
 
-            LaunchGemmBatch(lw.FfnDownType, IntPtr.Zero, _dFfnActBatch, lw.FfnDownWeight, _ffnDim, _dim, batchSize, IntPtr.Zero, _dXBatch);
+            LaunchResidualProjBatch(lw.FfnDownType, _dFfnActBatch, lw.FfnDownWeight, _dFfnOutBatch, _ffnDim, batchSize);
         }
 
         if (IsLastStage && computeLogits)
         {
             int lastTokenIdx = batchSize - 1;
             IntPtr dXLast = _dXBatch + lastTokenIdx * _dim * sizeof(float);
-            LaunchRmsNorm(dXLast, _dOutNormWeight, _dNormX, _dim, _weights.RmsNormEps);
-            LaunchGemv(_weights.OutType, _dLogits, _dNormX, _dOutWeight, _dim, _weights.VocabSize);
+            LaunchLmHeadAndScale(dXLast);
             if (!logits.IsEmpty)
             {
                 CopyLogitsToHost(logits);

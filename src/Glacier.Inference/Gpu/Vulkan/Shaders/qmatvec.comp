@@ -1,7 +1,7 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 // Quantised mat-vec: y[row] = dot(W[row,:], x). Four output rows per workgroup (64x4 threads).
-// Compile with -DQTYPE=0 (Q4_K) .. 11 (BF16); add -DMOE for the indexed-expert variant.
+// Compile with -DQTYPE=0 (Q4_K) .. 13 (Q5_0); add -DMOE for the indexed-expert variant.
 //
 // Tuned layout: every thread owns 4 consecutive weights per block (one 32-bit load of quants), scales are decoded
 // once per block per thread, and x is read as vec4. Block/weight alignment: Q4_K/Q5_K blocks are 4-byte aligned;
@@ -304,12 +304,84 @@ void main() {
                        uintBitsToFloat(u23 & 0xFFFF0000u));
         acc += dot(bf, x4[xo4 + i]);
     }
+#elif QTYPE == 12
+    // GgmlQ2_0 (Type 42): 64 elements = 18 bytes (f16 d, uint8 qs[16]). 16 threads per block (4 weights each).
+    uint nBlk = pc.K >> 6;
+    uint rowOff = wbase + row * nBlk * 18u;
+    uint j = t & 15u;
+    for (uint blk = t >> 4; blk < nBlk; blk += 4u) {
+        uint bo = rowOff + blk * 18u;
+        float d = halfAt(bo);
+        uint qbyte = (u32at(bo + 2u + (j & ~3u)) >> ((j & 3u) * 8u)) & 0xFFu;
+        vec4 qv = vec4(float(int(qbyte & 3u) - 1),
+                       float(int((qbyte >> 2) & 3u) - 1),
+                       float(int((qbyte >> 4) & 3u) - 1),
+                       float(int((qbyte >> 6) & 3u) - 1));
+        acc += d * dot(qv, x4[xo4 + blk * 16u + j]);
+    }
+#elif QTYPE == 13
+    // Q5_0: 32 elements = 22 bytes (f16 d, uint32 qh, uint8 qs[16]). 8 threads per block (4 weights each).
+    uint nBlk = pc.K >> 5;
+    uint rowOff = wbase + row * nBlk * 22u;
+    uint j = t & 7u;
+    for (uint blk = t >> 3; blk < nBlk; blk += 8u) {
+        uint bo = rowOff + blk * 22u;
+        float d = halfAt(bo);
+        uint qh = u32at(bo + 2u);
+        uint qword = u32at(bo + 6u + (j & 3u) * 4u);
+        uint baseBit = j * 4u;
+        vec4 qv;
+        if (j < 4u) {
+            qv = vec4(float(int((qword & 0xFu) | (((qh >> (baseBit + 0u)) & 1u) << 4)) - 16),
+                      float(int(((qword >> 8) & 0xFu) | (((qh >> (baseBit + 1u)) & 1u) << 4)) - 16),
+                      float(int(((qword >> 16) & 0xFu) | (((qh >> (baseBit + 2u)) & 1u) << 4)) - 16),
+                      float(int(((qword >> 24) & 0xFu) | (((qh >> (baseBit + 3u)) & 1u) << 4)) - 16));
+        } else {
+            qv = vec4(float(int(((qword >> 4) & 0xFu) | (((qh >> (baseBit + 0u)) & 1u) << 4)) - 16),
+                      float(int(((qword >> 12) & 0xFu) | (((qh >> (baseBit + 1u)) & 1u) << 4)) - 16),
+                      float(int(((qword >> 20) & 0xFu) | (((qh >> (baseBit + 2u)) & 1u) << 4)) - 16),
+                      float(int(((qword >> 28) & 0xFu) | (((qh >> (baseBit + 3u)) & 1u) << 4)) - 16));
+        }
+        acc += d * dot(qv, x4[xo4 + blk * 8u + j]);
+    }
+#elif QTYPE == 14
+    // Q5_1: 32 elements = 24 bytes (f16 d, f16 m, uint32 qh, uint8 qs[16]). 8 threads per block (4 weights each).
+    uint nBlk = pc.K >> 5;
+    uint rowOff = wbase + row * nBlk * 24u;
+    uint j = t & 7u;
+    for (uint blk = t >> 3; blk < nBlk; blk += 8u) {
+        uint bo = rowOff + blk * 24u;
+        vec2 dm = unpackHalf2x16(u32at(bo));
+        uint qh = u32at(bo + 4u);
+        uint qword = u32at(bo + 8u + (j & 3u) * 4u);
+        uint baseBit = j * 4u;
+        vec4 qv;
+        if (j < 4u) {
+            qv = vec4(float((qword & 0xFu) | (((qh >> (baseBit + 0u)) & 1u) << 4)),
+                      float(((qword >> 8) & 0xFu) | (((qh >> (baseBit + 1u)) & 1u) << 4)),
+                      float(((qword >> 16) & 0xFu) | (((qh >> (baseBit + 2u)) & 1u) << 4)),
+                      float(((qword >> 24) & 0xFu) | (((qh >> (baseBit + 3u)) & 1u) << 4)));
+        } else {
+            qv = vec4(float(((qword >> 4) & 0xFu) | (((qh >> (baseBit + 0u)) & 1u) << 4)),
+                      float(((qword >> 12) & 0xFu) | (((qh >> (baseBit + 1u)) & 1u) << 4)),
+                      float(((qword >> 20) & 0xFu) | (((qh >> (baseBit + 2u)) & 1u) << 4)),
+                      float(((qword >> 28) & 0xFu) | (((qh >> (baseBit + 3u)) & 1u) << 4)));
+        }
+        vec4 wv = dm.x * qv + vec4(dm.y);
+        acc += dot(wv, x4[xo4 + blk * 8u + j]);
+    }
 #endif
     }
 
     if (gl_SubgroupSize == 64u) {
         acc = subgroupAdd(acc);
         if (t == 0u && row < pc.N) y[yo + row] = acc;
+    } else if (gl_SubgroupSize == 32u) {
+        float s = subgroupAdd(acc);
+        if (t == 0u) partial[ly][0] = s;
+        if (t == 32u) partial[ly][1] = s;
+        barrier();
+        if (t == 0u && row < pc.N) y[yo + row] = partial[ly][0] + partial[ly][1];
     } else {
         partial[ly][t] = acc;
         barrier();

@@ -66,21 +66,22 @@ glacier-ai serve "models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf" --port 11434 --
 
 - Targets Windows, Linux, and Android on `.NET 10`, with Native AOT support and zero external C++ runtime installers.
 - Automatically selects NVIDIA CUDA (`nvcuda.dll` / `libcuda.so.1`), Direct3D 12 (Windows), Vulkan 1.1/1.3, AMD HIP (`amdhip64.dll` / `/dev/kfd`), multi-GPU `--split`, or AVX-512 / AVX2 / ARM64 NEON CPU SIMD.
-- On Linux and other non-Windows systems, the Vulkan runner accelerates hybrid Qwen 3.5/3.6 models with `Q4_K`, `Q5_K`, `Q6_K`, or `Q8_0` weights; unsupported weight formats (such as `IQ4_XS`) log a diagnostic message and fall back to CPU execution.
+- On Linux, `Qwen35VulkanModel` accelerates hybrid Qwen 3.5/3.6/3.8 models (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, and NariQ `TRL1..TRL6`) with FP16 KV caching, batched cooperative-matrix (WMMA) and Wave32 Q8 MoE prefill, and GPU speculative MTP decoding; unsupported tensor formats such as `IQ4_XS` log a clear reason and fall back to CPU execution.
 
 ## Benchmarks
 
-All numbers below come from executed runs on physical hardware (no simulated steps or approximations):
+Every number below comes from executed runs on physical machines using greedy decoding (`--temp 0`, `--ctx 4096`). Time to First Word covers prompt processing; Typing Speed covers steady answer generation (`tg`). Full CLI flags, prompt text, and environment switches live in [benchmarks.md](docs/benchmarks.md).
 
-| Workload | Hardware & Backend | Measured Result | Details |
-| :--- | :--- | ---: | :--- |
-| `Qwen2.5-7B-Instruct` (`Q4_K_M`) | RTX 4060 8 GB (CUDA SASS) | **106.71 tok/s** pp / **42.90–64.05 tok/s** tg | [benchmarks.md](docs/benchmarks.md) |
-| `Qwen3-4B-Instruct-2507` (`Q4_K_M`) | RTX 3060 12 GB (CUDA Graph ON) | **114.18 tok/s** pp / **71.03 tok/s** tg | [benchmarks.md](docs/benchmarks.md) |
-| `Qwen3.8-27B-NariQ` (`2.5bpw`) | RTX 3060 12 GB (CUDA / Vulkan) | **19.1–19.2 tok/s** live (CUDA) / **8.8 tok/s** (Vulkan) | [benchmarks.md](docs/benchmarks.md) |
-| `Gemma-4-26B-A4B-it` (`Q4_K_M`, MoE) | Radeon 890M 64 GB Linux (Vulkan) | **285.41 tok/s** pp / **29.00 tok/s** tg | [benchmarks.md](docs/benchmarks.md) |
-| `Qwen3.6-35B-A3B-UD` (`Q4_K_M`) | Radeon 890M 64 GB Linux (Vulkan vs CPU) | **9.4 tok/s** (Vulkan) vs **2.7 tok/s** (24T CPU) | [VULKAN_BACKEND.md](docs/VULKAN_BACKEND.md) |
-| `VecDotF32` / `VecDotQ4_K` / `VecDotQ8_0` (`Dim=3584`) | Ryzen AI 9 HX 370 (`.NET 10.0.15`) | **137.6 ns** / **425.2 ns** / **353.6 ns** (`0 B` alloc) | `SimdDotBenchmarks` |
-| `MatVecMul_Q4_K` / `MatVecMul_Q8_0` (`3584x3584`) | Ryzen AI 9 HX 370 (`.NET 10.0.15`) | **284.3 us** / **245.5 us** | `GemvBenchmarks` |
+| Workload | Hardware & Backend | Time to First Word | Typing Speed | Notes |
+| :--- | :--- | :---: | :---: | :--- |
+| `Qwen3.6-35B-A3B` (`Q4_K_M`, MoE + MTP-3) | Radeon 890M 64 GB Linux (Vulkan) | `1.21 s` (`343 tok/s`) | **34.1–43.8 tok/s** | Beats `llama.cpp` plain (`14.7 tok/s`) and V2 MTP (`40.6 tok/s`) on code (`Code256`: `10.50 s` wall) |
+| `Gemma-4-26B-A4B-it` (`Q4_K_M`, MoE) | Radeon 890M 64 GB Linux (Vulkan) | `285.4 tok/s` read | **29.0 tok/s** | `llama.cpp` Vulkan V2 baseline: `147.2` read / `15.9 tok/s` |
+| `Ternary-Bonsai-2.5` (`Q2_0`, 27B + MTP-4) | RTX 3060 12 GB Windows (CUDA) | `0.30 s` (`220 tok/s`) | **56.6 tok/s** | `60.0%` draft accept, `3.41x` speedup, `0` fallbacks (`9.60 s` wall) |
+| `TwIL-8B` (`Q4_K_M`, 40-layer Granite) | RTX 3060 12 GB Windows (CUDA `Q8_1`) | `0.10–0.55 s` (`311–644 tok/s`) | **43.0–47.1 tok/s** | `12.6x` faster prompt read via `Q6_K` Tensor Core MMA (`llama.cpp`: `1447` read / `51.6 tok/s`) |
+| `Qwen2.5-7B-Instruct` (`Q4_K_M`) | RTX 4060 8 GB Laptop (CUDA `Q8_1`) | `19.8–20.0 ms/tok` step | **50.0–50.5 tok/s** | `+10.3%` over FP32 (`45.8 tok/s`); deterministic `block_reduce_sum` RMSNorm |
+| `Qwen3-4B-Instruct-2507` (`Q4_K_M`) | RTX 3060 12 GB Windows (CUDA Graph) | `114.2 tok/s` read | **71.0 tok/s** | `glacier-ai bench`, 128 tokens |
+| `VecDotF32` / `VecDotQ4_K` / `VecDotQ8_0` (`Dim=3584`) | Ryzen AI 9 HX 370 (`.NET 10.0.15`) | `137.6 ns` / `425.2 ns` / `353.6 ns` | `0 B` alloc | `SimdDotBenchmarks` ([benchmarks.md](docs/benchmarks.md)) |
+| `MatVecMul_Q4_K` / `MatVecMul_Q8_0` (`3584x3584`) | Ryzen AI 9 HX 370 (`.NET 10.0.15`) | `284.3 us` / `245.5 us` | Multithreaded CPU | `GemvBenchmarks` ([benchmarks.md](docs/benchmarks.md)) |
 
 Reproduce CPU microbenchmarks locally:
 

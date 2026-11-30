@@ -1,0 +1,24 @@
+#version 450
+// Applies repetition penalty in-place to unique recent token IDs after IEEE-754 NaN/Inf sanitization.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Logits { float logits[]; };
+layout(std430, binding = 1) readonly buffer Recent { uint recent[]; };
+layout(push_constant) uniform PC { uint count; uint vocab_size; float penalty; } pc;
+
+float sanitize(float v) {
+    uint u = floatBitsToUint(v);
+    uint au = u & 0x7FFFFFFFu;
+    if (au > 0x7F800000u) return -1e9;
+    if (au == 0x7F800000u) return ((u & 0x80000000u) == 0u) ? 1e4 : -1e9;
+    return v;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count) return;
+    uint tid = recent[i];
+    if (tid < pc.vocab_size) {
+        float v = sanitize(logits[tid]);
+        logits[tid] = (v > 0.0) ? (v / pc.penalty) : (v * pc.penalty);
+    }
+}

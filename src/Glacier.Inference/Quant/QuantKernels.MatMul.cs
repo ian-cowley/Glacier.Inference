@@ -38,6 +38,37 @@ public static unsafe partial class QuantKernels
         }
 
         Debug.Assert(nCols > 0 && (type is GgufType.F32 or GgufType.F16 or GgufType.BF16 || nCols % 32 == 0), $"Matrix columns ({nCols}) must be a positive multiple of 32 for quantized SIMD dispatch.");
+        int rowBytes = (int)GgufTypes.GetRowBytes(type, nCols);
+
+        if (CanUseQ8Vnni(type, nCols))
+        {
+            int nb64 = nCols >> 6;
+            BlockQ8Act64* qxStack = stackalloc BlockQ8Act64[nCols <= 16384 ? nb64 : 0];
+            BlockQ8Act64* qx = nCols <= 16384
+                ? qxStack
+                : (BlockQ8Act64*)NativeMemory.AlignedAlloc((nuint)((long)nb64 * sizeof(BlockQ8Act64)), 64);
+            try
+            {
+                QuantizeQ8Act64(x, qx, nCols);
+                var ctxQ8 = new MatVecQ8Ctx
+                {
+                    Type = type,
+                    WeightData = weightData,
+                    Qx = qx,
+                    Y = y,
+                    RowBytes = rowBytes,
+                    NCols = nCols
+                };
+                GlacierCpuPool.ParallelFor(nRows, &MatVecQ8Worker, (nint)(&ctxQ8), minItemsPerWorker: 4);
+            }
+            finally
+            {
+                if (nCols > 16384)
+                    NativeMemory.AlignedFree(qx);
+            }
+            return;
+        }
+
         if (type == GgufType.Q4_K && xSums == null && nCols >= 32)
         {
             int nChunks = nCols / 32;
@@ -46,30 +77,77 @@ public static unsafe partial class QuantKernels
             xSums = localSums;
         }
 
-        int rowBytes = (int)GgufTypes.GetRowBytes(type, nCols);
-        int threads = Environment.ProcessorCount;
-
-        if (nRows < threads * 2)
+        var ctx = new MatVecCtx
         {
-            for (int i = 0; i < nRows; i++)
-            {
-                byte* rowPtr = weightData + (long)i * rowBytes;
-                y[i] = ComputeDot(type, rowPtr, x, xSums, nCols);
-            }
-            return;
+            Type = type,
+            WeightData = weightData,
+            X = x,
+            XSums = xSums,
+            Y = y,
+            RowBytes = rowBytes,
+            NCols = nCols
+        };
+        GlacierCpuPool.ParallelFor(nRows, &MatVecWorker, (nint)(&ctx), minItemsPerWorker: 4);
+    }
+
+    private struct MatVecQ8Ctx
+    {
+        public GgufType Type;
+        public byte* WeightData;
+        public BlockQ8Act64* Qx;
+        public float* Y;
+        public int RowBytes;
+        public int NCols;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void MatVecQ8Worker(int startRow, int endRow, nint ctxPtr)
+    {
+        var ctx = *(MatVecQ8Ctx*)ctxPtr;
+        int r = startRow;
+        for (; r <= endRow - 4; r += 4)
+        {
+            byte* basePtr = ctx.WeightData + (long)r * ctx.RowBytes;
+            ComputeDot4RowsQ8(
+                ctx.Type,
+                basePtr,
+                basePtr + ctx.RowBytes,
+                basePtr + (long)2 * ctx.RowBytes,
+                basePtr + (long)3 * ctx.RowBytes,
+                ctx.Qx,
+                ctx.NCols,
+                out ctx.Y[r],
+                out ctx.Y[r + 1],
+                out ctx.Y[r + 2],
+                out ctx.Y[r + 3]);
         }
-
-        int rowsPerThread = (nRows + threads - 1) / threads;
-        Parallel.For(0, threads, t =>
+        for (; r < endRow; r++)
         {
-            int startRow = t * rowsPerThread;
-            int endRow = Math.Min(startRow + rowsPerThread, nRows);
-            for (int i = startRow; i < endRow; i++)
-            {
-                byte* rowPtr = weightData + (long)i * rowBytes;
-                y[i] = ComputeDot(type, rowPtr, x, xSums, nCols);
-            }
-        });
+            byte* rowPtr = ctx.WeightData + (long)r * ctx.RowBytes;
+            ctx.Y[r] = ComputeDotQ8(ctx.Type, rowPtr, ctx.Qx, ctx.NCols);
+        }
+    }
+
+    private struct MatVecCtx
+    {
+        public GgufType Type;
+        public byte* WeightData;
+        public float* X;
+        public float* XSums;
+        public float* Y;
+        public int RowBytes;
+        public int NCols;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void MatVecWorker(int startRow, int endRow, nint ctxPtr)
+    {
+        var ctx = *(MatVecCtx*)ctxPtr;
+        for (int i = startRow; i < endRow; i++)
+        {
+            byte* rowPtr = ctx.WeightData + (long)i * ctx.RowBytes;
+            ctx.Y[i] = ComputeDot(ctx.Type, rowPtr, ctx.X, ctx.XSums, ctx.NCols);
+        }
     }
 
     /// <summary>
@@ -91,18 +169,18 @@ public static unsafe partial class QuantKernels
         {
             if (TrellisWeightRegistry.TryGetBanded(weightData, out var banded) && banded != null)
             {
-                for (int b = 0; b < batchSize; b++)
-                    TrellisKernels.MatVecMulBanded(banded, xBatch + (long)b * nCols, yBatch + (long)b * nRows);
+                TrellisKernels.MatMulBatchBanded(banded, xBatch, yBatch, batchSize);
                 return;
             }
             if (!TrellisWeightRegistry.TryGet(weightData, out var trellis) || trellis == null)
                 throw new InvalidOperationException($"NariQ trellis weight ({type}) was not registered in TrellisWeightRegistry.");
-            for (int b = 0; b < batchSize; b++)
-                TrellisKernels.MatVecMul(trellis, xBatch + (long)b * nCols, yBatch + (long)b * nRows);
+            TrellisKernels.MatMulBatch(trellis, xBatch, yBatch, batchSize);
             return;
         }
 
         Debug.Assert(nCols > 0 && (type is GgufType.F32 or GgufType.F16 or GgufType.BF16 || nCols % 32 == 0), $"Matrix columns ({nCols}) must be a positive multiple of 32 for quantized SIMD dispatch.");
+        if (batchSize <= 0)
+            return;
         if (batchSize == 1)
         {
             MatVecMul(type, weightData, xBatch, yBatch, nCols, nRows, xSumsBatch);
@@ -110,9 +188,45 @@ public static unsafe partial class QuantKernels
         }
 
         int rowBytes = (int)GgufTypes.GetRowBytes(type, nCols);
-        int threads = Environment.ProcessorCount;
-        int sumsStride = nCols / 32;
 
+        if (CanUseQ8Vnni(type, nCols))
+        {
+            int nb64 = nCols >> 6;
+            long totalQBlocks = (long)batchSize * nb64;
+            BlockQ8Act64* qxBatch = (BlockQ8Act64*)NativeMemory.AlignedAlloc((nuint)(totalQBlocks * sizeof(BlockQ8Act64)), 64);
+            try
+            {
+                var qCtx = new QuantizeBatchCtx
+                {
+                    XBatch = xBatch,
+                    QxBatch = qxBatch,
+                    NCols = nCols,
+                    Nb64 = nb64
+                };
+                GlacierCpuPool.ParallelFor(batchSize, &QuantizeBatchWorker, (nint)(&qCtx), minItemsPerWorker: 2);
+
+                var mCtx = new MatMulBatchQ8Ctx
+                {
+                    Type = type,
+                    WeightData = weightData,
+                    QxBatch = qxBatch,
+                    YBatch = yBatch,
+                    RowBytes = rowBytes,
+                    NCols = nCols,
+                    NRows = nRows,
+                    BatchSize = batchSize,
+                    Nb64 = nb64
+                };
+                GlacierCpuPool.ParallelFor(nRows, &MatMulBatchQ8Worker, (nint)(&mCtx), minItemsPerWorker: 4);
+            }
+            finally
+            {
+                NativeMemory.AlignedFree(qxBatch);
+            }
+            return;
+        }
+
+        int sumsStride = nCols / 32;
         bool allocatedSums = false;
         if (type == GgufType.Q4_K && xSumsBatch == null && nCols >= 32)
         {
@@ -126,19 +240,20 @@ public static unsafe partial class QuantKernels
 
         try
         {
-            if (nRows < threads * 2)
+            var mCtx = new MatMulBatchFpCtx
             {
-                MatMulBatchRowRange(type, weightData, xBatch, yBatch, xSumsBatch, rowBytes, nCols, nRows, batchSize, sumsStride, 0, nRows);
-                return;
-            }
-
-            int rowsPerThread = (nRows + threads - 1) / threads;
-            Parallel.For(0, threads, t =>
-            {
-                int startRow = t * rowsPerThread;
-                int endRow = Math.Min(startRow + rowsPerThread, nRows);
-                MatMulBatchRowRange(type, weightData, xBatch, yBatch, xSumsBatch, rowBytes, nCols, nRows, batchSize, sumsStride, startRow, endRow);
-            });
+                Type = type,
+                WeightData = weightData,
+                XBatch = xBatch,
+                YBatch = yBatch,
+                XSumsBatch = xSumsBatch,
+                RowBytes = rowBytes,
+                NCols = nCols,
+                NRows = nRows,
+                BatchSize = batchSize,
+                SumsStride = sumsStride
+            };
+            GlacierCpuPool.ParallelFor(nRows, &MatMulBatchFpWorker, (nint)(&mCtx), minItemsPerWorker: 4);
         }
         finally
         {
@@ -147,6 +262,107 @@ public static unsafe partial class QuantKernels
                 NativeMemory.AlignedFree(xSumsBatch);
             }
         }
+    }
+
+    private struct QuantizeBatchCtx
+    {
+        public float* XBatch;
+        public BlockQ8Act64* QxBatch;
+        public int NCols;
+        public int Nb64;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void QuantizeBatchWorker(int startTok, int endTok, nint ctxPtr)
+    {
+        var ctx = *(QuantizeBatchCtx*)ctxPtr;
+        for (int b = startTok; b < endTok; b++)
+        {
+            QuantizeQ8Act64(ctx.XBatch + (long)b * ctx.NCols, ctx.QxBatch + (long)b * ctx.Nb64, ctx.NCols);
+        }
+    }
+
+    private struct MatMulBatchQ8Ctx
+    {
+        public GgufType Type;
+        public byte* WeightData;
+        public BlockQ8Act64* QxBatch;
+        public float* YBatch;
+        public int RowBytes;
+        public int NCols;
+        public int NRows;
+        public int BatchSize;
+        public int Nb64;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void MatMulBatchQ8Worker(int startRow, int endRow, nint ctxPtr)
+    {
+        var ctx = *(MatMulBatchQ8Ctx*)ctxPtr;
+        int nCols = ctx.NCols;
+        int nRows = ctx.NRows;
+        int batchSize = ctx.BatchSize;
+        int nb64 = ctx.Nb64;
+
+        for (int r = startRow; r < endRow; r++)
+        {
+            byte* rowPtr = ctx.WeightData + (long)r * ctx.RowBytes;
+            int b = 0;
+            for (; b <= batchSize - 4; b += 4)
+            {
+                ComputeDot4BatchQ8(
+                    ctx.Type,
+                    rowPtr,
+                    ctx.QxBatch + (long)(b + 0) * nb64,
+                    ctx.QxBatch + (long)(b + 1) * nb64,
+                    ctx.QxBatch + (long)(b + 2) * nb64,
+                    ctx.QxBatch + (long)(b + 3) * nb64,
+                    nCols,
+                    out float y0, out float y1, out float y2, out float y3);
+
+                ctx.YBatch[(long)(b + 0) * nRows + r] = y0;
+                ctx.YBatch[(long)(b + 1) * nRows + r] = y1;
+                ctx.YBatch[(long)(b + 2) * nRows + r] = y2;
+                ctx.YBatch[(long)(b + 3) * nRows + r] = y3;
+            }
+            for (; b < batchSize; b++)
+            {
+                ctx.YBatch[(long)b * nRows + r] = ComputeDotQ8(ctx.Type, rowPtr, ctx.QxBatch + (long)b * nb64, nCols);
+            }
+        }
+    }
+
+    private struct MatMulBatchFpCtx
+    {
+        public GgufType Type;
+        public byte* WeightData;
+        public float* XBatch;
+        public float* YBatch;
+        public float* XSumsBatch;
+        public int RowBytes;
+        public int NCols;
+        public int NRows;
+        public int BatchSize;
+        public int SumsStride;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void MatMulBatchFpWorker(int startRow, int endRow, nint ctxPtr)
+    {
+        var ctx = *(MatMulBatchFpCtx*)ctxPtr;
+        MatMulBatchRowRange(
+            ctx.Type,
+            ctx.WeightData,
+            ctx.XBatch,
+            ctx.YBatch,
+            ctx.XSumsBatch,
+            ctx.RowBytes,
+            ctx.NCols,
+            ctx.NRows,
+            ctx.BatchSize,
+            ctx.SumsStride,
+            startRow,
+            endRow);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -204,7 +420,7 @@ public static unsafe partial class QuantKernels
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool SupportsTiled4(GgufType type) =>
-        type is GgufType.Q4_K or GgufType.Q6_K or GgufType.Q8_0 or GgufType.Q4_0 or GgufType.F16 or GgufType.F32;
+        type is GgufType.Q4_K or GgufType.Q6_K or GgufType.Q8_0 or GgufType.Q4_0 or GgufType.Q2_0 or GgufType.GgmlQ2_0 or GgufType.F16 or GgufType.F32;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void ComputeDot4(
@@ -228,6 +444,12 @@ public static unsafe partial class QuantKernels
                 break;
             case GgufType.Q4_0:
                 VecDot4Q4_0((BlockQ4_0*)rowPtr, x0, x1, x2, x3, nCols, out y0, out y1, out y2, out y3);
+                break;
+            case GgufType.Q2_0:
+                VecDot4Q2_0((BlockQ2_0*)rowPtr, x0, x1, x2, x3, nCols, out y0, out y1, out y2, out y3);
+                break;
+            case GgufType.GgmlQ2_0:
+                VecDot4GgmlQ2_0((BlockGgmlQ2_0*)rowPtr, x0, x1, x2, x3, nCols, out y0, out y1, out y2, out y3);
                 break;
             case GgufType.F16:
                 VecDot4F16((Half*)rowPtr, x0, x1, x2, x3, nCols, out y0, out y1, out y2, out y3);
@@ -446,6 +668,94 @@ public static unsafe partial class QuantKernels
             r2 += d * b2;
             r3 += d * b3;
             x0 += 32; x1 += 32; x2 += 32; x3 += 32;
+        }
+        y0 = r0; y1 = r1; y2 = r2; y3 = r3;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void VecDot4Q2_0(
+        BlockQ2_0* row, float* x0, float* x1, float* x2, float* x3, int k,
+        out float y0, out float y1, out float y2, out float y3)
+    {
+        int nb = k / QK2_0;
+        float r0 = 0f, r1 = 0f, r2 = 0f, r3 = 0f;
+        var mask03 = Vector128.Create((byte)0x03);
+        for (int i = 0; i < nb; i++)
+        {
+            float d = (float)row[i].Delta;
+            float m = (float)row[i].Min;
+            if (Vector512.IsHardwareAccelerated)
+            {
+                var raw = Vector128.Load(row[i].Qs);
+                var q0 = WidenUInt8ToFloat512(raw & mask03);
+                var q1 = WidenUInt8ToFloat512(Vector128.ShiftRightLogical(raw.AsUInt16(), 2).AsByte() & mask03);
+                var q2 = WidenUInt8ToFloat512(Vector128.ShiftRightLogical(raw.AsUInt16(), 4).AsByte() & mask03);
+                var q3 = WidenUInt8ToFloat512(Vector128.ShiftRightLogical(raw.AsUInt16(), 6).AsByte() & mask03);
+
+                var vx00 = Vector512.Load(x0 + 0); var vx01 = Vector512.Load(x0 + 16); var vx02 = Vector512.Load(x0 + 32); var vx03 = Vector512.Load(x0 + 48);
+                var vx10 = Vector512.Load(x1 + 0); var vx11 = Vector512.Load(x1 + 16); var vx12 = Vector512.Load(x1 + 32); var vx13 = Vector512.Load(x1 + 48);
+                var vx20 = Vector512.Load(x2 + 0); var vx21 = Vector512.Load(x2 + 16); var vx22 = Vector512.Load(x2 + 32); var vx23 = Vector512.Load(x2 + 48);
+                var vx30 = Vector512.Load(x3 + 0); var vx31 = Vector512.Load(x3 + 16); var vx32 = Vector512.Load(x3 + 32); var vx33 = Vector512.Load(x3 + 48);
+
+                r0 += d * Vector512.Sum(Vector512.FusedMultiplyAdd(vx00, q0, Vector512.FusedMultiplyAdd(vx01, q1, Vector512.FusedMultiplyAdd(vx02, q2, vx03 * q3)))) + m * Vector512.Sum((vx00 + vx01) + (vx02 + vx03));
+                r1 += d * Vector512.Sum(Vector512.FusedMultiplyAdd(vx10, q0, Vector512.FusedMultiplyAdd(vx11, q1, Vector512.FusedMultiplyAdd(vx12, q2, vx13 * q3)))) + m * Vector512.Sum((vx10 + vx11) + (vx12 + vx13));
+                r2 += d * Vector512.Sum(Vector512.FusedMultiplyAdd(vx20, q0, Vector512.FusedMultiplyAdd(vx21, q1, Vector512.FusedMultiplyAdd(vx22, q2, vx23 * q3)))) + m * Vector512.Sum((vx20 + vx21) + (vx22 + vx23));
+                r3 += d * Vector512.Sum(Vector512.FusedMultiplyAdd(vx30, q0, Vector512.FusedMultiplyAdd(vx31, q1, Vector512.FusedMultiplyAdd(vx32, q2, vx33 * q3)))) + m * Vector512.Sum((vx30 + vx31) + (vx32 + vx33));
+            }
+            else
+            {
+                r0 += VecDotQ2_0(row + i, x0, QK2_0);
+                r1 += VecDotQ2_0(row + i, x1, QK2_0);
+                r2 += VecDotQ2_0(row + i, x2, QK2_0);
+                r3 += VecDotQ2_0(row + i, x3, QK2_0);
+            }
+            x0 += QK2_0; x1 += QK2_0; x2 += QK2_0; x3 += QK2_0;
+        }
+        y0 = r0; y1 = r1; y2 = r2; y3 = r3;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void VecDot4GgmlQ2_0(
+        BlockGgmlQ2_0* row, float* x0, float* x1, float* x2, float* x3, int k,
+        out float y0, out float y1, out float y2, out float y3)
+    {
+        int nb = k / QK2_0;
+        float r0 = 0f, r1 = 0f, r2 = 0f, r3 = 0f;
+        var mask03 = Vector128.Create((byte)0x03);
+        var vOne = Vector512.Create(1.0f);
+        for (int i = 0; i < nb; i++)
+        {
+            if (Vector512.IsHardwareAccelerated && Sse2.IsSupported)
+            {
+                float d = (float)row[i].Delta;
+                var raw = Vector128.Load(row[i].Qs);
+                var c0 = raw & mask03;
+                var c1 = Vector128.ShiftRightLogical(raw.AsUInt16(), 2).AsByte() & mask03;
+                var c2 = Vector128.ShiftRightLogical(raw.AsUInt16(), 4).AsByte() & mask03;
+                var c3 = Vector128.ShiftRightLogical(raw.AsUInt16(), 6).AsByte() & mask03;
+                var d01Lo = Sse2.UnpackLow(c0, c1).AsUInt16();
+                var d23Lo = Sse2.UnpackLow(c2, c3).AsUInt16();
+                var d01Hi = Sse2.UnpackHigh(c0, c1).AsUInt16();
+                var d23Hi = Sse2.UnpackHigh(c2, c3).AsUInt16();
+
+                var q0 = WidenUInt8ToFloat512(Sse2.UnpackLow(d01Lo, d23Lo).AsByte()) - vOne;
+                var q1 = WidenUInt8ToFloat512(Sse2.UnpackHigh(d01Lo, d23Lo).AsByte()) - vOne;
+                var q2 = WidenUInt8ToFloat512(Sse2.UnpackLow(d01Hi, d23Hi).AsByte()) - vOne;
+                var q3 = WidenUInt8ToFloat512(Sse2.UnpackHigh(d01Hi, d23Hi).AsByte()) - vOne;
+
+                r0 += d * Vector512.Sum(Vector512.FusedMultiplyAdd(Vector512.Load(x0 + 0), q0, Vector512.FusedMultiplyAdd(Vector512.Load(x0 + 16), q1, Vector512.FusedMultiplyAdd(Vector512.Load(x0 + 32), q2, Vector512.Load(x0 + 48) * q3))));
+                r1 += d * Vector512.Sum(Vector512.FusedMultiplyAdd(Vector512.Load(x1 + 0), q0, Vector512.FusedMultiplyAdd(Vector512.Load(x1 + 16), q1, Vector512.FusedMultiplyAdd(Vector512.Load(x1 + 32), q2, Vector512.Load(x1 + 48) * q3))));
+                r2 += d * Vector512.Sum(Vector512.FusedMultiplyAdd(Vector512.Load(x2 + 0), q0, Vector512.FusedMultiplyAdd(Vector512.Load(x2 + 16), q1, Vector512.FusedMultiplyAdd(Vector512.Load(x2 + 32), q2, Vector512.Load(x2 + 48) * q3))));
+                r3 += d * Vector512.Sum(Vector512.FusedMultiplyAdd(Vector512.Load(x3 + 0), q0, Vector512.FusedMultiplyAdd(Vector512.Load(x3 + 16), q1, Vector512.FusedMultiplyAdd(Vector512.Load(x3 + 32), q2, Vector512.Load(x3 + 48) * q3))));
+            }
+            else
+            {
+                r0 += VecDotGgmlQ2_0(row + i, x0, QK2_0);
+                r1 += VecDotGgmlQ2_0(row + i, x1, QK2_0);
+                r2 += VecDotGgmlQ2_0(row + i, x2, QK2_0);
+                r3 += VecDotGgmlQ2_0(row + i, x3, QK2_0);
+            }
+            x0 += QK2_0; x1 += QK2_0; x2 += QK2_0; x3 += QK2_0;
         }
         y0 = r0; y1 = r1; y2 = r2; y3 = r3;
     }
@@ -675,6 +985,7 @@ public static unsafe partial class QuantKernels
             GgufType.Q8_0 => VecDotQ8_0((BlockQ8_0*)rowPtr, x, nCols),
             GgufType.Q4_0 => VecDotQ4_0((BlockQ4_0*)rowPtr, x, nCols),
             GgufType.Q5_0 => VecDotQ5_0((BlockQ5_0*)rowPtr, x, nCols),
+            GgufType.Q5_1 => VecDotQ5_1((BlockQ5_1*)rowPtr, x, nCols),
             GgufType.Q5_K => VecDotQ5_K((BlockQ5_K*)rowPtr, x, nCols),
             GgufType.Q3_K => VecDotQ3_K((BlockQ3_K*)rowPtr, x, nCols),
             GgufType.Q2_K => VecDotQ2_K((BlockQ2_K*)rowPtr, x, nCols),

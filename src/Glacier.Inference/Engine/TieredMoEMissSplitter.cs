@@ -109,7 +109,8 @@ public sealed class TieredMoEMissSplitter
         GpuResidentSlotManager? slotManager,
         BandwidthCoScheduler? coScheduler,
         HostRamExpertArena? hostArena,
-        int maxPcieTransfers = int.MaxValue)
+        int maxPcieTransfers = int.MaxValue,
+        int minEffectiveVramSlots = 0)
     {
         if (batchSize <= 0 || topK <= 0 || numExperts <= 0)
         {
@@ -303,11 +304,14 @@ public sealed class TieredMoEMissSplitter
             }
 
             // 6. Compute q* split across HybridGpuHostRam, GpuSharedMemory, and Auto
+            // Anti-thrash guard: when VRAM slot capacity is below minEffectiveVramSlots (e.g. tight 8 GB cards),
+            // a tiny LRU cache thrashes on misses and degrades throughput below plain host-RAM CPU execution.
+            bool cacheBelowThrashFloor = minEffectiveVramSlots > 0 && slotManager != null && slotManager.ActiveSlotCount < minEffectiveVramSlots;
             bool isHostResident = hostArena != null && hostArena.IsLayerResident(layerIdx);
-            int availSlots = slotManager != null
+            int availSlots = slotManager != null && !cacheBelowThrashFloor
                 ? slotManager.GetAvailableTransferSlots(layerIdx, _protectedExperts.AsSpan(0, protectedCount))
                 : 0;
-            int pcieCap = Math.Max(0, maxPcieTransfers);
+            int pcieCap = cacheBelowThrashFloor ? 0 : Math.Max(0, maxPcieTransfers);
 
             int qStar = ComputePolicyQStar(
                 policy,
@@ -315,7 +319,7 @@ public sealed class TieredMoEMissSplitter
                 vramHitUnique,
                 availSlots,
                 pcieCap,
-                slotManager != null,
+                slotManager != null && !cacheBelowThrashFloor,
                 isHostResident,
                 hostArena != null,
                 coScheduler);

@@ -38,10 +38,12 @@ float load_s16(int gi) {
 shared float s128[128];
 
 void main() {
+    int t = int(gl_WorkGroupID.y);
+    int base = t * K;
     int tid = int(gl_LocalInvocationID.x); // 0..127
     int gi = int(gl_WorkGroupID.x) * 128 + tid;
     int src = (has_pin != 0) ? pin[gi] : gi;
-    float v = x[src] * pre[gi];
+    float v = x[base + src] * pre[gi];
 
     // Intra-subgroup butterflies in registers (zero LDS, zero workgroup barriers).
     // On RDNA 3.5 Wave64, stages h=1..32 execute barrier-free; only h=64 crosses subgroups.
@@ -62,7 +64,7 @@ void main() {
         }
     }
 
-    x_rot[gi] = (v * inversesqrt(128.0)) * load_s16(gi);
+    x_rot[base + gi] = (v * inversesqrt(128.0)) * load_s16(gi);
 }
 
 #else
@@ -70,12 +72,14 @@ void main() {
 shared float smem[4096];
 
 void main() {
+    int t = int(gl_WorkGroupID.y);
+    int base = t * K;
     uint tid = gl_LocalInvocationID.x;
     if (kind == 0) {
         int idx = int(gl_GlobalInvocationID.x);
         if (idx < K) {
             int src = (has_pin != 0) ? pin[idx] : idx;
-            x_rot[idx] = (x[src] * pre[idx]) * load_s16(idx);
+            x_rot[base + idx] = (x[base + src] * pre[idx]) * load_s16(idx);
         }
         return;
     }
@@ -84,7 +88,7 @@ void main() {
     for (int i = int(tid); i < block_len; i += 256) {
         int gi = b0 + i;
         int src = (has_pin != 0) ? pin[gi] : gi;
-        smem[i] = x[src] * pre[gi];
+        smem[i] = x[base + src] * pre[gi];
     }
     barrier();
 
@@ -105,7 +109,7 @@ void main() {
     float c = inversesqrt(float(block_len));
     for (int i = int(tid); i < block_len; i += 256) {
         int gi = b0 + i;
-        x_rot[gi] = (smem[i] * c) * load_s16(gi);
+        x_rot[base + gi] = (smem[i] * c) * load_s16(gi);
     }
 }
 

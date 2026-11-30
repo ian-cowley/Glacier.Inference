@@ -1,0 +1,236 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// Zero-spill specialized small-batch mat-mat for 1 <= B <= 5 (MTP verify):
+// Uses 5 plain scalar accumulators a0..a4 instead of a dynamically-indexed array to avoid VGPR spilling on RADV,
+// plus 1-barrier Wave32 subgroupAdd reduction.
+// Compile with -DQTYPE=0 (Q4_K), 2 (Q6_K), 3 (Q8_0), 11 (BF16).
+// Dispatch: gx = min((N + 3) / 4, 32768), gy = 1, gz = ((N + 3) / 4 + 32767) / 32768, local_size_x = 64, local_size_y = 4.
+layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC { uint K; uint N; uint B; } pc;
+
+shared float partial[4][64];
+
+uint u32at(uint o) {
+    uint i = o >> 2, s = (o & 3u) * 8u;
+    uint a = w[i];
+    return s == 0u ? a : ((a >> s) | (w[i + 1u] << (32u - s)));
+}
+float halfAt(uint o) { return unpackHalf2x16(u32at(o) & 0xFFFFu).x; }
+float sbyteF(uint v, uint byteIdx) { return float(bitfieldExtract(int(v), int(byteIdx * 8u), 8)); }
+
+#if QTYPE == 0
+uint sbk(uint j, uint s0, uint s1, uint s2) {
+    uint word = j < 4u ? s0 : (j < 8u ? s1 : s2);
+    return (word >> ((j & 3u) * 8u)) & 0xFFu;
+}
+void scaleMin(uint j, uint s0, uint s1, uint s2, out float sc, out float mn) {
+    if (j < 4u) {
+        sc = float(sbk(j, s0, s1, s2) & 63u);
+        mn = float(sbk(j + 4u, s0, s1, s2) & 63u);
+    } else {
+        sc = float((sbk(j + 4u, s0, s1, s2) & 0x0Fu) | ((sbk(j - 4u, s0, s1, s2) >> 6) << 4));
+        mn = float((sbk(j + 4u, s0, s1, s2) >> 4) | ((sbk(j, s0, s1, s2) >> 6) << 4));
+    }
+}
+#endif
+
+void main() {
+    uint ly = gl_LocalInvocationID.y;
+    uint t = gl_LocalInvocationID.x;
+    uint row = (gl_WorkGroupID.x + gl_WorkGroupID.z * 32768u) * 4u + ly;
+    uint k4 = pc.K >> 2;
+
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0, a4 = 0.0;
+
+    if (row < pc.N) {
+#if QTYPE == 0
+        uint nb = pc.K / 256u;
+        uint u = t & 31u, g = u >> 3, lb = (u & 7u) * 4u;
+        for (uint blk = t >> 5; blk < nb; blk += 2u) {
+            uint wi = ((row * nb + blk) * 144u) >> 2;
+            vec2 dm = unpackHalf2x16(w[wi]);
+            uint s0 = w[wi + 1u], s1 = w[wi + 2u], s2 = w[wi + 3u];
+            float sc0, m0, sc1, m1;
+            scaleMin(2u * g, s0, s1, s2, sc0, m0);
+            scaleMin(2u * g + 1u, s0, s1, s2, sc1, m1);
+            uint q = w[wi + 4u + u];
+            vec4 ql = vec4(float(q & 15u), float((q >> 8) & 15u), float((q >> 16) & 15u), float((q >> 24) & 15u));
+            vec4 qh = vec4(float((q >> 4) & 15u), float((q >> 12) & 15u), float((q >> 20) & 15u), float((q >> 28) & 15u));
+            vec4 wl = ql * (dm.x * sc0) - vec4(dm.y * m0);
+            vec4 wh = qh * (dm.x * sc1) - vec4(dm.y * m1);
+            uint xb = (blk * 256u + g * 64u + lb) >> 2;
+
+            a0 += dot(wl, x4[xb]) + dot(wh, x4[xb + 8u]);
+            if (pc.B > 1u) {
+                uint o1 = k4 + xb;
+                a1 += dot(wl, x4[o1]) + dot(wh, x4[o1 + 8u]);
+            }
+            if (pc.B > 2u) {
+                uint o2 = 2u * k4 + xb;
+                a2 += dot(wl, x4[o2]) + dot(wh, x4[o2 + 8u]);
+            }
+            if (pc.B > 3u) {
+                uint o3 = 3u * k4 + xb;
+                a3 += dot(wl, x4[o3]) + dot(wh, x4[o3 + 8u]);
+            }
+            if (pc.B > 4u) {
+                uint o4 = 4u * k4 + xb;
+                a4 += dot(wl, x4[o4]) + dot(wh, x4[o4 + 8u]);
+            }
+        }
+#elif QTYPE == 2
+        uint nb = pc.K / 256u;
+        uint q16 = t & 15u, n = q16 >> 3, lb = (q16 & 7u) * 4u, is = lb >> 4;
+        for (uint blk = t >> 4; blk < nb; blk += 4u) {
+            uint b = (row * nb + blk) * 210u;
+            float d = halfAt(b + 208u);
+            uint ql0 = u32at(b + n * 64u + lb);
+            uint ql1 = u32at(b + n * 64u + 32u + lb);
+            uint qhw = u32at(b + 128u + n * 32u + lb);
+            uint scb = b + 192u + n * 8u + is;
+            uint sa = u32at(scb), sb = u32at(scb + 4u);
+            float sc0 = sbyteF(sa, 0u), sc2 = sbyteF(sa, 2u), sc4 = sbyteF(sb, 0u), sc6 = sbyteF(sb, 2u);
+            vec4 q1, q2, q3, q4;
+            for (uint i = 0u; i < 4u; i++) {
+                uint a = ql0 >> (8u * i), c = ql1 >> (8u * i), h = qhw >> (8u * i);
+                q1[i] = float(int((a & 15u) | ((h & 3u) << 4)) - 32);
+                q2[i] = float(int((c & 15u) | (((h >> 2) & 3u) << 4)) - 32);
+                q3[i] = float(int(((a >> 4) & 15u) | (((h >> 4) & 3u) << 4)) - 32);
+                q4[i] = float(int(((c >> 4) & 15u) | (((h >> 6) & 3u) << 4)) - 32);
+            }
+            q1 *= (d * sc0); q2 *= (d * sc2); q3 *= (d * sc4); q4 *= (d * sc6);
+            uint xb = (blk * 256u + n * 128u + lb) >> 2;
+            a0 += dot(q1, x4[xb]) + dot(q2, x4[xb + 8u]) + dot(q3, x4[xb + 16u]) + dot(q4, x4[xb + 24u]);
+            if (pc.B > 1u) {
+                uint o1 = k4 + xb;
+                a1 += dot(q1, x4[o1]) + dot(q2, x4[o1 + 8u]) + dot(q3, x4[o1 + 16u]) + dot(q4, x4[o1 + 24u]);
+            }
+            if (pc.B > 2u) {
+                uint o2 = 2u * k4 + xb;
+                a2 += dot(q1, x4[o2]) + dot(q2, x4[o2 + 8u]) + dot(q3, x4[o2 + 16u]) + dot(q4, x4[o2 + 24u]);
+            }
+            if (pc.B > 3u) {
+                uint o3 = 3u * k4 + xb;
+                a3 += dot(q1, x4[o3]) + dot(q2, x4[o3 + 8u]) + dot(q3, x4[o3 + 16u]) + dot(q4, x4[o3 + 24u]);
+            }
+            if (pc.B > 4u) {
+                uint o4 = 4u * k4 + xb;
+                a4 += dot(q1, x4[o4]) + dot(q2, x4[o4 + 8u]) + dot(q3, x4[o4 + 16u]) + dot(q4, x4[o4 + 24u]);
+            }
+        }
+#elif QTYPE == 3
+        uint nb = pc.K / 32u;
+        uint j = t & 7u;
+        for (uint blk = t >> 3; blk < nb; blk += 8u) {
+            uint b = (row * nb + blk) * 34u;
+            float d = halfAt(b);
+            uint q = u32at(b + 2u + 4u * j);
+            vec4 qv = d * vec4(bitfieldExtract(int(q), 0, 8), bitfieldExtract(int(q), 8, 8),
+                               bitfieldExtract(int(q), 16, 8), bitfieldExtract(int(q), 24, 8));
+            uint xb = blk * 8u + j;
+            a0 += dot(qv, x4[xb]);
+            if (pc.B > 1u) a1 += dot(qv, x4[k4 + xb]);
+            if (pc.B > 2u) a2 += dot(qv, x4[2u * k4 + xb]);
+            if (pc.B > 3u) a3 += dot(qv, x4[3u * k4 + xb]);
+            if (pc.B > 4u) a4 += dot(qv, x4[4u * k4 + xb]);
+        }
+#elif QTYPE == 11
+        uint rowOff = row * pc.K * 2u;
+        for (uint i = t; i < k4; i += 64u) {
+            uint bo = rowOff + i * 8u;
+            uint u01 = u32at(bo);
+            uint u23 = u32at(bo + 4u);
+            vec4 bf = vec4(uintBitsToFloat(u01 << 16),
+                           uintBitsToFloat(u01 & 0xFFFF0000u),
+                           uintBitsToFloat(u23 << 16),
+                           uintBitsToFloat(u23 & 0xFFFF0000u));
+            a0 += dot(bf, x4[i]);
+            if (pc.B > 1u) a1 += dot(bf, x4[k4 + i]);
+            if (pc.B > 2u) a2 += dot(bf, x4[2u * k4 + i]);
+            if (pc.B > 3u) a3 += dot(bf, x4[3u * k4 + i]);
+            if (pc.B > 4u) a4 += dot(bf, x4[4u * k4 + i]);
+        }
+#endif
+    }
+
+    if (gl_SubgroupSize == 64u) {
+        float r0 = subgroupAdd(a0);
+        if (t == 0u && row < pc.N) y[row] = r0;
+        if (pc.B > 1u) {
+            float r1 = subgroupAdd(a1);
+            if (t == 0u && row < pc.N) y[pc.N + row] = r1;
+        }
+        if (pc.B > 2u) {
+            float r2 = subgroupAdd(a2);
+            if (t == 0u && row < pc.N) y[2u * pc.N + row] = r2;
+        }
+        if (pc.B > 3u) {
+            float r3 = subgroupAdd(a3);
+            if (t == 0u && row < pc.N) y[3u * pc.N + row] = r3;
+        }
+        if (pc.B > 4u) {
+            float r4 = subgroupAdd(a4);
+            if (t == 0u && row < pc.N) y[4u * pc.N + row] = r4;
+        }
+    } else if (gl_SubgroupSize == 32u) {
+        float r0 = subgroupAdd(a0);
+        if (t == 0u) partial[ly][0] = r0;
+        if (t == 32u) partial[ly][5] = r0;
+        if (pc.B > 1u) {
+            float r1 = subgroupAdd(a1);
+            if (t == 0u) partial[ly][1] = r1;
+            if (t == 32u) partial[ly][6] = r1;
+        }
+        if (pc.B > 2u) {
+            float r2 = subgroupAdd(a2);
+            if (t == 0u) partial[ly][2] = r2;
+            if (t == 32u) partial[ly][7] = r2;
+        }
+        if (pc.B > 3u) {
+            float r3 = subgroupAdd(a3);
+            if (t == 0u) partial[ly][3] = r3;
+            if (t == 32u) partial[ly][8] = r3;
+        }
+        if (pc.B > 4u) {
+            float r4 = subgroupAdd(a4);
+            if (t == 0u) partial[ly][4] = r4;
+            if (t == 32u) partial[ly][9] = r4;
+        }
+        barrier();
+        if (t == 0u && row < pc.N) {
+            y[row] = partial[ly][0] + partial[ly][5];
+            if (pc.B > 1u) y[pc.N + row] = partial[ly][1] + partial[ly][6];
+            if (pc.B > 2u) y[2u * pc.N + row] = partial[ly][2] + partial[ly][7];
+            if (pc.B > 3u) y[3u * pc.N + row] = partial[ly][3] + partial[ly][8];
+            if (pc.B > 4u) y[4u * pc.N + row] = partial[ly][4] + partial[ly][9];
+        }
+    } else {
+        partial[ly][t] = a0; barrier();
+        for (uint s = 32u; s > 0u; s >>= 1) { if (t < s) partial[ly][t] += partial[ly][t + s]; barrier(); }
+        if (t == 0u && row < pc.N) y[row] = partial[ly][0]; barrier();
+        if (pc.B > 1u) {
+            partial[ly][t] = a1; barrier();
+            for (uint s = 32u; s > 0u; s >>= 1) { if (t < s) partial[ly][t] += partial[ly][t + s]; barrier(); }
+            if (t == 0u && row < pc.N) y[pc.N + row] = partial[ly][0]; barrier();
+        }
+        if (pc.B > 2u) {
+            partial[ly][t] = a2; barrier();
+            for (uint s = 32u; s > 0u; s >>= 1) { if (t < s) partial[ly][t] += partial[ly][t + s]; barrier(); }
+            if (t == 0u && row < pc.N) y[2u * pc.N + row] = partial[ly][0]; barrier();
+        }
+        if (pc.B > 3u) {
+            partial[ly][t] = a3; barrier();
+            for (uint s = 32u; s > 0u; s >>= 1) { if (t < s) partial[ly][t] += partial[ly][t + s]; barrier(); }
+            if (t == 0u && row < pc.N) y[3u * pc.N + row] = partial[ly][0]; barrier();
+        }
+        if (pc.B > 4u) {
+            partial[ly][t] = a4; barrier();
+            for (uint s = 32u; s > 0u; s >>= 1) { if (t < s) partial[ly][t] += partial[ly][t + s]; barrier(); }
+            if (t == 0u && row < pc.N) y[4u * pc.N + row] = partial[ly][0]; barrier();
+        }
+    }
+}

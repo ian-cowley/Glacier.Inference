@@ -1,0 +1,96 @@
+#version 450
+// 4x V-split Chunked Gated DeltaNet recurrent state update across B tokens in a single dispatch.
+// Dispatch: gx = nV, gy = 4, gz = 1, local_size_x = 128 (4 V-tiles x 32 rows; 4 K-chunks x 32 cols/thread).
+// Cuts per-thread VGPRs from 64 to 32 (zero register spilling on RADV) and matches CUDA/ROCm q35_gdn_rec_batch.
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer QKV { float qkv[]; };
+layout(std430, binding = 1) readonly buffer AL  { float alpha[]; };
+layout(std430, binding = 2) readonly buffer BE  { float betaIn[]; };
+layout(std430, binding = 3) readonly buffer DT  { float dtBias[]; };
+layout(std430, binding = 4) readonly buffer AW  { float aW[]; };
+layout(std430, binding = 5) buffer ST           { float st[]; };
+layout(std430, binding = 6) writeonly buffer Y  { float y[]; };
+layout(push_constant) uniform PC { uint nK; uint nV; uint ch; uint B; } pc;
+
+shared float sq[128];
+shared float sk[128];
+shared float sRed[4][32];
+shared float sDelta[32];
+shared float sDecay;
+shared float sBeta;
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint vTile = gl_WorkGroupID.y;
+    if (h >= pc.nV || vTile >= 4u) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint vLocal = tid & 31u;
+    uint vGlobal = vTile * 32u + vLocal;
+    uint kChunk = tid >> 5;
+    uint kBase = kChunk * 32u;
+    uint g = h % pc.nK;
+    uint hOff = h * 128u * 128u + kBase * 128u + vGlobal;
+
+    float sr[32];
+    for (uint j = 0u; j < 32u; j++) {
+        sr[j] = st[hOff + j * 128u];
+    }
+
+    float dtb = dtBias[h];
+    float awh = aW[h];
+    uint kOffCh = pc.nK * 128u + g * 128u;
+    uint vOffCh = 2u * pc.nK * 128u + h * 128u;
+
+    for (uint t = 0u; t < pc.B; t++) {
+        uint qkvOff = t * pc.ch;
+        uint headOff = t * pc.nV;
+        uint yOff = t * pc.nV * 128u;
+
+        sq[tid] = qkv[qkvOff + g * 128u + tid];
+        sk[tid] = qkv[qkvOff + kOffCh + tid];
+        if (tid == 0u) {
+            float a = alpha[headOff + h] + dtb;
+            float dt = a > 20.0 ? a : log(1.0 + exp(a));
+            sDecay = exp(awh * dt);
+            sBeta = 1.0 / (1.0 + exp(-betaIn[headOff + h]));
+        }
+        barrier();
+
+        float decay = sDecay;
+        float beta = sBeta;
+
+        float kvPart = 0.0;
+        for (uint j = 0u; j < 32u; j++) {
+            kvPart += sr[j] * sk[kBase + j];
+        }
+        sRed[kChunk][vLocal] = kvPart;
+        barrier();
+
+        if (kChunk == 0u) {
+            float kv = (sRed[0][vLocal] + sRed[1][vLocal] + sRed[2][vLocal] + sRed[3][vLocal]) * decay;
+            float v = qkv[qkvOff + vOffCh + vGlobal];
+            sDelta[vLocal] = (v - kv) * beta;
+        }
+        barrier();
+
+        float delta = sDelta[vLocal];
+        float dotPart = 0.0;
+        for (uint j = 0u; j < 32u; j++) {
+            float s = sr[j] * decay + delta * sk[kBase + j];
+            sr[j] = s;
+            dotPart += s * sq[kBase + j];
+        }
+        sRed[kChunk][vLocal] = dotPart;
+        barrier();
+
+        if (kChunk == 0u) {
+            y[yOff + h * 128u + vGlobal] = sRed[0][vLocal] + sRed[1][vLocal] + sRed[2][vLocal] + sRed[3][vLocal];
+        }
+        barrier();
+    }
+
+    for (uint j = 0u; j < 32u; j++) {
+        st[hOff + j * 128u] = sr[j];
+    }
+}

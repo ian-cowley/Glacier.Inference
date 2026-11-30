@@ -641,6 +641,10 @@ public sealed partial class BpeTokenizer
                 sb.Append($"<|im_start|>{role.ToLowerInvariant()}\n{safeContent}<|im_end|>\n");
             }
             sb.Append("<|im_start|>assistant\n");
+            if (!thinkingMode && _specialTokens.ContainsKey("<think>") && _specialTokens.ContainsKey("</think>"))
+            {
+                sb.Append("<think>\n\n</think>\n\n");
+            }
             return sb.ToString();
         }
     }

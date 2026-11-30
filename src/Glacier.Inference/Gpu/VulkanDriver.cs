@@ -34,7 +34,15 @@ public static unsafe partial class VulkanDriver
     public const int VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 = 1000059001;
     public const int VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES = 1000094000;
     public const int VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES = 1000280000;
+    public const int VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES = 1000083000;
+    public const int VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES = 1000082000;
     public const int VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR = 1000506000;
+    public const int VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR = 1000506002;
+    public const int VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES = 1000225000;
+    public const int VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO = 1000225001;
+    public const int VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES = 1000225002;
+    public const uint VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT = 0x00000001;
+    public const uint VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT = 0x00000002;
 
     public const uint VK_SUBGROUP_FEATURE_BASIC_BIT = 0x00000001;
     public const uint VK_SUBGROUP_FEATURE_SHUFFLE_BIT = 0x00000010;
@@ -54,6 +62,7 @@ public static unsafe partial class VulkanDriver
     public const int VK_PIPELINE_BIND_POINT_COMPUTE = 1;
     public const uint VK_ACCESS_SHADER_READ_BIT = 0x00000020;
     public const uint VK_ACCESS_SHADER_WRITE_BIT = 0x00000040;
+    public const uint VK_ACCESS_TRANSFER_READ_BIT = 0x00000800;
     public const uint VK_ACCESS_TRANSFER_WRITE_BIT = 0x00001000;
     public const uint VK_ACCESS_HOST_READ_BIT = 0x00002000;
     public const uint VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT = 0x00000800;
@@ -296,6 +305,86 @@ public static unsafe partial class VulkanDriver
         public int sType;
         public IntPtr pNext;
         public uint shaderIntegerDotProduct;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct VkPhysicalDevice16BitStorageFeatures
+    {
+        public int sType;
+        public IntPtr pNext;
+        public uint storageBuffer16BitAccess;
+        public uint uniformAndStorageBuffer16BitAccess;
+        public uint storagePushConstant16;
+        public uint storageInputOutput16;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct VkPhysicalDeviceShaderFloat16Int8Features
+    {
+        public int sType;
+        public IntPtr pNext;
+        public uint shaderFloat16;
+        public uint shaderInt8;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct VkPhysicalDeviceCooperativeMatrixFeaturesKHR
+    {
+        public int sType;
+        public IntPtr pNext;
+        public uint cooperativeMatrix;
+        public uint cooperativeMatrixRobustBufferAccess;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct VkCooperativeMatrixPropertiesKHR
+    {
+        public int sType;
+        public IntPtr pNext;
+        public uint MSize;
+        public uint NSize;
+        public uint KSize;
+        public int AType;
+        public int BType;
+        public int CType;
+        public int ResultType;
+        public uint saturatingAccumulation;
+        public int scope;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct VkPhysicalDeviceSubgroupSizeControlProperties
+    {
+        public int sType;
+        public IntPtr pNext;
+        public uint minSubgroupSize;
+        public uint maxSubgroupSize;
+        public uint maxComputeWorkgroupSubgroups;
+        public uint requiredSubgroupSizeStages;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct VkPhysicalDeviceSubgroupSizeControlFeatures
+    {
+        public int sType;
+        public IntPtr pNext;
+        public uint subgroupSizeControl;
+        public uint computeFullSubgroups;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct VkPipelineShaderStageRequiredSubgroupSizeCreateInfo
+    {
+        public int sType;
+        public IntPtr pNext;
+        public uint requiredSubgroupSize;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct VkExtensionProperties
+    {
+        public fixed byte extensionName[256];
+        public uint specVersion;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -712,6 +801,12 @@ public static unsafe partial class VulkanDriver
 
     [LibraryImport(VulkanLib, EntryPoint = "vkQueueSubmit")]
     public static partial int QueueSubmit(IntPtr queue, uint submitCount, ref VkSubmitInfo pSubmits, IntPtr fence);
+
+    [LibraryImport(VulkanLib, EntryPoint = "vkEnumerateDeviceExtensionProperties")]
+    public static partial int EnumerateDeviceExtensionProperties(IntPtr physicalDevice, IntPtr pLayerName, ref uint pPropertyCount, VkExtensionProperties* pProperties);
+
+    [LibraryImport(VulkanLib, EntryPoint = "vkGetInstanceProcAddr", StringMarshalling = StringMarshalling.Utf8)]
+    public static partial IntPtr GetInstanceProcAddr(IntPtr instance, string pName);
 
     public static uint MakeVersion(uint major, uint minor, uint patch) => (major << 22) | (minor << 12) | patch;
     public static uint VersionMajor(uint version) => version >> 22;

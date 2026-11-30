@@ -1,0 +1,94 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// Fused Gemma 4 MoE stacked Gate+Up+GeGLU (QTYPE == 0: Q4_K):
+//   y[slot * moeF + row] = gelu(dot(W[idx[slot], row], x)) * dot(W[idx[slot], row + moeF], x)
+// Reads x once per block and merges gate, up, and GeGLU into a single kernel dispatch.
+layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer W   { uint w[]; };
+layout(std430, binding = 1) readonly buffer X   { vec4 x4[]; };
+layout(std430, binding = 2) writeonly buffer Y  { float y[]; };
+layout(std430, binding = 3) readonly buffer IDX { uint idx[]; };
+layout(push_constant) uniform PC { uint K; uint moeF; uint sliceBytes; } pc;
+
+shared float partialG[4][64];
+shared float partialU[4][64];
+
+uint sbk(uint j, uint s0, uint s1, uint s2) {
+    uint word = j < 4u ? s0 : (j < 8u ? s1 : s2);
+    return (word >> ((j & 3u) * 8u)) & 0xFFu;
+}
+void scaleMin(uint j, uint s0, uint s1, uint s2, out float sc, out float mn) {
+    if (j < 4u) {
+        sc = float(sbk(j, s0, s1, s2) & 63u);
+        mn = float(sbk(j + 4u, s0, s1, s2) & 63u);
+    } else {
+        sc = float((sbk(j + 4u, s0, s1, s2) & 0x0Fu) | ((sbk(j - 4u, s0, s1, s2) >> 6) << 4));
+        mn = float((sbk(j + 4u, s0, s1, s2) >> 4) | ((sbk(j, s0, s1, s2) >> 6) << 4));
+    }
+}
+
+void main() {
+    uint ly = gl_LocalInvocationID.y;
+    uint t = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x * 4u + ly;
+    uint slot = gl_WorkGroupID.y;
+    uint wbase = idx[slot] * pc.sliceBytes;
+
+    float accG = 0.0;
+    float accU = 0.0;
+    if (row < pc.moeF) {
+        uint nb = pc.K >> 8;
+        uint u = t & 31u, g = u >> 3, lb = (u & 7u) * 4u;
+        uint upRow = row + pc.moeF;
+        for (uint blk = t >> 5; blk < nb; blk += 2u) {
+            uint xb = (blk * 256u + g * 64u + lb) >> 2;
+            vec4 xl = x4[xb], xh = x4[xb + 8u];
+            float sumXl = xl.x + xl.y + xl.z + xl.w;
+            float sumXh = xh.x + xh.y + xh.z + xh.w;
+
+            uint wiG = (wbase + (row * nb + blk) * 144u) >> 2;
+            vec2 dmG = unpackHalf2x16(w[wiG]);
+            float sc0G, m0G, sc1G, m1G;
+            scaleMin(2u * g, w[wiG + 1u], w[wiG + 2u], w[wiG + 3u], sc0G, m0G);
+            scaleMin(2u * g + 1u, w[wiG + 1u], w[wiG + 2u], w[wiG + 3u], sc1G, m1G);
+            uint qG = w[wiG + 4u + u];
+            vec4 qlG = vec4(float(qG & 15u), float((qG >> 8) & 15u), float((qG >> 16) & 15u), float((qG >> 24) & 15u));
+            vec4 qhG = vec4(float((qG >> 4) & 15u), float((qG >> 12) & 15u), float((qG >> 20) & 15u), float((qG >> 28) & 15u));
+            accG += dmG.x * (sc0G * dot(qlG, xl) + sc1G * dot(qhG, xh)) - dmG.y * (m0G * sumXl + m1G * sumXh);
+
+            uint wiU = (wbase + (upRow * nb + blk) * 144u) >> 2;
+            vec2 dmU = unpackHalf2x16(w[wiU]);
+            float sc0U, m0U, sc1U, m1U;
+            scaleMin(2u * g, w[wiU + 1u], w[wiU + 2u], w[wiU + 3u], sc0U, m0U);
+            scaleMin(2u * g + 1u, w[wiU + 1u], w[wiU + 2u], w[wiU + 3u], sc1U, m1U);
+            uint qU = w[wiU + 4u + u];
+            vec4 qlU = vec4(float(qU & 15u), float((qU >> 8) & 15u), float((qU >> 16) & 15u), float((qU >> 24) & 15u));
+            vec4 qhU = vec4(float((qU >> 4) & 15u), float((qU >> 12) & 15u), float((qU >> 20) & 15u), float((qU >> 28) & 15u));
+            accU += dmU.x * (sc0U * dot(qlU, xl) + sc1U * dot(qhU, xh)) - dmU.y * (m0U * sumXl + m1U * sumXh);
+        }
+    }
+
+    if (gl_SubgroupSize == 64u) {
+        float sg = subgroupAdd(accG);
+        float su = subgroupAdd(accU);
+        if (t == 0u && row < pc.moeF) {
+            float gelu = 0.5 * sg * (1.0 + tanh(0.7978845608 * (sg + 0.044715 * sg * sg * sg)));
+            y[slot * pc.moeF + row] = gelu * su;
+        }
+    } else {
+        partialG[ly][t] = accG;
+        partialU[ly][t] = accU;
+        barrier();
+        for (uint s = 32u; s > 0u; s >>= 1) {
+            if (t < s) { partialG[ly][t] += partialG[ly][t + s]; partialU[ly][t] += partialU[ly][t + s]; }
+            barrier();
+        }
+        if (t == 0u && row < pc.moeF) {
+            float sg = partialG[ly][0];
+            float su = partialU[ly][0];
+            float gelu = 0.5 * sg * (1.0 + tanh(0.7978845608 * (sg + 0.044715 * sg * sg * sg)));
+            y[slot * pc.moeF + row] = gelu * su;
+        }
+    }
+}

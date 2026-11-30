@@ -1,0 +1,20 @@
+#version 450
+// Hyper-Connection gated multi-stream mean read: mixed_out[d] = inv_hc * sum_c xn[c*dim + d] * sigmoid(up[c*dim + d]).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer XN { float xn[]; };
+layout(std430, binding = 1) readonly buffer UP { float up[]; };
+layout(std430, binding = 2) writeonly buffer MO { float mixed_out[]; };
+layout(push_constant) uniform PC { uint hc_count; uint dim; float inv_hc; } pc;
+void main() {
+    uint t = gl_WorkGroupID.y;
+    uint d = gl_GlobalInvocationID.x;
+    if (d >= pc.dim) return;
+    uint tok_hc = t * pc.hc_count * pc.dim;
+    float acc = 0.0;
+    for (uint c = 0u; c < pc.hc_count; c++) {
+        uint off = tok_hc + c * pc.dim + d;
+        float g = 1.0 / (1.0 + exp(-up[off]));
+        acc += xn[off] * g;
+    }
+    mixed_out[t * pc.dim + d] = acc * pc.inv_hc;
+}

@@ -96,6 +96,9 @@ public static unsafe partial class QuantKernels
             case GgufType.Q5_0:
                 DequantizeQ5_0((BlockQ5_0*)rowPtr, dst, embeddingDim);
                 break;
+            case GgufType.Q5_1:
+                DequantizeQ5_1((BlockQ5_1*)rowPtr, dst, embeddingDim);
+                break;
             case GgufType.Q5_K:
                 DequantizeQ5_K((BlockQ5_K*)rowPtr, dst, embeddingDim);
                 break;

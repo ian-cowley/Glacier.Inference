@@ -1,0 +1,53 @@
+#version 450
+// GPU-resident causal dilated depthwise PLE conv + history roll + residual fold:
+//   Processes steps t = 0..B-1 sequentially per channel in one dispatch.
+// Dispatch: Gx = (hcDim + 255) / 256.
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer RState        { float rState[]; }; // [B][hcDim]
+layout(std430, binding = 1) readonly buffer Gated { float gated[]; };  // [B][hcDim]
+layout(std430, binding = 2) readonly buffer Norm  { float norm[]; };   // [B][hcDim]
+layout(std430, binding = 3) readonly buffer ConvW { float convW[]; };  // [hcDim][convKernel]
+layout(std430, binding = 4) buffer Hist           { float hist[]; };   // [historySlots][hcDim]
+
+layout(push_constant) uniform PC {
+    uint hcDim;
+    uint B;
+    uint convKernel;
+    uint ngramSize;
+    uint historySlots;
+    uint hasConvW;
+    uint startTok;
+};
+
+void main() {
+    uint ch = gl_GlobalInvocationID.x;
+    if (ch >= hcDim) return;
+
+    uint wBase = ch * convKernel;
+    for (uint t = 0u; t < B; t++) {
+        uint idx = (startTok + t) * hcDim + ch;
+        float cur = norm[idx];
+
+        float acc = 0.0;
+        if (hasConvW != 0u) {
+            for (uint k = 0u; k < convKernel; k++) {
+                uint lag = (convKernel - 1u - k) * ngramSize;
+                float sampleVal = (lag == 0u)
+                    ? cur
+                    : (lag <= historySlots ? hist[(historySlots - lag) * hcDim + ch] : 0.0);
+                acc += convW[wBase + k] * sampleVal;
+            }
+        }
+
+        if (historySlots > 0u) {
+            for (uint s = 0u; s + 1u < historySlots; s++) {
+                hist[s * hcDim + ch] = hist[(s + 1u) * hcDim + ch];
+            }
+            hist[(historySlots - 1u) * hcDim + ch] = cur;
+        }
+
+        float siluConv = acc / (1.0 + exp(-acc));
+        rState[idx] += gated[idx] + siluConv;
+    }
+}

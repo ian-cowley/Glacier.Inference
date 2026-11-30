@@ -54,6 +54,25 @@ public sealed class CostGatedDraftPolicy
     public int MaxLookupDraftTokens { get; set; }
     public int MaxDFlashDraftTokens { get; set; } = 8;
     public bool EnableLatencyAdaptation { get; set; }
+    /// <summary>
+    /// Automatically suspends speculative drafting when the target is an offloaded MoE model whose
+    /// GPU expert hit rate is below <see cref="MinExpertVramHitRateForDrafting"/>, preventing DDR5 bandwidth thrashing.
+    /// </summary>
+    public bool SuspendDraftingOnRamOffloadedMoe { get; set; } = true;
+    public double MinExpertVramHitRateForDrafting { get; set; } = 0.65;
+    public bool TargetIsRamOffloadedMoe { get; set; }
+    public double TargetExpertVramHitRate { get; set; } = 1.0;
+
+    public void UpdateTargetOffloadState(bool isRamOffloadedMoe, double expertVramHitRate)
+    {
+        TargetIsRamOffloadedMoe = isRamOffloadedMoe;
+        TargetExpertVramHitRate = double.IsFinite(expertVramHitRate) ? Math.Clamp(expertVramHitRate, 0.0, 1.0) : 0.0;
+    }
+
+    public bool ShouldGateForRamOffload() =>
+        SuspendDraftingOnRamOffloadedMoe &&
+        TargetIsRamOffloadedMoe &&
+        TargetExpertVramHitRate < MinExpertVramHitRateForDrafting;
 
     public CostGatedDraftPolicy(
         double baseVerifyMs = 10.0,
@@ -162,7 +181,7 @@ public sealed class CostGatedDraftPolicy
         int bestK = 0;
         double bestRate = serialRate;
 
-        if (maxDraftTokens <= 0)
+        if (maxDraftTokens <= 0 || ShouldGateForRamOffload())
         {
             return new DraftDecision(DraftRoute.Serial, 0, serialRate);
         }
@@ -283,7 +302,7 @@ public sealed class CostGatedDraftPolicy
 public sealed class AdaptiveCompositeDraftProvider : IDraftProvider
 {
     private readonly PromptLookupDraftProvider? _lookupProvider;
-    private readonly MtpDraftProvider? _mtpProvider;
+    private readonly IDraftProvider? _mtpProvider;
     private readonly DFlashDraftProvider? _dflashProvider;
     private readonly bool _ownsProviders;
     private int[] _probeScratch = new int[32];
@@ -292,7 +311,8 @@ public sealed class AdaptiveCompositeDraftProvider : IDraftProvider
     private bool _disposed;
 
     public PromptLookupDraftProvider? LookupProvider => _lookupProvider;
-    public MtpDraftProvider? MtpProvider => _mtpProvider;
+    public MtpDraftProvider? MtpProvider => _mtpProvider as MtpDraftProvider;
+    public IDraftProvider? EffectiveMtpProvider => _mtpProvider;
     public DFlashDraftProvider? DFlashProvider => _dflashProvider;
     public CostGatedDraftPolicy Policy { get; }
     public DraftDecision LastDecision => _lastDecision;
@@ -301,10 +321,11 @@ public sealed class AdaptiveCompositeDraftProvider : IDraftProvider
     public int MtpRounds { get; private set; }
     public int DFlashRounds { get; private set; }
     public int SerialBypassRounds { get; private set; }
+    public int OffloadGatedBypassRounds { get; private set; }
 
     public AdaptiveCompositeDraftProvider(
         PromptLookupDraftProvider? lookupProvider,
-        MtpDraftProvider? mtpProvider,
+        IDraftProvider? mtpProvider,
         CostGatedDraftPolicy? policy = null,
         bool ownsProviders = false,
         DFlashDraftProvider? dflashProvider = null)
@@ -346,6 +367,13 @@ public sealed class AdaptiveCompositeDraftProvider : IDraftProvider
         }
 
         _lastMatchedNgramLength = matchLen;
+        if (Policy.ShouldGateForRamOffload())
+        {
+            _lastDecision = new DraftDecision(DraftRoute.Serial, 0, 1.0 / Math.Max(0.001, Policy.BaseVerifyMs));
+            OffloadGatedBypassRounds++;
+            SerialBypassRounds++;
+            return 0;
+        }
         _lastDecision = Policy.SelectRoute(maxOut, _mtpProvider != null, lookupCount, matchLen, hasDFlash: _dflashProvider != null, dflashCandidateCount: _dflashProvider?.EffectiveBlockSize ?? 0);
 
         switch (_lastDecision.Route)
@@ -438,6 +466,13 @@ public sealed class AdaptiveCompositeDraftProvider : IDraftProvider
         }
 
         _lastMatchedNgramLength = matchLen;
+        if (Policy.ShouldGateForRamOffload())
+        {
+            _lastDecision = new DraftDecision(DraftRoute.Serial, 0, 1.0 / Math.Max(0.001, Policy.BaseVerifyMs));
+            OffloadGatedBypassRounds++;
+            SerialBypassRounds++;
+            return 0;
+        }
         _lastDecision = Policy.SelectRoute(maxOut, _mtpProvider != null, lookupCount, matchLen, hasDFlash: _dflashProvider != null, dflashCandidateCount: _dflashProvider?.EffectiveBlockSize ?? 0);
 
         switch (_lastDecision.Route)

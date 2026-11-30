@@ -145,6 +145,10 @@ public sealed unsafe class GgufFile : IDisposable
     public int KeyLengthSwa => Math.Clamp((int)GetMetadataUInt32($"{Architecture}.attention.key_length_swa", 256), 1, 4096);
     public int ValueLengthSwa => Math.Clamp((int)GetMetadataUInt32($"{Architecture}.attention.value_length_swa", 256), 1, 4096);
     public int RopeDimensionCountSwa => Math.Clamp((int)GetMetadataUInt32($"{Architecture}.rope.dimension_count_swa", 256), 0, 4096);
+    public float AttentionScale => GetMetadataSingle($"{Architecture}.attention.scale", 0f);
+    public float EmbeddingScale => GetMetadataSingle($"{Architecture}.embedding_scale", 0f);
+    public float ResidualScale => GetMetadataSingle($"{Architecture}.residual_scale", 0f);
+    public float LogitScale => GetMetadataSingle($"{Architecture}.logit_scale", 0f);
 
     public bool[]? SlidingWindowPattern
     {

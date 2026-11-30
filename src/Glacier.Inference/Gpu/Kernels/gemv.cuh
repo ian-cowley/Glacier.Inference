@@ -97,14 +97,38 @@ __global__ void gemv_q4_k_fast(
 
     for (int b = 0; b < nb; b++) {
         const BlockQ4_K* blk = &row_w[b];
-        float d = __half2float(blk->d);
-        float min_val = __half2float(blk->dmin);
+        const uint32_t* w32 = (const uint32_t*)blk;
+        uint32_t dm_u = w32[0];
+        __half2 dm_h;
+        memcpy(&dm_h, &dm_u, sizeof(uint32_t));
+        float2 dm_f = __half22float2(dm_h);
+        float d = dm_f.x;
+        float min_val = dm_f.y;
+        uint32_t s0 = w32[1];
+        uint32_t s1 = w32[2];
+        uint32_t s2 = w32[3];
         const float* x_blk = x + b * QK_K;
 
-        // Unpack scales for this lane's chunk
         uint8_t sc0, m0, sc1, m1;
-        get_scale_min_k4(is_idx + 0, blk->scales, &sc0, &m0);
-        get_scale_min_k4(is_idx + 1, blk->scales, &sc1, &m1);
+        if (chunk < 2) {
+            uint32_t shift = (uint32_t)(chunk * 2) * 8u;
+            sc0 = (uint8_t)((s0 >> shift) & 63u);
+            sc1 = (uint8_t)((s0 >> (shift + 8u)) & 63u);
+            m0 = (uint8_t)((s1 >> shift) & 63u);
+            m1 = (uint8_t)((s1 >> (shift + 8u)) & 63u);
+        } else {
+            uint32_t sh2 = (uint32_t)((chunk - 2) * 2) * 8u;
+            uint32_t b_s0_0 = (s0 >> sh2) & 0xFFu;
+            uint32_t b_s0_1 = (s0 >> (sh2 + 8u)) & 0xFFu;
+            uint32_t b_s1_0 = (s1 >> sh2) & 0xFFu;
+            uint32_t b_s1_1 = (s1 >> (sh2 + 8u)) & 0xFFu;
+            uint32_t b_s2_0 = (s2 >> sh2) & 0xFFu;
+            uint32_t b_s2_1 = (s2 >> (sh2 + 8u)) & 0xFFu;
+            sc0 = (uint8_t)((b_s2_0 & 0x0Fu) | ((b_s0_0 >> 6) << 4));
+            m0 = (uint8_t)((b_s2_0 >> 4) | ((b_s1_0 >> 6) << 4));
+            sc1 = (uint8_t)((b_s2_1 & 0x0Fu) | ((b_s0_1 >> 6) << 4));
+            m1 = (uint8_t)((b_s2_1 >> 4) | ((b_s1_1 >> 6) << 4));
+        }
 
         float d1 = d * sc0;
         float min1 = min_val * m0;
@@ -112,7 +136,7 @@ __global__ void gemv_q4_k_fast(
         float min2 = min_val * m1;
 
         // Single 32-bit load per thread: 32 threads load exactly 128 bytes (all 256 nibbles)
-        uint32_t q = ((const uint32_t*)blk->qs)[lane_id];
+        uint32_t q = w32[4 + lane_id];
 
         // 16-byte aligned float4 loads for low nibbles and high nibbles
         float4 x1 = *((const float4*)(x_blk + x_offset1));
@@ -753,13 +777,6 @@ __device__ uint64_t g_iq2xxs_grid[256];
 __device__ uint64_t g_iq2xs_grid[512];
 __device__ uint64_t g_iq2s_grid[1024];
 
-__device__ __forceinline__ float load_f16_bytes(const uint8_t* p) {
-    uint16_t raw = (uint16_t)p[0] | ((uint16_t)p[1] << 8);
-    __half h;
-    memcpy(&h, &raw, sizeof(uint16_t));
-    return __half2float(h);
-}
-
 __device__ __forceinline__ uint8_t ksign_iq2xs(uint32_t idx) {
     return (uint8_t)((idx & 127u) | ((__popc(idx & 127u) & 1u) << 7));
 }
@@ -1148,15 +1165,42 @@ __global__ void gemv_q4_0(
     int nb = k_cols >> 5;
     const uint8_t* row_w = W + (size_t)warp_id * nb * 18;
     float row_sum = 0.0f;
-    int l = lane_id & 15;
-    int is_high = lane_id >> 4;
+    int half = lane_id & 1;
 
-    for (int blk = 0; blk < nb; blk++) {
+    #pragma unroll 4
+    for (int blk = lane_id >> 1; blk < nb; blk += 16) {
         const uint8_t* bo = row_w + (size_t)blk * 18;
-        float d = load_f16_bytes(bo);
-        uint8_t q = bo[2 + l];
-        int qv = (is_high ? (q >> 4) : (q & 0x0F)) - 8;
-        row_sum += d * (float)qv * x[blk * 32 + lane_id];
+        float d = __half2float(*(const __half*)bo);
+        const uint16_t* qp = (const uint16_t*)(bo + 2);
+        uint32_t q0 = (uint32_t)qp[0] | ((uint32_t)qp[1] << 16);
+        uint32_t q1 = (uint32_t)qp[2] | ((uint32_t)qp[3] << 16);
+        uint32_t q2 = (uint32_t)qp[4] | ((uint32_t)qp[5] << 16);
+        uint32_t q3 = (uint32_t)qp[6] | ((uint32_t)qp[7] << 16);
+
+        const float4* xp = (const float4*)(x + blk * 32 + half * 16);
+        float4 x0 = xp[0];
+        float4 x1 = xp[1];
+        float4 x2 = xp[2];
+        float4 x3 = xp[3];
+        int shift = half * 4;
+        float dot = 0.0f;
+        dot = fmaf((float)((int)((q0 >> (0 + shift)) & 0x0Fu) - 8), x0.x, dot);
+        dot = fmaf((float)((int)((q0 >> (8 + shift)) & 0x0Fu) - 8), x0.y, dot);
+        dot = fmaf((float)((int)((q0 >> (16 + shift)) & 0x0Fu) - 8), x0.z, dot);
+        dot = fmaf((float)((int)((q0 >> (24 + shift)) & 0x0Fu) - 8), x0.w, dot);
+        dot = fmaf((float)((int)((q1 >> (0 + shift)) & 0x0Fu) - 8), x1.x, dot);
+        dot = fmaf((float)((int)((q1 >> (8 + shift)) & 0x0Fu) - 8), x1.y, dot);
+        dot = fmaf((float)((int)((q1 >> (16 + shift)) & 0x0Fu) - 8), x1.z, dot);
+        dot = fmaf((float)((int)((q1 >> (24 + shift)) & 0x0Fu) - 8), x1.w, dot);
+        dot = fmaf((float)((int)((q2 >> (0 + shift)) & 0x0Fu) - 8), x2.x, dot);
+        dot = fmaf((float)((int)((q2 >> (8 + shift)) & 0x0Fu) - 8), x2.y, dot);
+        dot = fmaf((float)((int)((q2 >> (16 + shift)) & 0x0Fu) - 8), x2.z, dot);
+        dot = fmaf((float)((int)((q2 >> (24 + shift)) & 0x0Fu) - 8), x2.w, dot);
+        dot = fmaf((float)((int)((q3 >> (0 + shift)) & 0x0Fu) - 8), x3.x, dot);
+        dot = fmaf((float)((int)((q3 >> (8 + shift)) & 0x0Fu) - 8), x3.y, dot);
+        dot = fmaf((float)((int)((q3 >> (16 + shift)) & 0x0Fu) - 8), x3.z, dot);
+        dot = fmaf((float)((int)((q3 >> (24 + shift)) & 0x0Fu) - 8), x3.w, dot);
+        row_sum = fmaf(d, dot, row_sum);
     }
 
     row_sum = warp_reduce_sum(row_sum);
@@ -1220,8 +1264,27 @@ __global__ void gemv_f16(
 
     const __half* row_w = (const __half*)W + (size_t)warp_id * k_cols;
     float row_sum = 0.0f;
-    for (int col = lane_id; col < k_cols; col += WARP_SIZE) {
-        row_sum += __half2float(row_w[col]) * x[col];
+    if ((k_cols & 3) == 0 && ((((uintptr_t)row_w) & 7u) == 0) && ((((uintptr_t)x) & 15u) == 0)) {
+        int k4 = k_cols >> 2;
+        const uint2* row_w2 = (const uint2*)row_w;
+        const float4* x4 = (const float4*)x;
+        for (int col4 = lane_id; col4 < k4; col4 += WARP_SIZE) {
+            uint2 u = row_w2[col4];
+            float4 xv = x4[col4];
+            __half2 h01, h23;
+            memcpy(&h01, &u.x, sizeof(uint32_t));
+            memcpy(&h23, &u.y, sizeof(uint32_t));
+            float2 f01 = __half22float2(h01);
+            float2 f23 = __half22float2(h23);
+            row_sum = fmaf(f01.x, xv.x, row_sum);
+            row_sum = fmaf(f01.y, xv.y, row_sum);
+            row_sum = fmaf(f23.x, xv.z, row_sum);
+            row_sum = fmaf(f23.y, xv.w, row_sum);
+        }
+    } else {
+        for (int col = lane_id; col < k_cols; col += WARP_SIZE) {
+            row_sum = fmaf(__half2float(row_w[col]), x[col], row_sum);
+        }
     }
 
     row_sum = warp_reduce_sum(row_sum);
@@ -1247,9 +1310,175 @@ __global__ void gemv_bf16(
 
     const uint16_t* row_w = (const uint16_t*)W + (size_t)warp_id * k_cols;
     float row_sum = 0.0f;
-    for (int col = lane_id; col < k_cols; col += WARP_SIZE) {
-        uint32_t bits = ((uint32_t)row_w[col]) << 16;
-        row_sum += __uint_as_float(bits) * x[col];
+    if ((k_cols & 3) == 0 && ((((uintptr_t)row_w) & 7u) == 0) && ((((uintptr_t)x) & 15u) == 0)) {
+        int k4 = k_cols >> 2;
+        const uint2* row_w2 = (const uint2*)row_w;
+        const float4* x4 = (const float4*)x;
+        for (int col4 = lane_id; col4 < k4; col4 += WARP_SIZE) {
+            uint2 u = row_w2[col4];
+            float4 xv = x4[col4];
+            row_sum = fmaf(__uint_as_float(u.x << 16), xv.x, row_sum);
+            row_sum = fmaf(__uint_as_float(u.x & 0xFFFF0000u), xv.y, row_sum);
+            row_sum = fmaf(__uint_as_float(u.y << 16), xv.z, row_sum);
+            row_sum = fmaf(__uint_as_float(u.y & 0xFFFF0000u), xv.w, row_sum);
+        }
+    } else {
+        for (int col = lane_id; col < k_cols; col += WARP_SIZE) {
+            uint32_t bits = ((uint32_t)row_w[col]) << 16;
+            row_sum = fmaf(__uint_as_float(bits), x[col], row_sum);
+        }
+    }
+
+    row_sum = warp_reduce_sum(row_sum);
+    if (lane_id == 0) {
+        if (bias != nullptr) row_sum += bias[warp_id];
+        if (residual != nullptr) residual[warp_id] += row_sum;
+        if (y != nullptr) y[warp_id] = row_sum;
+    }
+}
+
+__global__ void gemv_ggml_q2_0(
+    float* __restrict__ y,
+    const float* __restrict__ x,
+    const uint8_t* __restrict__ W,
+    int k_cols,
+    int m_rows,
+    const float* __restrict__ bias,
+    float* __restrict__ residual
+) {
+    int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / WARP_SIZE;
+    int lane_id = threadIdx.x % WARP_SIZE;
+    if (warp_id >= m_rows) return;
+
+    int nb = k_cols >> 6;
+    const uint8_t* row_w = W + (size_t)warp_id * nb * 18;
+    float row_sum = 0.0f;
+    int j4 = lane_id & 3;
+
+    #pragma unroll 4
+    for (int blk = lane_id >> 2; blk < nb; blk += 8) {
+        const uint8_t* bo = row_w + (size_t)blk * 18;
+        float d = __half2float(*(const __half*)bo);
+        const uint16_t* qp = (const uint16_t*)(bo + 2 + j4 * 4);
+        uint32_t qw = (uint32_t)qp[0] | ((uint32_t)qp[1] << 16);
+        const float4* xp = (const float4*)(x + blk * 64 + j4 * 16);
+        float dot = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < 4; s++) {
+            uint8_t qb = (uint8_t)((qw >> (s * 8)) & 0xFFu);
+            float4 xv = xp[s];
+            dot += (float)((int)(qb & 3u) - 1) * xv.x
+                 + (float)((int)((qb >> 2) & 3u) - 1) * xv.y
+                 + (float)((int)((qb >> 4) & 3u) - 1) * xv.z
+                 + (float)((int)((qb >> 6) & 3u) - 1) * xv.w;
+        }
+        row_sum = fmaf(d, dot, row_sum);
+    }
+
+    row_sum = warp_reduce_sum(row_sum);
+    if (lane_id == 0) {
+        if (bias != nullptr) row_sum += bias[warp_id];
+        if (residual != nullptr) residual[warp_id] += row_sum;
+        if (y != nullptr) y[warp_id] = row_sum;
+    }
+}
+
+__global__ void gemv_ggml_q2_0_q8(
+    float* __restrict__ y,
+    const int8_t* __restrict__ xQ,
+    const float* __restrict__ xD,
+    const uint8_t* __restrict__ W,
+    int k_cols,
+    int m_rows,
+    const float* __restrict__ bias,
+    float* __restrict__ residual
+) {
+    int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / WARP_SIZE;
+    int lane_id = threadIdx.x % WARP_SIZE;
+    if (warp_id >= m_rows) return;
+
+    int nb = k_cols >> 6;
+    const uint8_t* row_w = W + (size_t)warp_id * nb * 18;
+    float row_sum = 0.0f;
+    int half = lane_id & 1;
+
+    #pragma unroll 4
+    for (int blk = lane_id >> 1; blk < nb; blk += 16) {
+        const uint8_t* bo = row_w + (size_t)blk * 18;
+        float dw = __half2float(*(const __half*)bo);
+        const uint16_t* qp = (const uint16_t*)(bo + 2 + half * 8);
+        uint32_t qw0 = (uint32_t)qp[0] | ((uint32_t)qp[1] << 16);
+        uint32_t qw1 = (uint32_t)qp[2] | ((uint32_t)qp[3] << 16);
+
+        const int4* xp = (const int4*)(xQ + blk * 64 + half * 32);
+        int4 xv0 = xp[0];
+        int4 xv1 = xp[1];
+
+        int isum = 0;
+        isum = glacier_dp4a((int)unpack_ggml_q2_0_byte_s8x4((uint8_t)(qw0 & 0xFFu)), xv0.x, isum);
+        isum = glacier_dp4a((int)unpack_ggml_q2_0_byte_s8x4((uint8_t)((qw0 >> 8) & 0xFFu)), xv0.y, isum);
+        isum = glacier_dp4a((int)unpack_ggml_q2_0_byte_s8x4((uint8_t)((qw0 >> 16) & 0xFFu)), xv0.z, isum);
+        isum = glacier_dp4a((int)unpack_ggml_q2_0_byte_s8x4((uint8_t)(qw0 >> 24)), xv0.w, isum);
+        isum = glacier_dp4a((int)unpack_ggml_q2_0_byte_s8x4((uint8_t)(qw1 & 0xFFu)), xv1.x, isum);
+        isum = glacier_dp4a((int)unpack_ggml_q2_0_byte_s8x4((uint8_t)((qw1 >> 8) & 0xFFu)), xv1.y, isum);
+        isum = glacier_dp4a((int)unpack_ggml_q2_0_byte_s8x4((uint8_t)((qw1 >> 16) & 0xFFu)), xv1.z, isum);
+        isum = glacier_dp4a((int)unpack_ggml_q2_0_byte_s8x4((uint8_t)(qw1 >> 24)), xv1.w, isum);
+
+        float scale = dw * xD[blk];
+        row_sum = fmaf(scale, (float)isum, row_sum);
+    }
+
+    row_sum = warp_reduce_sum(row_sum);
+    if (lane_id == 0) {
+        if (bias != nullptr) row_sum += bias[warp_id];
+        if (residual != nullptr) residual[warp_id] += row_sum;
+        if (y != nullptr) y[warp_id] = row_sum;
+    }
+}
+
+__global__ void gemv_q4_0_q8(
+    float* __restrict__ y,
+    const int8_t* __restrict__ xQ,
+    const float* __restrict__ xD,
+    const uint8_t* __restrict__ W,
+    int k_cols,
+    int m_rows,
+    const float* __restrict__ bias,
+    float* __restrict__ residual
+) {
+    int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / WARP_SIZE;
+    int lane_id = threadIdx.x % WARP_SIZE;
+    if (warp_id >= m_rows) return;
+
+    int nb = k_cols >> 5;
+    const uint8_t* row_w = W + (size_t)warp_id * nb * 18;
+    float row_sum = 0.0f;
+    int half = lane_id & 1;
+    int shift = half * 4;
+
+    auto u4_to_s8x4 = [](uint32_t q, int s) -> int {
+        uint32_t nib = (q >> s) & 0x0F0F0F0Fu;
+        return (int)(((nib | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
+    };
+
+    #pragma unroll 4
+    for (int blk = lane_id >> 1; blk < nb; blk += 16) {
+        const uint8_t* bo = row_w + (size_t)blk * 18;
+        float dw = __half2float(*(const __half*)bo);
+        const uint16_t* qp = (const uint16_t*)(bo + 2);
+        uint32_t q0 = (uint32_t)qp[0] | ((uint32_t)qp[1] << 16);
+        uint32_t q1 = (uint32_t)qp[2] | ((uint32_t)qp[3] << 16);
+        uint32_t q2 = (uint32_t)qp[4] | ((uint32_t)qp[5] << 16);
+        uint32_t q3 = (uint32_t)qp[6] | ((uint32_t)qp[7] << 16);
+
+        int4 xv = *(const int4*)(xQ + (size_t)blk * 32 + half * 16);
+        int isum = 0;
+        isum = glacier_dp4a(u4_to_s8x4(q0, shift), xv.x, isum);
+        isum = glacier_dp4a(u4_to_s8x4(q1, shift), xv.y, isum);
+        isum = glacier_dp4a(u4_to_s8x4(q2, shift), xv.z, isum);
+        isum = glacier_dp4a(u4_to_s8x4(q3, shift), xv.w, isum);
+
+        row_sum = fmaf(dw * xD[blk >> 1], (float)isum, row_sum);
     }
 
     row_sum = warp_reduce_sum(row_sum);

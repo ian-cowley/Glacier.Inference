@@ -1,7 +1,7 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 // Quantised batched mat-mat: Y[b, row] = dot(W[row,:], X[b,:]) for B tokens in a chunk.
-// Compile with -DQTYPE=0..11. Four rows x up to TILE_B=8 tokens per workgroup (64x4 threads).
+// Compile with -DQTYPE=0..13. Four rows x up to TILE_B=8 tokens per workgroup (64x4 threads).
 layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer W { uint w[]; };
@@ -256,6 +256,73 @@ void main() {
             vec4 wv = vec4(uintBitsToFloat(u01 << 16), uintBitsToFloat(u01 & 0xFFFF0000u),
                            uintBitsToFloat(u23 << 16), uintBitsToFloat(u23 & 0xFFFF0000u));
             for (uint bi = 0u; bi < bCnt; bi++) acc[bi] += dot(wv, x4[(bBase + bi) * k4 + i]);
+        }
+#elif QTYPE == 12
+        uint nBlk = pc.K >> 6;
+        uint rowOff = row * nBlk * 18u;
+        uint j = t & 15u;
+        for (uint blk = t >> 4; blk < nBlk; blk += 4u) {
+            uint bo = rowOff + blk * 18u;
+            float d = halfAt(bo);
+            uint qbyte = (u32at(bo + 2u + (j & ~3u)) >> ((j & 3u) * 8u)) & 0xFFu;
+            vec4 qv = d * vec4(float(int(qbyte & 3u) - 1),
+                               float(int((qbyte >> 2) & 3u) - 1),
+                               float(int((qbyte >> 4) & 3u) - 1),
+                               float(int((qbyte >> 6) & 3u) - 1));
+            uint xb = blk * 16u + j;
+            for (uint bi = 0u; bi < bCnt; bi++) acc[bi] += dot(qv, x4[(bBase + bi) * k4 + xb]);
+        }
+#elif QTYPE == 13
+        uint nBlk = pc.K >> 5;
+        uint rowOff = row * nBlk * 22u;
+        uint j = t & 7u;
+        for (uint blk = t >> 3; blk < nBlk; blk += 8u) {
+            uint bo = rowOff + blk * 22u;
+            float d = halfAt(bo);
+            uint qh = u32at(bo + 2u);
+            uint qword = u32at(bo + 6u + (j & 3u) * 4u);
+            uint baseBit = j * 4u;
+            vec4 qv;
+            if (j < 4u) {
+                qv = vec4(float(int((qword & 0xFu) | (((qh >> (baseBit + 0u)) & 1u) << 4)) - 16),
+                          float(int(((qword >> 8) & 0xFu) | (((qh >> (baseBit + 1u)) & 1u) << 4)) - 16),
+                          float(int(((qword >> 16) & 0xFu) | (((qh >> (baseBit + 2u)) & 1u) << 4)) - 16),
+                          float(int(((qword >> 24) & 0xFu) | (((qh >> (baseBit + 3u)) & 1u) << 4)) - 16));
+            } else {
+                qv = vec4(float(int(((qword >> 4) & 0xFu) | (((qh >> (baseBit + 0u)) & 1u) << 4)) - 16),
+                          float(int(((qword >> 12) & 0xFu) | (((qh >> (baseBit + 1u)) & 1u) << 4)) - 16),
+                          float(int(((qword >> 20) & 0xFu) | (((qh >> (baseBit + 2u)) & 1u) << 4)) - 16),
+                          float(int(((qword >> 28) & 0xFu) | (((qh >> (baseBit + 3u)) & 1u) << 4)) - 16));
+            }
+            qv *= d;
+            uint xb = blk * 8u + j;
+            for (uint bi = 0u; bi < bCnt; bi++) acc[bi] += dot(qv, x4[(bBase + bi) * k4 + xb]);
+        }
+#elif QTYPE == 14
+        uint nBlk = pc.K >> 5;
+        uint rowOff = row * nBlk * 24u;
+        uint j = t & 7u;
+        for (uint blk = t >> 3; blk < nBlk; blk += 8u) {
+            uint bo = rowOff + blk * 24u;
+            vec2 dm = unpackHalf2x16(u32at(bo));
+            uint qh = u32at(bo + 4u);
+            uint qword = u32at(bo + 8u + (j & 3u) * 4u);
+            uint baseBit = j * 4u;
+            vec4 qv;
+            if (j < 4u) {
+                qv = vec4(float((qword & 0xFu) | (((qh >> (baseBit + 0u)) & 1u) << 4)),
+                          float(((qword >> 8) & 0xFu) | (((qh >> (baseBit + 1u)) & 1u) << 4)),
+                          float(((qword >> 16) & 0xFu) | (((qh >> (baseBit + 2u)) & 1u) << 4)),
+                          float(((qword >> 24) & 0xFu) | (((qh >> (baseBit + 3u)) & 1u) << 4)));
+            } else {
+                qv = vec4(float(((qword >> 4) & 0xFu) | (((qh >> (baseBit + 0u)) & 1u) << 4)),
+                          float(((qword >> 12) & 0xFu) | (((qh >> (baseBit + 1u)) & 1u) << 4)),
+                          float(((qword >> 20) & 0xFu) | (((qh >> (baseBit + 2u)) & 1u) << 4)),
+                          float(((qword >> 28) & 0xFu) | (((qh >> (baseBit + 3u)) & 1u) << 4)));
+            }
+            vec4 wv = dm.x * qv + vec4(dm.y);
+            uint xb = blk * 8u + j;
+            for (uint bi = 0u; bi < bCnt; bi++) acc[bi] += dot(wv, x4[(bBase + bi) * k4 + xb]);
         }
 #endif
     }

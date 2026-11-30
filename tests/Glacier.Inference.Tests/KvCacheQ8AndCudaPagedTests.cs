@@ -556,4 +556,143 @@ public unsafe class KvCacheQ8AndCudaPagedTests
             for (ulong i = 0; i < pad; i++) bw.Write((byte)0);
         }
     }
+
+    [CudaFact(requireModel: false)]
+    public void Q35AttnPrefillFlash_MatchesBatchDecode_Q8AndFp16()
+    {
+        using var ctx = new GpuContext(0);
+        ctx.MakeCurrent();
+        byte[] cubin = KernelCompiler.GetOrCompileKernels(ctx.ArchString);
+        CuDriver.Check(CuDriver.ModuleLoadData(out IntPtr mod, cubin), "ModuleLoadData");
+        CuDriver.Check(CuDriver.ModuleGetFunction(out IntPtr fnDecB, mod, "q35_attn_decode_batch"), "get(q35_attn_decode_batch)");
+        CuDriver.Check(CuDriver.ModuleGetFunction(out IntPtr fnFlashB, mod, "q35_attn_prefill_flash"), "get(q35_attn_prefill_flash)");
+        CuDriver.Check(CuDriver.ModuleGetFunction(out IntPtr fnDecBQ8, mod, "q35_attn_decode_batch_q8"), "get(q35_attn_decode_batch_q8)");
+        CuDriver.Check(CuDriver.ModuleGetFunction(out IntPtr fnFlashBQ8, mod, "q35_attn_prefill_flash_q8"), "get(q35_attn_prefill_flash_q8)");
+
+        const int headDim = 256, nH = 8, nKv = 2, maxSeq = 256;
+        float scale = 1.0f / MathF.Sqrt(headDim);
+        int[] rowCases = [1, 7, 16, 64];
+        int[] startCases = [0, 17, 128];
+
+        var rng = new Random(9021);
+        var kFp16 = new ushort[nKv * maxSeq * headDim];
+        var vFp16 = new ushort[nKv * maxSeq * headDim];
+        var kQ8 = new sbyte[nKv * maxSeq * headDim];
+        var vQ8 = new sbyte[nKv * maxSeq * headDim];
+        var kSc = new ushort[nKv * maxSeq * 8];
+        var vSc = new ushort[nKv * maxSeq * 8];
+
+        for (int i = 0; i < kFp16.Length; i++)
+        {
+            kFp16[i] = BitConverter.HalfToUInt16Bits((Half)((rng.NextDouble() * 2.0 - 1.0) * 0.5));
+            vFp16[i] = BitConverter.HalfToUInt16Bits((Half)((rng.NextDouble() * 2.0 - 1.0) * 0.5));
+            kQ8[i] = (sbyte)rng.Next(-120, 121);
+            vQ8[i] = (sbyte)rng.Next(-120, 121);
+        }
+        for (int i = 0; i < kSc.Length; i++)
+        {
+            kSc[i] = BitConverter.HalfToUInt16Bits((Half)(0.01f + 0.02f * rng.NextSingle()));
+            vSc[i] = BitConverter.HalfToUInt16Bits((Half)(0.01f + 0.02f * rng.NextSingle()));
+        }
+
+        IntPtr dQ = ctx.AllocateDevice((nuint)(64L * nH * headDim * 4));
+        IntPtr dG = ctx.AllocateDevice((nuint)(64L * nH * headDim * 4));
+        IntPtr dOutRef = ctx.AllocateDevice((nuint)(64L * nH * headDim * 4));
+        IntPtr dOutFlash = ctx.AllocateDevice((nuint)(64L * nH * headDim * 4));
+        IntPtr dKFp16 = ctx.AllocateDevice((nuint)(kFp16.Length * 2L));
+        IntPtr dVFp16 = ctx.AllocateDevice((nuint)(vFp16.Length * 2L));
+        IntPtr dKQ8 = ctx.AllocateDevice((nuint)kQ8.Length);
+        IntPtr dVQ8 = ctx.AllocateDevice((nuint)vQ8.Length);
+        IntPtr dKSc = ctx.AllocateDevice((nuint)(kSc.Length * 2L));
+        IntPtr dVSc = ctx.AllocateDevice((nuint)(vSc.Length * 2L));
+
+        try
+        {
+            fixed (ushort* pkf = kFp16, pvf = vFp16, pks = kSc, pvs = vSc)
+            fixed (sbyte* pkq = kQ8, pvq = vQ8)
+            {
+                CuDriver.Check(CuDriver.MemcpyHtoD(dKFp16, (IntPtr)pkf, (nuint)(kFp16.Length * 2L)), "HtoD(kf)");
+                CuDriver.Check(CuDriver.MemcpyHtoD(dVFp16, (IntPtr)pvf, (nuint)(vFp16.Length * 2L)), "HtoD(vf)");
+                CuDriver.Check(CuDriver.MemcpyHtoD(dKQ8, (IntPtr)pkq, (nuint)kQ8.Length), "HtoD(kq)");
+                CuDriver.Check(CuDriver.MemcpyHtoD(dVQ8, (IntPtr)pvq, (nuint)vQ8.Length), "HtoD(vq)");
+                CuDriver.Check(CuDriver.MemcpyHtoD(dKSc, (IntPtr)pks, (nuint)(kSc.Length * 2L)), "HtoD(ks)");
+                CuDriver.Check(CuDriver.MemcpyHtoD(dVSc, (IntPtr)pvs, (nuint)(vSc.Length * 2L)), "HtoD(vs)");
+            }
+
+            IntPtr* a = stackalloc IntPtr[16];
+            foreach (int rows in rowCases)
+            {
+                foreach (int sp in startCases)
+                {
+                    if (sp + rows > maxSeq) continue;
+                    var qHost = new float[rows * nH * headDim];
+                    var gHost = new float[rows * nH * headDim];
+                    for (int i = 0; i < qHost.Length; i++)
+                    {
+                        qHost[i] = (float)((rng.NextDouble() * 2.0 - 1.0) * 1.2);
+                        gHost[i] = (float)((rng.NextDouble() * 2.0 - 1.0) * 1.5);
+                    }
+                    fixed (float* pq = qHost, pg = gHost)
+                    {
+                        CuDriver.Check(CuDriver.MemcpyHtoD(dQ, (IntPtr)pq, (nuint)(qHost.Length * 4L)), "HtoD(q)");
+                        CuDriver.Check(CuDriver.MemcpyHtoD(dG, (IntPtr)pg, (nuint)(gHost.Length * 4L)), "HtoD(g)");
+                    }
+
+                    int spL = sp, rL = rows, nhL = nH, nkvL = nKv, msL = maxSeq;
+                    float scL = scale;
+
+                    // FP16 KV parity
+                    a[0] = (IntPtr)(&dQ); a[1] = (IntPtr)(&dG); a[2] = (IntPtr)(&dKFp16); a[3] = (IntPtr)(&dVFp16);
+                    a[4] = (IntPtr)(&dOutRef); a[5] = (IntPtr)(&spL); a[6] = (IntPtr)(&nhL); a[7] = (IntPtr)(&nkvL);
+                    a[8] = (IntPtr)(&msL); a[9] = (IntPtr)(&scL);
+                    CuDriver.Check(CuDriver.LaunchKernel(fnDecB, (uint)nH, (uint)rows, 1, 256, 1, 1, 0, IntPtr.Zero, (IntPtr)a, IntPtr.Zero), "decB");
+
+                    a[0] = (IntPtr)(&dQ); a[1] = (IntPtr)(&dG); a[2] = (IntPtr)(&dKFp16); a[3] = (IntPtr)(&dVFp16);
+                    a[4] = (IntPtr)(&dOutFlash); a[5] = (IntPtr)(&spL); a[6] = (IntPtr)(&rL); a[7] = (IntPtr)(&nhL);
+                    a[8] = (IntPtr)(&nkvL); a[9] = (IntPtr)(&msL); a[10] = (IntPtr)(&scL);
+                    CuDriver.Check(CuDriver.LaunchKernel(fnFlashB, (uint)nH, (uint)((rows + 7) / 8), 1, 256, 1, 1, 0, IntPtr.Zero, (IntPtr)a, IntPtr.Zero), "flashB");
+                    CuDriver.Check(CuDriver.CtxSynchronize(), "sync(fp16)");
+
+                    var refFp16 = new float[qHost.Length];
+                    var flFp16 = new float[qHost.Length];
+                    fixed (float* pr = refFp16, pf = flFp16)
+                    {
+                        CuDriver.Check(CuDriver.MemcpyDtoH((IntPtr)pr, dOutRef, (nuint)(qHost.Length * 4L)), "DtoH(ref)");
+                        CuDriver.Check(CuDriver.MemcpyDtoH((IntPtr)pf, dOutFlash, (nuint)(qHost.Length * 4L)), "DtoH(flash)");
+                    }
+                    float maxErrFp16 = 0f;
+                    for (int i = 0; i < qHost.Length; i++) maxErrFp16 = MathF.Max(maxErrFp16, MathF.Abs(refFp16[i] - flFp16[i]));
+                    Assert.True(maxErrFp16 < 1e-4f, $"FP16 flash mismatch rows={rows} startPos={sp}: maxErr={maxErrFp16}");
+
+                    // Q8_0 KV parity
+                    a[0] = (IntPtr)(&dQ); a[1] = (IntPtr)(&dG); a[2] = (IntPtr)(&dKQ8); a[3] = (IntPtr)(&dKSc);
+                    a[4] = (IntPtr)(&dVQ8); a[5] = (IntPtr)(&dVSc); a[6] = (IntPtr)(&dOutRef); a[7] = (IntPtr)(&spL);
+                    a[8] = (IntPtr)(&nhL); a[9] = (IntPtr)(&nkvL); a[10] = (IntPtr)(&msL); a[11] = (IntPtr)(&scL);
+                    CuDriver.Check(CuDriver.LaunchKernel(fnDecBQ8, (uint)nH, (uint)rows, 1, 256, 1, 1, 0, IntPtr.Zero, (IntPtr)a, IntPtr.Zero), "decBQ8");
+
+                    a[0] = (IntPtr)(&dQ); a[1] = (IntPtr)(&dG); a[2] = (IntPtr)(&dKQ8); a[3] = (IntPtr)(&dKSc);
+                    a[4] = (IntPtr)(&dVQ8); a[5] = (IntPtr)(&dVSc); a[6] = (IntPtr)(&dOutFlash); a[7] = (IntPtr)(&spL);
+                    a[8] = (IntPtr)(&rL); a[9] = (IntPtr)(&nhL); a[10] = (IntPtr)(&nkvL); a[11] = (IntPtr)(&msL); a[12] = (IntPtr)(&scL);
+                    CuDriver.Check(CuDriver.LaunchKernel(fnFlashBQ8, (uint)nH, (uint)((rows + 7) / 8), 1, 256, 1, 1, 0, IntPtr.Zero, (IntPtr)a, IntPtr.Zero), "flashBQ8");
+                    CuDriver.Check(CuDriver.CtxSynchronize(), "sync(q8)");
+
+                    fixed (float* pr = refFp16, pf = flFp16)
+                    {
+                        CuDriver.Check(CuDriver.MemcpyDtoH((IntPtr)pr, dOutRef, (nuint)(qHost.Length * 4L)), "DtoH(ref_q8)");
+                        CuDriver.Check(CuDriver.MemcpyDtoH((IntPtr)pf, dOutFlash, (nuint)(qHost.Length * 4L)), "DtoH(flash_q8)");
+                    }
+                    float maxErrQ8 = 0f;
+                    for (int i = 0; i < qHost.Length; i++) maxErrQ8 = MathF.Max(maxErrQ8, MathF.Abs(refFp16[i] - flFp16[i]));
+                    Assert.True(maxErrQ8 < 1e-4f, $"Q8 flash mismatch rows={rows} startPos={sp}: maxErr={maxErrQ8}");
+                }
+            }
+        }
+        finally
+        {
+            ctx.FreeDevice(dQ); ctx.FreeDevice(dG); ctx.FreeDevice(dOutRef); ctx.FreeDevice(dOutFlash);
+            ctx.FreeDevice(dKFp16); ctx.FreeDevice(dVFp16); ctx.FreeDevice(dKQ8); ctx.FreeDevice(dVQ8);
+            ctx.FreeDevice(dKSc); ctx.FreeDevice(dVSc);
+            CuDriver.ModuleUnload(mod);
+        }
+    }
 }

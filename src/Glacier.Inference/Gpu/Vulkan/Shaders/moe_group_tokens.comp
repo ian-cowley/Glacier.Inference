@@ -1,0 +1,57 @@
+#version 450
+// GPU-only expert grouping (MUL_MAT_ID prep): O(P + 1024) counting sort for any P and nExp <= 1024,
+// producing sorted (expertId, pairIdx) runs with zero GPU-CPU syncs.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer IDX { uint idx[]; };           // [P]
+layout(std430, binding = 1) writeonly buffer SP { uint sortedPairs[]; };   // [P]
+layout(std430, binding = 2) writeonly buffer ST { uint sortedToks[]; };    // [P]
+layout(std430, binding = 3) writeonly buffer GE { uint groupExpert[]; };   // [P]
+layout(std430, binding = 4) writeonly buffer GS { uint groupStart[]; };    // [P]
+layout(std430, binding = 5) writeonly buffer GC { uint groupCount[]; };    // [P]
+layout(std430, binding = 6) writeonly buffer GM { uint groupMeta[]; };     // [4] (groupMeta[0] = numGroups)
+layout(push_constant) uniform PC { uint P; uint topK; } pc;
+
+shared uint sCount[1024];
+shared uint sOffset[1024];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    sCount[t + 0u] = 0u;
+    sCount[t + 256u] = 0u;
+    sCount[t + 512u] = 0u;
+    sCount[t + 768u] = 0u;
+    barrier();
+
+    for (uint i = t; i < pc.P; i += 256u) {
+        uint e = idx[i];
+        if (e < 1024u) atomicAdd(sCount[e], 1u);
+    }
+    barrier();
+
+    if (t == 0u) {
+        uint g = 0u;
+        uint acc = 0u;
+        for (uint e = 0u; e < 1024u; e++) {
+            uint c = sCount[e];
+            if (c > 0u) {
+                groupExpert[g] = e;
+                groupStart[g] = acc;
+                groupCount[g] = c;
+                sOffset[e] = acc;
+                acc += c;
+                g++;
+            }
+        }
+        groupMeta[0] = g;
+    }
+    barrier();
+
+    for (uint i = t; i < pc.P; i += 256u) {
+        uint e = idx[i];
+        if (e < 1024u) {
+            uint pos = atomicAdd(sOffset[e], 1u);
+            sortedPairs[pos] = i;
+            sortedToks[pos] = i / pc.topK;
+        }
+    }
+}

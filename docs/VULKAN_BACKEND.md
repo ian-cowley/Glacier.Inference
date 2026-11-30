@@ -7,7 +7,7 @@ It is the primary GPU path on **Linux**, where Direct3D 12 does not exist, and a
 | | |
 | :--- | :--- |
 | Entry point | `InferenceSession` selects it automatically (non-Windows, hardware Vulkan device, hybrid-SSM model); `--engine vulkan` forces the engine choice |
-| Source | `src/Glacier.Inference/Gpu/Vulkan/` (`VulkanDriver.cs`, `VulkanContext.cs`, `VulkanRunnerBase.cs`, `TrellisVulkanRunner.cs`, `Qwen35VulkanModel.cs`) and `Shaders/*.spv` |
+| Source | `src/Glacier.Inference/Gpu/Vulkan/` (`VulkanDriver.cs`, `VulkanContext.cs`, `VulkanRunnerBase.cs`, `TrellisVulkanRunner.cs`, `Qwen35VulkanModel.cs` + `.SingleToken.cs` / `.Batch.cs` / `.Verify.cs` / `.Mtp.cs` / `.Qwen4Exp.cs`) and `Shaders/*.spv` |
 | Tests | `tests/Glacier.Inference.Tests/VulkanKernelTests.cs` & `NariQGpuParityTests.cs` (skipped when no hardware Vulkan device is present) |
 | Windows | Windows keeps using Direct3D 12 or bare-metal CUDA by default; `--engine vulkan` runs the Vulkan runner on Windows GPUs too |
 
@@ -22,7 +22,8 @@ It is the primary GPU path on **Linux**, where Direct3D 12 does not exist, and a
   * Standard GGUF quants: `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0` across matrix projections, token embedding, and output head.
   * **NariQ Trellis (`TRL1..TRL6`)**: `Qwen3.8-27B-NariQ` (`2.5bpw` / `3.0bpw`) with `trellis_s16` folded into weight scaling, pre/post Sylvester (`H * H = I`) and Paley/Kronecker (`m in {1, 12, 20, 68}`) Hadamard rotations, `trellis_pin` / `trellis_pout` permutations, and 16-band mixed-bitrate LM heads (`output.band00..15` + `vocab_gather`). Token embeddings decode row-by-row on the CPU to save ~0.8 GB of VRAM.
   * Unsupported tensors (`IQ4_XS`, `Q2_K`, `Q3_K`, `F16`) are rejected **before GPU allocation**; the reason is logged and execution falls back to CPU.
-* **Not implemented yet:** batched GPU prefill (prompt tokens are processed one at a time), cooperative-matrix kernels in `Qwen35VulkanModel`, multi-GPU pipeline splitting for this runner, and KV-cache precisions other than FP32.
+* **Implemented & tuned:** batched WMMA cooperative-matrix prefill (`Q8Wmma=6`, `MoeQ8Wmma=3` Wave32 Q8 MoE on RADV `STRIX1`), `Q8_1` activation quantized `qmatvec_q8` / `qmatmat_wmma_q8` / `qmatmat_moe_wmma_q8`, FP16 KV caching (with `GLACIER_FP32_KV=1` fallback override), GPU-side argmax/shortlist sampling (`VulkanDeviceSampler`), and multi-token GPU speculative verification (`VerifyBatch` + `Mtp`).
+* **Still unimplemented in `Qwen35VulkanModel`:** multi-GPU pipeline splitting across separate Vulkan devices.
 
 ## 2. How it works
 
@@ -75,18 +76,15 @@ the CPU engine** for both Qwen3.6-35B-A3B (MoE FFN) and Qwen3.5-4B (dense FFN), 
 
 ## 4. Measured performance
 
-All numbers below come from **one machine**: Ryzen AI 9 HX 370, Radeon 890M (`gfx1150`, RADV), 62 GB LPDDR5X,
-Fedora 43, 1 GB UMA frame-buffer carve-out, `amdgpu.gttsize=53248`. Qwen3.6-35B-A3B (`UD-Q4_K_M`, 20.6 GiB), decode only.
+Latest workstation runs come from **Machine C**: Ryzen AI 9 HX 370, Radeon 890M (`gfx1150`, RADV `STRIX1`), `power_dpm_force_performance_level = high`, 64 GB LPDDR5X UMA. With batched WMMA + Wave32 Q8 MoE prefill, `Q8_1` GEMV, `FP16` KV cache, and `--speculative mtp --mtp-draft-n 3`, `Qwen3.6-35B-A3B` (`Q4_K_M`, 20.7 GiB) reaches:
 
-| Engine | Decode (tok/s) |
-| :--- | :---: |
-| Glacier CPU engine (24 threads, AVX-512) | 2.7 |
-| **Glacier Vulkan runner** (3 runs, 30 tokens each) | **9.4** (9.2 to 9.6) |
-| llama.cpp Vulkan, same file (`llama-bench tg64`) | 10.4 |
+| Mode & Task | First Word / Prefill (`pp`) | Decode (`tg`) | Total Answer | Full Wall |
+| :--- | :---: | :---: | :---: | :---: |
+| Plain Vulkan (`Debug256` / `Code256` / `QA200`) | `1.19 s` (`349.2 tok/s`) | `31.8–33.1 tok/s` | `6.59–9.24 s` | `10.01–14.81 s` |
+| **Vulkan + MTP-3 (`Debug256` / `Code256` / `QA200`)** | `1.21 s` (`343.0 tok/s`) | **`34.1–43.8 tok/s`** (`54–80%` accept) | **`6.11–8.72 s`** | **`9.54–12.19 s`** |
+| `llama.cpp` Vulkan plain reference (`Debug256` / `Code256` / `QA200`) | `0.91 s` (`455.3 tok/s`) | `14.6–14.7 tok/s` | — | `16.39–20.78 s` |
 
-Run-to-run variation is real on this machine: individual CLI runs of the same build and file reported between 9.4 and 15.2 tok/s,
-and one profiling run reached 49.7 ms/token (about 20 tok/s) that could not be reproduced. The 9.4 tok/s figure is the typical
-steady result of the interleaved three-run benchmark; see section 5 for what is and is not understood about the variation.
+*(Original single-token FP32-KV baseline before batched WMMA, `Q8_1`, and MTP was `9.4 tok/s` vs CPU `2.7 tok/s`.)*
 
 Dense model, single CLI run each (Qwen3.5-4B `Q4_K_M`, 2.7 GB): CPU engine 1.9 tok/s, Vulkan runner 21.8 tok/s.
 
@@ -167,10 +165,9 @@ times higher than the GTT-bound figures above. Also prefer Q5_K/Q4_K projections
   unsupported weight type).
 * `GlacierDiagnostics` logs per-layer upload progress and the number of dispatches per token.
 
-## 7. Known limitations
+## 7. Current constraints
 
-* Prompt processing is one token at a time.
-* Only Q4_K / Q5_K / Q6_K / Q8_0 weights; `IQ*`, `Q2_K`, `Q3_K`, `F16` weight matrices fall back to the CPU engine.
-* Qwen3.6-27B `UD-Q4_K_XL` (contains `IQ4_XS`) therefore runs on the CPU engine.
-* The context window is allocated up front (`--ctx`); the KV cache is FP32.
-* Decode speed on APUs is bound by the memory placement behaviour described above.
+* Only `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0` / `TRL1..TRL6` weight matrices run on `Qwen35VulkanModel`; `IQ*`, `Q2_K`, `Q3_K`, and `F16` weights fall back to CPU (`Qwen3.6-27B` `UD-Q4_K_XL` contains `IQ4_XS`).
+* On Fedora `RADV`, pinning `/sys/class/drm/card*/device/power_dpm_force_performance_level` to `high` avoids GPU clock down-ramping between short dispatches.
+* Multi-GPU pipeline `--split` across multiple Vulkan devices is not wired into `Qwen35VulkanModel` yet.
+* Decode speed on unified-memory APUs still depends on BIOS carve-out vs GTT placement as noted in section 5.

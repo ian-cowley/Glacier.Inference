@@ -5,6 +5,7 @@ using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using System.Threading.Tasks;
 using Glacier.Inference.Gguf;
 using Glacier.Inference.Memory;
@@ -1163,64 +1164,27 @@ public sealed unsafe class Qwen3HybridModel : CpuModelBase
             }
         }
 
-        // 5. Recurrent DeltaNet associative state update across all heads
-        int dState = _ssmStateDim;
-        float* delta = stackalloc float[dState];
-
-        for (int h = 0; h < _ssmHeads; h++)
+        // 5. Recurrent DeltaNet associative state update across all heads (parallel + fused single-pass AVX-512/AVX2)
+        float* sLayerBase = _ssmCache.GetRecurrentState(modelLayer, 0);
+        long sHeadStride = _ssmHeads > 1 ? _ssmCache.GetRecurrentState(modelLayer, 1) - sLayerBase : 0;
+        var gdnCtx = new GdnHeadCtx
         {
-            // llama.cpp maps V-head -> Q/K-head by tiling (iq1 = iv1 % nK), not by grouping (h / ratio).
-            int g = h % _ssmGroupCount;
-            float* qHead = qPtr + g * dState;
-            float* kHead = kPtr + g * dState;
-            float* vHead = vPtr + h * dState;
-            float* sMat = _ssmCache.GetRecurrentState(modelLayer, h);
-
-            float aVal = aVec[h] + (layer.SsmDtBias != null ? layer.SsmDtBias[h] : 0f);
-            float dt = aVal > 20.0f ? aVal : MathF.Log(1.0f + MathF.Exp(aVal));
-            float aLog = layer.SsmAWeight != null ? layer.SsmAWeight[h] : 0f;
-            float gVal = aLog * dt; // In GGUF, ssm_a is already stored as -exp(A_log)
-            float decay = MathF.Exp(gVal);
-
-            float bVal = bVec[h];
-            float beta = 1.0f / (1.0f + MathF.Exp(-bVal));
-
-            // Step 1 & 2: Decay recurrent state and retrieve memory: kvMem = (decay * S_{t-1}) * k
-            for (int i = 0; i < dState; i++)
-            {
-                float kvMem = 0f;
-                float* sRow = sMat + i * dState;
-                for (int j = 0; j < dState; j++)
-                {
-                    float decayed = sRow[j] * decay;
-                    sRow[j] = decayed;
-                    kvMem += decayed * kHead[j];
-                }
-                delta[i] = (vHead[i] - kvMem) * beta;
-            }
-
-            // Step 3 & 4: S_t = S' + delta * k^T and compute output y_h = S_t * q
-            float* yHead = yOut + h * dState;
-            for (int i = 0; i < dState; i++)
-            {
-                float* sRow = sMat + i * dState;
-                float dVal = delta[i];
-                float dot = 0f;
-                for (int j = 0; j < dState; j++)
-                {
-                    float updated = sRow[j] + dVal * kHead[j];
-                    sRow[j] = updated;
-                    dot += updated * qHead[j];
-                }
-                yHead[i] = dot;
-            }
-
-            // Step 5: Head RMSNorm
-            if (layer.SsmNormWeight != null)
-            {
-                QuantKernels.RMSNorm(yHead, layer.SsmNormWeight, yHead, dState, _weights.RmsNormEps);
-            }
-        }
+            SLayerBase = sLayerBase,
+            SHeadStride = sHeadStride,
+            QPtr = qPtr,
+            KPtr = kPtr,
+            VPtr = vPtr,
+            YOut = yOut,
+            AVec = aVec,
+            BVec = bVec,
+            SsmDtBias = layer.SsmDtBias,
+            SsmAWeight = layer.SsmAWeight,
+            SsmNormWeight = layer.SsmNormWeight,
+            RmsNormEps = _weights.RmsNormEps,
+            DState = _ssmStateDim,
+            GroupCount = _ssmGroupCount
+        };
+        GlacierCpuPool.ParallelFor(_ssmHeads, &GdnHeadWorker, (nint)(&gdnCtx), minItemsPerWorker: 1);
 
         // 6. Output gating on z: qwen4exp uses sigmoid(z), whereas Qwen3.5 uses silu(z) = z * sigmoid(z)
         if (_useSigmoidGdnGate)
@@ -1239,6 +1203,177 @@ public sealed unsafe class Qwen3HybridModel : CpuModelBase
                 float sig = 1.0f / (1.0f + MathF.Exp(-zVal));
                 yOut[i] *= (zVal * sig);
             }
+        }
+    }
+
+    private struct GdnHeadCtx
+    {
+        public float* SLayerBase;
+        public long SHeadStride;
+        public float* QPtr;
+        public float* KPtr;
+        public float* VPtr;
+        public float* YOut;
+        public float* AVec;
+        public float* BVec;
+        public float* SsmDtBias;
+        public float* SsmAWeight;
+        public float* SsmNormWeight;
+        public float RmsNormEps;
+        public int DState;
+        public int GroupCount;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void GdnHeadWorker(int hStart, int hEnd, nint ctxPtr)
+    {
+        var ctx = *(GdnHeadCtx*)ctxPtr;
+        int dState = ctx.DState;
+        int groupCount = ctx.GroupCount;
+
+        for (int h = hStart; h < hEnd; h++)
+        {
+            int g = h % groupCount;
+            float* qHead = ctx.QPtr + g * dState;
+            float* kHead = ctx.KPtr + g * dState;
+            float* vHead = ctx.VPtr + h * dState;
+            float* sMat = ctx.SLayerBase + (long)h * ctx.SHeadStride;
+            float* yHead = ctx.YOut + h * dState;
+
+            float aVal = ctx.AVec[h] + (ctx.SsmDtBias != null ? ctx.SsmDtBias[h] : 0f);
+            float dt = aVal > 20.0f ? aVal : MathF.Log(1.0f + MathF.Exp(aVal));
+            float aLog = ctx.SsmAWeight != null ? ctx.SsmAWeight[h] : 0f;
+            float decay = MathF.Exp(aLog * dt);
+            float beta = 1.0f / (1.0f + MathF.Exp(-ctx.BVec[h]));
+
+            GdnRecurrentHeadStep(
+                sMat, qHead, kHead, vHead, yHead, dState,
+                decay, beta, ctx.SsmNormWeight, ctx.RmsNormEps);
+        }
+    }
+
+    /// <summary>
+    /// Fused single-pass Gated DeltaNet recurrent matrix-state update for one head:
+    /// <c>S' = decay * S</c>, <c>delta = (v - S' * k) * beta</c>, <c>S = S' + delta * k^T</c>, <c>y = RMSNorm(S * q)</c>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static void GdnRecurrentHeadStep(
+        float* sMat,
+        float* qHead,
+        float* kHead,
+        float* vHead,
+        float* yHead,
+        int dState,
+        float decay,
+        float beta,
+        float* ssmNormWeight,
+        float rmsNormEps)
+    {
+        if (dState == 128 && Vector512.IsHardwareAccelerated)
+        {
+            var k0 = Vector512.Load(kHead + 0); var k1 = Vector512.Load(kHead + 16);
+            var k2 = Vector512.Load(kHead + 32); var k3 = Vector512.Load(kHead + 48);
+            var k4 = Vector512.Load(kHead + 64); var k5 = Vector512.Load(kHead + 80);
+            var k6 = Vector512.Load(kHead + 96); var k7 = Vector512.Load(kHead + 112);
+
+            var q0 = Vector512.Load(qHead + 0); var q1 = Vector512.Load(qHead + 16);
+            var q2 = Vector512.Load(qHead + 32); var q3 = Vector512.Load(qHead + 48);
+            var q4 = Vector512.Load(qHead + 64); var q5 = Vector512.Load(qHead + 80);
+            var q6 = Vector512.Load(qHead + 96); var q7 = Vector512.Load(qHead + 112);
+
+            var vDecay = Vector512.Create(decay);
+
+            for (int i = 0; i < 128; i++)
+            {
+                float* sRow = sMat + (i << 7);
+                var s0 = Vector512.Load(sRow + 0) * vDecay;
+                var s1 = Vector512.Load(sRow + 16) * vDecay;
+                var s2 = Vector512.Load(sRow + 32) * vDecay;
+                var s3 = Vector512.Load(sRow + 48) * vDecay;
+                var s4 = Vector512.Load(sRow + 64) * vDecay;
+                var s5 = Vector512.Load(sRow + 80) * vDecay;
+                var s6 = Vector512.Load(sRow + 96) * vDecay;
+                var s7 = Vector512.Load(sRow + 112) * vDecay;
+
+                var kvA = Vector512.FusedMultiplyAdd(s0, k0, Vector512.FusedMultiplyAdd(s2, k2, Vector512.FusedMultiplyAdd(s4, k4, s6 * k6)));
+                var kvB = Vector512.FusedMultiplyAdd(s1, k1, Vector512.FusedMultiplyAdd(s3, k3, Vector512.FusedMultiplyAdd(s5, k5, s7 * k7)));
+                float kvMem = Vector512.Sum(kvA + kvB);
+
+                var vDVal = Vector512.Create((vHead[i] - kvMem) * beta);
+
+                s0 = Vector512.FusedMultiplyAdd(vDVal, k0, s0); s0.Store(sRow + 0);
+                s1 = Vector512.FusedMultiplyAdd(vDVal, k1, s1); s1.Store(sRow + 16);
+                s2 = Vector512.FusedMultiplyAdd(vDVal, k2, s2); s2.Store(sRow + 32);
+                s3 = Vector512.FusedMultiplyAdd(vDVal, k3, s3); s3.Store(sRow + 48);
+                s4 = Vector512.FusedMultiplyAdd(vDVal, k4, s4); s4.Store(sRow + 64);
+                s5 = Vector512.FusedMultiplyAdd(vDVal, k5, s5); s5.Store(sRow + 80);
+                s6 = Vector512.FusedMultiplyAdd(vDVal, k6, s6); s6.Store(sRow + 96);
+                s7 = Vector512.FusedMultiplyAdd(vDVal, k7, s7); s7.Store(sRow + 112);
+
+                var yA = Vector512.FusedMultiplyAdd(s0, q0, Vector512.FusedMultiplyAdd(s2, q2, Vector512.FusedMultiplyAdd(s4, q4, s6 * q6)));
+                var yB = Vector512.FusedMultiplyAdd(s1, q1, Vector512.FusedMultiplyAdd(s3, q3, Vector512.FusedMultiplyAdd(s5, q5, s7 * q7)));
+                yHead[i] = Vector512.Sum(yA + yB);
+            }
+        }
+        else if (Vector256.IsHardwareAccelerated && (dState & 7) == 0)
+        {
+            var vDecay = Vector256.Create(decay);
+            for (int i = 0; i < dState; i++)
+            {
+                float* sRow = sMat + i * dState;
+                var kvAcc = Vector256<float>.Zero;
+                for (int j = 0; j < dState; j += 8)
+                {
+                    var dec = Vector256.Load(sRow + j) * vDecay;
+                    dec.Store(sRow + j);
+                    kvAcc = Fma.IsSupported
+                        ? Fma.MultiplyAdd(dec, Vector256.Load(kHead + j), kvAcc)
+                        : kvAcc + dec * Vector256.Load(kHead + j);
+                }
+
+                float kvMem = Vector256.Sum(kvAcc);
+                var vDVal = Vector256.Create((vHead[i] - kvMem) * beta);
+                var yAcc = Vector256<float>.Zero;
+                for (int j = 0; j < dState; j += 8)
+                {
+                    var upd = Fma.IsSupported
+                        ? Fma.MultiplyAdd(vDVal, Vector256.Load(kHead + j), Vector256.Load(sRow + j))
+                        : Vector256.Load(sRow + j) + vDVal * Vector256.Load(kHead + j);
+                    upd.Store(sRow + j);
+                    yAcc = Fma.IsSupported
+                        ? Fma.MultiplyAdd(upd, Vector256.Load(qHead + j), yAcc)
+                        : yAcc + upd * Vector256.Load(qHead + j);
+                }
+                yHead[i] = Vector256.Sum(yAcc);
+            }
+        }
+        else
+        {
+            for (int i = 0; i < dState; i++)
+            {
+                float kvMem = 0f;
+                float* sRow = sMat + i * dState;
+                for (int j = 0; j < dState; j++)
+                {
+                    float decayed = sRow[j] * decay;
+                    sRow[j] = decayed;
+                    kvMem += decayed * kHead[j];
+                }
+                float dVal = (vHead[i] - kvMem) * beta;
+                float dot = 0f;
+                for (int j = 0; j < dState; j++)
+                {
+                    float updated = sRow[j] + dVal * kHead[j];
+                    sRow[j] = updated;
+                    dot += updated * qHead[j];
+                }
+                yHead[i] = dot;
+            }
+        }
+
+        if (ssmNormWeight != null)
+        {
+            QuantKernels.RMSNorm(yHead, ssmNormWeight, yHead, dState, rmsNormEps);
         }
     }
 

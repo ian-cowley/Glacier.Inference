@@ -51,13 +51,28 @@ public static partial class Program
         string? engineStr = null;
         string? kvPrecisionStr = null;
         string? split = null;
-        int maxSeqLen = 2048;
+        string? pleIoStr = null;
+        double? hostArenaGib = null;
+        bool? tieredMoeOverride = null;
+        int maxSeqLen = DefaultServeContextLength;
+        bool userSpecifiedCtx = false;
+        bool userSpecifiedKv = false;
+        bool mmprojCpu = false;
         int defaultMaxThinkTokens = ReasoningBudgetPolicy.AutoBudgetSentinel;
         bool enableSleepMemory = false;
         int sleepBudget = 400;
         string? sleepCheckpointPath = null;
         int? totalBlocks = null;
         int? maxBatch = null;
+        string? speculativeStr = null;
+        string? draftModelPath = null;
+        string? draftVocabStr = null;
+        string? draftUrl = null;
+        int? draftTokens = null;
+        bool noMtp = false;
+        int dflashSteps = 3;
+        int moeTailSkip = 0;
+        bool noPrefixCache = false;
         var loraSpecs = new List<(string Name, string Path)>();
         var seenLoraNames = new HashSet<string>(StringComparer.Ordinal);
 
@@ -109,9 +124,17 @@ public static partial class Program
             {
                 if (!TryRequireFlagValue(args, ref i, flag, out string val)) return 1;
                 kvPrecisionStr = val;
+                userSpecifiedKv = true;
             }
             else if (flag.StartsWith("--kv-precision=", StringComparison.Ordinal))
+            {
                 kvPrecisionStr = flag["--kv-precision=".Length..];
+                userSpecifiedKv = true;
+            }
+            else if (flag == "--mmproj-cpu")
+            {
+                mmprojCpu = true;
+            }
             else if (flag == "--lora" || flag.StartsWith("--lora=", StringComparison.Ordinal))
             {
                 string loraSpec;
@@ -169,6 +192,27 @@ public static partial class Program
                 if (!TryRequireFlagValue(args, ref i, flag, out string val)) return 1;
                 split = val;
             }
+            else if (flag == "--ple-io")
+            {
+                if (!TryRequireFlagValue(args, ref i, flag, out string val)) return 1;
+                pleIoStr = val;
+            }
+            else if (flag is "--host-arena-gb" or "--host-arena-gib")
+            {
+                if (!TryRequireFlagValue(args, ref i, flag, out string val)) return 1;
+                if (!double.TryParse(val, System.Globalization.CultureInfo.InvariantCulture, out double arenaGib) || arenaGib < 0)
+                {
+                    Console.ForegroundColor = ConsoleColor.Red;
+                    Console.Error.WriteLine($"Error: Invalid {flag} '{val}'.");
+                    Console.ResetColor();
+                    return 1;
+                }
+                hostArenaGib = arenaGib;
+            }
+            else if (flag == "--tiered-moe")
+                tieredMoeOverride = true;
+            else if (flag == "--no-tiered-moe")
+                tieredMoeOverride = false;
             else if (flag == "--max-think-tokens" || flag.StartsWith("--max-think-tokens=", StringComparison.Ordinal))
             {
                 string val;
@@ -228,6 +272,86 @@ public static partial class Program
                     return 1;
                 }
                 maxSeqLen = cLen;
+                userSpecifiedCtx = true;
+            }
+            else if (flag == "--speculative")
+            {
+                if (!TryRequireFlagValue(args, ref i, flag, out string val)) return 1;
+                speculativeStr = val;
+            }
+            else if (flag.StartsWith("--speculative=", StringComparison.Ordinal))
+            {
+                speculativeStr = flag["--speculative=".Length..];
+            }
+            else if (flag is "--draft-tokens" or "--mtp-draft-n")
+            {
+                if (!TryRequireFlagValue(args, ref i, flag, out string val)) return 1;
+                if (!int.TryParse(val, out int dt) || dt < 0)
+                {
+                    Console.ForegroundColor = ConsoleColor.Red;
+                    Console.Error.WriteLine($"Error: Invalid {flag} '{val}'.");
+                    Console.ResetColor();
+                    return 1;
+                }
+                draftTokens = dt;
+            }
+            else if (flag.StartsWith("--mtp-draft-n=", StringComparison.Ordinal))
+            {
+                if (!int.TryParse(flag["--mtp-draft-n=".Length..], out int dt) || dt < 0)
+                {
+                    Console.ForegroundColor = ConsoleColor.Red;
+                    Console.Error.WriteLine($"Error: Invalid {flag}.");
+                    Console.ResetColor();
+                    return 1;
+                }
+                draftTokens = dt;
+            }
+            else if (flag == "--no-mtp")
+            {
+                noMtp = true;
+            }
+            else if (flag == "--draft-model")
+            {
+                if (!TryRequireFlagValue(args, ref i, flag, out string val)) return 1;
+                draftModelPath = val;
+            }
+            else if (flag == "--draft-vocab")
+            {
+                if (!TryRequireFlagValue(args, ref i, flag, out string val)) return 1;
+                draftVocabStr = val;
+            }
+            else if (flag == "--draft-url")
+            {
+                if (!TryRequireFlagValue(args, ref i, flag, out string val)) return 1;
+                draftUrl = val;
+            }
+            else if (flag == "--dflash-steps")
+            {
+                if (!TryRequireFlagValue(args, ref i, flag, out string val)) return 1;
+                if (!int.TryParse(val, out int ds) || ds <= 0)
+                {
+                    Console.ForegroundColor = ConsoleColor.Red;
+                    Console.Error.WriteLine($"Error: Invalid {flag} '{val}'.");
+                    Console.ResetColor();
+                    return 1;
+                }
+                dflashSteps = ds;
+            }
+            else if (flag == "--moe-tail-skip")
+            {
+                if (!TryRequireFlagValue(args, ref i, flag, out string val)) return 1;
+                if (!int.TryParse(val, out int mts))
+                {
+                    Console.ForegroundColor = ConsoleColor.Red;
+                    Console.Error.WriteLine($"Error: Invalid {flag} '{val}'.");
+                    Console.ResetColor();
+                    return 1;
+                }
+                moeTailSkip = Math.Max(0, mts);
+            }
+            else if (flag == "--no-prefix-cache")
+            {
+                noPrefixCache = true;
             }
             else if (!flag.StartsWith("-", StringComparison.Ordinal) && modelPath == null)
             {
@@ -255,14 +379,22 @@ public static partial class Program
         InferenceEngineType engine = InferenceEngineType.Auto;
         if (!string.IsNullOrWhiteSpace(engineStr))
         {
-            if (!Enum.TryParse<InferenceEngineType>(engineStr, ignoreCase: true, out var parsedEngine))
+            string trimmed = engineStr.Trim().ToLowerInvariant();
+            if (trimmed is "rocm" or "hip" or "cuda" or "sass")
+            {
+                engine = InferenceEngineType.BareMetal;
+            }
+            else if (Enum.TryParse<InferenceEngineType>(engineStr, ignoreCase: true, out var parsedEngine))
+            {
+                engine = parsedEngine;
+            }
+            else
             {
                 Console.ForegroundColor = ConsoleColor.Red;
-                Console.WriteLine($"Error: Unknown engine '{engineStr}'. Valid values: Auto, Cpu, BareMetal, Vulkan, DirectML.");
+                Console.WriteLine($"Error: Unknown engine '{engineStr}'. Valid values: Auto, Cpu, BareMetal (or rocm/hip), Vulkan, DirectML.");
                 Console.ResetColor();
                 return 1;
             }
-            engine = parsedEngine;
         }
 
         if (!TryParseKvPrecisionArg(kvPrecisionStr, out var kvPrecision, out var kvError))
@@ -280,6 +412,19 @@ public static partial class Program
             Console.ResetColor();
             return 1;
         }
+
+        if (!userSpecifiedCtx)
+        {
+            using var metaGguf = GgufFile.Open(modelPath);
+            maxSeqLen = ResolveEffectiveServeContextLength(maxSeqLen, userSpecifiedCtx, metaGguf.ContextLength);
+        }
+
+        bool useSpeculative = (!string.IsNullOrWhiteSpace(speculativeStr) &&
+                               !speculativeStr.Equals("off", StringComparison.OrdinalIgnoreCase) &&
+                               !speculativeStr.Equals("none", StringComparison.OrdinalIgnoreCase)) ||
+                              !string.IsNullOrWhiteSpace(draftModelPath);
+        bool useContinuousBatch = !useSpeculative && CanUseContinuousBatchEngine(modelPath, apiKey, split, device, engine);
+        kvPrecision = ResolveEffectiveServeKvPrecision(kvPrecision, userSpecifiedKv, maxSeqLen, useContinuousBatch);
 
         if ((host == "0.0.0.0" || host == "::") && string.IsNullOrEmpty(apiKey))
         {
@@ -302,6 +447,8 @@ public static partial class Program
         Console.WriteLine($"Endpoint:     http://{host}:{port}");
         Console.WriteLine($"Context Len:  {maxSeqLen}");
         Console.WriteLine($"KV Precision: {kvPrecision}");
+        if (mmprojCpu)
+            Console.WriteLine("Vision Proj:  CPU (forced via --mmproj-cpu to preserve VRAM for MoE/KV)");
         if (!string.IsNullOrEmpty(split))
             Console.WriteLine($"Pipeline Split: {split}");
         Console.WriteLine($"Think Budget: {(defaultMaxThinkTokens < 0 ? "auto" : defaultMaxThinkTokens == 0 ? "off" : $"{defaultMaxThinkTokens} tokens")}");
@@ -311,7 +458,7 @@ public static partial class Program
             Console.WriteLine($"LoRA Adapters:{string.Join(", ", loraSpecs.Select(l => l.Name))}");
         Console.WriteLine();
 
-        if (CanUseContinuousBatchEngine(modelPath, apiKey, split, device, engine))
+        if (useContinuousBatch)
         {
             Console.WriteLine(">> Initializing Glacier.Serve ContinuousBatchEngine...");
             string modelName = Path.GetFileNameWithoutExtension(modelPath);
@@ -416,13 +563,32 @@ public static partial class Program
             sleepMemory.Daemon.ConsolidationCompleted += _ => sleepMemory.ExpansionBank.Save(ckptPath);
         }
 
-        using var session = new InferenceSession(modelPath, maxSeqLen: maxSeqLen, device: device, engine: engine, kvPrecision: kvPrecision, split: split);
+        PleIoMode pleIoMode = ParsePleIoMode(pleIoStr);
+        ulong? hostArenaBudgetBytes = hostArenaGib.HasValue ? (ulong)(hostArenaGib.Value * 1024.0 * 1024 * 1024) : null;
+        using var session = new InferenceSession(modelPath, maxSeqLen: maxSeqLen, device: device, engine: engine, kvPrecision: kvPrecision, split: split, pleIoMode: pleIoMode, hostArenaBudgetBytes: hostArenaBudgetBytes, tieredMoe: tieredMoeOverride);
+        session.EnablePrefixCache = !noPrefixCache;
+        session.MoeTailSkipMinRank = moeTailSkip;
         if (loraSpecs.Count == 1)
         {
             session.AttachLora(loraSpecs[0].Path);
         }
 
-        await using var app = CreateServeApp(session, modelPath, apiKey, host, port, defaultMaxThinkTokens, sleepMemory, attachedLoraName);
+        var hwSnapshot = HardwareRuntimeProfiler.CaptureSnapshot();
+        var hwPolicy = HardwareRuntimeProfiler.RecommendPolicy(hwSnapshot, session.Weights);
+        bool allowAutoMtp = !session.Weights.IsMoe && session.Weights.PrismHadamard == null;
+        string effectiveSpecMode = ResolveEffectiveSpeculativeMode(speculativeStr, draftModelPath, session.Weights.EmbeddedMtpBlockIndex, noMtp, allowAutoMtp);
+        int resolvedDraftTokens = ResolveEffectiveDraftTokens(draftTokens, session, hwPolicy, effectiveSpecMode);
+        using var draftBundle = CreateDraftBundle(session, effectiveSpecMode, draftModelPath, draftVocabStr, resolvedDraftTokens, dflashSteps, draftUrl);
+        Console.WriteLine($"Prefix Cache: {(session.EnablePrefixCache ? "enabled" : "disabled")}");
+        if (draftBundle.Provider != null)
+        {
+            string mtpEngineTag = draftBundle.GpuMtp != null ? ", mtp=gpu" : (draftBundle.Mtp != null ? ", mtp=cpu" : "");
+            Console.WriteLine($"Speculative:  mode={effectiveSpecMode}, draftTokens={resolvedDraftTokens}{mtpEngineTag}{(dflashSteps != 3 ? $", dflashSteps={dflashSteps}" : "")}");
+        }
+        if (moeTailSkip > 0)
+            Console.WriteLine($"MoE TailSkip: minRank={moeTailSkip}");
+
+        await using var app = CreateServeApp(session, modelPath, apiKey, host, port, defaultMaxThinkTokens, sleepMemory, attachedLoraName, draftBundle.Provider, resolvedDraftTokens, dflashSteps);
 
         Console.ForegroundColor = ConsoleColor.Green;
         Console.WriteLine($"\n>>> Glacier.Inference server running on http://{host}:{port}");
@@ -431,6 +597,34 @@ public static partial class Program
 
         await app.RunAsync();
         return 0;
+    }
+
+    internal const int DefaultServeContextLength = 16384;
+
+    internal static int ResolveEffectiveServeContextLength(int requestedCtx, bool userSpecifiedCtx, int modelContextLength)
+    {
+        if (userSpecifiedCtx)
+            return requestedCtx;
+
+        if (modelContextLength > 0 && modelContextLength < requestedCtx)
+            return modelContextLength;
+
+        return requestedCtx;
+    }
+
+    internal static KvCachePrecision ResolveEffectiveServeKvPrecision(
+        KvCachePrecision requestedKv,
+        bool userSpecifiedKv,
+        int effectiveCtx,
+        bool isContinuousBatch)
+    {
+        if (userSpecifiedKv && requestedKv != KvCachePrecision.Auto)
+            return requestedKv;
+
+        if (isContinuousBatch && effectiveCtx >= 8192)
+            return KvCachePrecision.Q8_0;
+
+        return requestedKv;
     }
 
     internal static bool FixedTimeTokenEquals(string provided, string expected)
@@ -490,7 +684,10 @@ public static partial class Program
         int port = 11434,
         int defaultMaxThinkTokens = ReasoningBudgetPolicy.AutoBudgetSentinel,
         Glacier.Serve.Daemons.SleepMemoryService? sleepMemory = null,
-        string? attachedLoraName = null)
+        string? attachedLoraName = null,
+        IDraftProvider? draftProvider = null,
+        int maxDraftTokens = 4,
+        int dflashSteps = 3)
     {
         var appBuilder = WebApplication.CreateBuilder();
         appBuilder.Services.Configure<Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerOptions>(options =>
@@ -503,7 +700,7 @@ public static partial class Program
             app.Urls.Add($"http://{host}:{port}");
         }
 
-        ConfigureServeEndpoints(app, session, modelPath, apiKey, defaultMaxThinkTokens, sleepMemory, attachedLoraName);
+        ConfigureServeEndpoints(app, session, modelPath, apiKey, defaultMaxThinkTokens, sleepMemory, attachedLoraName, draftProvider, maxDraftTokens, dflashSteps);
         return app;
     }
 
@@ -514,10 +711,61 @@ public static partial class Program
         string? apiKey = null,
         int defaultMaxThinkTokens = ReasoningBudgetPolicy.AutoBudgetSentinel,
         Glacier.Serve.Daemons.SleepMemoryService? sleepMemory = null,
-        string? attachedLoraName = null)
+        string? attachedLoraName = null,
+        IDraftProvider? draftProvider = null,
+        int maxDraftTokens = 4,
+        int dflashSteps = 3)
     {
         var inferenceLock = s_sessionLocks.GetValue(session, static _ => new SemaphoreSlim(1, 1));
         string modelName = Path.GetFileNameWithoutExtension(modelPath);
+
+        async Task<GenerationResult> GenerateServeAsync(
+            string promptText,
+            SamplingOptions samplingOptions,
+            bool formatChat,
+            ChannelWriter<string>? streamWriter,
+            CancellationToken ct)
+        {
+            if (draftProvider != null)
+            {
+                using var specEngine = new SpeculativeEngine(session, draftProvider);
+                Action<string>? onSpecToken = streamWriter == null
+                    ? null
+                    : piece => streamWriter.WriteAsync(piece, ct).AsTask().GetAwaiter().GetResult();
+                var specResult = await specEngine.GenerateAsync(
+                    promptText,
+                    new SpeculativeOptions
+                    {
+                        MaxTokens = samplingOptions.MaxTokens,
+                        MaxDraftTokens = maxDraftTokens,
+                        MinNgramMatch = 2,
+                        MaxNgramMatch = 4,
+                        Sampling = samplingOptions,
+                        DFlashDiffusionSteps = Math.Max(1, dflashSteps)
+                    },
+                    formatChat: formatChat,
+                    onToken: onSpecToken,
+                    ct: ct).ConfigureAwait(false);
+                return new GenerationResult
+                {
+                    Text = specResult.Text,
+                    Metrics = specResult.Metrics,
+                    FinishReason = specResult.FinishReason
+                };
+            }
+
+            if (streamWriter != null)
+            {
+                return await session.GenerateAsync(
+                    promptText,
+                    samplingOptions,
+                    formatChat: formatChat,
+                    onTokenAsync: token => streamWriter.WriteAsync(token, ct),
+                    ct: ct).ConfigureAwait(false);
+            }
+
+            return await session.GenerateAsync(promptText, samplingOptions, formatChat: formatChat, ct: ct).ConfigureAwait(false);
+        }
         LoraAdapterWeights? configuredLoraWeights = null;
         if (!string.IsNullOrWhiteSpace(attachedLoraName) && session.CpuModel != null)
         {
@@ -688,7 +936,7 @@ public static partial class Program
                 }
                 if (!stream)
                 {
-                    var result = await session.GenerateAsync(prompt, options, formatChat: true, ct: ctx.RequestAborted);
+                    var result = await GenerateServeAsync(prompt, options, formatChat: true, streamWriter: null, ct: ctx.RequestAborted);
                     sleepMemory?.RecordTurnCompletion(rawPromptForSleep, result.Text);
                     var respObj = new OllamaGenerateResponse
                     {
@@ -697,7 +945,7 @@ public static partial class Program
                         Response = result.Text,
                         Done = true,
                         TotalDuration = (long)(result.Metrics.TotalDuration.TotalSeconds * 1e9),
-                        PromptEvalCount = result.Metrics.PromptTokens,
+                        PromptEvalCount = result.Metrics.EvaluatedPromptTokens,
                         PromptEvalDuration = (long)(result.Metrics.PromptEvalDuration.TotalSeconds * 1e9),
                         EvalCount = result.Metrics.GeneratedTokens,
                         EvalDuration = (long)(result.Metrics.GenerationDuration.TotalSeconds * 1e9)
@@ -719,11 +967,11 @@ public static partial class Program
                 {
                     try
                     {
-                        return await session.GenerateAsync(
+                        return await GenerateServeAsync(
                             prompt,
                             options,
                             formatChat: true,
-                            onTokenAsync: token => channel.Writer.WriteAsync(token, genToken),
+                            streamWriter: channel.Writer,
                             ct: genToken);
                     }
                     finally
@@ -754,6 +1002,8 @@ public static partial class Program
                     Response = "",
                     Done = true,
                     TotalDuration = (long)(genResult.Metrics.TotalDuration.TotalSeconds * 1e9),
+                    PromptEvalCount = genResult.Metrics.EvaluatedPromptTokens,
+                    PromptEvalDuration = (long)(genResult.Metrics.PromptEvalDuration.TotalSeconds * 1e9),
                     EvalCount = genResult.Metrics.GeneratedTokens,
                     EvalDuration = (long)(genResult.Metrics.GenerationDuration.TotalSeconds * 1e9)
                 };
@@ -855,6 +1105,16 @@ public static partial class Program
             {
                 messages = await sleepMemory.ConsolidateMessagesAsync(messages, ctx.RequestAborted);
             }
+            string? toolChoiceSummary = OpenAiToolCallHelper.ExtractToolChoiceSummary(
+                req.TryGetProperty("tool_choice", out var tcProp) ? tcProp : (JsonElement?)null);
+            string? toolSystemPrompt = req.TryGetProperty("tools", out var toolsProp)
+                ? OpenAiToolCallHelper.BuildToolSystemPrompt(toolsProp, toolChoiceSummary)
+                : null;
+            bool hasTools = !string.IsNullOrEmpty(toolSystemPrompt);
+            if (hasTools)
+            {
+                messages = OpenAiToolCallHelper.InjectToolsIntoMessages(messages, toolSystemPrompt);
+            }
             bool hasThinkToken = session.Tokenizer.TryGetTokenId("<think>", out _);
             bool thinkingMode = explicitEnableThinking ?? hasThinkToken;
             string formattedPrompt = session.Tokenizer.FormatConversation(messages, thinkingMode: thinkingMode);
@@ -872,8 +1132,31 @@ public static partial class Program
                 }
                 if (!stream)
                 {
-                    var result = await session.GenerateAsync(formattedPrompt, options, formatChat: false, ct: ctx.RequestAborted);
+                    var result = await GenerateServeAsync(formattedPrompt, options, formatChat: false, streamWriter: null, ct: ctx.RequestAborted);
                     sleepMemory?.RecordTurnCompletion(rawLastUser, result.Text);
+                    string? outContent = result.Text;
+                    string finishReason = result.FinishReason;
+                    List<OpenAiToolCallDto>? outToolCalls = null;
+                    if (hasTools)
+                    {
+                        var (cleanText, parsedCalls) = OpenAiToolCallHelper.ExtractToolCalls(result.Text);
+                        if (parsedCalls.Count > 0)
+                        {
+                            outContent = string.IsNullOrEmpty(cleanText) ? null : cleanText;
+                            finishReason = "tool_calls";
+                            outToolCalls = new List<OpenAiToolCallDto>(parsedCalls.Count);
+                            for (int i = 0; i < parsedCalls.Count; i++)
+                            {
+                                var pc = parsedCalls[i];
+                                outToolCalls.Add(new OpenAiToolCallDto
+                                {
+                                    Id = pc.Id,
+                                    Type = "function",
+                                    Function = new OpenAiToolCallFunctionDto { Name = pc.Name, Arguments = pc.ArgumentsJson }
+                                });
+                            }
+                        }
+                    }
                     var resp = new OpenAiChatCompletionResponse
                     {
                         Id = completionId,
@@ -884,8 +1167,8 @@ public static partial class Program
                             new OpenAiChatChoice
                             {
                                 Index = 0,
-                                Message = new OllamaChatMessageDto { Role = "assistant", Content = result.Text },
-                                FinishReason = result.FinishReason
+                                Message = new OllamaChatMessageDto { Role = "assistant", Content = outContent, ToolCalls = outToolCalls },
+                                FinishReason = finishReason
                             }
                         ],
                         Usage = new OpenAiUsage
@@ -893,6 +1176,16 @@ public static partial class Program
                             PromptTokens = result.Metrics.PromptTokens,
                             CompletionTokens = result.Metrics.GeneratedTokens,
                             TotalTokens = result.Metrics.PromptTokens + result.Metrics.GeneratedTokens
+                        },
+                        Timings = new OpenAiTimings
+                        {
+                            CacheN = result.Metrics.CachedPromptTokens,
+                            PromptN = result.Metrics.EvaluatedPromptTokens,
+                            PromptMs = result.Metrics.PromptEvalDuration.TotalMilliseconds,
+                            PromptPerSecond = result.Metrics.PromptTokensPerSecond,
+                            PredictedN = result.Metrics.GeneratedTokens,
+                            PredictedMs = result.Metrics.GenerationDuration.TotalMilliseconds,
+                            PredictedPerSecond = result.Metrics.GenerationTokensPerSecond
                         }
                     };
                     await ctx.Response.WriteAsJsonAsync(resp, InferenceCliJsonContext.Default.OpenAiChatCompletionResponse, cancellationToken: ctx.RequestAborted);
@@ -914,11 +1207,11 @@ public static partial class Program
                 {
                     try
                     {
-                        return await session.GenerateAsync(
+                        return await GenerateServeAsync(
                             formattedPrompt,
                             options,
                             formatChat: false,
-                            onTokenAsync: token => channel.Writer.WriteAsync(token, genToken),
+                            streamWriter: channel.Writer,
                             ct: genToken);
                     }
                     finally
@@ -948,6 +1241,7 @@ public static partial class Program
 
                 await foreach (var token in channel.Reader.ReadAllAsync(genToken))
                 {
+                    if (hasTools) continue;
                     var chunk = new OpenAiChatChunkResponse
                     {
                         Id = completionId,
@@ -969,6 +1263,46 @@ public static partial class Program
 
                 var genResult = await genTask;
                 sleepMemory?.RecordTurnCompletion(rawLastUser, genResult.Text);
+                string finalReason = genResult.FinishReason;
+                if (hasTools)
+                {
+                    var (cleanText, parsedCalls) = OpenAiToolCallHelper.ExtractToolCalls(genResult.Text);
+                    if (!string.IsNullOrEmpty(cleanText))
+                    {
+                        var textChunk = new OpenAiChatChunkResponse
+                        {
+                            Id = completionId,
+                            Created = createdTimestamp,
+                            Model = responseModel,
+                            Choices = [new OpenAiChatChunkChoice { Index = 0, Delta = new OpenAiChatDelta { Content = cleanText }, FinishReason = null }]
+                        };
+                        await ctx.Response.WriteAsync($"data: {JsonSerializer.Serialize(textChunk, InferenceCliJsonContext.Default.OpenAiChatChunkResponse)}\n\n", genToken);
+                    }
+                    if (parsedCalls.Count > 0)
+                    {
+                        finalReason = "tool_calls";
+                        var streamCalls = new List<OpenAiToolCallDto>(parsedCalls.Count);
+                        for (int i = 0; i < parsedCalls.Count; i++)
+                        {
+                            var pc = parsedCalls[i];
+                            streamCalls.Add(new OpenAiToolCallDto
+                            {
+                                Index = i,
+                                Id = pc.Id,
+                                Type = "function",
+                                Function = new OpenAiToolCallFunctionDto { Name = pc.Name, Arguments = pc.ArgumentsJson }
+                            });
+                        }
+                        var tcChunk = new OpenAiChatChunkResponse
+                        {
+                            Id = completionId,
+                            Created = createdTimestamp,
+                            Model = responseModel,
+                            Choices = [new OpenAiChatChunkChoice { Index = 0, Delta = new OpenAiChatDelta { ToolCalls = streamCalls }, FinishReason = null }]
+                        };
+                        await ctx.Response.WriteAsync($"data: {JsonSerializer.Serialize(tcChunk, InferenceCliJsonContext.Default.OpenAiChatChunkResponse)}\n\n", genToken);
+                    }
+                }
                 var finalChunk = new OpenAiChatChunkResponse
                 {
                     Id = completionId,
@@ -980,7 +1314,7 @@ public static partial class Program
                         {
                             Index = 0,
                             Delta = new OpenAiChatDelta(),
-                            FinishReason = genResult.FinishReason
+                            FinishReason = finalReason
                         }
                     ]
                 };
@@ -1204,6 +1538,16 @@ public static partial class Program
             {
                 messages = await sleepMemory.ConsolidateMessagesAsync(messages, ctx.RequestAborted);
             }
+            string? toolChoiceSummary = OpenAiToolCallHelper.ExtractToolChoiceSummary(
+                req.TryGetProperty("tool_choice", out var tcProp) ? tcProp : (JsonElement?)null);
+            string? toolSystemPrompt = req.TryGetProperty("tools", out var toolsProp)
+                ? OpenAiToolCallHelper.BuildToolSystemPrompt(toolsProp, toolChoiceSummary)
+                : null;
+            bool hasTools = !string.IsNullOrEmpty(toolSystemPrompt);
+            if (hasTools)
+            {
+                messages = OpenAiToolCallHelper.InjectToolsIntoMessages(messages, toolSystemPrompt);
+            }
             bool hasThinkToken = session.Tokenizer.TryGetTokenId("<think>", out _);
             bool thinkingMode = explicitEnableThinking ?? hasThinkToken;
             string formattedPrompt = session.Tokenizer.FormatConversation(messages, thinkingMode: thinkingMode);
@@ -1219,7 +1563,7 @@ public static partial class Program
                 }
                 if (!stream)
                 {
-                    var result = await session.GenerateAsync(formattedPrompt, options, formatChat: false, ct: ctx.RequestAborted);
+                    var result = await GenerateServeAsync(formattedPrompt, options, formatChat: false, streamWriter: null, ct: ctx.RequestAborted);
                     sleepMemory?.RecordTurnCompletion(rawLastUser, result.Text);
                     var respObj = new OllamaChatResponse
                     {
@@ -1228,7 +1572,7 @@ public static partial class Program
                         Message = new OllamaChatMessageDto { Role = "assistant", Content = result.Text },
                         Done = true,
                         TotalDuration = (long)(result.Metrics.TotalDuration.TotalSeconds * 1e9),
-                        PromptEvalCount = result.Metrics.PromptTokens,
+                        PromptEvalCount = result.Metrics.EvaluatedPromptTokens,
                         PromptEvalDuration = (long)(result.Metrics.PromptEvalDuration.TotalSeconds * 1e9),
                         EvalCount = result.Metrics.GeneratedTokens,
                         EvalDuration = (long)(result.Metrics.GenerationDuration.TotalSeconds * 1e9)
@@ -1250,11 +1594,11 @@ public static partial class Program
                 {
                     try
                     {
-                        return await session.GenerateAsync(
+                        return await GenerateServeAsync(
                             formattedPrompt,
                             options,
                             formatChat: false,
-                            onTokenAsync: token => channel.Writer.WriteAsync(token, genToken),
+                            streamWriter: channel.Writer,
                             ct: genToken);
                     }
                     finally
@@ -1285,6 +1629,8 @@ public static partial class Program
                     Message = new OllamaChatMessageDto { Role = "assistant", Content = "" },
                     Done = true,
                     TotalDuration = (long)(genResult.Metrics.TotalDuration.TotalSeconds * 1e9),
+                    PromptEvalCount = genResult.Metrics.EvaluatedPromptTokens,
+                    PromptEvalDuration = (long)(genResult.Metrics.PromptEvalDuration.TotalSeconds * 1e9),
                     EvalCount = genResult.Metrics.GeneratedTokens,
                     EvalDuration = (long)(genResult.Metrics.GenerationDuration.TotalSeconds * 1e9)
                 };
@@ -1629,6 +1975,36 @@ public static partial class Program
                     }
                     content = sb.ToString();
                 }
+            }
+            if (string.IsNullOrEmpty(content) &&
+                m.TryGetProperty("tool_calls", out var tcArray) &&
+                tcArray.ValueKind == JsonValueKind.Array &&
+                tcArray.GetArrayLength() > 0)
+            {
+                var sbTc = new StringBuilder();
+                foreach (var tc in tcArray.EnumerateArray())
+                {
+                    if (tc.TryGetProperty("function", out var fn) && fn.ValueKind == JsonValueKind.Object)
+                    {
+                        string fnName = fn.TryGetProperty("name", out var np) ? np.GetString() ?? "" : "";
+                        string fnArgs = fn.TryGetProperty("arguments", out var ap)
+                            ? (ap.ValueKind == JsonValueKind.String ? ap.GetString() ?? "{}" : ap.GetRawText())
+                            : "{}";
+                        if (!string.IsNullOrEmpty(fnName))
+                            sbTc.AppendLine($"<tool_call>\n{{\"name\": \"{fnName}\", \"arguments\": {fnArgs}}}\n</tool_call>");
+                    }
+                }
+                content = sbTc.ToString().TrimEnd();
+            }
+            if (string.Equals(role, "tool", StringComparison.OrdinalIgnoreCase))
+            {
+                role = "user";
+                string callId = m.TryGetProperty("tool_call_id", out var tcid) && tcid.ValueKind == JsonValueKind.String
+                    ? tcid.GetString() ?? ""
+                    : "";
+                content = string.IsNullOrEmpty(callId)
+                    ? $"[Tool Result]\n{content}"
+                    : $"[Tool Result ({callId})]\n{content}";
             }
             list.Add((role, content));
         }

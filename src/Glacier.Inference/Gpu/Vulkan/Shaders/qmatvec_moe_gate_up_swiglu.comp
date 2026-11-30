@@ -1,0 +1,222 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+// Fused MoE decode gate + up + SwiGLU:
+//   y[slot * N + row] = silu(dot(WG[idx[slot], row], x)) * dot(WU[idx[slot], row], x)
+// Reads x once per block and eliminates 2 dispatches + intermediate global roundtrips per layer.
+layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer WG  { uint wg[]; };
+layout(std430, binding = 1) readonly buffer WU  { uint wu[]; };
+layout(std430, binding = 2) readonly buffer X   { vec4 x4[]; };
+layout(std430, binding = 3) writeonly buffer Y  { float y[]; };
+layout(std430, binding = 4) readonly buffer IDX { uint idx[]; };
+layout(push_constant) uniform PC { uint K; uint N; uint sliceBytes; } pc;
+
+shared float partialG[4][64];
+shared float partialU[4][64];
+
+uint u32g(uint o) {
+    uint i = o >> 2, s = (o & 3u) * 8u;
+    uint a = wg[i];
+    return s == 0u ? a : ((a >> s) | (wg[i + 1u] << (32u - s)));
+}
+uint u32u(uint o) {
+    uint i = o >> 2, s = (o & 3u) * 8u;
+    uint a = wu[i];
+    return s == 0u ? a : ((a >> s) | (wu[i + 1u] << (32u - s)));
+}
+float halfG(uint o) { return unpackHalf2x16(u32g(o) & 0xFFFFu).x; }
+float halfU(uint o) { return unpackHalf2x16(u32u(o) & 0xFFFFu).x; }
+
+#if QTYPE == 0
+uint sbk(uint j, uint s0, uint s1, uint s2) {
+    uint word = j < 4u ? s0 : (j < 8u ? s1 : s2);
+    return (word >> ((j & 3u) * 8u)) & 0xFFu;
+}
+void scaleMin(uint j, uint s0, uint s1, uint s2, out float sc, out float mn) {
+    if (j < 4u) {
+        sc = float(sbk(j, s0, s1, s2) & 63u);
+        mn = float(sbk(j + 4u, s0, s1, s2) & 63u);
+    } else {
+        sc = float((sbk(j + 4u, s0, s1, s2) & 0x0Fu) | ((sbk(j - 4u, s0, s1, s2) >> 6) << 4));
+        mn = float((sbk(j + 4u, s0, s1, s2) >> 4) | ((sbk(j, s0, s1, s2) >> 6) << 4));
+    }
+}
+#endif
+
+void main() {
+    uint ly = gl_LocalInvocationID.y;
+    uint t = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x * 4u + ly;
+    uint slot = gl_WorkGroupID.y;
+    uint wbase = idx[slot] * pc.sliceBytes;
+
+    float accG = 0.0;
+    float accU = 0.0;
+    if (row < pc.N) {
+#if QTYPE == 0
+        uint nb = pc.K >> 8;
+        uint u = t & 31u, g = u >> 3, lb = (u & 7u) * 4u;
+        for (uint blk = t >> 5; blk < nb; blk += 2u) {
+            uint xb = (blk * 256u + g * 64u + lb) >> 2;
+            vec4 xl = x4[xb], xh = x4[xb + 8u];
+            float sumXl = xl.x + xl.y + xl.z + xl.w;
+            float sumXh = xh.x + xh.y + xh.z + xh.w;
+
+            uint wiG = (wbase + (row * nb + blk) * 144u) >> 2;
+            vec2 dmG = unpackHalf2x16(wg[wiG]);
+            float sc0G, m0G, sc1G, m1G;
+            scaleMin(2u * g, wg[wiG + 1u], wg[wiG + 2u], wg[wiG + 3u], sc0G, m0G);
+            scaleMin(2u * g + 1u, wg[wiG + 1u], wg[wiG + 2u], wg[wiG + 3u], sc1G, m1G);
+            uint qG = wg[wiG + 4u + u];
+            vec4 qlG = vec4(float(qG & 15u), float((qG >> 8) & 15u), float((qG >> 16) & 15u), float((qG >> 24) & 15u));
+            vec4 qhG = vec4(float((qG >> 4) & 15u), float((qG >> 12) & 15u), float((qG >> 20) & 15u), float((qG >> 28) & 15u));
+            accG += dmG.x * (sc0G * dot(qlG, xl) + sc1G * dot(qhG, xh)) - dmG.y * (m0G * sumXl + m1G * sumXh);
+
+            uint wiU = (wbase + (row * nb + blk) * 144u) >> 2;
+            vec2 dmU = unpackHalf2x16(wu[wiU]);
+            float sc0U, m0U, sc1U, m1U;
+            scaleMin(2u * g, wu[wiU + 1u], wu[wiU + 2u], wu[wiU + 3u], sc0U, m0U);
+            scaleMin(2u * g + 1u, wu[wiU + 1u], wu[wiU + 2u], wu[wiU + 3u], sc1U, m1U);
+            uint qU = wu[wiU + 4u + u];
+            vec4 qlU = vec4(float(qU & 15u), float((qU >> 8) & 15u), float((qU >> 16) & 15u), float((qU >> 24) & 15u));
+            vec4 qhU = vec4(float((qU >> 4) & 15u), float((qU >> 12) & 15u), float((qU >> 20) & 15u), float((qU >> 28) & 15u));
+            accU += dmU.x * (sc0U * dot(qlU, xl) + sc1U * dot(qhU, xh)) - dmU.y * (m0U * sumXl + m1U * sumXh);
+        }
+#elif QTYPE == 12
+        uint nBlk = pc.K >> 6;
+        uint rowOff = wbase + row * nBlk * 18u;
+        uint j = t & 15u;
+        for (uint blk = t >> 4; blk < nBlk; blk += 4u) {
+            uint bo = rowOff + blk * 18u;
+            vec4 xv = x4[blk * 16u + j];
+
+            float dg = halfG(bo);
+            uint qbg = (u32g(bo + 2u + (j & ~3u)) >> ((j & 3u) * 8u)) & 0xFFu;
+            vec4 qvg = dg * vec4(float(int(qbg & 3u) - 1), float(int((qbg >> 2) & 3u) - 1),
+                                 float(int((qbg >> 4) & 3u) - 1), float(int((qbg >> 6) & 3u) - 1));
+            accG += dot(qvg, xv);
+
+            float du = halfU(bo);
+            uint qbu = (u32u(bo + 2u + (j & ~3u)) >> ((j & 3u) * 8u)) & 0xFFu;
+            vec4 qvu = du * vec4(float(int(qbu & 3u) - 1), float(int((qbu >> 2) & 3u) - 1),
+                                 float(int((qbu >> 4) & 3u) - 1), float(int((qbu >> 6) & 3u) - 1));
+            accU += dot(qvu, xv);
+        }
+#elif QTYPE == 13
+        uint nBlk = pc.K >> 5;
+        uint rowOff = wbase + row * nBlk * 22u;
+        uint j = t & 7u;
+        uint baseBit = j * 4u;
+        for (uint blk = t >> 3; blk < nBlk; blk += 8u) {
+            uint bo = rowOff + blk * 22u;
+            vec4 xv = x4[blk * 8u + j];
+
+            float dg = halfG(bo);
+            uint qhg = u32g(bo + 2u), qwg = u32g(bo + 6u + (j & 3u) * 4u);
+            vec4 qvg = (j < 4u)
+                ? vec4(float(int((qwg & 0xFu) | (((qhg >> (baseBit + 0u)) & 1u) << 4)) - 16),
+                       float(int(((qwg >> 8) & 0xFu) | (((qhg >> (baseBit + 1u)) & 1u) << 4)) - 16),
+                       float(int(((qwg >> 16) & 0xFu) | (((qhg >> (baseBit + 2u)) & 1u) << 4)) - 16),
+                       float(int(((qwg >> 24) & 0xFu) | (((qhg >> (baseBit + 3u)) & 1u) << 4)) - 16))
+                : vec4(float(int(((qwg >> 4) & 0xFu) | (((qhg >> (baseBit + 0u)) & 1u) << 4)) - 16),
+                       float(int(((qwg >> 12) & 0xFu) | (((qhg >> (baseBit + 1u)) & 1u) << 4)) - 16),
+                       float(int(((qwg >> 20) & 0xFu) | (((qhg >> (baseBit + 2u)) & 1u) << 4)) - 16),
+                       float(int(((qwg >> 28) & 0xFu) | (((qhg >> (baseBit + 3u)) & 1u) << 4)) - 16));
+            accG += dot(qvg * dg, xv);
+
+            float du = halfU(bo);
+            uint qhu = u32u(bo + 2u), qwu = u32u(bo + 6u + (j & 3u) * 4u);
+            vec4 qvu = (j < 4u)
+                ? vec4(float(int((qwu & 0xFu) | (((qhu >> (baseBit + 0u)) & 1u) << 4)) - 16),
+                       float(int(((qwu >> 8) & 0xFu) | (((qhu >> (baseBit + 1u)) & 1u) << 4)) - 16),
+                       float(int(((qwu >> 16) & 0xFu) | (((qhu >> (baseBit + 2u)) & 1u) << 4)) - 16),
+                       float(int(((qwu >> 24) & 0xFu) | (((qhu >> (baseBit + 3u)) & 1u) << 4)) - 16))
+                : vec4(float(int(((qwu >> 4) & 0xFu) | (((qhu >> (baseBit + 0u)) & 1u) << 4)) - 16),
+                       float(int(((qwu >> 12) & 0xFu) | (((qhu >> (baseBit + 1u)) & 1u) << 4)) - 16),
+                       float(int(((qwu >> 20) & 0xFu) | (((qhu >> (baseBit + 2u)) & 1u) << 4)) - 16),
+                       float(int(((qwu >> 28) & 0xFu) | (((qhu >> (baseBit + 3u)) & 1u) << 4)) - 16));
+            accU += dot(qvu * du, xv);
+        }
+#elif QTYPE == 3
+        uint nb = pc.K / 32u;
+        uint j = t & 7u;
+        for (uint blk = t >> 3; blk < nb; blk += 8u) {
+            uint bo = wbase + (row * nb + blk) * 34u;
+            vec4 xv = x4[blk * 8u + j];
+            float dg = halfG(bo);
+            uint qg = u32g(bo + 2u + 4u * j);
+            vec4 qvg = dg * vec4(bitfieldExtract(int(qg), 0, 8), bitfieldExtract(int(qg), 8, 8),
+                                 bitfieldExtract(int(qg), 16, 8), bitfieldExtract(int(qg), 24, 8));
+            accG += dot(qvg, xv);
+            float du = halfU(bo);
+            uint qu = u32u(bo + 2u + 4u * j);
+            vec4 qvu = du * vec4(bitfieldExtract(int(qu), 0, 8), bitfieldExtract(int(qu), 8, 8),
+                                 bitfieldExtract(int(qu), 16, 8), bitfieldExtract(int(qu), 24, 8));
+            accU += dot(qvu, xv);
+        }
+#elif QTYPE == 9
+        uint nBlk = pc.K >> 5;
+        uint rowOff = wbase + row * nBlk * 18u;
+        uint j = t & 7u;
+        for (uint blk = t >> 3; blk < nBlk; blk += 8u) {
+            uint bo = rowOff + blk * 18u;
+            vec4 xv = x4[blk * 8u + j];
+            float dg = halfG(bo);
+            uint qwg = u32g(bo + 2u + (j & 3u) * 4u);
+            vec4 qvg = dg * (j < 4u
+                ? vec4(float(int(qwg & 0xFu) - 8), float(int((qwg >> 8) & 0xFu) - 8), float(int((qwg >> 16) & 0xFu) - 8), float(int((qwg >> 24) & 0xFu) - 8))
+                : vec4(float(int((qwg >> 4) & 0xFu) - 8), float(int((qwg >> 12) & 0xFu) - 8), float(int((qwg >> 20) & 0xFu) - 8), float(int((qwg >> 28) & 0xFu) - 8)));
+            accG += dot(qvg, xv);
+            float du = halfU(bo);
+            uint qwu = u32u(bo + 2u + (j & 3u) * 4u);
+            vec4 qvu = du * (j < 4u
+                ? vec4(float(int(qwu & 0xFu) - 8), float(int((qwu >> 8) & 0xFu) - 8), float(int((qwu >> 16) & 0xFu) - 8), float(int((qwu >> 24) & 0xFu) - 8))
+                : vec4(float(int((qwu >> 4) & 0xFu) - 8), float(int((qwu >> 12) & 0xFu) - 8), float(int((qwu >> 20) & 0xFu) - 8), float(int((qwu >> 28) & 0xFu) - 8)));
+            accU += dot(qvu, xv);
+        }
+#elif QTYPE == 5
+        const float kvalues_mxfp4[16] = float[16](0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0);
+        uint nBlk = pc.K >> 5;
+        uint rowOff = wbase + row * nBlk * 17u;
+        uint j = t & 7u;
+        for (uint blk = t >> 3; blk < nBlk; blk += 8u) {
+            uint bo = rowOff + blk * 17u;
+            vec4 xv = x4[blk * 8u + j];
+            uint eg = u32g(bo) & 0xFFu;
+            float dg = (eg == 0u) ? 0.0 : uintBitsToFloat(eg << 23) * 0.5;
+            uint qwg = u32g(bo + 1u + (j & 3u) * 4u);
+            vec4 qvg = dg * (j < 4u
+                ? vec4(kvalues_mxfp4[qwg & 0xFu], kvalues_mxfp4[(qwg >> 8) & 0xFu], kvalues_mxfp4[(qwg >> 16) & 0xFu], kvalues_mxfp4[(qwg >> 24) & 0xFu])
+                : vec4(kvalues_mxfp4[(qwg >> 4) & 0xFu], kvalues_mxfp4[(qwg >> 12) & 0xFu], kvalues_mxfp4[(qwg >> 20) & 0xFu], kvalues_mxfp4[(qwg >> 28) & 0xFu]));
+            accG += dot(qvg, xv);
+            uint eu = u32u(bo) & 0xFFu;
+            float du = (eu == 0u) ? 0.0 : uintBitsToFloat(eu << 23) * 0.5;
+            uint qwu = u32u(bo + 1u + (j & 3u) * 4u);
+            vec4 qvu = du * (j < 4u
+                ? vec4(kvalues_mxfp4[qwu & 0xFu], kvalues_mxfp4[(qwu >> 8) & 0xFu], kvalues_mxfp4[(qwu >> 16) & 0xFu], kvalues_mxfp4[(qwu >> 24) & 0xFu])
+                : vec4(kvalues_mxfp4[(qwu >> 4) & 0xFu], kvalues_mxfp4[(qwu >> 12) & 0xFu], kvalues_mxfp4[(qwu >> 20) & 0xFu], kvalues_mxfp4[(qwu >> 28) & 0xFu]));
+            accU += dot(qvu, xv);
+        }
+#endif
+    }
+
+    if (gl_SubgroupSize == 64u) {
+        float sg = subgroupAdd(accG);
+        float su = subgroupAdd(accU);
+        if (t == 0u && row < pc.N) y[slot * pc.N + row] = (sg / (1.0 + exp(-sg))) * su;
+    } else {
+        partialG[ly][t] = accG;
+        partialU[ly][t] = accU;
+        barrier();
+        for (uint s = 32u; s > 0u; s >>= 1) {
+            if (t < s) { partialG[ly][t] += partialG[ly][t + s]; partialU[ly][t] += partialU[ly][t + s]; }
+            barrier();
+        }
+        if (t == 0u && row < pc.N) {
+            float sg = partialG[ly][0];
+            float su = partialU[ly][0];
+            y[slot * pc.N + row] = (sg / (1.0 + exp(-sg))) * su;
+        }
+    }
+}

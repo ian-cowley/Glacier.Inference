@@ -213,8 +213,10 @@ public static partial class Program
         string? speculativeStr = null;
         string? draftModelPath = null;
         int? draftTokens = null;
+        bool noMtp = false;
         int dflashSteps = new SpeculativeOptions().DFlashDiffusionSteps;
         string? draftVocabStr = "full";
+        string? draftUrl = null;
         int moeTailSkip = 0;
         float temperature = 0.7f;
         bool rawPrompt = false;
@@ -306,7 +308,7 @@ public static partial class Program
                 if (!TryRequireFlagValue(args, ref i, flag, out string val)) return 1;
                 draftModelPath = val;
             }
-            else if (flag == "--draft-tokens")
+            else if (flag is "--draft-tokens" or "--mtp-draft-n")
             {
                 if (!TryRequireFlagValue(args, ref i, flag, out string val)) return 1;
                 if (!int.TryParse(val, out int dt))
@@ -318,6 +320,19 @@ public static partial class Program
                 }
                 draftTokens = Math.Max(0, dt);
             }
+            else if (flag.StartsWith("--mtp-draft-n=", StringComparison.Ordinal))
+            {
+                if (!int.TryParse(flag["--mtp-draft-n=".Length..], out int dt))
+                {
+                    Console.ForegroundColor = ConsoleColor.Red;
+                    Console.Error.WriteLine($"Error: Invalid {flag}.");
+                    Console.ResetColor();
+                    return 1;
+                }
+                draftTokens = Math.Max(0, dt);
+            }
+            else if (flag == "--no-mtp")
+                noMtp = true;
             else if (flag == "--dflash-steps")
             {
                 if (!TryRequireFlagValue(args, ref i, flag, out string val)) return 1;
@@ -334,6 +349,11 @@ public static partial class Program
             {
                 if (!TryRequireFlagValue(args, ref i, flag, out string val)) return 1;
                 draftVocabStr = val;
+            }
+            else if (flag == "--draft-url")
+            {
+                if (!TryRequireFlagValue(args, ref i, flag, out string val)) return 1;
+                draftUrl = val;
             }
             else if (flag == "--moe-tail-skip")
             {
@@ -377,6 +397,22 @@ public static partial class Program
                 modelPath = flag;
         }
 
+        InferenceEngineType engine = ParseEngineTypeOrDefault(engineStr);
+        bool isNpuSidecarMode = IsNpuSidecarRequest(device, engineStr, engine);
+
+        if (isNpuSidecarMode)
+        {
+            return await RunNpuSidecarBenchAsync(
+                modelPath,
+                targetTokens,
+                prompt,
+                temperature,
+                rawPrompt,
+                draftUrl,
+                compareOllamaUrl,
+                compareModel).ConfigureAwait(false);
+        }
+
         if (string.IsNullOrEmpty(modelPath))
         {
             Console.ForegroundColor = ConsoleColor.Red;
@@ -385,12 +421,6 @@ public static partial class Program
             Console.WriteLine();
             PrintBenchHelp();
             return 1;
-        }
-
-        InferenceEngineType engine = InferenceEngineType.Auto;
-        if (!string.IsNullOrWhiteSpace(engineStr) && Enum.TryParse<InferenceEngineType>(engineStr, ignoreCase: true, out var parsedEngine))
-        {
-            engine = parsedEngine;
         }
 
         if (!TryParseKvPrecisionArg(kvPrecisionStr, out var kvPrecision, out var kvError))
@@ -431,12 +461,19 @@ public static partial class Program
         using var session = new InferenceSession(modelPath, maxSeqLen: maxSeqLen, device: device, engine: engine, kvPrecision: kvPrecision, split: split, pleIoMode: pleIoMode, hostArenaBudgetBytes: hostArenaBudgetBytes, tieredMoe: tieredMoeOverride);
         loadSw.Stop();
         var hwPolicy = HardwareRuntimeProfiler.RecommendPolicy(hwSnapshot, session.Weights);
-        int resolvedDraftTokens = draftTokens ?? hwPolicy.RecommendedMtpDraftTokens;
+        bool allowAutoMtp = !session.Weights.IsMoe && session.Weights.PrismHadamard == null;
+        string? effectiveSpecMode = ResolveEffectiveSpeculativeMode(speculativeStr, draftModelPath, session.Weights.EmbeddedMtpBlockIndex, noMtp, allowAutoMtp);
+        int resolvedDraftTokens = ResolveEffectiveDraftTokens(draftTokens, session, hwPolicy, effectiveSpecMode);
         session.MoeTailSkipMinRank = moeTailSkip;
         Console.WriteLine($"   Cold load completed in: {loadSw.ElapsedMilliseconds} ms ({loadSw.Elapsed.TotalSeconds:F2} s)");
         Console.WriteLine($"   Execution Device: {session.ActiveDevice}");
 
-        using var draftBundle = CreateDraftBundle(session, speculativeStr, draftModelPath, draftVocabStr, resolvedDraftTokens, dflashSteps);
+        using var draftBundle = CreateDraftBundle(session, effectiveSpecMode, draftModelPath, draftVocabStr, resolvedDraftTokens, dflashSteps, draftUrl);
+        if (draftBundle.Provider != null)
+        {
+            string mtpEngineTag = draftBundle.GpuMtp != null ? "gpu" : (draftBundle.Mtp != null ? "cpu" : "none");
+            Console.WriteLine($"   Speculative:      mode={effectiveSpecMode}, draftTokens={resolvedDraftTokens}, mtpBackend={mtpEngineTag}");
+        }
         Console.WriteLine("\n>> Running Glacier.Inference...");
         var options = CreateSamplingOptions(targetTokens, temperature);
         var (glacierText, _, glacierMetrics, specMetrics) = await ExecuteGenerationAsync(
@@ -455,7 +492,7 @@ public static partial class Program
         Console.WriteLine($"   Prompt Rate:     {glacierMetrics.PromptTokensPerSecond:F2} tokens/sec ({glacierMetrics.PromptEvalDuration.TotalMilliseconds:F1} ms)");
         Console.WriteLine($"   Generation Rate: {glacierMetrics.GenerationTokensPerSecond:F2} tokens/sec ({glacierMetrics.GenerationDuration.TotalMilliseconds:F1} ms)");
         Console.WriteLine($"   Total Time:      {glacierMetrics.TotalDuration.TotalSeconds:F2} s");
-        PrintSessionTelemetry(session, specMetrics, draftBundle.Adaptive, hwSnapshot, hwPolicy, resolvedDraftTokens);
+        PrintSessionTelemetry(session, specMetrics, draftBundle.Adaptive, hwSnapshot, hwPolicy, resolvedDraftTokens, draftBundle.Npu);
 
         if (!string.IsNullOrEmpty(compareOllamaUrl))
         {
@@ -590,8 +627,10 @@ public static partial class Program
         string? speculativeStr = null;
         string? draftModelPath = null;
         int? draftTokens = null;
+        bool noMtp = false;
         int dflashSteps = new SpeculativeOptions().DFlashDiffusionSteps;
         string? draftVocabStr = "full";
+        string? draftUrl = null;
         int moeTailSkip = 0;
         string? loraPath = null;
         string? loraName = null;
@@ -699,7 +738,7 @@ public static partial class Program
                 if (!TryRequireFlagValue(args, ref i, flag, out string val)) return 1;
                 draftModelPath = val;
             }
-            else if (flag == "--draft-tokens")
+            else if (flag is "--draft-tokens" or "--mtp-draft-n")
             {
                 if (!TryRequireFlagValue(args, ref i, flag, out string val)) return 1;
                 if (!int.TryParse(val, out int dt))
@@ -711,6 +750,19 @@ public static partial class Program
                 }
                 draftTokens = Math.Max(0, dt);
             }
+            else if (flag.StartsWith("--mtp-draft-n=", StringComparison.Ordinal))
+            {
+                if (!int.TryParse(flag["--mtp-draft-n=".Length..], out int dt))
+                {
+                    Console.ForegroundColor = ConsoleColor.Red;
+                    Console.Error.WriteLine($"Error: Invalid {flag}.");
+                    Console.ResetColor();
+                    return 1;
+                }
+                draftTokens = Math.Max(0, dt);
+            }
+            else if (flag == "--no-mtp")
+                noMtp = true;
             else if (flag == "--dflash-steps")
             {
                 if (!TryRequireFlagValue(args, ref i, flag, out string val)) return 1;
@@ -727,6 +779,11 @@ public static partial class Program
             {
                 if (!TryRequireFlagValue(args, ref i, flag, out string val)) return 1;
                 draftVocabStr = val;
+            }
+            else if (flag == "--draft-url")
+            {
+                if (!TryRequireFlagValue(args, ref i, flag, out string val)) return 1;
+                draftUrl = val;
             }
             else if (flag == "--moe-tail-skip")
             {
@@ -796,6 +853,23 @@ public static partial class Program
             }
         }
 
+        string? initialPrompt = promptParts.Count > 0 ? string.Join(" ", promptParts) : null;
+
+        InferenceEngineType engine = ParseEngineTypeOrDefault(engineStr);
+        bool isNpuSidecarMode = IsNpuSidecarRequest(device, engineStr, engine);
+
+        if (isNpuSidecarMode)
+        {
+            return await RunNpuSidecarPromptAsync(
+                modelPath,
+                initialPrompt,
+                maxTokens,
+                temperature,
+                topP,
+                rawPrompt,
+                draftUrl).ConfigureAwait(false);
+        }
+
         if (string.IsNullOrEmpty(modelPath))
         {
             Console.ForegroundColor = ConsoleColor.Red;
@@ -804,14 +878,6 @@ public static partial class Program
             Console.WriteLine();
             PrintRunHelp();
             return 1;
-        }
-
-        string? initialPrompt = promptParts.Count > 0 ? string.Join(" ", promptParts) : null;
-
-        InferenceEngineType engine = InferenceEngineType.Auto;
-        if (!string.IsNullOrWhiteSpace(engineStr) && Enum.TryParse<InferenceEngineType>(engineStr, ignoreCase: true, out var parsedEngine))
-        {
-            engine = parsedEngine;
         }
 
         (device, engine) = ResolveSingleLoraTarget(!string.IsNullOrEmpty(loraPath), device, engine);
@@ -843,10 +909,12 @@ public static partial class Program
         }
 
         var hwPolicy = HardwareRuntimeProfiler.RecommendPolicy(hwSnapshot, session.Weights);
-        int resolvedDraftTokens = draftTokens ?? hwPolicy.RecommendedMtpDraftTokens;
+        bool allowAutoMtp = !session.Weights.IsMoe && session.Weights.PrismHadamard == null;
+        string? effectiveSpecMode = ResolveEffectiveSpeculativeMode(speculativeStr, draftModelPath, session.Weights.EmbeddedMtpBlockIndex, noMtp, allowAutoMtp);
+        int resolvedDraftTokens = ResolveEffectiveDraftTokens(draftTokens, session, hwPolicy, effectiveSpecMode);
         session.MoeTailSkipMinRank = moeTailSkip;
 
-        using var draftBundle = CreateDraftBundle(session, speculativeStr, draftModelPath, draftVocabStr, resolvedDraftTokens, dflashSteps);
+        using var draftBundle = CreateDraftBundle(session, effectiveSpecMode, draftModelPath, draftVocabStr, resolvedDraftTokens, dflashSteps, draftUrl);
         Console.WriteLine($"Model ready on {session.ActiveDevice}.\n");
 
         var options = CreateSamplingOptions(maxTokens, temperature, topP);
@@ -869,9 +937,9 @@ public static partial class Program
                 dflashSteps: dflashSteps).ConfigureAwait(false);
 
             Console.WriteLine($"\n\n[{metrics.GenerationTokensPerSecond:F1} tokens/sec | {metrics.GeneratedTokens} tokens | {finishReason}]");
-            if (session.PleTable != null || session.ExpertArena != null || specMetrics != null || session.D3D12Model is Glacier.Inference.Gpu.D3D12.Qwen3HybridD3D12Model)
+            if (session.PleTable != null || session.ExpertArena != null || specMetrics != null || draftBundle.Npu != null || session.D3D12Model is Glacier.Inference.Gpu.D3D12.Qwen3HybridD3D12Model)
             {
-                PrintSessionTelemetry(session, specMetrics, draftBundle.Adaptive, hwSnapshot, hwPolicy, resolvedDraftTokens);
+                PrintSessionTelemetry(session, specMetrics, draftBundle.Adaptive, hwSnapshot, hwPolicy, resolvedDraftTokens, draftBundle.Npu);
             }
             return 0;
         }
@@ -1014,9 +1082,11 @@ public static partial class Program
     {
         public IDraftProvider? Provider { get; init; }
         public AdaptiveCompositeDraftProvider? Adaptive { get; init; }
-        public MtpDraftProvider? Mtp { get; init; }
+        public IDraftProvider? Mtp { get; init; }
+        public GpuMtpDraftProvider? GpuMtp => Mtp as GpuMtpDraftProvider;
         public DFlashDraftProvider? DFlash { get; init; }
         public PromptLookupDraftProvider? Lookup { get; init; }
+        public NpuSidecarDraftProvider? Npu { get; init; }
 
         public void Dispose()
         {
@@ -1024,7 +1094,236 @@ public static partial class Program
             Mtp?.Dispose();
             DFlash?.Dispose();
             Lookup?.Dispose();
+            Npu?.Dispose();
         }
+    }
+
+    private static InferenceEngineType ParseEngineTypeOrDefault(string? engineStr)
+    {
+        if (string.IsNullOrWhiteSpace(engineStr))
+            return InferenceEngineType.Auto;
+
+        string trimmed = engineStr.Trim().ToLowerInvariant();
+        if (trimmed is "npu" or "npusidecar" or "npu-sidecar" or "flm" or "fastflowlm" or "lemonade")
+            return InferenceEngineType.NpuSidecar;
+        if (trimmed is "rocm" or "hip" or "cuda" or "sass")
+            return InferenceEngineType.BareMetal;
+
+        return Enum.TryParse<InferenceEngineType>(engineStr, ignoreCase: true, out var parsed)
+            ? parsed
+            : InferenceEngineType.Auto;
+    }
+
+    private static bool IsNpuSidecarRequest(string? device, string? engineStr, InferenceEngineType parsedEngine)
+    {
+        if (parsedEngine == InferenceEngineType.NpuSidecar)
+            return true;
+
+        if (!string.IsNullOrWhiteSpace(engineStr))
+        {
+            string e = engineStr.Trim().ToLowerInvariant();
+            if (e is "npu" or "npusidecar" or "npu-sidecar" or "flm" or "fastflowlm" or "lemonade")
+                return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(device))
+        {
+            string d = device.Trim().ToLowerInvariant();
+            if (d is "npu" or "xdna" or "xdna2" or "xdna1" or "amd-xdna2" or "amd-xdna1" or "ryzen-ai" or "flm" or "fastflowlm" or "lemonade" or "npusidecar")
+                return true;
+        }
+
+        return false;
+    }
+
+    private static async Task<int> RunNpuSidecarBenchAsync(
+        string? modelName,
+        int targetTokens,
+        string prompt,
+        float temperature,
+        bool rawPrompt,
+        string? draftUrl,
+        string? compareOllamaUrl,
+        string? compareModel)
+    {
+        try
+        {
+            var (client, endpoint) = await NpuSidecarClient.CreateAutoAsync(draftUrl).ConfigureAwait(false);
+            using (client)
+            {
+                string resolvedModel = !string.IsNullOrWhiteSpace(modelName)
+                    ? modelName.Trim()
+                    : (endpoint.PrimaryModel ?? throw new InvalidOperationException(
+                        $"NPU sidecar at {endpoint.BaseUrl} reported no loaded models; pass '-m <model_tag>' explicitly."));
+
+                Console.WriteLine($">> Sidecar:   {endpoint.Runtime} @ {endpoint.BaseUrl} (probe {endpoint.LatencyMs:F1} ms)");
+                Console.WriteLine($">> NPU Model: {resolvedModel}");
+                Console.WriteLine($">> Running Glacier.Inference NPU Sidecar ({(rawPrompt ? "/v1/completions" : "/v1/chat/completions")})...");
+
+                NpuSidecarResult result = rawPrompt
+                    ? await client.CompleteAsync(resolvedModel, prompt, targetTokens, temperature).ConfigureAwait(false)
+                    : await client.GenerateChatAsync(resolvedModel, prompt, targetTokens, temperature).ConfigureAwait(false);
+
+                Console.ForegroundColor = ConsoleColor.Green;
+                Console.WriteLine($"   Output: \"{result.Text.Trim()}\"");
+                Console.ResetColor();
+                Console.WriteLine($"   Prompt Rate:     {result.PromptTokensPerSecond:F2} tokens/sec ({result.PromptEvalDuration.TotalMilliseconds:F1} ms)");
+                Console.WriteLine($"   Generation Rate: {result.GenerationTokensPerSecond:F2} tokens/sec ({result.GenerationDuration.TotalMilliseconds:F1} ms)");
+                Console.WriteLine($"   Total Time:      {result.TotalDuration.TotalSeconds:F2} s");
+                Console.WriteLine($"   NPU Telemetry:   Runtime={result.Runtime} | Endpoint={result.BaseUrl} | Model={result.Model} | PromptTok={result.PromptTokens} | GenTok={result.GeneratedTokens} | Finish={result.FinishReason}");
+
+                if (!string.IsNullOrEmpty(compareOllamaUrl))
+                {
+                    string targetOllamaModel = compareModel ?? "qwen2.5:7b-instruct-32k";
+                    Console.WriteLine($"\n>> Querying Ollama Benchmark ({compareOllamaUrl} | Model: {targetOllamaModel})...");
+                    using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+                    var reqBody = new OllamaBenchRequest
+                    {
+                        Model = targetOllamaModel,
+                        Prompt = prompt,
+                        Stream = false,
+                        Options = new OllamaBenchOptions { NumPredict = targetTokens, Temperature = temperature }
+                    };
+                    var resp = await http.PostAsJsonAsync(
+                        $"{compareOllamaUrl.TrimEnd('/')}/api/generate",
+                        reqBody,
+                        InferenceCliJsonContext.Default.OllamaBenchRequest).ConfigureAwait(false);
+                    if (resp.IsSuccessStatusCode)
+                    {
+                        var oJson = await resp.Content.ReadFromJsonAsync(InferenceCliJsonContext.Default.JsonElement).ConfigureAwait(false);
+                        long evalDurationNs = oJson.TryGetProperty("eval_duration", out var ed) ? ed.GetInt64() : 0;
+                        int evalCount = oJson.TryGetProperty("eval_count", out var ec) ? ec.GetInt32() : 0;
+                        if (evalDurationNs > 0)
+                        {
+                            double oGenRate = evalCount / (evalDurationNs / 1e9);
+                            Console.WriteLine($"   Ollama Gen Rate: {oGenRate:F2} tokens/sec");
+                        }
+                    }
+                }
+
+                return 0;
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.ForegroundColor = ConsoleColor.Red;
+            Console.Error.WriteLine($"NPU Sidecar Error: {ex.Message}");
+            Console.ResetColor();
+            return 1;
+        }
+    }
+
+    private static async Task<int> RunNpuSidecarPromptAsync(
+        string? modelName,
+        string? initialPrompt,
+        int maxTokens,
+        float temperature,
+        float topP,
+        bool rawPrompt,
+        string? draftUrl)
+    {
+        try
+        {
+            var (client, endpoint) = await NpuSidecarClient.CreateAutoAsync(draftUrl).ConfigureAwait(false);
+            using (client)
+            {
+                string resolvedModel = !string.IsNullOrWhiteSpace(modelName)
+                    ? modelName.Trim()
+                    : (endpoint.PrimaryModel ?? throw new InvalidOperationException(
+                        $"NPU sidecar at {endpoint.BaseUrl} reported no loaded models; pass '-m <model_tag>' explicitly."));
+
+                Console.WriteLine($"NPU Sidecar Ready: {endpoint.Runtime} @ {endpoint.BaseUrl} | Model={resolvedModel}\n");
+
+                if (!string.IsNullOrEmpty(initialPrompt))
+                {
+                    Console.ForegroundColor = ConsoleColor.Green;
+                    Console.WriteLine($">>> {initialPrompt}\n");
+                    Console.ResetColor();
+
+                    NpuSidecarResult res = rawPrompt
+                        ? await client.CompleteAsync(resolvedModel, initialPrompt, maxTokens, temperature).ConfigureAwait(false)
+                        : await client.GenerateChatAsync(resolvedModel, initialPrompt, maxTokens, temperature, topP, onToken: Console.Write).ConfigureAwait(false);
+                    if (rawPrompt)
+                        Console.Write(res.Text);
+
+                    Console.WriteLine($"\n\n[{res.GenerationTokensPerSecond:F1} tokens/sec | {res.GeneratedTokens} tokens | {res.FinishReason}]");
+                    return 0;
+                }
+
+                Console.ForegroundColor = ConsoleColor.Yellow;
+                Console.WriteLine("=== Interactive Glacier NPU Sidecar REPL (type 'exit' to quit) ===");
+                Console.ResetColor();
+
+                while (true)
+                {
+                    Console.ForegroundColor = ConsoleColor.Green;
+                    Console.Write("\n>>> ");
+                    Console.ResetColor();
+
+                    string? line = Console.ReadLine();
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+                    if (line.Equals("exit", StringComparison.OrdinalIgnoreCase) ||
+                        line.Equals("quit", StringComparison.OrdinalIgnoreCase))
+                    {
+                        break;
+                    }
+
+                    NpuSidecarResult res = rawPrompt
+                        ? await client.CompleteAsync(resolvedModel, line, maxTokens, temperature).ConfigureAwait(false)
+                        : await client.GenerateChatAsync(resolvedModel, line, maxTokens, temperature, topP, onToken: Console.Write).ConfigureAwait(false);
+                    if (rawPrompt)
+                        Console.Write(res.Text);
+
+                    Console.ForegroundColor = ConsoleColor.DarkGray;
+                    Console.WriteLine($"\n[{res.GenerationTokensPerSecond:F1} tokens/sec | {res.GeneratedTokens} tokens]");
+                    Console.ResetColor();
+                }
+
+                return 0;
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.ForegroundColor = ConsoleColor.Red;
+            Console.Error.WriteLine($"NPU Sidecar Error: {ex.Message}");
+            Console.ResetColor();
+            return 1;
+        }
+    }
+
+    internal static string ResolveEffectiveSpeculativeMode(
+        string? speculativeStr,
+        string? draftModelPath,
+        int embeddedMtpBlockIndex,
+        bool noMtp,
+        bool allowAutoMtp = true)
+    {
+        if (!string.IsNullOrWhiteSpace(speculativeStr))
+            return speculativeStr.Trim().ToLowerInvariant();
+        if (noMtp)
+            return !string.IsNullOrWhiteSpace(draftModelPath) ? "adaptive" : "off";
+        if (!string.IsNullOrWhiteSpace(draftModelPath))
+            return "adaptive";
+        return (embeddedMtpBlockIndex >= 0 && allowAutoMtp) ? "mtp" : "off";
+    }
+
+    internal static int ResolveEffectiveDraftTokens(
+        int? explicitDraftTokens,
+        InferenceSession session,
+        HardwareExecutionPolicy hwPolicy,
+        string? effectiveSpecMode)
+    {
+        if (explicitDraftTokens.HasValue)
+            return explicitDraftTokens.Value;
+        if (string.Equals(effectiveSpecMode, "mtp", StringComparison.OrdinalIgnoreCase) &&
+            session.Weights.EmbeddedMtpBlockIndex >= 0)
+        {
+            if (session.D3D12Model is Glacier.Inference.Gpu.Qwen35CudaModel)
+                return 4;
+            if (session.D3D12Model is Glacier.Inference.Gpu.Qwen35VulkanModel)
+                return 3;
+        }
+        return hwPolicy.RecommendedMtpDraftTokens;
     }
 
     private static CliDraftBundle CreateDraftBundle(
@@ -1033,7 +1332,8 @@ public static partial class Program
         string? draftModelPath,
         string? draftVocabStr,
         int maxDraftTokens,
-        int dflashSteps = 3)
+        int dflashSteps = 3,
+        string? draftUrl = null)
     {
         string mode = string.IsNullOrWhiteSpace(speculativeStr)
             ? (!string.IsNullOrWhiteSpace(draftModelPath) ? "adaptive" : "off")
@@ -1044,12 +1344,16 @@ public static partial class Program
 
         DraftVocabularySubset? subset = ResolveDraftVocabularySubset(session.Tokenizer, draftVocabStr);
 
-        MtpDraftProvider? CreateMtp()
+        IDraftProvider? CreateMtp()
         {
+            IDraftProvider? gpuMtp = GpuMtpDraftProvider.TryCreateFromSession(session, draftModelPath, subset);
+            if (gpuMtp != null)
+                return gpuMtp;
+
             if (session.HiddenStateSource is not IHiddenStateSource trunk)
             {
                 if (!string.IsNullOrWhiteSpace(draftModelPath) || mode == "mtp")
-                    throw new InvalidOperationException("MTP speculative decoding requires an active hidden-state runtime (CPU, Direct3D 12, or Vulkan).");
+                    throw new InvalidOperationException("MTP speculative decoding requires an active hidden-state runtime (CPU, CUDA, Direct3D 12, or Vulkan).");
                 return null;
             }
 
@@ -1091,6 +1395,23 @@ public static partial class Program
                 var lookup = new PromptLookupDraftProvider(minMatchLength: 2, maxMatchLength: 4);
                 return new CliDraftBundle { Provider = lookup, Lookup = lookup };
             }
+            case "npu":
+            case "npusidecar":
+            case "flm":
+            case "lemonade":
+            {
+                var (npuClient, endpoint) = NpuSidecarClient.CreateAutoAsync(
+                    draftUrl,
+                    TimeSpan.FromSeconds(2)).GetAwaiter().GetResult();
+
+                string draftModel = !string.IsNullOrWhiteSpace(draftModelPath)
+                    ? draftModelPath.Trim()
+                    : (endpoint.PrimaryModel ?? throw new InvalidOperationException(
+                        $"NPU sidecar at {endpoint.BaseUrl} reported no models for --speculative npu. Pass '--draft-model <tag>'."));
+
+                var npuDraft = new NpuSidecarDraftProvider(npuClient, draftModel, session.Tokenizer, ownsClient: true);
+                return new CliDraftBundle { Provider = npuDraft, Npu = npuDraft };
+            }
             case "mtp":
             {
                 var mtp = CreateMtp() ?? throw new InvalidOperationException("No embedded NextN/MTP block or --draft-model sidecar available for --speculative mtp.");
@@ -1116,7 +1437,7 @@ public static partial class Program
                 return new CliDraftBundle { Provider = adaptive, Adaptive = adaptive, Mtp = mtp, DFlash = dflash, Lookup = lookup };
             }
             default:
-                throw new ArgumentException($"Unsupported --speculative mode '{speculativeStr}'. Expected off, lookup, mtp, dflash, or adaptive.", nameof(speculativeStr));
+                throw new ArgumentException($"Unsupported --speculative mode '{speculativeStr}'. Expected off, lookup, npu, mtp, dflash, or adaptive.", nameof(speculativeStr));
         }
     }
 
@@ -1159,7 +1480,8 @@ public static partial class Program
         AdaptiveCompositeDraftProvider? adaptive,
         HardwareRuntimeSnapshot? hwSnapshot = null,
         HardwareExecutionPolicy? hwPolicy = null,
-        int? resolvedDraftTokens = null)
+        int? resolvedDraftTokens = null,
+        NpuSidecarDraftProvider? npuDraft = null)
     {
         if (hwSnapshot != null)
         {
@@ -1202,6 +1524,11 @@ public static partial class Program
         if (adaptive != null)
         {
             Console.WriteLine($"   Adaptive Routes: PromptLookupRounds={adaptive.PromptLookupRounds} | MtpRounds={adaptive.MtpRounds} | DFlashRounds={adaptive.DFlashRounds} | SerialBypassRounds={adaptive.SerialBypassRounds}");
+        }
+
+        if (npuDraft != null)
+        {
+            Console.WriteLine($"   NPU Sidecar Draft: Model={npuDraft.DraftModelName} ({npuDraft.Runtime} @ {npuDraft.EndpointUrl}) | Rounds={npuDraft.TotalRounds} | AvgLatency={npuDraft.AverageDraftLatencyMs:F1} ms | Failures={npuDraft.FailedRounds} | Breakers={npuDraft.CircuitBreakerTrips}");
         }
     }
 

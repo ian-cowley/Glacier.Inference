@@ -1,6 +1,15 @@
 # Glacier.Inference Benchmarks
 
-Every figure below comes directly from executed runs on physical hardware or BenchmarkDotNet (`ShortRun`) harnesses. Unexecuted targets and approximated (`~`) baseline rows have been excluded.
+Every number below comes from an actual run on physical hardware or a BenchmarkDotNet (`ShortRun`) harness. Approximated baselines are excluded.
+
+## Reading the Numbers
+
+If you are new to LLM benchmarks, `pp` (**prompt processing**) is how fast the model reads your input prompt, and `tg` (**token generation**) is how fast it types the answer. The tables in Section 2 pair both rates with wall-clock user times:
+
+- **Time to First Word:** how long it takes from starting prompt evaluation until the first answer token appears (`prompt_tokens / pp`).
+- **Typing Speed (`tg`):** steady output rate in tokens per second once generation begins.
+- **Total Answer Time:** time from prompt start to the final generated token (Time to First Word + generation time).
+- **Full Wall Time:** full CLI process time from launch to exit, including GGUF mmap and GPU weight upload.
 
 ## 1. BenchmarkDotNet CPU Microbenchmarks (`net10.0`, `.NET 10.0.15`)
 
@@ -65,7 +74,116 @@ dotnet run --project benchmarks/Glacier.Inference.Benchmarks/Glacier.Inference.B
 
 ---
 
-## 2. Physical Hardware Runs Across Test Machines
+## 2. Real-World GPU Suite & Reproducibility Parameters (Nov 2026)
+
+### Test Hardware & OS State
+
+- **Machine A (Windows 11 desktop):** NVIDIA GeForce RTX 3060 12 GB GDDR6 (`360 GB/s`), CUDA `nvcuda.dll`.
+- **Machine B (Windows 11 laptop):** AMD Ryzen AI 9 HX 370 + NVIDIA RTX 4060 Laptop 8 GB (`256 GB/s`) + `.NET 10.0.15`.
+- **Machine C (Fedora 43 workstation):** AMD Ryzen AI 9 HX 370 + AMD Radeon 890M (`gfx1150`, Mesa RADV `STRIX1`, `46.6–64 GB` LPDDR5X UMA, `/sys/class/drm/card*/device/power_dpm_force_performance_level` pinned to `high`).
+
+### Standard Prompts Used
+
+| Label | Tokens Out (`-n`) | Prompt Summary |
+| :--- | :---: | :--- |
+| **`Code256`** | `256` | `"Write a thread-safe C# generic LRU cache class LruCache<TKey, TValue> with O(1) TryGet and Put, capacity eviction, and a short usage example. Output clean C# code only."` |
+| **`Debug256`** | `256` | Multi-line C# `AsyncConnectionPool` concurrency and deadlock code review (`~352–416` prompt tokens depending on tokenizer) listing 3 bugs and fixed code |
+| **`QA200`** / **`QA128`** | `200` / `128` | `"Explain how PostgreSQL MVCC works, why VACUUM is needed, and three practical signs of table bloat in production."` |
+
+### Exact CLI Parameters Used
+
+| Flag | Value Used | Effect |
+| :--- | :--- | :--- |
+| `--engine` | `cuda`, `vulkan`, `d3d12`, `cpu`, or `auto` | Forces or auto-selects the execution backend |
+| `--ctx` | `4096` | Allocates a 4,096-token context window |
+| `--kv-precision` | `auto` (default) | Resolves to `fp16` on `<= 4096` context (`fp8` above `4096` on CUDA; `fp16` on Vulkan) |
+| `--temp` | `0` | Deterministic greedy sampling (`Raw=False` chat template applied unless `--raw` is passed) |
+| `-n` | `128`, `200`, or `256` | Maximum tokens to generate per run |
+| `-p` | Quote or file prompt | Input prompt passed to `glacier-ai bench` |
+| `--raw` | Omitted (`false`) | Keeps model chat template wrapping active (`--raw` skips wrapping) |
+| `--speculative` | `mtp` (when enabled) | Enables Next-Token Multi-Token Prediction verification on GPU |
+| `--mtp-draft-n` | `3` (Vulkan MoE) or `4` (CUDA Bonsai) | Number of speculative draft tokens proposed per step |
+
+Reproduce directly from CLI:
+
+```powershell
+# Machine A — TwIL-8B CUDA (1-row/warp Q8_1 dp4a + Q5_K/Q6_K Tensor Core MMA)
+glacier-ai bench D:\NariQ\models\TwIL-8B-Q4_K_M-balanced.gguf --engine cuda --ctx 4096 --temp 0 -n 256 -p "Write a thread-safe C# generic LRU cache class LruCache<TKey, TValue> with O(1) TryGet and Put, capacity eviction, and a short usage example. Output clean C# code only."
+
+# Machine A — Ternary-Bonsai-2.5 27B CUDA + MTP-4
+glacier-ai bench D:\NariQ\models\Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf --engine cuda --ctx 4096 --temp 0 -n 256 --speculative mtp --mtp-draft-n 4 -p "Explain how PostgreSQL MVCC works, why VACUUM is needed, and three practical signs of table bloat in production."
+```
+
+```bash
+# Machine C — Qwen3.6-35B-A3B Linux Vulkan + MTP-3 (with DPM pinned to high)
+glacier-ai bench ~/models/Qwen_Qwen3.6-35B-A3B-Q4_K_M.gguf --engine vulkan --ctx 4096 --temp 0 --speculative mtp --mtp-draft-n 3 -n 256 -p "Explain how PostgreSQL MVCC works, why VACUUM is needed, and three practical signs of table bloat in production."
+```
+
+### GPU Runtime Environment Toggles
+
+All tuning and diagnostic switches active in `Gpu/` and `Gpu/Vulkan/` default to enabled unless overridden:
+
+| Variable | Default | Set to `"1"` Effect |
+| :--- | :---: | :--- |
+| `GLACIER_NO_CUDA_Q8_GEMV` | off (`Q8_1` ON) | Falls back to FP32 activation GEMV on CUDA `Qwen2GpuModel` |
+| `GLACIER_CUDA_NO_GRAPH` | off (Graph ON) | Disables CUDA Graph capture/replay |
+| `GLACIER_NO_CUDA_MMA` | off (MMA ON) | Disables CUDA Tensor Core prefill kernels |
+| `GLACIER_NO_Q2_Q8` | off (`Q8` ON) | Disables Q8-quantized `GgmlQ2_0` CUDA GEMV/batch kernels |
+| `GLACIER_Q2_B5_SMEM` | off | Enables shared-memory `Q2` `b5` variant on `Qwen35CudaModel` |
+| `GLACIER_NO_WMMA_PREFILL` | off (WMMA ON) | Disables Vulkan cooperative-matrix prefill kernels |
+| `GLACIER_NO_VK_Q8_GEMV` | off (`Q8_1` ON) | Falls back to FP32 activation `qmatvec` in Vulkan |
+| `GLACIER_NO_VK_Q8_GEMM` | off (`Q8_1` ON) | Falls back to FP32 activation `qmatmat` in Vulkan |
+| `GLACIER_NO_VK_WMMA_I8` | off (`i8` ON) | Disables integer cooperative-matrix Vulkan shaders |
+| `GLACIER_NO_QMM_B4` | off (`b4` ON) | Disables `qmatmat_b4` Vulkan shader path |
+| `GLACIER_NO_DEVICE_SAMPLING` | off (GPU argmax ON) | Downloads full logits and samples on host CPU |
+| `GLACIER_NO_HIP_GRAPH` | off (HIP Graph ON) | Disables HIP graph capture on AMD ROCm |
+| `GLACIER_FP32_KV` | off (`FP16`/`Auto`) | Forces `FP32` KV cache instead of `FP16` |
+| `GLACIER_CUDA_PROFILE` | off | Prints per-layer / per-kernel CUDA micro-timings during model warmup |
+| `GLACIER_VK_PROFILE` | off | Prints per-dispatch Vulkan timing breakdown |
+
+### Measured End-to-End Runs vs `llama.cpp`
+
+#### Machine A — NVIDIA RTX 3060 12 GB (CUDA)
+
+| Model & Suite Task | Engine Mode | Time to First Word | Prompt Read (`pp`) | Typing Speed (`tg`) | Total Answer Time | Full Wall Time | Output Notes |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`TwIL-8B` — `Code256`** | `Glacier` FP32 (`NO_CUDA_Q8_GEMV=1`) | `0.10 s` | `471.92 tok/s` | `38.52 tok/s` | `6.65 s` | `9.72 s` | Repeats `{"task": ...}` JSON prefix |
+| **`TwIL-8B` — `Code256`** | **`Glacier` `Q8_1` 1-row/warp** | **`0.10 s`** | **`476.14 tok/s`** | **`46.98 tok/s`** | **`5.45 s`** | **`8.53 s`** | Valid C# `LruCache<TKey, TValue>` after short `<extra_` tag before `</think>` |
+| **`TwIL-8B` — `Debug256`** | `Glacier` FP32 (`NO_CUDA_Q8_GEMV=1`) | `0.55 s` | `639.37 tok/s` | `35.84 tok/s` | `7.14 s` | `10.70 s` | Clean English concurrency review |
+| **`TwIL-8B` — `Debug256`** | **`Glacier` `Q8_1` + Q6_K MMA** | **`0.55 s`** | **`644.08 tok/s`** | **`42.99 tok/s`** | **`5.96 s`** | **`9.59 s`** | **12.6x** faster prompt read vs `51 tok/s` baseline; clean review |
+| **`TwIL-8B` — `QA200`** | **`Glacier` `Q8_1`** | **`0.10 s`** | **`311.47 tok/s`** | **`47.14 tok/s`** | **`4.24 s`** | **`7.28 s`** | Clean MVCC answer (`48.28 tok/s` on post-refactor 128-tok smoke) |
+| **`TwIL-8B` (30-task V2 suite)** | `llama.cpp` CUDA reference | — | `1,447.3 tok/s` | `51.6 tok/s` | — | — | Remaining `pp` gap comes from cuBLAS-style pipelined FP16 MMA |
+| **`Bonsai-2.5` (27B) — `Code256`** | **`Glacier` CUDA + MTP-4** | **`0.30 s`** | **`220.33 tok/s`** | **`56.56 tok/s`** | **`4.53 s`** | **`9.60 s`** | `60.0%` accept (`3.41x`), `0` fallbacks; `51.63 tok/s` on 128-tok post-refactor smoke |
+| **`Bonsai-2.5` (27B) (V2 suite)** | `llama.cpp` CUDA + MTP-4 ref | — | `410.8 tok/s` | `59.4 tok/s` | — | — | Reference from 30-task V2 suite |
+
+*Bare `TwIL-8B` (`granite`) prompts without a model-specific system message emit a brief `<extra_ {"task": ...}` header before `</think>` on `Code256`; both `Debug256` and `QA200` answer directly.*
+
+#### Machine B — NVIDIA RTX 4060 Laptop 8 GB (CUDA Kernel Profile & Determinism)
+
+`ProfileForwardPassBreakdown` (`Qwen2.5-7B-Instruct` `Q4_K_M`, 28 layers + 152K vocab LM head):
+
+- **Before (`2-row/warp Q8_1`):** `23.68 ms/token` (`42.2 tok/s`) due to register pressure (`REG:48–64`) cutting occupancy.
+- **FP32 baseline (`GLACIER_NO_CUDA_Q8_GEMV=1`):** `21.81 ms/token` (`45.8 tok/s`).
+- **After (`1-row/warp Q8_1` + `uint4` `__ldg` headers + `block_reduce_sum` RMSNorm):** **`19.81–19.99 ms/token` (`50.0–50.5 tok/s`)**, `+10.3%` faster than FP32.
+- **Determinism fix:** Replacing non-deterministic `atomicAdd` inside all 5 RMSNorm CUDA kernels with tree-based `block_reduce_sum` removed warp-order `rintf` quantization flips across layers. Consecutive runs of `TestBatchedPromptPrefillVsSequential` now produce identical logits (`17.7767` sequential vs `17.7390` batched, `MaxDiff = 1.316406`).
+
+#### Machine C — AMD Radeon 890M (Fedora 43 Vulkan RADV `STRIX1`, `DPM: high`)
+
+| Model & Suite Task | Engine Mode | Time to First Word | Prompt Read (`pp`) | Typing Speed (`tg`) | Total Answer Time | Full Wall Time | Output Notes |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`Qwen3.6-35B-A3B` — `Debug256`** | `Glacier` Vulkan Plain | `1.19 s` | `349.24 tok/s` | `31.81 tok/s` | `9.24 s` | `12.76 s` | `KV: Fp16`, `Q8Wmma=6`, `MoeQ8Wmma=3` (Wave32 Q8 MoE unlocked) |
+| **`Qwen3.6-35B-A3B` — `Debug256`** | **`Glacier` Vulkan + MTP-3** | **`1.21 s`** | **`342.96 tok/s`** | **`34.14 tok/s`** | **`8.72 s`** | **`12.19 s`** | `54.3%` draft accept; `llama.cpp` plain: `0.91 s` / `14.6 tok/s` / `20.78 s` wall |
+| **`Qwen3.6-35B-A3B` — `Code256`** | `Glacier` Vulkan Plain | — | — | `32.73 tok/s` | `8.56 s` | `14.81 s` | Up from `9.4 tok/s` single-token baseline |
+| **`Qwen3.6-35B-A3B` — `Code256`** | **`Glacier` Vulkan + MTP-3** | — | — | **`43.79 tok/s`** | **`6.59 s`** | **`10.50 s`** | `80.4%` accept vs `llama.cpp` plain `14.7 tok/s` (`20.16 s` wall) and V2 MTP `40.6 tok/s` |
+| **`Qwen3.6-35B-A3B` — `QA200`** | `Glacier` Vulkan Plain | — | — | `33.14 tok/s` | `6.59 s` | `10.01 s` | Clean MVCC answer |
+| **`Qwen3.6-35B-A3B` — `QA200`** | **`Glacier` Vulkan + MTP-3** | — | — | **`36.10 tok/s`** | **`6.11 s`** | **`9.54 s`** | `57.5%` accept vs `llama.cpp` plain `14.6 tok/s` (`16.39 s` wall); 128-tok smoke: `37.66 tok/s` (`58.7%`) |
+| **`Gemma-4-26B-A4B-it` (`Q4_K_M`)** | `llama.cpp` Vulkan V2 ref | — | `147.2 tok/s` | `15.9 tok/s` | — | — | `Glacier` plain Vulkan baseline in Section 3: `285.41 tok/s` pp / `29.00 tok/s` tg |
+| **`Bonsai-2.5` (27B)** | `llama.cpp` ROCm + MTP ref | — | `123.7 tok/s` | `21.0 tok/s` | — | — | Reference from 30-task V2 suite |
+| **`TwIL-8B` Vulkan** | `llama.cpp` Vulkan V2 ref | — | `375.8 tok/s` | `17.3 tok/s` | — | — | `Qwen2VulkanModel` `KvPrecision` override now keeps KV in `FP16` (`| KV: Fp16`) |
+
+---
+
+## 3. Earlier Hardware Baselines Across Test Machines
 
 - **Machine A (Windows 11 desktop):** NVIDIA GeForce RTX 3060 12 GB GDDR6 (`360 GB/s`), CUDA `nvcuda.dll` + Vulkan 1.3.
 - **Machine B (Windows 11 laptop):** AMD Ryzen AI 9 HX 370 + NVIDIA RTX 4060 Laptop 8 GB (`256 GB/s`) + AMD Radeon 890M (`15.5 GB` DWM UMA), `32 GB` RAM.
@@ -114,7 +232,7 @@ dotnet run --project benchmarks/Glacier.Inference.Benchmarks/Glacier.Inference.B
 | NVIDIA RTX 4060 Laptop (Vulkan 1.3) | 1,011.8 us (`21.0 GB/s`) | 1,020.4 us (`31.2 GB/s`) |
 | AMD Radeon 890M Laptop (Vulkan 1.3) | 783.5 us (`27.1 GB/s`) / Split-K `17408x5120` 689.3 us | 857.9 us (`37.2 GB/s`) |
 
-## 3. Multimodal & Generative Media Runs
+## 4. Multimodal & Generative Media Runs
 
 ### FLUX.1 Schnell (`flux1-schnell-Q4_K_S.gguf` + `ae.safetensors`, RTX 4060)
 

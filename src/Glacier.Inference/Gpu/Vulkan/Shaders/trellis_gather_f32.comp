@@ -11,8 +11,10 @@ layout(push_constant) uniform PC {
 };
 
 void main() {
+    int t = int(gl_WorkGroupID.y);
+    int base = t * N;
     int idx = int(gl_GlobalInvocationID.x);
     if (idx < N) {
-        dst[idx] = src[gather_idx[idx]];
+        dst[base + idx] = src[base + gather_idx[idx]];
     }
 }

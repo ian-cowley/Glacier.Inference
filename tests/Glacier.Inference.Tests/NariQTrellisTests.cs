@@ -2,6 +2,7 @@ namespace Glacier.Inference.Tests;
 
 using System;
 using Glacier.Inference.Gguf;
+using Glacier.Inference.Gpu;
 using Glacier.Inference.Quant;
 using Xunit;
 
@@ -300,5 +301,204 @@ public sealed unsafe class NariQTrellisTests
 
         for (int v = 0; v < totalN; v++)
             Assert.Equal(yExpected[v], yBanded[v]);
+    }
+
+    [CudaFact(requireModel: false)]
+    public void TrellisCudaRunner_MatMulBatch_MatchesCpuReference_AcrossBitsAndRows()
+    {
+        using var ctx = new GpuContext(0);
+        using var runner = new TrellisCudaRunner(ctx);
+
+        (GgufType Type, int K, int N, int Rows, int RowsKind, int RowsBlock, int ColsKind, int ColsBlock, bool UsePerm)[] cases =
+        [
+            (GgufType.TRL2, 512, 256, 1, 1, 128, 1, 128, false),
+            (GgufType.TRL3, 512, 256, 1, 1, 128, 1, 128, true),
+            (GgufType.TRL4, 512, 256, 1, 0, 0,   0, 0,   false),
+            (GgufType.TRL2, 512, 256, 7, 1, 128, 1, 128, false),
+            (GgufType.TRL3, 512, 256, 16, 1, 128, 1, 128, false),
+            (GgufType.TRL4, 512, 256, 32, 1, 256, 1, 256, true),
+        ];
+
+        foreach (var c in cases)
+        {
+            int bits = GgufTypes.GetTrellisBits(c.Type);
+            var rng = new Random(1000 + bits * 17 + c.Rows * 3 + c.ColsBlock);
+            var code = new byte[c.K * c.N * bits / 8];
+            rng.NextBytes(code);
+            var s16 = new ushort[c.K / 16];
+            for (int i = 0; i < s16.Length; i++) s16[i] = BitConverter.HalfToUInt16Bits((Half)(0.02f + 0.03f * rng.NextSingle()));
+            var pre = new float[c.K];
+            var post = new float[c.N];
+            for (int i = 0; i < c.K; i++) pre[i] = (rng.Next(2) == 0 ? 1f : -1f) * (0.5f + rng.NextSingle());
+            for (int i = 0; i < c.N; i++) post[i] = (rng.Next(2) == 0 ? 1f : -1f) * (0.5f + rng.NextSingle());
+
+            int[]? pin = c.UsePerm ? new int[c.K] : null;
+            int[]? pout = c.UsePerm ? new int[c.N] : null;
+            if (pin != null)
+            {
+                for (int i = 0; i < c.K; i++) pin[i] = i;
+                for (int i = c.K - 1; i > 0; i--) { int j = rng.Next(i + 1); (pin[i], pin[j]) = (pin[j], pin[i]); }
+            }
+            if (pout != null)
+            {
+                for (int i = 0; i < c.N; i++) pout[i] = i;
+                for (int i = c.N - 1; i > 0; i--) { int j = rng.Next(i + 1); (pout[i], pout[j]) = (pout[j], pout[i]); }
+            }
+
+            var x = new float[c.Rows * c.K];
+            for (int i = 0; i < x.Length; i++) x[i] = (float)(rng.NextDouble() * 2.0 - 1.0);
+            var yGpu = new float[c.Rows * c.N];
+            var yCpu = new float[c.Rows * c.N];
+            int[] desc = [c.RowsKind, c.RowsBlock, 1, c.ColsKind, c.ColsBlock, 1, 0];
+
+            fixed (byte* pCode = code)
+            fixed (ushort* pS16 = s16)
+            fixed (float* pPre = pre)
+            fixed (float* pPost = post)
+            fixed (int* pPin = pin)
+            fixed (int* pPout = pout)
+            fixed (float* pX = x)
+            fixed (float* pY = yCpu)
+            {
+                var binding = new TrellisWeightBinding
+                {
+                    Type = c.Type,
+                    CodeData = pCode,
+                    K = c.K,
+                    N = c.N,
+                    S16 = pS16,
+                    Pre = pPre,
+                    Post = pPost,
+                    Pin = pPin,
+                    Pout = pPout,
+                    Descriptor = desc,
+                };
+                for (int r = 0; r < c.Rows; r++)
+                    TrellisKernels.MatVecMul(binding, pX + r * c.K, pY + r * c.N);
+
+                using var devMat = runner.Upload(binding);
+                runner.MatMulBatch(devMat, x, yGpu, c.Rows);
+            }
+
+            double sumSqRef = 0.0, sumSqErr = 0.0;
+            for (int i = 0; i < yCpu.Length; i++)
+            {
+                sumSqRef += (double)yCpu[i] * yCpu[i];
+                double d = yGpu[i] - yCpu[i];
+                sumSqErr += d * d;
+            }
+            double rms = Math.Sqrt(sumSqRef / yCpu.Length);
+            double relL2 = Math.Sqrt(sumSqErr / Math.Max(sumSqRef, 1e-12));
+            Assert.True(relL2 <= 2e-3, $"CUDA Trellis L2 parity mismatch ({c.Type} rows={c.Rows} block={c.ColsBlock}): relL2={relL2:E3}, rms={rms:F3}");
+
+            for (int i = 0; i < yCpu.Length; i++)
+            {
+                double tol = 5e-3 * Math.Max(rms, 1.0) + 5e-3 * Math.Abs(yCpu[i]);
+                double err = Math.Abs(yGpu[i] - yCpu[i]);
+                Assert.True(err <= tol, $"CUDA Trellis parity mismatch ({c.Type} rows={c.Rows} block={c.ColsBlock}) idx={i}: cpu={yCpu[i]} gpu={yGpu[i]} err={err:E3} rms={rms:F3} relL2={relL2:E3}");
+            }
+        }
+    }
+
+    [CudaFact(requireModel: false)]
+    public void TrellisMmaDualPrepare_MatchesSeparatePrepare()
+    {
+        using var ctx = new GpuContext(0);
+        using var runner = new TrellisCudaRunner(ctx);
+        const int K = 512, N = 256;
+        int[] rowCases = [1, 8, 32, 64];
+
+        foreach (int rows in rowCases)
+        {
+            var rng = new Random(4100 + rows);
+            int bitsA = 3, bitsB = 4;
+            var codeA = new byte[K * N * bitsA / 8];
+            var codeB = new byte[K * N * bitsB / 8];
+            rng.NextBytes(codeA);
+            rng.NextBytes(codeB);
+            var s16A = new ushort[K / 16];
+            var s16B = new ushort[K / 16];
+            for (int i = 0; i < s16A.Length; i++)
+            {
+                s16A[i] = BitConverter.HalfToUInt16Bits((Half)(0.02f + 0.03f * rng.NextSingle()));
+                s16B[i] = BitConverter.HalfToUInt16Bits((Half)(0.02f + 0.03f * rng.NextSingle()));
+            }
+            var preA = new float[K];
+            var preB = new float[K];
+            var postA = new float[N];
+            var postB = new float[N];
+            for (int i = 0; i < K; i++)
+            {
+                preA[i] = (rng.Next(2) == 0 ? 1f : -1f) * (0.5f + rng.NextSingle());
+                preB[i] = (rng.Next(2) == 0 ? 1f : -1f) * (0.5f + rng.NextSingle());
+            }
+            for (int i = 0; i < N; i++)
+            {
+                postA[i] = (rng.Next(2) == 0 ? 1f : -1f) * (0.5f + rng.NextSingle());
+                postB[i] = (rng.Next(2) == 0 ? 1f : -1f) * (0.5f + rng.NextSingle());
+            }
+
+            var x = new float[rows * K];
+            for (int i = 0; i < x.Length; i++) x[i] = (float)(rng.NextDouble() * 2.0 - 1.0);
+            int[] desc = [1, 128, 1, 1, 128, 1, 0];
+
+            TrellisCudaRunner.DeviceMatrix matA, matB;
+            fixed (byte* pCA = codeA, pCB = codeB)
+            fixed (ushort* pS16A = s16A, pS16B = s16B)
+            fixed (float* pPreA = preA, pPreB = preB, pPostA = postA, pPostB = postB)
+            {
+                matA = runner.Upload(new TrellisWeightBinding { Type = GgufType.TRL3, CodeData = pCA, K = K, N = N, S16 = pS16A, Pre = pPreA, Post = pPostA, Descriptor = desc });
+                matB = runner.Upload(new TrellisWeightBinding { Type = GgufType.TRL4, CodeData = pCB, K = K, N = N, S16 = pS16B, Pre = pPreB, Post = pPostB, Descriptor = desc });
+            }
+
+            IntPtr dX = ctx.AllocateDevice((nuint)(rows * K * 4L));
+            IntPtr dXRot = ctx.AllocateDevice((nuint)(rows * Math.Max(K, N) * 4L));
+            IntPtr dYRot = ctx.AllocateDevice((nuint)(rows * Math.Max(K, N) * 4L));
+            IntPtr dYSc = ctx.AllocateDevice((nuint)(rows * Math.Max(K, N) * 4L));
+            IntPtr dYA1 = ctx.AllocateDevice((nuint)(rows * N * 4L));
+            IntPtr dYB1 = ctx.AllocateDevice((nuint)(rows * N * 4L));
+            IntPtr dYA2 = ctx.AllocateDevice((nuint)(rows * N * 4L));
+            IntPtr dYB2 = ctx.AllocateDevice((nuint)(rows * N * 4L));
+            using var ws = runner.CreateWorkspace(K, N, rows, dual: true);
+
+            try
+            {
+                fixed (float* pX = x)
+                    CuDriver.Check(CuDriver.MemcpyHtoD(dX, (IntPtr)pX, (nuint)(rows * K * 4L)), "HtoD(x)");
+
+                runner.DispatchDevice(matA, dX, dXRot, dYRot, dYSc, dYA1, outOffset: 0, stream: IntPtr.Zero, rows: rows, mmaWs: ws);
+                runner.DispatchDevice(matB, dX, dXRot, dYRot, dYSc, dYB1, outOffset: 0, stream: IntPtr.Zero, rows: rows, mmaWs: ws);
+                runner.DispatchDeviceDual(matA, matB, dX, dXRot, dYRot, dYSc, dYA2, dYB2, stream: IntPtr.Zero, rows: rows, mmaWs: ws);
+                CuDriver.Check(CuDriver.CtxSynchronize(), "sync");
+
+                var a1 = new float[rows * N];
+                var b1 = new float[rows * N];
+                var a2 = new float[rows * N];
+                var b2 = new float[rows * N];
+                fixed (float* pa1 = a1, pb1 = b1, pa2 = a2, pb2 = b2)
+                {
+                    CuDriver.Check(CuDriver.MemcpyDtoH((IntPtr)pa1, dYA1, (nuint)(rows * N * 4L)), "DtoH(a1)");
+                    CuDriver.Check(CuDriver.MemcpyDtoH((IntPtr)pb1, dYB1, (nuint)(rows * N * 4L)), "DtoH(b1)");
+                    CuDriver.Check(CuDriver.MemcpyDtoH((IntPtr)pa2, dYA2, (nuint)(rows * N * 4L)), "DtoH(a2)");
+                    CuDriver.Check(CuDriver.MemcpyDtoH((IntPtr)pb2, dYB2, (nuint)(rows * N * 4L)), "DtoH(b2)");
+                }
+
+                float maxErrA = 0f, maxErrB = 0f;
+                for (int i = 0; i < rows * N; i++)
+                {
+                    maxErrA = MathF.Max(maxErrA, MathF.Abs(a1[i] - a2[i]));
+                    maxErrB = MathF.Max(maxErrB, MathF.Abs(b1[i] - b2[i]));
+                }
+                Assert.True(maxErrA < 1e-4f, $"Dual A mismatch at rows={rows}: maxErr={maxErrA}");
+                Assert.True(maxErrB < 1e-4f, $"Dual B mismatch at rows={rows}: maxErr={maxErrB}");
+            }
+            finally
+            {
+                ctx.FreeDevice(dX); ctx.FreeDevice(dXRot); ctx.FreeDevice(dYRot); ctx.FreeDevice(dYSc);
+                ctx.FreeDevice(dYA1); ctx.FreeDevice(dYB1); ctx.FreeDevice(dYA2); ctx.FreeDevice(dYB2);
+                matA.Dispose();
+                matB.Dispose();
+            }
+        }
     }
 }

@@ -1,0 +1,47 @@
+#version 450
+// Stage 2 parallel argmax reduction over partial workgroup results -> result[out_offset] = (best_idx, floatBitsToUint(best_val)).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer Partials { uvec2 part[]; };
+layout(std430, binding = 1) writeonly buffer Result { uvec2 result[]; };
+layout(push_constant) uniform PC { uint num_parts; uint out_offset; } pc;
+
+shared float s_v[256];
+shared uint s_i[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    float best_v = -3.402823466e38;
+    uint best_i = 0xFFFFFFFFu;
+
+    for (uint i = tid; i < pc.num_parts; i += 256u) {
+        uvec2 p = part[i];
+        float v = uintBitsToFloat(p.x);
+        uint idx = p.y;
+        if (idx != 0xFFFFFFFFu && (best_i == 0xFFFFFFFFu || v > best_v || (v == best_v && idx < best_i))) {
+            best_v = v;
+            best_i = idx;
+        }
+    }
+
+    s_v[tid] = best_v;
+    s_i[tid] = best_i;
+    barrier();
+
+    for (uint o = 128u; o > 0u; o >>= 1) {
+        if (tid < o) {
+            uint ri = s_i[tid + o];
+            float rv = s_v[tid + o];
+            uint li = s_i[tid];
+            float lv = s_v[tid];
+            if (ri != 0xFFFFFFFFu && (li == 0xFFFFFFFFu || rv > lv || (rv == lv && ri < li))) {
+                s_v[tid] = rv;
+                s_i[tid] = ri;
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        result[pc.out_offset] = uvec2(s_i[0], floatBitsToUint(s_v[0]));
+    }
+}

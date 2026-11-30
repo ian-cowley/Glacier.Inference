@@ -77,29 +77,12 @@ public static unsafe partial class QuantKernels
                 var vx2 = Vector512.Load(x + 32);
                 var vx3 = Vector512.Load(x + 48);
 
-                var vq0 = Vector512.Create(
-                    (float)((q[0] >> 0) & 3), (float)((q[1] >> 0) & 3), (float)((q[2] >> 0) & 3), (float)((q[3] >> 0) & 3),
-                    (float)((q[4] >> 0) & 3), (float)((q[5] >> 0) & 3), (float)((q[6] >> 0) & 3), (float)((q[7] >> 0) & 3),
-                    (float)((q[8] >> 0) & 3), (float)((q[9] >> 0) & 3), (float)((q[10] >> 0) & 3), (float)((q[11] >> 0) & 3),
-                    (float)((q[12] >> 0) & 3), (float)((q[13] >> 0) & 3), (float)((q[14] >> 0) & 3), (float)((q[15] >> 0) & 3));
-
-                var vq1 = Vector512.Create(
-                    (float)((q[0] >> 2) & 3), (float)((q[1] >> 2) & 3), (float)((q[2] >> 2) & 3), (float)((q[3] >> 2) & 3),
-                    (float)((q[4] >> 2) & 3), (float)((q[5] >> 2) & 3), (float)((q[6] >> 2) & 3), (float)((q[7] >> 2) & 3),
-                    (float)((q[8] >> 2) & 3), (float)((q[9] >> 2) & 3), (float)((q[10] >> 2) & 3), (float)((q[11] >> 2) & 3),
-                    (float)((q[12] >> 2) & 3), (float)((q[13] >> 2) & 3), (float)((q[14] >> 2) & 3), (float)((q[15] >> 2) & 3));
-
-                var vq2 = Vector512.Create(
-                    (float)((q[0] >> 4) & 3), (float)((q[1] >> 4) & 3), (float)((q[2] >> 4) & 3), (float)((q[3] >> 4) & 3),
-                    (float)((q[4] >> 4) & 3), (float)((q[5] >> 4) & 3), (float)((q[6] >> 4) & 3), (float)((q[7] >> 4) & 3),
-                    (float)((q[8] >> 4) & 3), (float)((q[9] >> 4) & 3), (float)((q[10] >> 4) & 3), (float)((q[11] >> 4) & 3),
-                    (float)((q[12] >> 4) & 3), (float)((q[13] >> 4) & 3), (float)((q[14] >> 4) & 3), (float)((q[15] >> 4) & 3));
-
-                var vq3 = Vector512.Create(
-                    (float)((q[0] >> 6) & 3), (float)((q[1] >> 6) & 3), (float)((q[2] >> 6) & 3), (float)((q[3] >> 6) & 3),
-                    (float)((q[4] >> 6) & 3), (float)((q[5] >> 6) & 3), (float)((q[6] >> 6) & 3), (float)((q[7] >> 6) & 3),
-                    (float)((q[8] >> 6) & 3), (float)((q[9] >> 6) & 3), (float)((q[10] >> 6) & 3), (float)((q[11] >> 6) & 3),
-                    (float)((q[12] >> 6) & 3), (float)((q[13] >> 6) & 3), (float)((q[14] >> 6) & 3), (float)((q[15] >> 6) & 3));
+                var raw = Vector128.Load(q);
+                var mask3 = Vector128.Create((byte)0x03);
+                var vq0 = WidenUInt8ToFloat512(raw & mask3);
+                var vq1 = WidenUInt8ToFloat512(Vector128.ShiftRightLogical(raw.AsUInt16(), 2).AsByte() & mask3);
+                var vq2 = WidenUInt8ToFloat512(Vector128.ShiftRightLogical(raw.AsUInt16(), 4).AsByte() & mask3);
+                var vq3 = WidenUInt8ToFloat512(Vector128.ShiftRightLogical(raw.AsUInt16(), 6).AsByte() & mask3);
 
                 var vDot = Vector512.FusedMultiplyAdd(vx0, vq0,
                            Vector512.FusedMultiplyAdd(vx1, vq1,

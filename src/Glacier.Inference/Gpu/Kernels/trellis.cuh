@@ -84,7 +84,8 @@ __device__ __forceinline__ void trellis_pre_rht_finish(
 
 // =========================================================================
 // 1. Pre-transform with FUSED s16 scaling (dynamic SMEM = block_len * 4 B):
-//    x_rot[gi] = T_cols(pre * gather_pin(x))[gi] * s16[gi >> 4]
+//    x_rot[r, gi] = T_cols(pre * gather_pin(x[r, :]))[gi] * s16[gi >> 4]
+//    Supports batched rows via blockIdx.y (0 for decode).
 // =========================================================================
 __global__ void trellis_pre_rht(
     const float* __restrict__ x,
@@ -97,12 +98,16 @@ __global__ void trellis_pre_rht(
     int block_len,
     int has_pin
 ) {
+    int row = blockIdx.y;
+    const float* xr = x + (size_t)row * K;
+    float* xro = x_rot + (size_t)row * K;
+
     if (kind == 0) {
         int idx = blockIdx.x * blockDim.x + threadIdx.x;
         if (idx < K) {
             int src = has_pin ? pin[idx] : idx;
             float s = __half2float(*reinterpret_cast<const __half*>(&s16_fp16[idx >> 4]));
-            x_rot[idx] = (x[src] * pre[idx]) * s;
+            xro[idx] = (xr[src] * pre[idx]) * s;
         }
         return;
     }
@@ -118,7 +123,7 @@ __global__ void trellis_pre_rht(
             int i = base + lane;
             int gi = b0 + i;
             int src = has_pin ? pin[gi] : gi;
-            float v = x[src] * pre[gi];
+            float v = xr[src] * pre[gi];
             #pragma unroll
             for (int h = 1; h < 32; h <<= 1) {
                 float other = __shfl_xor_sync(0xFFFFFFFFu, v, h);
@@ -130,16 +135,16 @@ __global__ void trellis_pre_rht(
         for (int i = threadIdx.x; i < block_len; i += blockDim.x) {
             int gi = b0 + i;
             int src = has_pin ? pin[gi] : gi;
-            smem[i] = x[src] * pre[gi];
+            smem[i] = xr[src] * pre[gi];
         }
     }
 
-    trellis_pre_rht_finish(smem, s16_fp16, x_rot, b0, block_len);
+    trellis_pre_rht_finish(smem, s16_fp16, xro, b0, block_len);
 }
 
 // =========================================================================
 // 1b. Fused SwiGLU + Pre-RHT + s16 scaling (eliminates 112 q35_swiglu kernels/token!):
-//     x_rot[gi] = T_cols(pre * gather_pin(silu(gate) * up))[gi] * s16[gi >> 4]
+//     x_rot[r, gi] = T_cols(pre * gather_pin(silu(gate[r,:]) * up[r,:]))[gi] * s16[gi >> 4]
 // =========================================================================
 __global__ void trellis_pre_rht_swiglu(
     const float* __restrict__ gate,
@@ -153,14 +158,19 @@ __global__ void trellis_pre_rht_swiglu(
     int block_len,
     int has_pin
 ) {
+    int row = blockIdx.y;
+    const float* gr = gate + (size_t)row * K;
+    const float* ur = up + (size_t)row * K;
+    float* xro = x_rot + (size_t)row * K;
+
     if (kind == 0) {
         int idx = blockIdx.x * blockDim.x + threadIdx.x;
         if (idx < K) {
             int src = has_pin ? pin[idx] : idx;
-            float g = gate[src];
-            float act = (g / (1.0f + __expf(-g))) * up[src];
+            float g = gr[src];
+            float act = (g / (1.0f + __expf(-g))) * ur[src];
             float s = __half2float(*reinterpret_cast<const __half*>(&s16_fp16[idx >> 4]));
-            x_rot[idx] = (act * pre[idx]) * s;
+            xro[idx] = (act * pre[idx]) * s;
         }
         return;
     }
@@ -176,8 +186,8 @@ __global__ void trellis_pre_rht_swiglu(
             int i = base + lane;
             int gi = b0 + i;
             int src = has_pin ? pin[gi] : gi;
-            float g = gate[src];
-            float v = ((g / (1.0f + __expf(-g))) * up[src]) * pre[gi];
+            float g = gr[src];
+            float v = ((g / (1.0f + __expf(-g))) * ur[src]) * pre[gi];
             #pragma unroll
             for (int h = 1; h < 32; h <<= 1) {
                 float other = __shfl_xor_sync(0xFFFFFFFFu, v, h);
@@ -189,12 +199,12 @@ __global__ void trellis_pre_rht_swiglu(
         for (int i = threadIdx.x; i < block_len; i += blockDim.x) {
             int gi = b0 + i;
             int src = has_pin ? pin[gi] : gi;
-            float g = gate[src];
-            smem[i] = ((g / (1.0f + __expf(-g))) * up[src]) * pre[gi];
+            float g = gr[src];
+            smem[i] = ((g / (1.0f + __expf(-g))) * ur[src]) * pre[gi];
         }
     }
 
-    trellis_pre_rht_finish(smem, s16_fp16, x_rot, b0, block_len);
+    trellis_pre_rht_finish(smem, s16_fp16, xro, b0, block_len);
 }
 
 // Bit-exact 4x scaled decode via unsigned IDP.4A.U8.U8:
@@ -479,10 +489,14 @@ __global__ void trellis_post_rht(
     int block_len,
     int out_offset
 ) {
+    int row = blockIdx.y;
+    const float* yri = y_rot + (size_t)row * N;
+    float* yso = y_scaled + (size_t)row * N + out_offset;
+
     if (kind == 0) {
         int idx = blockIdx.x * blockDim.x + threadIdx.x;
         if (idx < N) {
-            y_scaled[out_offset + idx] = y_rot[idx] * post[idx];
+            yso[idx] = yri[idx] * post[idx];
         }
         return;
     }
@@ -497,7 +511,7 @@ __global__ void trellis_post_rht(
         int nwarps = blockDim.x >> 5;
         for (int base = warp * 32; base < block_len; base += nwarps * 32) {
             int i = base + lane;
-            float v = y_rot[b0 + i];
+            float v = yri[b0 + i];
             #pragma unroll
             for (int h = 1; h < 32; h <<= 1) {
                 float other = __shfl_xor_sync(0xFFFFFFFFu, v, h);
@@ -507,7 +521,7 @@ __global__ void trellis_post_rht(
         }
     } else {
         for (int i = tid; i < block_len; i += blockDim.x) {
-            smem[i] = y_rot[b0 + i];
+            smem[i] = yri[b0 + i];
         }
     }
 
@@ -525,8 +539,8 @@ __global__ void trellis_post_rht(
             float c = 0.08838834764831845f; // 1 / sqrt(128)
             int g0 = b0 + tid;
             int g1 = b0 + tid + 64;
-            y_scaled[out_offset + g0] = ((a + b) * c) * post[g0];
-            y_scaled[out_offset + g1] = ((a - b) * c) * post[g1];
+            yso[g0] = ((a + b) * c) * post[g0];
+            yso[g1] = ((a - b) * c) * post[g1];
         }
         return;
     }
@@ -554,13 +568,13 @@ __global__ void trellis_post_rht(
             float b = smem[p + half];
             int g0 = b0 + p;
             int g1 = b0 + p + half;
-            y_scaled[out_offset + g0] = ((a + b) * c) * post[g0];
-            y_scaled[out_offset + g1] = ((a - b) * c) * post[g1];
+            yso[g0] = ((a + b) * c) * post[g0];
+            yso[g1] = ((a - b) * c) * post[g1];
         }
     } else {
         for (int i = tid; i < block_len; i += blockDim.x) {
             int gi = b0 + i;
-            y_scaled[out_offset + gi] = (smem[i] * c) * post[gi];
+            yso[gi] = (smem[i] * c) * post[gi];
         }
     }
 }
@@ -571,10 +585,656 @@ __global__ void trellis_gather_f32(
     float* __restrict__ dst,
     int N
 ) {
+    int row = blockIdx.y;
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < N) {
-        dst[idx] = src[gather_idx[idx]];
+        dst[(size_t)row * N + idx] = src[(size_t)row * N + gather_idx[idx]];
     }
 }
 
 } // extern "C"
+
+// =========================================================================
+// 4. NariQ Tensor Core MMA (sm_80+: m16n8k16, cp.async pipelined, h_grid+pack_fma,
+//    per-128-block power-of-two FP16 B-fragment prepare, deterministic Split-K + fused epilogue!)
+// =========================================================================
+static __constant__ uint32_t k_trl_pack = 0x10000u;
+
+template <int BITS>
+struct TrlPlan {
+    static constexpr int NW = 8 * BITS;
+    static constexpr int TOTAL = 256 * BITS;
+    static constexpr int SPAN = 16 / BITS + 1;
+    static constexpr int ANCH = (8 + SPAN - 1) / SPAN;
+    int hi[ANCH], lo[ANCH], sh[ANCH];
+    __device__ __forceinline__ explicit TrlPlan(int lane) {
+        #pragma unroll
+        for (int a = 0; a < ANCH; ++a) {
+            const int e = ((8 * lane + 7 - a * SPAN + 1) * BITS) % TOTAL;
+            const int w0 = ((e - 32 + TOTAL) >> 5) % NW;
+            hi[a] = w0;
+            lo[a] = (w0 + 1) % NW;
+            sh[a] = 32 - (e & 31);
+        }
+    }
+};
+
+template <int C>
+__device__ __forceinline__ uint32_t trl_low16(uint32_t r) {
+    if constexpr (C == 0) return r & 0xFFFFu;
+    else if constexpr (C == 16) return r >> 16;
+    else if constexpr (C % 8 == 0) return __byte_perm(r, 0u, 0x4400u | ((C / 8 + 1) << 4) | (C / 8));
+    else return (r >> C) & 0xFFFFu;
+}
+
+template <int BITS, int I>
+__device__ __forceinline__ uint32_t trl_state(const uint32_t (&r)[TrlPlan<BITS>::ANCH]) {
+    constexpr int A = (7 - I) / TrlPlan<BITS>::SPAN;
+    constexpr int ANCHOR = 7 - A * TrlPlan<BITS>::SPAN;
+    return trl_low16<(ANCHOR - I) * BITS>(r[A]);
+}
+
+template <int BITS>
+__device__ __forceinline__ void trl_anchors(const uint32_t (&w)[2 * TrlPlan<BITS>::ANCH], const TrlPlan<BITS>& plan, uint32_t (&r)[TrlPlan<BITS>::ANCH]) {
+    #pragma unroll
+    for (int x = 0; x < TrlPlan<BITS>::ANCH; ++x)
+        r[x] = __funnelshift_rc(w[2 * x], w[2 * x + 1], plan.sh[x]);
+}
+
+__device__ __forceinline__ uint32_t trl_h_grid(uint32_t st) {
+    return __dp4a((st * 0x83DCD12Du) & 0xFCFCFCFCu, 0x01010101u, 0x6400u);
+}
+
+template <int BITS, int I>
+__device__ __forceinline__ uint32_t trl_masked(const uint32_t (&r)[TrlPlan<BITS>::ANCH]) {
+    return (trl_state<BITS, I>(r) * 0x83DCD12Du) & 0xFCFCFCFCu;
+}
+
+__device__ __forceinline__ uint32_t trl_pack_fma(uint32_t lo, uint32_t hi) {
+    return __dp4a(lo, 0x01010101u, __dp4a(hi, 0x01010101u, 0u) * k_trl_pack + 0x64006400u);
+}
+
+template <int BITS>
+__device__ __forceinline__ void trl_decode_raw(const uint32_t (&w)[2 * TrlPlan<BITS>::ANCH], const TrlPlan<BITS>& plan, uint32_t (&a)[4]) {
+    uint32_t r[TrlPlan<BITS>::ANCH];
+    trl_anchors<BITS>(w, plan, r);
+    const uint32_t f0 = trl_h_grid(trl_state<BITS, 0>(r)), f1 = trl_h_grid(trl_state<BITS, 1>(r));
+    const uint32_t f2 = trl_h_grid(trl_state<BITS, 2>(r)), f3 = trl_h_grid(trl_state<BITS, 3>(r));
+    const uint32_t f4 = trl_h_grid(trl_state<BITS, 4>(r)), f5 = trl_h_grid(trl_state<BITS, 5>(r));
+    const uint32_t f6 = trl_h_grid(trl_state<BITS, 6>(r)), f7 = trl_h_grid(trl_state<BITS, 7>(r));
+    a[0] = __byte_perm(f0, f1, 0x5410);
+    a[1] = __byte_perm(f4, f5, 0x5410);
+    a[2] = __byte_perm(f2, f3, 0x5410);
+    a[3] = __byte_perm(f6, f7, 0x5410);
+}
+
+__device__ __forceinline__ void trl_decode2_raw(const uint32_t (&w)[2], const TrlPlan<2>& plan, uint32_t (&a)[4]) {
+    const uint32_t r = __funnelshift_rc(w[0], w[1], plan.sh[0]);
+    const uint32_t r2 = r << 2, r4 = r << 4, r6 = r << 6;
+    uint32_t s[8];
+    s[0] = r2 >> 16; s[1] = r4 >> 16; s[2] = r6 >> 16;
+    s[3] = __byte_perm(r, 0u, 0x4421); s[4] = __byte_perm(r2, 0u, 0x4421);
+    s[5] = __byte_perm(r4, 0u, 0x4421); s[6] = __byte_perm(r6, 0u, 0x4421);
+    s[7] = r & 0xFFFFu;
+    uint32_t f[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) f[i] = trl_h_grid(s[i]);
+    a[0] = __byte_perm(f[0], f[1], 0x5410);
+    a[1] = __byte_perm(f[4], f[5], 0x5410);
+    a[2] = __byte_perm(f[2], f[3], 0x5410);
+    a[3] = __byte_perm(f[6], f[7], 0x5410);
+}
+
+template <int BITS>
+__device__ __forceinline__ void trl_decode_raw_fma(const uint32_t (&w)[2 * TrlPlan<BITS>::ANCH], const TrlPlan<BITS>& plan, uint32_t (&a)[4]) {
+    uint32_t r[TrlPlan<BITS>::ANCH];
+    trl_anchors<BITS>(w, plan, r);
+    a[0] = trl_pack_fma(trl_masked<BITS, 0>(r), trl_masked<BITS, 1>(r));
+    a[1] = trl_pack_fma(trl_masked<BITS, 4>(r), trl_masked<BITS, 5>(r));
+    a[2] = trl_pack_fma(trl_masked<BITS, 2>(r), trl_masked<BITS, 3>(r));
+    a[3] = trl_pack_fma(trl_masked<BITS, 6>(r), trl_masked<BITS, 7>(r));
+}
+
+template <int BITS, int D>
+__device__ __forceinline__ void trl_decode_frag(const uint32_t (&w)[2 * TrlPlan<BITS>::ANCH], const TrlPlan<BITS>& plan, uint32_t (&a)[4]) {
+    if constexpr (D == 0) trl_decode_raw<BITS>(w, plan, a);
+    else if constexpr (BITS == 2) trl_decode2_raw(w, plan, a);
+    else trl_decode_raw_fma<BITS>(w, plan, a);
+}
+
+__device__ __forceinline__ int trl_frag_pos(int k) {
+    return 4 * ((k & 7) >> 1) + 2 * (k >> 3) + (k & 1);
+}
+
+__device__ __forceinline__ float trl_warp_max(float m) {
+    #pragma unroll
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, o));
+    return m;
+}
+
+__device__ __forceinline__ void trl_hadamard128(float (&v)[4], int lane) {
+    #pragma unroll
+    for (int h = 1; h < 32; h <<= 1) {
+        const bool hi = (lane & h) != 0;
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const float o = __shfl_xor_sync(0xFFFFFFFFu, v[m], h);
+            v[m] = hi ? (o - v[m]) : (v[m] + o);
+        }
+    }
+    const float a = v[0] + v[1], b = v[0] - v[1], c = v[2] + v[3], d = v[2] - v[3];
+    v[0] = a + c; v[1] = b + d; v[2] = a - c; v[3] = b - d;
+}
+
+__device__ __forceinline__ void trl_prep_block(
+    float (&v)[4],
+    int t,
+    int c,
+    int groups,
+    int had128,
+    const uint16_t* __restrict__ s16_fp16,
+    __half* __restrict__ xf,
+    float* __restrict__ xs
+) {
+    const int lane = threadIdx.x & 31;
+    const int k0 = c * 128;
+    if (had128) {
+        trl_hadamard128(v, lane);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] *= 0.08838834764831845f;
+    }
+    if (s16_fp16 != nullptr) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            v[i] *= __half2float(*reinterpret_cast<const __half*>(&s16_fp16[(k0 + lane + 32 * i) >> 4]));
+        }
+    }
+    const float m = trl_warp_max(fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))));
+    int x2 = 0;
+    frexpf((m > 0.0f && m <= 3.0e38f) ? m : 1.0f, &x2);
+    const int e = 14 - x2;
+    __half* out = xf + ((size_t)(c * groups + (t >> 3)) * 64 + (t & 7)) * 16;
+    float sum0 = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int k = lane + 32 * i;
+        const __half h = __float2half_rn(ldexpf(v[i], e));
+        out[(k >> 4) * 128 + trl_frag_pos(k & 15)] = h;
+        sum0 += __half2float(h);
+    }
+    #pragma unroll
+    for (int o = 1; o < 32; o <<= 1) sum0 += __shfl_xor_sync(0xFFFFFFFFu, sum0, o);
+    if (lane == 0) {
+        xs[(size_t)c * 16 * groups + t] = ldexpf(1.0f, -e);
+        xs[(size_t)c * 16 * groups + 8 * groups + t] = sum0;
+    }
+}
+
+__device__ __forceinline__ void trl_clear_counters(int* counters, int count) {
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < (size_t)count; i += (size_t)gridDim.x * blockDim.x)
+        counters[i] = 0;
+}
+
+extern "C" {
+
+__global__ void __launch_bounds__(256) trellis_mma_prepare_f32(
+    const float* __restrict__ x,
+    const int* __restrict__ pin,
+    const float* __restrict__ pre,
+    const uint16_t* __restrict__ s16_fp16,
+    __half* __restrict__ xf,
+    float* __restrict__ xs,
+    int* __restrict__ counters,
+    int counter_count,
+    int rows,
+    int K,
+    int had128,
+    int has_pin
+) {
+    trl_clear_counters(counters, counter_count);
+    const int lane = threadIdx.x & 31;
+    const int nb = K >> 7;
+    const int item = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (item >= rows * nb) return;
+    const int t = item / nb;
+    const int c = item % nb;
+    const int k0 = c * 128;
+    const float* xr = x + (size_t)t * K;
+    float v[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int gi = k0 + lane + 32 * i;
+        const int src = has_pin ? pin[gi] : gi;
+        float val = xr[src];
+        if (pre != nullptr) val *= pre[gi];
+        v[i] = val;
+    }
+    trl_prep_block(v, t, c, (rows + 7) >> 3, had128, s16_fp16, xf, xs);
+}
+
+__global__ void __launch_bounds__(256) trellis_mma_prepare_swiglu_f32(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    const int* __restrict__ pin,
+    const float* __restrict__ pre,
+    const uint16_t* __restrict__ s16_fp16,
+    __half* __restrict__ xf,
+    float* __restrict__ xs,
+    int* __restrict__ counters,
+    int counter_count,
+    int rows,
+    int K,
+    int had128,
+    int has_pin
+) {
+    trl_clear_counters(counters, counter_count);
+    const int lane = threadIdx.x & 31;
+    const int nb = K >> 7;
+    const int item = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (item >= rows * nb) return;
+    const int t = item / nb;
+    const int c = item % nb;
+    const int k0 = c * 128;
+    const float* gr = gate + (size_t)t * K;
+    const float* ur = up + (size_t)t * K;
+    float v[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int gi = k0 + lane + 32 * i;
+        const int src = has_pin ? pin[gi] : gi;
+        float g = gr[src];
+        float val = (g / (1.0f + __expf(-g))) * ur[src];
+        if (pre != nullptr) val *= pre[gi];
+        v[i] = val;
+    }
+    trl_prep_block(v, t, c, (rows + 7) >> 3, had128, s16_fp16, xf, xs);
+}
+
+__global__ void __launch_bounds__(256) trellis_mma_quantize_xrot_f32(
+    const float* __restrict__ x_rot,
+    __half* __restrict__ xf,
+    float* __restrict__ xs,
+    int* __restrict__ counters,
+    int counter_count,
+    int rows,
+    int K
+) {
+    trl_clear_counters(counters, counter_count);
+    const int lane = threadIdx.x & 31;
+    const int nb = K >> 7;
+    const int item = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (item >= rows * nb) return;
+    const int t = item / nb;
+    const int c = item % nb;
+    const float* xr = x_rot + (size_t)t * K + c * 128;
+    float v[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = xr[lane + 32 * i];
+    trl_prep_block(v, t, c, (rows + 7) >> 3, 0, nullptr, xf, xs);
+}
+
+__global__ void __launch_bounds__(256) trellis_mma_prepare_dual_f32(
+    const float* __restrict__ x,
+    const int* __restrict__ pinA,
+    const float* __restrict__ preA,
+    const uint16_t* __restrict__ s16A,
+    __half* __restrict__ xfA,
+    float* __restrict__ xsA,
+    int* __restrict__ cntA,
+    int cntCountA,
+    int had128A,
+    int hasPinA,
+    const int* __restrict__ pinB,
+    const float* __restrict__ preB,
+    const uint16_t* __restrict__ s16B,
+    __half* __restrict__ xfB,
+    float* __restrict__ xsB,
+    int* __restrict__ cntB,
+    int cntCountB,
+    int had128B,
+    int hasPinB,
+    int rows,
+    int K
+) {
+    trl_clear_counters(cntA, cntCountA);
+    trl_clear_counters(cntB, cntCountB);
+    const int lane = threadIdx.x & 31;
+    const int nb = K >> 7;
+    const int item = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (item >= rows * nb) return;
+    const int t = item / nb;
+    const int c = item % nb;
+    const int k0 = c * 128;
+    const float* xr = x + (size_t)t * K;
+    const int groups = (rows + 7) >> 3;
+
+    float vA[4], vB[4];
+    if (!hasPinA && !hasPinB) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int gi = k0 + lane + 32 * i;
+            const float xv = xr[gi];
+            vA[i] = (preA != nullptr) ? (xv * preA[gi]) : xv;
+            vB[i] = (preB != nullptr) ? (xv * preB[gi]) : xv;
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int gi = k0 + lane + 32 * i;
+            const float xvA = xr[hasPinA ? pinA[gi] : gi];
+            vA[i] = (preA != nullptr) ? (xvA * preA[gi]) : xvA;
+            const float xvB = xr[hasPinB ? pinB[gi] : gi];
+            vB[i] = (preB != nullptr) ? (xvB * preB[gi]) : xvB;
+        }
+    }
+    trl_prep_block(vA, t, c, groups, had128A, s16A, xfA, xsA);
+    trl_prep_block(vB, t, c, groups, had128B, s16B, xfB, xsB);
+}
+
+} // extern "C"
+
+#if __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void trl_cp16s(uint32_t s_addr, const void* g_addr) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" : : "r"(s_addr), "l"(g_addr));
+}
+__device__ __forceinline__ void trl_cp16s_l2_256(uint32_t s_addr, const void* g_addr) {
+    asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n" : : "r"(s_addr), "l"(g_addr));
+}
+__device__ __forceinline__ void trl_cp_commit() { asm volatile("cp.async.commit_group;\n"); }
+template <int N>
+__device__ __forceinline__ void trl_cp_wait() { asm volatile("cp.async.wait_group %0;\n" : : "n"(N)); }
+
+__device__ __forceinline__ void trl_mma16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ int trl_arrive(int* counter) {
+    int prev;
+    asm volatile("atom.add.acq_rel.gpu.s32 %0, [%1], 1;" : "=r"(prev) : "l"(counter) : "memory");
+    return prev;
+}
+#else
+__device__ __forceinline__ void trl_cp16s(uint32_t, const void*) {}
+__device__ __forceinline__ void trl_cp16s_l2_256(uint32_t, const void*) {}
+__device__ __forceinline__ void trl_cp_commit() {}
+template <int N>
+__device__ __forceinline__ void trl_cp_wait() {}
+__device__ __forceinline__ void trl_mma16816(float (&)[4], const uint32_t (&)[4], uint32_t, uint32_t) {}
+__device__ __forceinline__ int trl_arrive(int*) { return 0; }
+#endif
+
+constexpr int TRL_W4 = 8;
+constexpr int TRL_C4 = 8;
+
+template <int BITS, int RM, bool SINGLE>
+__host__ __device__ constexpr int trl_stage_words() {
+    return TRL_W4 * TRL_C4 * (8 * BITS) + RM * (TRL_C4 * (SINGLE ? 8 : 64) + 16);
+}
+
+template <int BITS, int RM, bool SINGLE>
+struct TrlOcc {
+    static constexpr int STAGE_BYTES = trl_stage_words<BITS, RM, SINGLE>() * 4;
+    static constexpr int bytes(int s) { return (s * STAGE_BYTES + 16 + 255) / 256 * 256 + 1024; }
+    static constexpr int fit(int ctas) {
+        for (int s = 4; s >= 2; --s)
+            if (ctas * bytes(s) <= 102400) return s;
+        return 0;
+    }
+    static constexpr int CTAS = RM >= 4 ? 2 : (fit(4) ? 4 : (fit(3) ? 3 : 2));
+    static constexpr int S = SINGLE ? 2 : (fit(CTAS) ? fit(CTAS) : 2);
+    static constexpr int SMEM = S * STAGE_BYTES;
+};
+
+template <int BITS, int RM, int D, bool SINGLE>
+__device__ __forceinline__ void trl_mma_gemv_body(
+    const uint32_t* __restrict__ codes,
+    const uint32_t* __restrict__ xf,
+    const float* __restrict__ xs,
+    float* __restrict__ ws,
+    int* __restrict__ counters,
+    const float* __restrict__ post,
+    float* __restrict__ out,
+    int K,
+    int N,
+    int rows,
+    int kb,
+    int splits,
+    int had_out,
+    int out_stride,
+    int out_offset
+) {
+    constexpr int WORDS = 8 * BITS;
+    constexpr int CODE_W = TRL_W4 * TRL_C4 * WORDS;
+    constexpr int STAGE = trl_stage_words<BITS, RM, SINGLE>();
+    constexpr int S = TrlOcc<BITS, RM, SINGLE>::S;
+    constexpr int ACT_W = TRL_C4 * (SINGLE ? 8 : 64);
+
+    extern __shared__ __align__(16) uint32_t sm[];
+    __shared__ int last;
+
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, q = lane & 3;
+    const int cb = blockIdx.x, split = blockIdx.y;
+    const int kt = K >> 4, nt = N >> 4;
+    const int R = (rows + 7) >> 3;
+    const int i0 = split * kb, nk = min(kt - i0, kb), nch = nk / TRL_C4;
+    const int j0 = cb * TRL_W4, j = j0 + warp;
+    const bool active = j < nt;
+
+    constexpr int UC = TRL_W4 * 2 * WORDS;
+    constexpr int NC = (UC + 32 * TRL_W4 - 1) / (32 * TRL_W4);
+    constexpr int NA = (RM * 128 + 32 * TRL_W4 - 1) / (32 * TRL_W4);
+    const uint32_t base = static_cast<uint32_t>(__cvta_generic_to_shared(sm));
+
+    const uint32_t* cnext[NC];
+    uint32_t cs[NC];
+    bool cok[NC];
+    #pragma unroll
+    for (int i = 0; i < NC; ++i) {
+        const int u = threadIdx.x + 32 * TRL_W4 * i;
+        const int w = u / (2 * WORDS);
+        const int uu = u % (2 * WORDS);
+        const int d = (4 * uu) / WORDS;
+        const int word = (4 * uu) % WORDS;
+        cok[i] = u < UC && (j0 + w) < nt;
+        cnext[i] = codes + ((size_t)(j0 + w) * kt + (i0 + d)) * WORDS + word;
+        cs[i] = base + 4 * (w * TRL_C4 * WORDS + 4 * uu);
+    }
+
+    const size_t chunk_codes = (size_t)TRL_C4 * WORDS;
+    const uint32_t* anext = xf + (size_t)(i0 / TRL_C4) * R * (TRL_C4 * 64) + 4 * threadIdx.x;
+    const float* snext = xs + (size_t)(i0 / TRL_C4) * 16 * R + 4 * threadIdx.x;
+    const uint32_t as0 = base + 4 * (CODE_W + 4 * threadIdx.x);
+    const uint32_t ss  = base + 4 * (CODE_W + RM * ACT_W + 4 * threadIdx.x);
+
+    auto issue = [&](uint32_t off) {
+        #pragma unroll
+        for (int i = 0; i < NC; ++i) {
+            if (cok[i]) {
+                if constexpr (SINGLE) trl_cp16s_l2_256(cs[i] + off, cnext[i]);
+                else trl_cp16s(cs[i] + off, cnext[i]);
+            }
+            cnext[i] += chunk_codes;
+        }
+        #pragma unroll
+        for (int i = 0; i < NA; ++i) {
+            if constexpr (SINGLE) {
+                if (threadIdx.x < 2 * TRL_C4)
+                    trl_cp16s(as0 + off, anext + 56 * (threadIdx.x >> 1));
+            } else if ((int)threadIdx.x + 32 * TRL_W4 * i < R * 128) {
+                trl_cp16s(as0 + off + 4 * 128 * TRL_W4 * i, anext + 128 * TRL_W4 * i);
+            }
+        }
+        if ((int)threadIdx.x < 4 * R) trl_cp16s(ss + off, snext);
+        anext += R * (TRL_C4 * 64);
+        snext += 16 * R;
+    };
+
+    #pragma unroll 1
+    for (int s = 0; s < S - 1; ++s) {
+        if (s < nch) issue(4 * STAGE * s);
+        trl_cp_commit();
+    }
+
+    const TrlPlan<BITS> plan(lane);
+    float acc[RM][4];
+    #pragma unroll
+    for (int r = 0; r < RM; ++r)
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) acc[r][e] = 0.0f;
+
+    #pragma unroll 1
+    for (int c = 0, cur = 0, next = S - 1; c < nch; ++c) {
+        trl_cp_wait<S - 2>();
+        __syncthreads();
+        if (c + S - 1 < nch) issue(4 * STAGE * next);
+        trl_cp_commit();
+        const uint32_t* st = sm + cur * STAGE;
+        cur = (cur + 1 == S) ? 0 : (cur + 1);
+        next = (next + 1 == S) ? 0 : (next + 1);
+        if (active) {
+            float g[RM][4];
+            #pragma unroll
+            for (int r = 0; r < RM; ++r)
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) g[r][e] = 0.0f;
+            const uint32_t* tw = st + warp * TRL_C4 * WORDS;
+            const uint2* xb = reinterpret_cast<const uint2*>(st + CODE_W) + (SINGLE ? q : lane);
+            #pragma unroll
+            for (int d = 0; d < TRL_C4; ++d) {
+                uint32_t w[2 * TrlPlan<BITS>::ANCH], af[4];
+                #pragma unroll
+                for (int x = 0; x < TrlPlan<BITS>::ANCH; ++x) {
+                    w[2 * x]     = tw[d * WORDS + plan.lo[x]];
+                    w[2 * x + 1] = tw[d * WORDS + plan.hi[x]];
+                }
+                trl_decode_frag<BITS, D>(w, plan, af);
+                #pragma unroll
+                for (int r = 0; r < RM; ++r) {
+                    if (r == 0 || r < R) {
+                        const uint2 bb = xb[(r * TRL_C4 + d) * (ACT_W / (2 * TRL_C4))];
+                        trl_mma16816(g[r], af, bb.x, bb.y);
+                    }
+                }
+            }
+            const float* sc = reinterpret_cast<const float*>(st + CODE_W + RM * ACT_W);
+            #pragma unroll
+            for (int r = 0; r < RM; ++r) {
+                if (r == 0 || r < R) {
+                    const float2 s2 = *reinterpret_cast<const float2*>(sc + 8 * r + 2 * q);
+                    const float2 x2 = *reinterpret_cast<const float2*>(sc + 8 * R + 8 * r + 2 * q);
+                    acc[r][0] = fmaf(fmaf(-1528.0f, x2.x, g[r][0]), s2.x, acc[r][0]);
+                    acc[r][1] = fmaf(fmaf(-1528.0f, x2.y, g[r][1]), s2.y, acc[r][1]);
+                    acc[r][2] = fmaf(fmaf(-1528.0f, x2.x, g[r][2]), s2.x, acc[r][2]);
+                    acc[r][3] = fmaf(fmaf(-1528.0f, x2.y, g[r][3]), s2.y, acc[r][3]);
+                }
+            }
+        }
+    }
+    trl_cp_wait<0>();
+
+    const int out_dim = nt * 16, o0 = cb * 128, nv = min(128, out_dim - o0);
+    float* red = reinterpret_cast<float*>(sm);
+    const bool one = (splits == 1);
+    if (one) __syncthreads();
+    if (active) {
+        float* part = one ? (red - o0) : (ws + (size_t)split * rows * out_dim);
+        const int stride = one ? 128 : out_dim;
+        const int o = 16 * j + (lane >> 2);
+        #pragma unroll
+        for (int r = 0; r < RM; ++r) {
+            if (r < R) {
+                const int t0 = 8 * r + 2 * q;
+                if (t0 < rows) {
+                    part[(size_t)t0 * stride + o] = acc[r][0];
+                    part[(size_t)t0 * stride + o + 8] = acc[r][2];
+                }
+                if (t0 + 1 < rows) {
+                    part[(size_t)(t0 + 1) * stride + o] = acc[r][1];
+                    part[(size_t)(t0 + 1) * stride + o + 8] = acc[r][3];
+                }
+            }
+        }
+    }
+    if (!one) {
+        __syncthreads();
+        if (threadIdx.x == 0) last = (trl_arrive(counters + cb) == splits - 1) ? 1 : 0;
+        __syncthreads();
+        if (!last) return;
+        const size_t step = (size_t)rows * out_dim;
+        const float* src = ws + o0;
+        for (int i = threadIdx.x; i < rows * 128; i += 32 * TRL_W4) {
+            const int t = i / 128, o = i % 128;
+            float sum = 0.0f;
+            if (o < nv) {
+                const float* p = src + (size_t)t * out_dim + o;
+                int s = 0;
+                for (; s + 4 <= splits; s += 4) {
+                    sum += __ldcg(p + s * step) + __ldcg(p + (s + 1) * step)
+                         + __ldcg(p + (s + 2) * step) + __ldcg(p + (s + 3) * step);
+                }
+                for (; s < splits; ++s) sum += __ldcg(p + s * step);
+            }
+            red[i] = sum;
+        }
+    }
+    __syncthreads();
+
+    constexpr float H128 = 0.08838834764831845f;
+    float scale[4];
+    #pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        const int o = lane + 32 * m;
+        scale[m] = (had_out ? (0.25f * H128) : 0.25f) * (post != nullptr && o < nv ? __ldg(post + o0 + o) : 1.0f);
+    }
+    for (int t = warp; t < rows; t += TRL_W4) {
+        float v[4];
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) v[m] = (lane + 32 * m < nv) ? red[t * 128 + lane + 32 * m] : 0.0f;
+        if (had_out) trl_hadamard128(v, lane);
+        #pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            if (lane + 32 * m < nv) {
+                out[(size_t)t * out_stride + out_offset + o0 + lane + 32 * m] = v[m] * scale[m];
+            }
+        }
+    }
+}
+
+#define DEFINE_TRL_MMA_KERNEL(NAME, BITS, RM, D, SINGLE)                                                                 \
+extern "C" __global__ void __launch_bounds__(32 * TRL_W4, (TrlOcc<BITS, RM, SINGLE>::CTAS)) NAME(                       \
+    const uint32_t* __restrict__ codes,                                                                                  \
+    const uint32_t* __restrict__ xf,                                                                                     \
+    const float* __restrict__ xs,                                                                                        \
+    float* __restrict__ ws,                                                                                              \
+    int* __restrict__ counters,                                                                                          \
+    const float* __restrict__ post,                                                                                      \
+    float* __restrict__ out,                                                                                             \
+    int K, int N, int rows, int kb, int splits, int had_out, int out_stride, int out_offset                              \
+) {                                                                                                                      \
+    int eff_rows = SINGLE ? 1 : rows;                                                                                    \
+    trl_mma_gemv_body<BITS, RM, D, SINGLE>(codes, xf, xs, ws, counters, post, out, K, N, eff_rows, kb, splits,           \
+                                           had_out, out_stride, out_offset);                                             \
+}
+
+DEFINE_TRL_MMA_KERNEL(trellis_mma_gemv_b2_r1, 2, 1, 1, true)
+DEFINE_TRL_MMA_KERNEL(trellis_mma_gemv_b3_r1, 3, 1, 1, true)
+DEFINE_TRL_MMA_KERNEL(trellis_mma_gemv_b4_r1, 4, 1, 1, true)
+
+DEFINE_TRL_MMA_KERNEL(trellis_mma_gemv_b2_g1, 2, 1, 1, false)
+DEFINE_TRL_MMA_KERNEL(trellis_mma_gemv_b3_g1, 3, 1, 1, false)
+DEFINE_TRL_MMA_KERNEL(trellis_mma_gemv_b4_g1, 4, 1, 1, false)
+
+DEFINE_TRL_MMA_KERNEL(trellis_mma_gemv_b2_g2, 2, 2, 1, false)
+DEFINE_TRL_MMA_KERNEL(trellis_mma_gemv_b3_g2, 3, 2, 1, false)
+DEFINE_TRL_MMA_KERNEL(trellis_mma_gemv_b4_g2, 4, 2, 1, false)
+
+DEFINE_TRL_MMA_KERNEL(trellis_mma_gemv_b2_g4, 2, 4, 1, false)
+DEFINE_TRL_MMA_KERNEL(trellis_mma_gemv_b3_g4, 3, 4, 1, false)
+DEFINE_TRL_MMA_KERNEL(trellis_mma_gemv_b4_g4, 4, 4, 1, false)
+
+DEFINE_TRL_MMA_KERNEL(trellis_mma_gemv_b2_g8, 2, 8, 0, false)
+DEFINE_TRL_MMA_KERNEL(trellis_mma_gemv_b3_g8, 3, 8, 1, false)
+DEFINE_TRL_MMA_KERNEL(trellis_mma_gemv_b4_g8, 4, 8, 1, false)
+
+#undef DEFINE_TRL_MMA_KERNEL

@@ -694,7 +694,12 @@ public static partial class DeviceManager
                     var npu = ParseNpuHardwareId(syntheticId, totalRam, results.Count);
                     if (npu != null && !results.Exists(d => d.Id.Equals(npu.Id, StringComparison.OrdinalIgnoreCase)))
                     {
-                        results.Add(npu);
+                        string? vbnv = TryReadSysfsTrimmed(Path.Combine(accelDir, "device", "vbnv"));
+                        string? fwVersion = TryReadSysfsTrimmed(Path.Combine(accelDir, "device", "fw_version"));
+                        string accelName = Path.GetFileName(accelDir);
+                        string? devNode = File.Exists($"/dev/accel/{accelName}") ? $"/dev/accel/{accelName}" : null;
+                        string enrichedNotes = FormatNpuLinuxTelemetryNotes(npu.SafetyNotes, vbnv, fwVersion, devNode);
+                        results.Add(npu with { SafetyNotes = enrichedNotes });
                     }
                 }
                 catch
@@ -703,6 +708,38 @@ public static partial class DeviceManager
                 }
             }
         }
+    }
+
+    private static string? TryReadSysfsTrimmed(string path)
+    {
+        try
+        {
+            if (!File.Exists(path))
+                return null;
+            string value = File.ReadAllText(path).Trim();
+            return string.IsNullOrWhiteSpace(value) ? null : value;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal static string FormatNpuLinuxTelemetryNotes(
+        string baseNotes,
+        string? vbnv,
+        string? fwVersion,
+        string? devNode)
+    {
+        var tags = new List<string>(3);
+        if (!string.IsNullOrWhiteSpace(vbnv))
+            tags.Add($"vbnv={vbnv.Trim()}");
+        if (!string.IsNullOrWhiteSpace(fwVersion))
+            tags.Add($"fw={fwVersion.Trim()}");
+        if (!string.IsNullOrWhiteSpace(devNode))
+            tags.Add($"node={devNode.Trim()}");
+
+        return tags.Count > 0 ? $"{baseNotes} [{string.Join(", ", tags)}]" : baseNotes;
     }
 
     /// <summary>

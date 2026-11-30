@@ -35,7 +35,8 @@ public static unsafe class VulkanComputePipeline
         uint pushConstantBytes,
         out IntPtr pipeline,
         out IntPtr pipelineLayout,
-        out IntPtr descSetLayout)
+        out IntPtr descSetLayout,
+        uint requiredSubgroupSize = 0)
     {
         pipeline = IntPtr.Zero;
         pipelineLayout = IntPtr.Zero;
@@ -94,12 +95,20 @@ public static unsafe class VulkanComputePipeline
             shaderModule = CreateShaderModule(device, spirv);
 
             // 4. Create Compute Pipeline
+            var reqSg = new VulkanDriver.VkPipelineShaderStageRequiredSubgroupSizeCreateInfo
+            {
+                sType = VulkanDriver.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+                pNext = IntPtr.Zero,
+                requiredSubgroupSize = requiredSubgroupSize
+            };
             byte[] entryName = "main\0"u8.ToArray();
             fixed (byte* pEntry = entryName)
             {
                 var stageInfo = new VulkanDriver.VkPipelineShaderStageCreateInfo
                 {
                     sType = 18, // VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO
+                    pNext = requiredSubgroupSize > 0 ? new IntPtr(&reqSg) : IntPtr.Zero,
+                    flags = requiredSubgroupSize > 0 ? VulkanDriver.VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT : 0u,
                     stage = VulkanDriver.VK_SHADER_STAGE_COMPUTE_BIT,
                     module = shaderModule,
                     pName = (IntPtr)pEntry

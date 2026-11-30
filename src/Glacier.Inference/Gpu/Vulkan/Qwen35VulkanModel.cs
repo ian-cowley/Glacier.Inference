@@ -5,20 +5,22 @@ using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using Glacier.Inference.Diagnostics;
+using Glacier.Inference.Engine;
 using Glacier.Inference.Gguf;
 using Glacier.Inference.Gpu.D3D12;
+using Glacier.Inference.Memory;
 using Glacier.Inference.Model;
 using Glacier.Inference.Quant;
+using Glacier.Inference.Sampling;
 
 /// <summary>
-/// Vulkan compute inference runner for the Qwen 3.5 / 3.6 hybrid family (Gated DeltaNet + interleaved full attention,
-/// dense or Mixture-of-Experts FFN). Works on any Vulkan 1.1 GPU (Linux, Windows, Android); the whole forward pass
-/// for a token is recorded into one command buffer and only the logits are read back.
-/// Supported quant types for weight matrices: Q4_K, Q5_K, Q6_K, Q8_0 (alpha/beta/router/norms are F32).
+/// Vulkan compute inference runner for the Qwen 3.5 / 3.6 / 3.8 (qwen4exp) hybrid family (Gated DeltaNet +
+/// interleaved full or QSA sparse attention, optional Hyper-Connections and PLE, dense or MoE FFN).
 /// </summary>
-public sealed unsafe class Qwen35VulkanModel : ID3D12Model, IHiddenStateSource
+public sealed unsafe partial class Qwen35VulkanModel : ID3D12Model, IHiddenStateSource, IGpuMtpDraftCapable
 {
-    private const int HeadDim = 256, StateDim = 128, ConvKernel = 4, BatchMax = 32;
+    private const int HeadDim = 256, StateDim = 128, ConvKernel = 4, MaxBatchCap = 512;
+    private readonly int _batchMax;
 
     private enum Patch { None, Pos, KvLen, Token }
 
@@ -30,6 +32,10 @@ public sealed unsafe class Qwen35VulkanModel : ID3D12Model, IHiddenStateSource
         public uint Gx = 1, Gy = 1;
         public Patch Patch;
         public string Name = "";
+        public int TieredMoeLayer = -1;
+        public int PleLayer = -1;
+        public int QsaLayer = -1;
+        public Op? QsaDenseOp, QsaSparseOp;
     }
 
     private sealed class TrellisGpuMat
@@ -49,20 +55,40 @@ public sealed unsafe class Qwen35VulkanModel : ID3D12Model, IHiddenStateSource
 
     private sealed record Mat(VulkanCompute.GBuf? Buf, GgufType Type, int K, int N, TrellisGpuMat? Trellis = null, TrellisGpuBanded? Banded = null);
 
+    private sealed class TrellisBatchSets
+    {
+        public required TrellisGpuMat Mat;
+        public IntPtr Pre, Gemm, GemmCm, Post, Pout;
+    }
+
     private sealed class BatchLayerMeta
     {
-        public VulkanCompute.GBuf AttnNorm = null!, FfnNorm = null!;
-        public bool IsGdn, IsMoe;
+        public VulkanCompute.GBuf? AttnNorm, FfnNorm;
+        public bool IsGdn, IsMoe, UseHc, HasPle, IsQsa, MoeHasShGate, CanBatchMoe;
+        public int LayerIdx, QsaSlot, FfnDim, MoeRoutedStart, MoeRoutedCount, MoeSharedFfnDim;
+        public HcLayerMats HcMats;
+        public Op? QsaDenseOp, QsaSparseOp, MoeCombineProjOp, MoeCombineXOp;
         public Mat? Qkv, Gate, OutW, QW, KW, VW, OW, GW, UW, DW;
+        public Mat? MoeSgW, MoeSuW, MoeSdW, MoeGateExps, MoeUpExps, MoeDownExps;
+        public long MoeGateSlice, MoeUpSlice, MoeDownSlice;
+        public VulkanCompute.GBuf? MoeRouter, MoeShGate;
         public VulkanCompute.GBuf? QkvBias, AlphaW, BetaW, ConvW, ConvState, AW, DtBias, SsmNorm, RecState;
         public VulkanCompute.GBuf? QNorm, KNorm, KCache, VCache, QBias, KBias, VBias, OBias, GBias, UBias;
-        public int FfnDim, MoeOpsStart, MoeOpsCount;
 
         // Lazily initialized batched descriptor sets
         public IntPtr BAttnNormSet, BFfnNormSet;
-        public IntPtr BQkvSet, BQkvBiasSet, BGateSet, BAlphaSet, BBetaSet, BConvSet, BL2Set, BRecSet, BSsmNormSet, BSwiGdnSet, BOutSet;
+        public IntPtr BHcAttnRmsSet, BHcAttnDownSet, BHcAttnUpSet, BHcAttnInjSet;
+        public IntPtr BHcFfnRmsSet, BHcFfnDownSet, BHcFfnUpSet, BHcFfnInjSet;
+        public TrellisBatchSets? BHcAttnDownTrl, BHcAttnUpTrl, BHcAttnInjTrl, BHcFfnDownTrl, BHcFfnUpTrl, BHcFfnInjTrl;
+        public IntPtr BQkvSet, BQkvBiasSet, BGateSet, BAlphaSet, BBetaSet, BConvSet, BConvChunkSet, BConvChunkSnapSet, BL2Set, BRecSet, BRecChunkSet, BRecChunkSnapSet, BSsmNormSet, BSwiGdnSet, BOutSet;
+        public TrellisBatchSets? BQkvTrl, BGateTrl, BOutTrl;
         public IntPtr BQSet, BKSet, BVSet, BQBiasSet, BKBiasSet, BVBiasSet, BPrepSet, BDecSet, BOSet, BOBiasSet;
+        public TrellisBatchSets? BQTrl, BKTrl, BVTrl, BOTrl;
         public IntPtr BGSet, BUSet, BGBiasSet, BUBiasSet, BSwiFfnSet, BDSet;
+        public TrellisBatchSets? BGTrl, BUTrl, BDTrl;
+        public IntPtr BRouterSet, BSgSet, BSuSet, BSwiShSet, BSdSet;
+        public IntPtr BMoeTopkSet, BMoeGroupSet, BMoeGateSet, BMoeUpSet, BMoeSwiSet, BMoeDownSet, BMoeCombSet;
+        public TrellisBatchSets? BSgTrl, BSuTrl, BSdTrl;
     }
 
     private readonly ModelWeights _w;
@@ -74,27 +100,82 @@ public sealed unsafe class Qwen35VulkanModel : ID3D12Model, IHiddenStateSource
     private readonly List<(VulkanCompute.GBuf Conv, VulkanCompute.GBuf Rec)> _states = new();
     private readonly VulkanCompute.GBuf _gLogits;
     private VulkanCompute.GBuf _gX = null!, _gNorm = null!, _embdBuf = null!;
-    private int _maxFfn;
+    private VulkanCompute.GBuf? _gProj, _gQ, _gGate, _gAttnOut, _gRouterLogits, _gSd, _gDummy;
+    private VulkanCompute.GBuf? _gQFull, _gK, _gV, _gScores, _gIdx, _gTw, _gGateOut, _gUpOut, _gAct, _gDownOut, _gSg, _gSu, _gSAct;
+    private int _maxFfn, _trlMax, _moeE, _moeF, _moeTopK, _moeSFmax;
     private readonly float[] _lastHidden;
     private float[]? _hiddenHistory;
     private bool[]? _historyValid;
     private bool _historyEnabled;
+    private bool _lastHiddenDirty;
+    private VulkanDeviceSampler? _deviceSampler;
+    private static readonly Sampler s_greedyFallbackSampler = new(0);
     private bool _disposed;
 
     // Kernels
-    private readonly VulkanCompute.Kernel[] _kMv = new VulkanCompute.Kernel[12], _kMoe = new VulkanCompute.Kernel[12], _kEmbed = new VulkanCompute.Kernel[12];
+    private readonly VulkanCompute.Kernel[] _kMv = new VulkanCompute.Kernel[14], _kMoe = new VulkanCompute.Kernel[14], _kEmbed = new VulkanCompute.Kernel[14];
+    private readonly VulkanCompute.Kernel?[] _kMvQ8 = new VulkanCompute.Kernel?[14], _kMmB5Q8 = new VulkanCompute.Kernel?[14];
+    private readonly VulkanCompute.Kernel?[] _kQmmMoe = new VulkanCompute.Kernel?[14], _kMoeGateUpSwiglu = new VulkanCompute.Kernel?[14], _kQmmMoeWmma = new VulkanCompute.Kernel?[14], _kQmmMoeWmmaQ8 = new VulkanCompute.Kernel?[14];
+    private readonly Dictionary<IntPtr, IntPtr> _qmmMoeWmmaSets = new(), _qmmMoeWmmaQ8Sets = new();
     private readonly VulkanCompute.Kernel _kF32, _kRms, _kSwi, _kAdd, _kConv, _kL2, _kRec, _kTopk, _kComb, _kPrep, _kDec;
-    private readonly VulkanCompute.Kernel[] _kMm = new VulkanCompute.Kernel[12], _kEmbedB = new VulkanCompute.Kernel[12];
+    private readonly VulkanCompute.Kernel? _kTopkB, _kMoeGroup, _kCombB, _kQuantQ8_1;
+    private readonly VulkanCompute.Kernel[] _kMm = new VulkanCompute.Kernel[14], _kEmbedB = new VulkanCompute.Kernel[14];
+    private readonly VulkanCompute.Kernel?[] _kMmCm = new VulkanCompute.Kernel?[14], _kMmB4 = new VulkanCompute.Kernel?[14], _kMmCmQ8_128 = new VulkanCompute.Kernel?[14], _kMmCmQ8_64 = new VulkanCompute.Kernel?[14];
+    private readonly bool[] _kMmCmIsI8 = new bool[14];
+    private readonly Dictionary<IntPtr, IntPtr> _qmmCmSets = new(), _qmmB4Sets = new(), _qmmB5Q8Sets = new(), _qmmCmQ8_128Sets = new(), _qmmCmQ8_64Sets = new();
+    private readonly bool _enableWmmaPrefill = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_NO_WMMA_PREFILL"), "1", StringComparison.Ordinal);
+    private readonly bool _enableQmmB4 = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_NO_QMM_B4"), "1", StringComparison.Ordinal);
+    private readonly bool _enableVkQ8Gemv = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_NO_VK_Q8_GEMV"), "1", StringComparison.Ordinal);
+    private readonly bool _enableVkQ8Gemm = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_NO_VK_Q8_GEMM"), "1", StringComparison.Ordinal);
+    private VulkanCompute.GBuf? _gQ8Q, _gQ8D, _bQ8Q, _bQ8D, _bMoeActQ8Q, _bMoeActQ8D;
+    private IntPtr _bNormQ8Set, _bGatedQ8Set, _bAttnOutQ8Set, _bActQ8Set, _bSActQ8Set, _bMoeActQ8Set;
+    private bool _mtpFusedGreedyReady;
     private readonly VulkanCompute.Kernel _kF32Mm, _kBiasBatch, _kCopy, _kConvB, _kL2B, _kRecB;
-    private VulkanCompute.Kernel? _kTrlPre, _kTrlPre128, _kTrlGemv, _kTrlGemvSplitK, _kTrlPost, _kTrlPost128, _kTrlGather;
+    private readonly VulkanCompute.Kernel? _kConvChunk, _kRecChunk, _kConvChunkSnap, _kRecChunkSnap;
+    private VulkanCompute.Kernel? _kTrlPre, _kTrlPre128, _kTrlGemv, _kTrlGemvSplitK, _kTrlGemvPost128, _kTrlGemm, _kTrlGemmCm, _kTrlPost, _kTrlPost128, _kTrlGather;
     private VulkanCompute.GBuf? _gTrlDummyIdx, _gTrlXRot, _gTrlYRot, _gTrlYScaled, _gTrlBandRaw;
-    private float[]? _hostTrellisEmb;
+    private VulkanCompute.GBuf? _bTrlXRot, _bTrlYRot, _bTrlYScaled;
+    private float[]? _hostTrellisEmb, _bHostTrellisEmb;
     private bool _batchReady;
+    private readonly bool _tieredMoe;
+    private readonly bool _useFp16Kv;
+    public Glacier.Inference.Memory.KvCachePrecision KvPrecision => _useFp16Kv ? Glacier.Inference.Memory.KvCachePrecision.Fp16 : Glacier.Inference.Memory.KvCachePrecision.Fp32;
+    private VulkanCompute.GBuf? _gNormHost, _gIdxHost, _gDownOutHost;
+    private float[]? _tieredNormX, _tieredNormXSums, _tieredGateBuf, _tieredUpBuf, _tieredActBuf, _tieredActSums, _tieredDownOutSingle, _tieredDownOutBatch;
+    private int[]? _tieredTopKIdx;
+    private int _tieredTopK, _tieredExpertFfnDim;
     private VulkanCompute.GBuf? _bTokens, _bX, _bNorm, _bProj, _bQkv, _bZ, _bAlpha, _bBeta, _bConvOut, _bY, _bGated;
     private VulkanCompute.GBuf? _bQFull, _bK, _bV, _bQ, _bGate, _bAttnOut, _bScores, _bGateOut, _bUpOut, _bAct;
-    private IntPtr _bEmbedSet, _bAddProjSet, _bCopyBXToGX, _bCopyBNormToGNorm, _bCopyGXToBX;
+    private VulkanCompute.GBuf? _bRouterLogits, _bSg, _bSu, _bSAct, _bSd;
+    private VulkanCompute.GBuf? _bMoeIdx, _bMoeTw, _bMoeSortedPairs, _bMoeSortedToks, _bMoeGroupExpert, _bMoeGroupStart, _bMoeGroupCount, _bMoeGroupMeta;
+    private VulkanCompute.GBuf? _bMoeGateOut, _bMoeUpOut, _bMoeAct, _bMoeDownOut;
+    private IntPtr _bEmbedSet, _bAddProjSet, _bCopyBXToGX, _bCopyBNormToGNorm, _bCopyGXToBX, _bCopyBXToBNorm;
+    private IntPtr _bCopyBRouterToGRouter, _bCopyBSdToGSd, _bCopyBProjToGProj, _bCopyGProjToBProj, _bZeroGProj;
+
+    private const int MaxVerifySlots = 8;
+    private VulkanCompute.GBuf? _outNorm, _outHcNorm;
+    private Mat? _outMat, _outHcDown, _outHcUp;
+    private bool _verifyReady;
+    private int _verifyCapturedSteps;
+    private VulkanCompute.GBuf? _bVerifyLogits, _bVerifyBandRaw, _bLmTrlXRot, _bLmTrlYRot, _bLmTrlYScaled, _bLmBandOut;
+    private IntPtr _bOutNormSet, _bOutMatQmmSet, _bVerifyGatherSet;
+    private IntPtr _bOutHcRmsSet, _bOutHcDownSet, _bOutHcUpSet, _bOutHcGateMeanSet;
+    private TrellisBatchSets? _bOutHcDownTrl, _bOutHcUpTrl, _bOutMatTrl;
+    private TrellisBatchSets[]? _bLmBandTrl;
+    private float[]? _hostVerifyLogits;
+    private VulkanCompute.GBuf?[][]? _verifyConvSlots;
+    private VulkanCompute.GBuf?[][]? _verifyRecSlots;
+    private VulkanCompute.GBuf?[]? _verifyConvPacked;
+    private VulkanCompute.GBuf?[]? _verifyRecPacked;
+    private bool _lastVerifyUsedPacked;
+    private VulkanCompute.GBuf[][]? _verifyPleHistSlots;
+    private byte[][]? _verifyPlePrevTokenSlots;
+    private byte[][][]? _verifyQsaSlots;
 
     public string DeviceName => _ctx.DeviceName;
+    public bool TieredMoe => _tieredMoe;
+    public double ExpertVramHitRate => _tieredMoe ? 0.0 : 1.0;
+    public bool SupportsDeviceSampling => Environment.GetEnvironmentVariable("GLACIER_NO_DEVICE_SAMPLING") != "1";
 
     /// <summary>
     /// Maps a Glacier device name (e.g. "AMD Radeon 890M Graphics") to a Vulkan physical-device ordinal.
@@ -129,6 +210,7 @@ public sealed unsafe class Qwen35VulkanModel : ID3D12Model, IHiddenStateSource
     {
         reason = "";
         if (!w.IsHybridSsm) { reason = "not a hybrid Gated DeltaNet model"; return false; }
+        if (w.PrismHadamard != null) { reason = "Prism Hadamard rotation is currently supported on CUDA only (Vulkan shader planned in P4)"; return false; }
         if (w.HeadDim != HeadDim || w.ValueDim != HeadDim) { reason = $"attention head dim {w.HeadDim}/{w.ValueDim} != {HeadDim}"; return false; }
         if (w.SsmStateSize != StateDim || w.SsmConvKernel != ConvKernel) { reason = "unsupported SSM state size or conv kernel"; return false; }
         if (w.SsmTimeStepRank * StateDim != w.SsmInnerSize) { reason = "SSM inner size != heads * state dim"; return false; }
@@ -147,22 +229,26 @@ public sealed unsafe class Qwen35VulkanModel : ID3D12Model, IHiddenStateSource
                 ("ffn_gate", l.FfnGateWeight != null, l.FfnGateType), ("ffn_up", l.FfnUpWeight != null, l.FfnUpType), ("ffn_down", l.FfnDownWeight != null, l.FfnDownType),
                 ("ffn_gate_exps", l.FfnGateExpsWeight != null, l.FfnGateExpsType), ("ffn_up_exps", l.FfnUpExpsWeight != null, l.FfnUpExpsType), ("ffn_down_exps", l.FfnDownExpsWeight != null, l.FfnDownExpsType),
                 ("ffn_gate_shexp", l.FfnGateShexpWeight != null, l.FfnGateShexpType), ("ffn_up_shexp", l.FfnUpShexpWeight != null, l.FfnUpShexpType), ("ffn_down_shexp", l.FfnDownShexpWeight != null, l.FfnDownShexpType),
+                ("hc_attn_down", l.HcAttnDownWeight != null, l.HcAttnDownType), ("hc_attn_up", l.HcAttnUpWeight != null, l.HcAttnUpType), ("hc_attn_inject", l.HcAttnInjectWeight != null, l.HcAttnInjectType),
+                ("hc_ffn_down", l.HcFfnDownWeight != null, l.HcFfnDownType), ("hc_ffn_up", l.HcFfnUpWeight != null, l.HcFfnUpType), ("hc_ffn_inject", l.HcFfnInjectWeight != null, l.HcFfnInjectType),
             };
             foreach (var (name, present, t) in mats)
-                if (present && !IsKernelType(t)) { reason = $"tensor '{name}' uses unsupported weight type {t} (supported: Q4_K, Q5_K, Q6_K, Q8_0)"; return false; }
+                if (present && !IsKernelType(t)) { reason = $"tensor '{name}' uses unsupported weight type {t}"; return false; }
             if (l.IsGdn && !(l.SsmAlphaType == GgufType.F32 || IsKernelType(l.SsmAlphaType)) ||
                 l.IsGdn && !(l.SsmBetaType == GgufType.F32 || IsKernelType(l.SsmBetaType)))
             { reason = "ssm_alpha / ssm_beta use an unsupported weight type"; return false; }
         }
+        if (w.OutputHcDownWeight != null && !IsKernelType(w.OutputHcDownType)) { reason = $"output_hc_down uses unsupported weight type {w.OutputHcDownType}"; return false; }
+        if (w.OutputHcUpWeight != null && !IsKernelType(w.OutputHcUpType)) { reason = $"output_hc_up uses unsupported weight type {w.OutputHcUpType}"; return false; }
         if (!IsEmbedKernelType(w.EmbdType)) { reason = $"token embedding uses unsupported weight type {w.EmbdType}"; return false; }
         if (!IsKernelType(w.OutType)) { reason = $"output head uses unsupported weight type {w.OutType}"; return false; }
         return true;
     }
 
-    private static bool IsEmbedKernelType(GgufType t) => GgufTypes.IsTrellis(t) || t is GgufType.Q4_K or GgufType.Q5_K or GgufType.Q6_K or GgufType.Q8_0 or GgufType.F16 or GgufType.BF16 or GgufType.Q4_0 or GgufType.Q3_K or GgufType.IQ4_NL or GgufType.Q2_K;
-    private static bool IsKernelType(GgufType t) => GgufTypes.IsTrellis(t) || t is GgufType.Q4_K or GgufType.Q5_K or GgufType.Q6_K or GgufType.Q8_0 or GgufType.IQ4_XS or GgufType.MXFP4 or GgufType.Q3_K or GgufType.IQ4_NL or GgufType.Q2_K or GgufType.Q4_0 or GgufType.F16 or GgufType.BF16;
+    internal static bool IsEmbedKernelType(GgufType t) => GgufTypes.IsTrellis(t) || t is GgufType.Q4_K or GgufType.Q5_K or GgufType.Q6_K or GgufType.Q8_0 or GgufType.F16 or GgufType.BF16 or GgufType.Q4_0 or GgufType.Q3_K or GgufType.IQ4_NL or GgufType.Q2_K or GgufType.GgmlQ2_0 or GgufType.Q5_0;
+    internal static bool IsKernelType(GgufType t) => GgufTypes.IsTrellis(t) || t is GgufType.Q4_K or GgufType.Q5_K or GgufType.Q6_K or GgufType.Q8_0 or GgufType.IQ4_XS or GgufType.MXFP4 or GgufType.Q3_K or GgufType.IQ4_NL or GgufType.Q2_K or GgufType.Q4_0 or GgufType.F16 or GgufType.BF16 or GgufType.GgmlQ2_0 or GgufType.Q5_0;
 
-    private static int QIdx(GgufType t) => t switch
+    internal static int QIdx(GgufType t) => t switch
     {
         GgufType.Q4_K => 0,
         GgufType.Q5_K => 1,
@@ -176,16 +262,18 @@ public sealed unsafe class Qwen35VulkanModel : ID3D12Model, IHiddenStateSource
         GgufType.Q4_0 => 9,
         GgufType.F16 => 10,
         GgufType.BF16 => 11,
+        GgufType.GgmlQ2_0 => 12,
+        GgufType.Q5_0 => 13,
         _ => throw new NotSupportedException($"Vulkan runner does not support weight type {t}.")
     };
 
-    private static bool HasEmbeddedShader(string name)
+    internal static bool HasEmbeddedShader(string name)
     {
         using Stream? s = typeof(VulkanCompute).Assembly.GetManifestResourceStream($"vkshader.{name}.spv");
         return s != null;
     }
 
-    public Qwen35VulkanModel(ModelWeights weights, int maxSeqLen, int deviceOrdinal = 0)
+    public Qwen35VulkanModel(ModelWeights weights, int maxSeqLen, int deviceOrdinal = 0, bool? tieredMoe = null, PleIoMode pleIoMode = PleIoMode.Auto)
     {
         if (!IsSupported(weights, out string why))
             throw new NotSupportedException($"Vulkan runner cannot execute this model: {why}.");
@@ -194,21 +282,118 @@ public sealed unsafe class Qwen35VulkanModel : ID3D12Model, IHiddenStateSource
         _maxSeq = maxSeqLen;
         _dim = weights.EmbeddingLength;
         _vocab = weights.VocabSize;
+        long scoreBytesPerTok = Math.Max(1L, (long)weights.HeadCount * Math.Max(1, maxSeqLen) * 4L);
+        int capByScores = (int)Math.Clamp((256L * 1024 * 1024) / scoreBytesPerTok, 32, MaxBatchCap);
+        _batchMax = weights.IsMoe ? Math.Min(capByScores, Math.Max(32, 4096 / Math.Max(1, weights.ExpertUsedCount))) : capByScores;
         _lastHidden = new float[_dim];
         _ctx = new VulkanContext(deviceOrdinal);
         _vk = new VulkanCompute(_ctx);
+        InitQwen4Exp(pleIoMode);
+
+        if (tieredMoe.HasValue)
+        {
+            _tieredMoe = tieredMoe.Value && weights.IsMoe;
+        }
+        else if (weights.IsMoe)
+        {
+            ulong expertBytes = EstimateMoeExpertBytes(weights);
+            ulong trunkMargin = 512UL * 1024 * 1024;
+            ulong budget = _ctx.DeviceLocalVramBytes;
+            _tieredMoe = budget > 0 && (expertBytes + trunkMargin) > budget;
+        }
+
+        if (_tieredMoe)
+        {
+            GlacierDiagnostics.LogInformation($"[Vulkan TieredMoE] Attention, Router & Shared Experts pinned on GPU ({_ctx.DeviceName}); Routed experts offloaded to Host RAM/CPU SIMD.");
+        }
 
         try
         {
             // ---- kernels ----
-            for (int t = 0; t < 12; t++)
+            bool enableWmmaI8 = _ctx.HasCooperativeMatrixInt8Rdna3 && Environment.GetEnvironmentVariable("GLACIER_NO_VK_WMMA_I8") != "1";
+            if (HasEmbeddedShader("quantize_q8_1"))
+            {
+                try { _kQuantQ8_1 = _vk.LoadEmbedded("quantize_q8_1", 3, 8, (1u << 1) | (1u << 2)); }
+                catch { _kQuantQ8_1 = null; }
+            }
+            bool loadQ8Gemv = _enableVkQ8Gemv && _kQuantQ8_1 != null && _ctx.SupportsIntegerDotProduct;
+            bool loadQ8Wmma = _enableWmmaPrefill && _enableVkQ8Gemm && _kQuantQ8_1 != null &&
+                              _ctx.HasCooperativeMatrixInt8Rdna3;
+            int loadedQ8Wmma = 0, loadedMoeQ8Wmma = 0;
+            for (int t = 0; t < 14; t++)
             {
                 if (HasEmbeddedShader($"qmatvec_q{t}")) _kMv[t] = _vk.LoadEmbedded($"qmatvec_q{t}", 3, 8, 1u << 2);
+                if (loadQ8Gemv && HasEmbeddedShader($"qmatvec_q8_q{t}"))
+                {
+                    try { _kMvQ8[t] = _vk.LoadEmbedded($"qmatvec_q8_q{t}", 4, 8, 1u << 3); }
+                    catch { _kMvQ8[t] = null; }
+                }
                 if (HasEmbeddedShader($"qmatvec_moe_q{t}")) _kMoe[t] = _vk.LoadEmbedded($"qmatvec_moe_q{t}", 4, 16, 1u << 2);
                 if (HasEmbeddedShader($"embed_q{t}")) _kEmbed[t] = _vk.LoadEmbedded($"embed_q{t}", 2, 8, 1u << 1);
                 if (HasEmbeddedShader($"qmatmat_q{t}")) _kMm[t] = _vk.LoadEmbedded($"qmatmat_q{t}", 3, 12, 1u << 2);
+                if (_enableQmmB4 && loadQ8Gemv && HasEmbeddedShader($"qmatmat_b5_q8_q{t}"))
+                {
+                    try { _kMmB5Q8[t] = _vk.LoadEmbedded($"qmatmat_b5_q8_q{t}", 4, 12, 1u << 3); }
+                    catch { _kMmB5Q8[t] = null; }
+                }
+                if (_enableQmmB4 && HasEmbeddedShader($"qmatmat_b4_q{t}")) _kMmB4[t] = _vk.LoadEmbedded($"qmatmat_b4_q{t}", 3, 12, 1u << 2);
+                if (loadQ8Wmma && HasEmbeddedShader($"qmatmat_wmma_q8_128_q{t}") && HasEmbeddedShader($"qmatmat_wmma_q8_64_q{t}"))
+                {
+                    try
+                    {
+                        _kMmCmQ8_128[t] = _vk.LoadEmbedded($"qmatmat_wmma_q8_128_q{t}", 4, 12, 1u << 3, requiredSubgroupSize: 32);
+                        _kMmCmQ8_64[t] = _vk.LoadEmbedded($"qmatmat_wmma_q8_64_q{t}", 4, 12, 1u << 3, requiredSubgroupSize: 32);
+                        loadedQ8Wmma++;
+                    }
+                    catch (Exception ex)
+                    {
+                        GlacierDiagnostics.LogInformation($"[Vulkan Q35 WMMA] Failed to load qmatmat_wmma_q8_q{t}: {ex.Message}");
+                        _kMmCmQ8_128[t] = null; _kMmCmQ8_64[t] = null;
+                    }
+                }
+                if (_enableWmmaPrefill && _ctx.HasCooperativeMatrix && _ctx.SupportsFloat16 &&
+                    (_ctx.SubgroupSize == 32 || _ctx.SubgroupSize == 64))
+                {
+                    if (enableWmmaI8 && HasEmbeddedShader($"qmatmat_wmma_i8_q{t}"))
+                    {
+                        try { _kMmCm[t] = _vk.LoadEmbedded($"qmatmat_wmma_i8_q{t}", 3, 12, 1u << 2, requiredSubgroupSize: 32); _kMmCmIsI8[t] = true; }
+                        catch (Exception ex)
+                        {
+                            GlacierDiagnostics.LogInformation($"[Vulkan Q35 WMMA] Failed to load qmatmat_wmma_i8_q{t}: {ex.Message}");
+                            _kMmCm[t] = null; _kMmCmIsI8[t] = false;
+                        }
+                    }
+                    if (_kMmCm[t] == null && HasEmbeddedShader($"qmatmat_wmma_q{t}"))
+                    {
+                        try { _kMmCm[t] = _vk.LoadEmbedded($"qmatmat_wmma_q{t}", 3, 12, 1u << 2); _kMmCmIsI8[t] = false; }
+                        catch { _kMmCm[t] = null; }
+                    }
+                }
                 if (HasEmbeddedShader($"embed_batch_q{t}")) _kEmbedB[t] = _vk.LoadEmbedded($"embed_batch_q{t}", 3, 8, 1u << 1);
+                if (HasEmbeddedShader($"qmatmat_moe_grouped_q{t}")) _kQmmMoe[t] = _vk.LoadEmbedded($"qmatmat_moe_grouped_q{t}", 9, 16, 1u << 2);
+                if (loadQ8Wmma && HasEmbeddedShader($"qmatmat_moe_wmma_q8_q{t}"))
+                {
+                    try
+                    {
+                        _kQmmMoeWmmaQ8[t] = _vk.LoadEmbedded($"qmatmat_moe_wmma_q8_q{t}", 10, 16, 1u << 3, requiredSubgroupSize: 32);
+                        loadedMoeQ8Wmma++;
+                    }
+                    catch (Exception ex)
+                    {
+                        GlacierDiagnostics.LogInformation($"[Vulkan Q35 WMMA] Failed to load qmatmat_moe_wmma_q8_q{t}: {ex.Message}");
+                        _kQmmMoeWmmaQ8[t] = null;
+                    }
+                }
+                if (_enableWmmaPrefill && _ctx.HasCooperativeMatrix && _ctx.SupportsFloat16 &&
+                    (_ctx.SubgroupSize == 32 || _ctx.SubgroupSize == 64) && HasEmbeddedShader($"qmatmat_moe_wmma_q{t}"))
+                {
+                    try { _kQmmMoeWmma[t] = _vk.LoadEmbedded($"qmatmat_moe_wmma_q{t}", 9, 16, 1u << 2); }
+                    catch { _kQmmMoeWmma[t] = null; }
+                }
+                if (HasEmbeddedShader($"qmatvec_moe_gate_up_swiglu_q{t}")) _kMoeGateUpSwiglu[t] = _vk.LoadEmbedded($"qmatvec_moe_gate_up_swiglu_q{t}", 5, 12, 1u << 3);
             }
+            GlacierDiagnostics.LogInformation(
+                $"[Vulkan Q35 Batch] {_ctx.DeviceName} | Sg={_ctx.SubgroupSize} ReqSg32={_ctx.SupportsRequiredSubgroupSize32} CoopMatF16={_ctx.HasCooperativeMatrix} CoopMatI8Rdna3={_ctx.HasCooperativeMatrixInt8Rdna3} Q8Wmma={loadedQ8Wmma} MoeQ8Wmma={loadedMoeQ8Wmma}");
             _kF32 = _vk.LoadEmbedded("f32_matvec", 3, 8, 1u << 2);
             _kRms = _vk.LoadEmbedded("rmsnorm", 3, 12, 1u << 2);
             _kSwi = _vk.LoadEmbedded("elementwise_swiglu", 3, 4, 1u << 2);
@@ -218,14 +403,24 @@ public sealed unsafe class Qwen35VulkanModel : ID3D12Model, IHiddenStateSource
             _kRec = _vk.LoadEmbedded("gdn_rec", 7, 8, (1u << 5) | (1u << 6));
             _kTopk = _vk.LoadEmbedded("moe_topk", 3, 12, (1u << 1) | (1u << 2));
             _kComb = _vk.LoadEmbedded("moe_combine", 6, 12, 1u << 0);
-            _kPrep = _vk.LoadEmbedded("attn_prep", 9, 28, (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8));
-            _kDec = _vk.LoadEmbedded("attn_decode", 6, 20, (1u << 4) | (1u << 5));
+            if (HasEmbeddedShader("moe_topk_batch")) _kTopkB = _vk.LoadEmbedded("moe_topk_batch", 3, 12, (1u << 1) | (1u << 2));
+            if (HasEmbeddedShader("moe_group_tokens")) _kMoeGroup = _vk.LoadEmbedded("moe_group_tokens", 7, 8, (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6));
+            if (HasEmbeddedShader("moe_combine_batch")) _kCombB = _vk.LoadEmbedded("moe_combine_batch", 6, 16, 1u << 0);
+            _useFp16Kv = HasEmbeddedShader("attn_prep_f16") && HasEmbeddedShader("attn_decode_f16")
+                && (_qsaIndexers == null || HasEmbeddedShader("qsa_sparse_decode_f16"));
+            _kPrep = _vk.LoadEmbedded(_useFp16Kv ? "attn_prep_f16" : "attn_prep", 9, 28, (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8));
+            _kDec = _vk.LoadEmbedded(_useFp16Kv ? "attn_decode_f16" : "attn_decode", 6, 20, (1u << 4) | (1u << 5));
             _kF32Mm = _vk.LoadEmbedded("f32_matmat", 3, 12, 1u << 2);
             _kBiasBatch = _vk.LoadEmbedded("bias_add_batch", 2, 8, 1u << 0);
             _kCopy = _vk.LoadEmbedded("copy_f32", 2, 12, 1u << 1);
             _kConvB = _vk.LoadEmbedded("gdn_conv_b", 4, 8, (1u << 2) | (1u << 3));
             _kL2B = _vk.LoadEmbedded("gdn_l2_b", 1, 8, 1u << 0);
             _kRecB = _vk.LoadEmbedded("gdn_rec_b", 7, 16, (1u << 5) | (1u << 6));
+            if (HasEmbeddedShader("gdn_conv_chunk")) _kConvChunk = _vk.LoadEmbedded("gdn_conv_chunk", 4, 8, (1u << 2) | (1u << 3));
+            if (HasEmbeddedShader("gdn_rec_chunk")) _kRecChunk = _vk.LoadEmbedded("gdn_rec_chunk", 7, 16, (1u << 5) | (1u << 6));
+            if (HasEmbeddedShader("gdn_conv_chunk_snap")) _kConvChunkSnap = _vk.LoadEmbedded("gdn_conv_chunk_snap", 5, 12, (1u << 2) | (1u << 3) | (1u << 4));
+            if (HasEmbeddedShader("gdn_rec_chunk_snap")) _kRecChunkSnap = _vk.LoadEmbedded("gdn_rec_chunk_snap", 8, 20, (1u << 5) | (1u << 6) | (1u << 7));
+            LoadQwen4ExpKernels();
             if (weights.HasTrellisWeights && HasEmbeddedShader("trellis_gemv"))
             {
                 _kTrlPre = _vk.LoadEmbedded("trellis_pre_rht", 5, 16, 1u << 3);
@@ -240,19 +435,41 @@ public sealed unsafe class Qwen35VulkanModel : ID3D12Model, IHiddenStateSource
                     : "trellis_gemv_splitk";
                 if (HasEmbeddedShader(splitKName))
                     _kTrlGemvSplitK = _vk.LoadEmbedded(splitKName, 3, 12, 1u << 2);
+                string gemmName = _ctx.SupportsIntegerDotProduct && HasEmbeddedShader("trellis_gemm_dp4a")
+                    ? "trellis_gemm_dp4a"
+                    : "trellis_gemm";
+                if (HasEmbeddedShader(gemmName))
+                    _kTrlGemm = _vk.LoadEmbedded(gemmName, 3, 16, 1u << 2);
+                if (_ctx.HasCooperativeMatrix && _ctx.SupportsFloat16 && _ctx.SubgroupSize == 64 && HasEmbeddedShader("trellis_gemm_cm"))
+                {
+                    try
+                    {
+                        _kTrlGemmCm = _vk.LoadEmbedded("trellis_gemm_cm", 3, 16, 1u << 2);
+                    }
+                    catch
+                    {
+                        _kTrlGemmCm = null;
+                    }
+                }
                 _kTrlPost = _vk.LoadEmbedded("trellis_post_rht", 3, 16, 1u << 2);
                 if (_ctx.SupportsSubgroupShuffle && HasEmbeddedShader("trellis_post_rht_128"))
                     _kTrlPost128 = _vk.LoadEmbedded("trellis_post_rht_128", 3, 16, 1u << 2);
+                string fusedPostName = _ctx.SupportsIntegerDotProduct && HasEmbeddedShader("trellis_gemv_post128_dp4a")
+                    ? "trellis_gemv_post128_dp4a"
+                    : "trellis_gemv_post128";
+                if (_ctx.SupportsSubgroupShuffle && HasEmbeddedShader(fusedPostName))
+                    _kTrlGemvPost128 = _vk.LoadEmbedded(fusedPostName, 4, 16, 1u << 3);
                 _kTrlGather = _vk.LoadEmbedded("trellis_gather_f32", 3, 4, 1u << 2);
                 _gTrlDummyIdx = _vk.Alloc(16);
                 _gTrlDummyIdx.Zero();
             }
 
-            _gLogits = _vk.Alloc((long)_vocab * 4);
+            _gLogits = _vk.AllocDeviceOnly((long)_vocab * 4);
             Build();
         }
         catch
         {
+            DisposeQwen4Exp();
             _vk.Dispose();
             _ctx.Dispose();
             throw;
@@ -350,6 +567,7 @@ public sealed unsafe class Qwen35VulkanModel : ID3D12Model, IHiddenStateSource
         var kPre = usePre128 ? _kTrlPre128! : _kTrlPre!;
         int kt = tm.K >> 4;
         bool useSplitK = tm.N <= 6144 && kt >= 64 && _kTrlGemvSplitK != null;
+        bool useFusedPost128 = _kTrlGemvPost128 != null && tm.RowsKind == 1 && tm.RowsBlock == 128 && (tm.N & 127) == 0 && !useSplitK;
         var kGemv = useSplitK ? _kTrlGemvSplitK! : _kTrlGemv!;
         bool usePost128 = tm.RowsKind == 1 && tm.RowsBlock == 128 && _kTrlPost128 != null;
         var kPost = usePost128 ? _kTrlPost128! : _kTrlPost!;
@@ -369,19 +587,33 @@ public sealed unsafe class Qwen35VulkanModel : ID3D12Model, IHiddenStateSource
             Push = new uint[] { (uint)tm.K, (uint)tm.ColsKind, (uint)tm.ColsBlock, tm.HasPin ? 1u : 0u },
             Gx = preGrid
         });
-        list.Add(new Op
+        if (useFusedPost128)
         {
-            Name = useSplitK ? $"trl_gemv_sk b{tm.Bits} K{tm.K} N{tm.N}" : $"trl_gemv b{tm.Bits} K{tm.K} N{tm.N}",
-            K = kGemv,
-            Set = _vk.MakeSet(kGemv, tm.CodeWords, xRot, yRot),
-            Push = new uint[] { (uint)tm.K, (uint)tm.N, (uint)tm.Bits },
-            Gx = gemvGrid
-        });
-        list.Add(new Op
+            list.Add(new Op
+            {
+                Name = $"trl_gemv_post128 b{tm.Bits} K{tm.K} N{tm.N}",
+                K = _kTrlGemvPost128!,
+                Set = _vk.MakeSet(_kTrlGemvPost128!, tm.CodeWords, xRot, tm.Post, yTarget),
+                Push = new uint[] { (uint)tm.K, (uint)tm.N, (uint)tm.Bits, (uint)(tm.HasPout ? 0 : outOffset) },
+                Gx = (uint)(tm.N / 128)
+            });
+        }
+        else
         {
-            Name = usePost128 ? $"trl_post128 N{tm.N}" : $"trl_post N{tm.N}", K = kPost, Set = _vk.MakeSet(kPost, yRot, tm.Post, yTarget),
-            Push = new uint[] { (uint)tm.N, (uint)tm.RowsKind, (uint)tm.RowsBlock, (uint)(tm.HasPout ? 0 : outOffset) }, Gx = postGrid
-        });
+            list.Add(new Op
+            {
+                Name = useSplitK ? $"trl_gemv_sk b{tm.Bits} K{tm.K} N{tm.N}" : $"trl_gemv b{tm.Bits} K{tm.K} N{tm.N}",
+                K = kGemv,
+                Set = _vk.MakeSet(kGemv, tm.CodeWords, xRot, yRot),
+                Push = new uint[] { (uint)tm.K, (uint)tm.N, (uint)tm.Bits },
+                Gx = gemvGrid
+            });
+            list.Add(new Op
+            {
+                Name = usePost128 ? $"trl_post128 N{tm.N}" : $"trl_post N{tm.N}", K = kPost, Set = _vk.MakeSet(kPost, yRot, tm.Post, yTarget),
+                Push = new uint[] { (uint)tm.N, (uint)tm.RowsKind, (uint)tm.RowsBlock, (uint)(tm.HasPout ? 0 : outOffset) }, Gx = postGrid
+            });
+        }
         if (tm.HasPout)
         {
             var kGather = _kTrlGather!;
@@ -393,7 +625,66 @@ public sealed unsafe class Qwen35VulkanModel : ID3D12Model, IHiddenStateSource
         }
     }
 
-    private void AddMv(List<Op> list, Mat m, VulkanCompute.GBuf x, VulkanCompute.GBuf y)
+    private static int Q8GemvKAlignMask(GgufType t) => t is GgufType.Q4_K or GgufType.Q5_K or GgufType.Q6_K ? 255 : 31;
+    private static int Q8WmmaKAlignMask(GgufType t) => t is GgufType.Q4_K or GgufType.Q5_K or GgufType.Q6_K ? 255 : 63;
+
+    private bool CanUseQ8Mv(Mat? m)
+    {
+        if (m == null || m.Trellis != null || m.Banded != null || _gQ8Q == null || _gQ8D == null || _kQuantQ8_1 == null || !_enableVkQ8Gemv)
+            return false;
+        int qi = QIdx(m.Type);
+        return (uint)qi < (uint)_kMvQ8.Length && _kMvQ8[qi] != null && (m.K & Q8GemvKAlignMask(m.Type)) == 0;
+    }
+
+    private bool CanUseQ8B5(Mat? m)
+    {
+        if (m == null || m.Trellis != null || m.Banded != null || _kQuantQ8_1 == null || !_enableVkQ8Gemv)
+            return false;
+        int qi = QIdx(m.Type);
+        return (uint)qi < (uint)_kMmB5Q8.Length && _kMmB5Q8[qi] != null && (m.K & Q8GemvKAlignMask(m.Type)) == 0;
+    }
+
+    private bool CanUseQ8Wmma(Mat? m)
+    {
+        if (m == null || m.Trellis != null || m.Banded != null || _kQuantQ8_1 == null || !_enableVkQ8Gemm)
+            return false;
+        int qi = QIdx(m.Type);
+        return (uint)qi < (uint)_kMmCmQ8_128.Length && _kMmCmQ8_128[qi] != null && (m.K & Q8WmmaKAlignMask(m.Type)) == 0;
+    }
+
+    private bool CanUseMoeQ8Wmma(GgufType t, int k)
+    {
+        if (_kQuantQ8_1 == null || !_enableVkQ8Gemm)
+            return false;
+        int qi = QIdx(t);
+        return (uint)qi < (uint)_kQmmMoeWmmaQ8.Length && _kQmmMoeWmmaQ8[qi] != null && (k & Q8WmmaKAlignMask(t)) == 0;
+    }
+
+    private bool NeedsQ8Batch(Mat? m, int b) =>
+        (b >= 16 && CanUseQ8Wmma(m)) || (b >= 2 && b <= 5 && CanUseQ8B5(m));
+
+    private void AddQuantQ8(List<Op> list, VulkanCompute.GBuf x, int k)
+    {
+        if (_kQuantQ8_1 == null || _gQ8Q == null || _gQ8D == null || (k & 31) != 0)
+            return;
+        list.Add(new Op
+        {
+            Name = $"quant_q8_1 K{k}",
+            K = _kQuantQ8_1,
+            Set = _vk.MakeSet(_kQuantQ8_1, x, _gQ8Q, _gQ8D),
+            Push = new uint[] { (uint)k, 1u },
+            Gx = (uint)(((k >> 5) + 31) / 32)
+        });
+    }
+
+    private void DispatchQuantQ8(IntPtr set, int k, int b)
+    {
+        if (set == IntPtr.Zero || _kQuantQ8_1 == null || (k & 31) != 0)
+            return;
+        _vk.Dispatch(_kQuantQ8_1, set, new uint[] { (uint)k, (uint)b }, (uint)(((b * (k >> 5)) + 31) / 32));
+    }
+
+    private void AddMv(List<Op> list, Mat m, VulkanCompute.GBuf x, VulkanCompute.GBuf y, bool useQ8 = false)
     {
         if (m.Banded != null)
         {
@@ -418,7 +709,7 @@ public sealed unsafe class Qwen35VulkanModel : ID3D12Model, IHiddenStateSource
             AddTrellisMvOps(list, m.Trellis, x, y);
             return;
         }
-        list.Add(Mv(m, x, y));
+        list.Add(Mv(m, x, y, useQ8));
     }
 
     private static VulkanCompute.GBuf RequireBuf([NotNull] Mat? mat, string name)
@@ -428,10 +719,21 @@ public sealed unsafe class Qwen35VulkanModel : ID3D12Model, IHiddenStateSource
         return mat.Buf ?? throw new NotSupportedException($"Vulkan matrix '{name}' ({mat.Type}) does not have a linear GPU buffer.");
     }
 
-    private Op Mv(Mat m, VulkanCompute.GBuf x, VulkanCompute.GBuf y)
+    private Op Mv(Mat m, VulkanCompute.GBuf x, VulkanCompute.GBuf y, bool useQ8 = false)
     {
-        var k = _kMv[QIdx(m.Type)];
         int groups = (m.N + 3) / 4;
+        if (useQ8 && CanUseQ8Mv(m))
+        {
+            var kQ8 = _kMvQ8[QIdx(m.Type)]!;
+            return new Op
+            {
+                Name = $"mv_q8_{m.Type} K{m.K} N{m.N}", K = kQ8,
+                Set = _vk.MakeSet(kQ8, RequireBuf(m, nameof(m)), _gQ8Q!, _gQ8D!, y),
+                Push = new uint[] { (uint)m.K, (uint)m.N },
+                Gx = (uint)Math.Min(groups, 32768), Gy = (uint)((groups + 32767) / 32768)
+            };
+        }
+        var k = _kMv[QIdx(m.Type)];
         return new Op
         {
             Name = $"mv_{m.Type} K{m.K} N{m.N}", K = k, Set = _vk.MakeSet(k, RequireBuf(m, nameof(m)), x, y),
@@ -473,777 +775,9 @@ public sealed unsafe class Qwen35VulkanModel : ID3D12Model, IHiddenStateSource
         Name = "add", K = _kAdd, Set = _vk.MakeSet(_kAdd, a, b, b), Push = new uint[] { (uint)n }, Gx = (uint)((n + 255) / 256)
     };
 
-    private void Build()
-    {
-        var w = _w;
-        int dim = _dim, nL = w.BlockCount, nH = w.HeadCount, nKv = w.HeadCountKv;
-        int qDim = nH * HeadDim, kvDim = nKv * HeadDim;
-        int nK = w.SsmGroupCount, nV = w.SsmTimeStepRank, ch = (2 * nK + nV) * StateDim, inner = w.SsmInnerSize;
-        int E = w.ExpertCount, topK = Math.Max(1, w.ExpertUsedCount), F = w.ExpertFeedForwardLength, ffn = w.FeedForwardLength;
-        int sFmax = F * 2;
-        for (int l = 0; l < nL; l++)
-            if (w.Layers[l].IsMoe && w.Gguf.TryGetTensor($"blk.{l}.ffn_gate_shexp.weight", out var tt) && tt != null)
-                sFmax = Math.Max(sFmax, (int)tt.Dimensions[1]);
-        int maxF = Math.Max(Math.Max(F * topK, sFmax), ffn);
-        _maxFfn = maxF;
-
-        // ---- shared activations / scratch ----
-        var gX = _vk.Alloc(dim * 4L); _gX = gX; var gNorm = _vk.AllocDeviceOnly(dim * 4L); _gNorm = gNorm; var gProj = _vk.AllocDeviceOnly(dim * 4L);
-        var gQkv = _vk.AllocDeviceOnly(ch * 4L); var gZ = _vk.AllocDeviceOnly(inner * 4L); var gAlpha = _vk.AllocDeviceOnly(nV * 4L); var gBeta = _vk.AllocDeviceOnly(nV * 4L);
-        var gConvOut = _vk.AllocDeviceOnly(ch * 4L); var gY = _vk.AllocDeviceOnly(inner * 4L); var gGated = _vk.AllocDeviceOnly(inner * 4L);
-        var gQFull = _vk.AllocDeviceOnly(2L * qDim * 4); var gK = _vk.AllocDeviceOnly(kvDim * 4L); var gV = _vk.AllocDeviceOnly(kvDim * 4L);
-        var gQ = _vk.AllocDeviceOnly(qDim * 4L); var gGate = _vk.AllocDeviceOnly(qDim * 4L); var gAttnOut = _vk.AllocDeviceOnly(qDim * 4L);
-        var gScores = _vk.AllocDeviceOnly((long)nH * _maxSeq * 4);
-        var gIdx = _vk.AllocDeviceOnly(topK * 4L); var gTw = _vk.AllocDeviceOnly(topK * 4L);
-        var gGateOut = _vk.AllocDeviceOnly(maxF * 4L); var gUpOut = _vk.AllocDeviceOnly(maxF * 4L); var gAct = _vk.AllocDeviceOnly(maxF * 4L);
-        var gDownOut = _vk.AllocDeviceOnly((long)topK * dim * 4);
-        var gSg = _vk.AllocDeviceOnly(sFmax * 4L); var gSu = _vk.AllocDeviceOnly(sFmax * 4L); var gSAct = _vk.AllocDeviceOnly(sFmax * 4L); var gSd = _vk.AllocDeviceOnly(dim * 4L);
-        var gDummy = _vk.AllocDeviceOnly(dim * 4L);
-        var gRouterLogits = _vk.AllocDeviceOnly(Math.Max(E, 1) * 4L);
-        if (w.HasTrellisWeights)
-        {
-            int trlMax = Math.Max(Math.Max(Math.Max(dim, maxF), Math.Max(ch, 2 * qDim)), 20480);
-            _gTrlXRot = _vk.AllocDeviceOnly(trlMax * 4L);
-            _gTrlYRot = _vk.AllocDeviceOnly(Math.Max(trlMax, _vocab) * 4L);
-            _gTrlYScaled = _vk.AllocDeviceOnly(Math.Max(trlMax, _vocab) * 4L);
-            if (w.Gguf.TrellisLmHeadBands > 0)
-                _gTrlBandRaw = _vk.AllocDeviceOnly((long)_vocab * 4L);
-        }
-
-        // ---- output head ----
-        // Allocation order matters on unified-memory APUs: the first ~0.9 GB of GPU allocations are placed in the (fast) UMA
-        // frame-buffer carve-out; everything after that lands in system-memory GTT, which streams several times slower.
-        // The output head is read in full on every token, so it is allocated first; the embedding table (a one-row gather)
-        // is allocated last. See docs/VULKAN_BACKEND.md.
-        var outNorm = UploadF32(w.OutNormWeight, dim);
-        var outMat = UploadMat(w.OutWeight, w.OutType, dim, _vocab);
-
-        // ---- layers ----
-        float scale = 1f / MathF.Sqrt(HeadDim);
-        for (int l = 0; l < nL; l++)
-        {
-            var L = w.Layers[l];
-            if (l % 4 == 0 || l == nL - 1)
-                GlacierDiagnostics.LogInformation($"[Vulkan GPU] Uploading {w.Gguf.Architecture} weights: layer {l + 1}/{nL}...");
-
-            var attnNorm = UploadF32(L.AttnNormWeight, dim);
-            var ffnNorm = UploadF32(L.FfnNormWeight, dim);
-            var meta = new BatchLayerMeta { AttnNorm = attnNorm, FfnNorm = ffnNorm, IsGdn = L.IsGdn, IsMoe = L.IsMoe, FfnDim = ffn };
-            _layerOps.Add(Rms(gX, attnNorm, gNorm, dim, 1));
-
-            if (L.IsGdn)
-            {
-                if (L.SsmConv1dWeight == null)
-                {
-                    throw new InvalidDataException($"Missing SsmConv1dWeight for GDN layer {l}.");
-                }
-
-                var qkv = UploadMat(L.QkvWeight, L.QkvType, dim, ch);
-                var gate = UploadMat(L.AttnGateWeight, L.AttnGateType, dim, inner);
-                var alphaW = UploadSmallMatrixAsF32(L.SsmAlphaWeight, L.SsmAlphaType, dim, nV);
-                var betaW = UploadSmallMatrixAsF32(L.SsmBetaWeight, L.SsmBetaType, dim, nV);
-                var convW = UploadF32(L.SsmConv1dWeight, (long)ch * ConvKernel);
-                var aW = UploadF32(L.SsmAWeight, nV);
-                var dtBias = UploadF32(L.SsmDtBias, nV);
-                var ssmNorm = UploadF32(L.SsmNormWeight, StateDim);
-                var outW = UploadMat(L.SsmOutWeight, L.SsmOutType, inner, dim);
-
-                var convState = _vk.Alloc(ch * 3L * 4); convState.Zero();
-                var recState = _vk.Alloc((long)nV * StateDim * StateDim * 4); recState.Zero();
-                _states.Add((convState, recState));
-
-                meta.Qkv = qkv; meta.Gate = gate; meta.AlphaW = alphaW; meta.BetaW = betaW;
-                meta.ConvW = convW; meta.ConvState = convState; meta.AW = aW; meta.DtBias = dtBias;
-                meta.SsmNorm = ssmNorm; meta.RecState = recState; meta.OutW = outW;
-
-                AddMv(_layerOps, qkv, gNorm, gQkv);
-                if (L.QkvBias != null)
-                {
-                    var qkvBias = UploadF32(L.QkvBias, ch);
-                    meta.QkvBias = qkvBias;
-                    _layerOps.Add(Add(gQkv, qkvBias, ch));
-                }
-                AddMv(_layerOps, gate, gNorm, gZ);
-                _layerOps.Add(MvF32(alphaW, dim, nV, gNorm, gAlpha));
-                _layerOps.Add(MvF32(betaW, dim, nV, gNorm, gBeta));
-                _layerOps.Add(new Op { Name = "gdn_conv", K = _kConv, Set = _vk.MakeSet(_kConv, gQkv, convW, convState, gConvOut), Push = new uint[] { (uint)ch }, Gx = (uint)((ch + 255) / 256) });
-                _layerOps.Add(new Op { Name = "gdn_l2", K = _kL2, Set = _vk.MakeSet(_kL2, gConvOut), Push = new uint[] { (uint)nK }, Gx = (uint)nK });
-                _layerOps.Add(new Op { Name = "gdn_rec", K = _kRec, Set = _vk.MakeSet(_kRec, gConvOut, gAlpha, gBeta, dtBias, aW, recState, gY), Push = new uint[] { (uint)nK, (uint)nV }, Gx = (uint)nV });
-                _layerOps.Add(Rms(gY, ssmNorm, gY, StateDim, nV));
-                _layerOps.Add(Swiglu(gZ, gY, gGated, inner));
-                AddMv(_layerOps, outW, gGated, gProj);
-                _layerOps.Add(Add(gX, gProj, dim));
-            }
-            else
-            {
-                var qW = UploadMat(L.QWeight, L.QType, dim, 2 * qDim);
-                var kW = UploadMat(L.KWeight, L.KType, dim, kvDim);
-                var vW = UploadMat(L.VWeight, L.VType, dim, kvDim);
-                var oW = UploadMat(L.AttnOutWeight, L.AttnOutType, qDim, dim);
-                var qNorm = UploadF32(L.AttnQNormWeight, HeadDim);
-                var kNorm = UploadF32(L.AttnKNormWeight, HeadDim);
-                var kCache = _vk.AllocDeviceOnly((long)nKv * _maxSeq * HeadDim * 4);
-                var vCache = _vk.AllocDeviceOnly((long)nKv * _maxSeq * HeadDim * 4);
-
-                meta.QW = qW; meta.KW = kW; meta.VW = vW; meta.OW = oW;
-                meta.QNorm = qNorm; meta.KNorm = kNorm; meta.KCache = kCache; meta.VCache = vCache;
-
-                AddMv(_layerOps, qW, gNorm, gQFull);
-                AddMv(_layerOps, kW, gNorm, gK);
-                AddMv(_layerOps, vW, gNorm, gV);
-                if (L.QBias != null)
-                {
-                    var qBias = UploadF32(L.QBias, 2 * qDim);
-                    meta.QBias = qBias;
-                    _layerOps.Add(Add(gQFull, qBias, 2 * qDim));
-                }
-                if (L.KBias != null)
-                {
-                    var kBias = UploadF32(L.KBias, kvDim);
-                    meta.KBias = kBias;
-                    _layerOps.Add(Add(gK, kBias, kvDim));
-                }
-                if (L.VBias != null)
-                {
-                    var vBias = UploadF32(L.VBias, kvDim);
-                    meta.VBias = vBias;
-                    _layerOps.Add(Add(gV, vBias, kvDim));
-                }
-                _layerOps.Add(new Op
-                {
-                    Name = "attn_prep", K = _kPrep, Set = _vk.MakeSet(_kPrep, gQFull, gK, gV, qNorm, kNorm, gQ, gGate, kCache, vCache),
-                    Push = new uint[] { 0, (uint)nH, (uint)nKv, (uint)_maxSeq, (uint)w.RopeDimensionCount, VulkanCompute.F(w.RmsNormEps), VulkanCompute.F(w.RopeFreqBase) },
-                    Gx = (uint)(nH + 2 * nKv), Patch = Patch.Pos
-                });
-                _layerOps.Add(new Op
-                {
-                    Name = "attn_decode", K = _kDec, Set = _vk.MakeSet(_kDec, gQ, gGate, kCache, vCache, gScores, gAttnOut),
-                    Push = new uint[] { 0, (uint)nH, (uint)nKv, (uint)_maxSeq, VulkanCompute.F(scale) },
-                    Gx = (uint)nH, Patch = Patch.KvLen
-                });
-                AddMv(_layerOps, oW, gAttnOut, gProj);
-                if (L.AttnOutBias != null)
-                {
-                    var oBias = UploadF32(L.AttnOutBias, dim);
-                    meta.OBias = oBias;
-                    _layerOps.Add(Add(gProj, oBias, dim));
-                }
-                _layerOps.Add(Add(gX, gProj, dim));
-            }
-
-            // ---- FFN ----
-            _layerOps.Add(Rms(gX, ffnNorm, gNorm, dim, 1));
-            if (L.IsMoe)
-            {
-                meta.MoeOpsStart = _layerOps.Count;
-                var router = UploadF32(L.FfnGateInpWeight, (long)E * dim);
-                long gateSlice = (long)F * GgufTypes.GetRowBytes(L.FfnGateExpsType, dim);
-                long upSlice = (long)F * GgufTypes.GetRowBytes(L.FfnUpExpsType, dim);
-                long downSlice = (long)dim * GgufTypes.GetRowBytes(L.FfnDownExpsType, F);
-                var gateE = UploadMat(L.FfnGateExpsWeight, L.FfnGateExpsType, dim, E * F);
-                var upE = UploadMat(L.FfnUpExpsWeight, L.FfnUpExpsType, dim, E * F);
-                var downE = UploadMat(L.FfnDownExpsWeight, L.FfnDownExpsType, F, E * dim);
-                if (L.FfnGateExpsBias != null || L.FfnUpExpsBias != null || L.FfnDownExpsBias != null)
-                    throw new NotSupportedException("Vulkan runner does not support expert biases.");
-
-                int sF = F * 2;
-                if (w.Gguf.TryGetTensor($"blk.{l}.ffn_gate_shexp.weight", out var tShexp) && tShexp != null) sF = (int)tShexp.Dimensions[1];
-                var sgW = UploadMat(L.FfnGateShexpWeight, L.FfnGateShexpType, dim, sF);
-                var suW = UploadMat(L.FfnUpShexpWeight, L.FfnUpShexpType, dim, sF);
-                var sdW = UploadMat(L.FfnDownShexpWeight, L.FfnDownShexpType, sF, dim);
-                bool hasShGate = L.FfnGateInpShexpWeight != null;
-                var shGate = hasShGate ? UploadF32(L.FfnGateInpShexpWeight, dim) : gDummy;
-
-                _layerOps.Add(MvF32(router, dim, E, gNorm, gRouterLogits));
-                _layerOps.Add(new Op
-                {
-                    Name = "moe_topk", K = _kTopk, Set = _vk.MakeSet(_kTopk, gRouterLogits, gIdx, gTw),
-                    Push = new uint[] { (uint)E, (uint)topK, w.NormTopK ? 1u : 0u }, Gx = 1
-                });
-                _layerOps.Add(MvMoe(gateE, dim, F, gateSlice, 0, gNorm, gGateOut, gIdx, topK));
-                _layerOps.Add(MvMoe(upE, dim, F, upSlice, 0, gNorm, gUpOut, gIdx, topK));
-                _layerOps.Add(Swiglu(gGateOut, gUpOut, gAct, topK * F));
-                _layerOps.Add(MvMoe(downE, F, dim, downSlice, F, gAct, gDownOut, gIdx, topK));
-                _layerOps.Add(Mv(sgW, gNorm, gSg));
-                _layerOps.Add(Mv(suW, gNorm, gSu));
-                _layerOps.Add(Swiglu(gSg, gSu, gSAct, sF));
-                _layerOps.Add(Mv(sdW, gSAct, gSd));
-                _layerOps.Add(new Op
-                {
-                    Name = "moe_combine", K = _kComb, Set = _vk.MakeSet(_kComb, gX, gNorm, shGate, gDownOut, gTw, gSd),
-                    Push = new uint[] { (uint)dim, (uint)topK, hasShGate ? 1u : 0u }, Gx = 1
-                });
-                meta.MoeOpsCount = _layerOps.Count - meta.MoeOpsStart;
-            }
-            else
-            {
-                if (L.HasFusedGateUp)
-                {
-                    long rowBytes = GgufTypes.GetRowBytes(L.FfnUpType, dim);
-                    var gW = UploadMat(L.FfnUpWeight, L.FfnUpType, dim, ffn);
-                    var uW = UploadMat(L.FfnUpWeight + (long)ffn * rowBytes, L.FfnUpType, dim, ffn);
-                    var dW = UploadMat(L.FfnDownWeight, L.FfnDownType, ffn, dim);
-                    meta.GW = gW; meta.UW = uW; meta.DW = dW;
-                    AddMv(_layerOps, gW, gNorm, gGateOut);
-                    AddMv(_layerOps, uW, gNorm, gUpOut);
-                    if (L.FfnUpBias != null)
-                    {
-                        var gBias = UploadF32(L.FfnUpBias, ffn);
-                        _layerOps.Add(Add(gGateOut, gBias, ffn));
-                        var uBias = UploadF32(L.FfnUpBias + ffn, ffn);
-                        _layerOps.Add(Add(gUpOut, uBias, ffn));
-                        meta.GBias = gBias; meta.UBias = uBias;
-                    }
-                    _layerOps.Add(Swiglu(gGateOut, gUpOut, gAct, ffn));
-                    AddMv(_layerOps, dW, gAct, gProj);
-                    _layerOps.Add(Add(gX, gProj, dim));
-                }
-                else
-                {
-                    var gW = UploadMat(L.FfnGateWeight, L.FfnGateType, dim, ffn);
-                    var uW = UploadMat(L.FfnUpWeight, L.FfnUpType, dim, ffn);
-                    var dW = UploadMat(L.FfnDownWeight, L.FfnDownType, ffn, dim);
-                    meta.GW = gW; meta.UW = uW; meta.DW = dW;
-                    AddMv(_layerOps, gW, gNorm, gGateOut);
-                    AddMv(_layerOps, uW, gNorm, gUpOut);
-                    if (L.FfnUpBias != null)
-                    {
-                        var gBias = UploadF32(L.FfnUpBias, ffn);
-                        _layerOps.Add(Add(gGateOut, gBias, ffn));
-                        var uBias = UploadF32(L.FfnUpBias + ffn, ffn);
-                        _layerOps.Add(Add(gUpOut, uBias, ffn));
-                        meta.GBias = gBias; meta.UBias = uBias;
-                    }
-                    _layerOps.Add(Swiglu(gGateOut, gUpOut, gAct, ffn));
-                    AddMv(_layerOps, dW, gAct, gProj);
-                    _layerOps.Add(Add(gX, gProj, dim));
-                }
-            }
-            _batchMeta.Add(meta);
-        }
-
-        // ---- output head ----
-        _finalOps.Add(Rms(gX, outNorm, gNorm, dim, 1));
-        AddMv(_finalOps, outMat, gNorm, _gLogits);
-
-        // ---- embedding (allocated last: only one row is read per token; see the allocation-order note above) ----
-        if (GgufTypes.IsTrellis(w.EmbdType))
-        {
-            // Decode 1 embedding row on CPU (<0.05 ms) and upload 20 KB to _gX per token (saves ~0.8 GB VRAM!)
-            _hostTrellisEmb = new float[dim];
-        }
-        else
-        {
-            var embdBuf = _vk.AllocDeviceFrom(w.EmbdWeight, (long)_vocab * GgufTypes.GetRowBytes(w.EmbdType, dim));
-            _embdBuf = embdBuf;
-            _embedOps.Add(new Op
-            {
-                Name = "embed", K = _kEmbed[QIdx(w.EmbdType)], Set = _vk.MakeSet(_kEmbed[QIdx(w.EmbdType)], embdBuf, gX),
-                Push = new uint[] { (uint)dim, 0 }, Gx = 1, Patch = Patch.Token
-            });
-        }
-        GlacierDiagnostics.LogInformation($"[Vulkan GPU] Model ready on {_ctx.DeviceName}: {_embedOps.Count + _layerOps.Count + _finalOps.Count} dispatches per token (staging={_ctx.PreferDeviceLocalStaging}, dp4a={_ctx.SupportsIntegerDotProduct}, sgShfl={_ctx.SupportsSubgroupShuffle}).");
-        if (Environment.GetEnvironmentVariable("GLACIER_VK_PROFILE") == "1")
-        {
-            GlacierDiagnostics.LogInformation("[Vulkan GPU] ProfileReport:\n" + ProfileReport(5));
-        }
-    }
-
-    // ------------------------------------------------------------------ execution
-
-    private void Run(List<Op> ops, int token, int pos)
-    {
-        for (int i = 0; i < ops.Count; i++)
-        {
-            var op = ops[i];
-            switch (op.Patch)
-            {
-                case Patch.Pos: op.Push[0] = (uint)pos; break;
-                case Patch.KvLen: op.Push[0] = (uint)(pos + 1); break;
-                case Patch.Token: op.Push[1] = (uint)token; break;
-            }
-            _vk.Dispatch(op.K, op.Set, op.Push, op.Gx, op.Gy);
-        }
-    }
-
-
-    public int HiddenDim => _dim;
-    public int VocabSize => _vocab;
-    public bool SupportsPerStepVerificationSnapshots => _states.Count > 0;
-    public long StateSnapshotBytes
-    {
-        get
-        {
-            long total = 0;
-            foreach (var (conv, rec) in _states)
-            {
-                total += (long)conv.Size + (long)rec.Size;
-            }
-            return total;
-        }
-    }
-
-    public ReadOnlySpan<float> GetLastHiddenState() => _lastHidden;
-
-    public void CopyTokenEmbedding(int tokenId, Span<float> destination)
-    {
-        if ((uint)tokenId >= (uint)_vocab)
-            throw new ArgumentOutOfRangeException(nameof(tokenId), tokenId, "Token id outside vocabulary.");
-        if (destination.Length < _dim)
-            throw new ArgumentException($"Destination span length {destination.Length} < HiddenDim ({_dim}).", nameof(destination));
-
-        fixed (float* dst = destination)
-        {
-            Glacier.Inference.Quant.QuantKernels.ExtractEmbedding(_w.EmbdType, _w.EmbdWeight, tokenId, dst, _dim);
-        }
-    }
-
-    public void EnablePositionHistory()
-    {
-        _hiddenHistory ??= new float[(long)_maxSeq * _dim];
-        _historyValid ??= new bool[_maxSeq];
-        _historyEnabled = true;
-    }
-
-    public bool TryGetHiddenStateAt(int position, Span<float> destination)
-    {
-        if (!_historyEnabled || _hiddenHistory == null || _historyValid == null ||
-            (uint)position >= (uint)_maxSeq || !_historyValid[position] || destination.Length < _dim)
-        {
-            return false;
-        }
-
-        _hiddenHistory.AsSpan(position * _dim, _dim).CopyTo(destination.Slice(0, _dim));
-        return true;
-    }
-
-    /// <summary>
-    /// Runs one token through the model on the GPU. When <paramref name="computeLogits"/> is true and <paramref name="logits"/>
-    /// has at least <c>VocabSize</c> elements, the output logits are copied into it; otherwise the output head is skipped.
-    /// Not thread-safe: calls must be serialised.
-    /// </summary>
-    public void Forward(int token, int pos, Span<float> logits, bool computeLogits = true)
-    {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        if ((uint)pos >= (uint)_maxSeq) throw new ArgumentOutOfRangeException(nameof(pos), pos, $"Position exceeds MaxSeqLen ({_maxSeq}).");
-        if ((uint)token >= (uint)_vocab) throw new ArgumentOutOfRangeException(nameof(token), token, "Token id outside vocabulary.");
-        bool wantLogits = computeLogits && logits.Length >= _vocab;
-
-        if (_hostTrellisEmb != null)
-        {
-            fixed (float* dst = _hostTrellisEmb)
-            {
-                QuantKernels.ExtractEmbedding(_w.EmbdType, _w.EmbdWeight, token, dst, _dim);
-                _gX.UploadFrom(dst, (long)_dim * 4);
-            }
-        }
-
-        _vk.Begin();
-        if (_embedOps.Count > 0) Run(_embedOps, token, pos);
-        Run(_layerOps, token, pos);
-        if (wantLogits) Run(_finalOps, token, pos);
-        _vk.SubmitAndWait();
-
-        if (wantLogits)
-        {
-            fixed (float* p = logits) _gLogits.DownloadTo(p, (long)_vocab * 4);
-        }
-        if (wantLogits || _historyEnabled)
-        {
-            fixed (float* pHid = _lastHidden) _gX.DownloadTo(pHid, (long)_dim * 4);
-            if (_historyEnabled && _hiddenHistory != null && _historyValid != null)
-            {
-                _lastHidden.AsSpan().CopyTo(_hiddenHistory.AsSpan(pos * _dim, _dim));
-                _historyValid[pos] = true;
-            }
-        }
-    }
-
-    private void DispatchQmm(Mat m, IntPtr set, int b)
-    {
-        var kern = _kMm[QIdx(m.Type)];
-        int groups = (m.N + 3) / 4;
-        uint gx = (uint)Math.Min(groups, 32768);
-        uint gy = (uint)((b + 7) / 8);
-        uint gz = (uint)((groups + 32767) / 32768);
-        _vk.Dispatch(kern, set, new uint[] { (uint)m.K, (uint)m.N, (uint)b }, gx, gy, gz);
-    }
-
-    private void DispatchBiasBatch(IntPtr set, int len, int b)
-    {
-        uint gx = (uint)((len * b + 255) / 256);
-        _vk.Dispatch(_kBiasBatch, set, new uint[] { (uint)len, (uint)b }, gx);
-    }
-
-    private void EnsureBatchState()
-    {
-        if (_batchReady) return;
-        _batchReady = true;
-
-        var w = _w;
-        int dim = _dim, nH = w.HeadCount, nKv = w.HeadCountKv;
-        int qDim = nH * HeadDim, kvDim = nKv * HeadDim;
-        int nK = w.SsmGroupCount, nV = w.SsmTimeStepRank, ch = (2 * nK + nV) * StateDim, inner = w.SsmInnerSize;
-
-        _bTokens = _vk.Alloc(BatchMax * 4L);
-        _bX = _vk.AllocDeviceOnly((long)BatchMax * dim * 4L);
-        _bNorm = _vk.AllocDeviceOnly((long)BatchMax * dim * 4L);
-        _bProj = _vk.AllocDeviceOnly((long)BatchMax * dim * 4L);
-        _bQkv = _vk.AllocDeviceOnly((long)BatchMax * ch * 4L);
-        _bConvOut = _vk.AllocDeviceOnly((long)BatchMax * ch * 4L);
-        _bZ = _vk.AllocDeviceOnly((long)BatchMax * inner * 4L);
-        _bAlpha = _vk.AllocDeviceOnly((long)BatchMax * nV * 4L);
-        _bBeta = _vk.AllocDeviceOnly((long)BatchMax * nV * 4L);
-        _bY = _vk.AllocDeviceOnly((long)BatchMax * inner * 4L);
-        _bGated = _vk.AllocDeviceOnly((long)BatchMax * inner * 4L);
-        _bQFull = _vk.AllocDeviceOnly((long)BatchMax * 2L * qDim * 4L);
-        _bK = _vk.AllocDeviceOnly((long)BatchMax * kvDim * 4L);
-        _bV = _vk.AllocDeviceOnly((long)BatchMax * kvDim * 4L);
-        _bQ = _vk.AllocDeviceOnly((long)BatchMax * qDim * 4L);
-        _bGate = _vk.AllocDeviceOnly((long)BatchMax * qDim * 4L);
-        _bAttnOut = _vk.AllocDeviceOnly((long)BatchMax * qDim * 4L);
-        _bScores = _vk.AllocDeviceOnly((long)BatchMax * nH * _maxSeq * 4L);
-        _bGateOut = _vk.AllocDeviceOnly((long)BatchMax * _maxFfn * 4L);
-        _bUpOut = _vk.AllocDeviceOnly((long)BatchMax * _maxFfn * 4L);
-        _bAct = _vk.AllocDeviceOnly((long)BatchMax * _maxFfn * 4L);
-
-        _bEmbedSet = _vk.MakeSet(_kEmbedB[QIdx(w.EmbdType)], _embdBuf, _bX, _bTokens);
-        _bAddProjSet = _vk.MakeSet(_kAdd, _bX, _bProj, _bProj);
-        _bCopyBXToGX = _vk.MakeSet(_kCopy, _bX, _gX);
-        _bCopyBNormToGNorm = _vk.MakeSet(_kCopy, _bNorm, _gNorm);
-        _bCopyGXToBX = _vk.MakeSet(_kCopy, _gX, _bX);
-
-        foreach (var m in _batchMeta)
-        {
-            m.BAttnNormSet = _vk.MakeSet(_kRms, _bX, m.AttnNorm, _bNorm);
-            m.BFfnNormSet = _vk.MakeSet(_kRms, _bX, m.FfnNorm, _bNorm);
-
-            if (m.IsGdn)
-            {
-                var qkvBuf = RequireBuf(m.Qkv, nameof(m.Qkv));
-                var gateBuf = RequireBuf(m.Gate, nameof(m.Gate));
-                var outBuf = RequireBuf(m.OutW, nameof(m.OutW));
-                var kQkv = _kMm[QIdx(m.Qkv.Type)];
-                var kGate = _kMm[QIdx(m.Gate.Type)];
-                var kOut = _kMm[QIdx(m.OutW.Type)];
-                m.BQkvSet = _vk.MakeSet(kQkv, qkvBuf, _bNorm, _bQkv);
-                if (m.QkvBias != null) m.BQkvBiasSet = _vk.MakeSet(_kBiasBatch, _bQkv, m.QkvBias);
-                m.BGateSet = _vk.MakeSet(kGate, gateBuf, _bNorm, _bZ);
-                m.BAlphaSet = _vk.MakeSet(_kF32Mm, m.AlphaW!, _bNorm, _bAlpha);
-                m.BBetaSet = _vk.MakeSet(_kF32Mm, m.BetaW!, _bNorm, _bBeta);
-                m.BConvSet = _vk.MakeSet(_kConvB, _bQkv, m.ConvW!, m.ConvState!, _bConvOut);
-                m.BL2Set = _vk.MakeSet(_kL2B, _bConvOut);
-                m.BRecSet = _vk.MakeSet(_kRecB, _bConvOut, _bAlpha, _bBeta, m.DtBias!, m.AW!, m.RecState!, _bY);
-                m.BSsmNormSet = _vk.MakeSet(_kRms, _bY, m.SsmNorm!, _bY);
-                m.BSwiGdnSet = _vk.MakeSet(_kSwi, _bZ, _bY, _bGated);
-                m.BOutSet = _vk.MakeSet(kOut, outBuf, _bGated, _bProj);
-            }
-            else
-            {
-                var qBuf = RequireBuf(m.QW, nameof(m.QW));
-                var kBuf = RequireBuf(m.KW, nameof(m.KW));
-                var vBuf = RequireBuf(m.VW, nameof(m.VW));
-                var oBuf = RequireBuf(m.OW, nameof(m.OW));
-                m.BQSet = _vk.MakeSet(_kMm[QIdx(m.QW.Type)], qBuf, _bNorm, _bQFull);
-                m.BKSet = _vk.MakeSet(_kMm[QIdx(m.KW.Type)], kBuf, _bNorm, _bK);
-                m.BVSet = _vk.MakeSet(_kMm[QIdx(m.VW.Type)], vBuf, _bNorm, _bV);
-                if (m.QBias != null) m.BQBiasSet = _vk.MakeSet(_kBiasBatch, _bQFull, m.QBias);
-                if (m.KBias != null) m.BKBiasSet = _vk.MakeSet(_kBiasBatch, _bK, m.KBias);
-                if (m.VBias != null) m.BVBiasSet = _vk.MakeSet(_kBiasBatch, _bV, m.VBias);
-                m.BPrepSet = _vk.MakeSet(_kPrep, _bQFull, _bK, _bV, m.QNorm!, m.KNorm!, _bQ, _bGate, m.KCache!, m.VCache!);
-                m.BDecSet = _vk.MakeSet(_kDec, _bQ, _bGate, m.KCache!, m.VCache!, _bScores, _bAttnOut);
-                m.BOSet = _vk.MakeSet(_kMm[QIdx(m.OW.Type)], oBuf, _bAttnOut, _bProj);
-                if (m.OBias != null) m.BOBiasSet = _vk.MakeSet(_kBiasBatch, _bProj, m.OBias);
-            }
-
-            if (!m.IsMoe)
-            {
-                var gBuf = RequireBuf(m.GW, nameof(m.GW));
-                var uBuf = RequireBuf(m.UW, nameof(m.UW));
-                var dBuf = RequireBuf(m.DW, nameof(m.DW));
-                m.BGSet = _vk.MakeSet(_kMm[QIdx(m.GW.Type)], gBuf, _bNorm, _bGateOut);
-                m.BUSet = _vk.MakeSet(_kMm[QIdx(m.UW.Type)], uBuf, _bNorm, _bUpOut);
-                if (m.GBias != null) m.BGBiasSet = _vk.MakeSet(_kBiasBatch, _bGateOut, m.GBias);
-                if (m.UBias != null) m.BUBiasSet = _vk.MakeSet(_kBiasBatch, _bUpOut, m.UBias);
-                m.BSwiFfnSet = _vk.MakeSet(_kSwi, _bGateOut, _bUpOut, _bAct);
-                m.BDSet = _vk.MakeSet(_kMm[QIdx(m.DW.Type)], dBuf, _bAct, _bProj);
-            }
-        }
-    }
-
-    /// <summary>
-    /// Processes prompt tokens in batched chunks of up to 32 tokens with batched prefill projections,
-    /// full-attention prep/decode, and chunked GDN state stepping. Logits are computed for the final token only.
-    /// </summary>
-    public void ForwardBatch(ReadOnlySpan<int> tokens, int startPos, Span<float> logits, bool computeLogits = true)
-    {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        if (tokens.IsEmpty) return;
-        if ((uint)startPos >= (uint)_maxSeq || tokens.Length > _maxSeq - startPos)
-            throw new ArgumentOutOfRangeException(nameof(startPos), startPos, $"Sequence range [{startPos}, {startPos + tokens.Length}) exceeds MaxSeqLen ({_maxSeq}).");
-        for (int i = 0; i < tokens.Length; i++)
-        {
-            if ((uint)tokens[i] >= (uint)_vocab)
-                throw new ArgumentOutOfRangeException(nameof(tokens), tokens[i], "Token id outside vocabulary.");
-        }
-
-        if (_w.HasTrellisWeights)
-        {
-            for (int i = 0; i < tokens.Length; i++)
-            {
-                Forward(tokens[i], startPos + i, logits, computeLogits && i == tokens.Length - 1);
-            }
-            return;
-        }
-
-        if (tokens.Length == 1 || _historyEnabled || _kEmbedB[QIdx(_w.EmbdType)] == null)
-        {
-            for (int i = 0; i < tokens.Length; i++)
-            {
-                bool last = i == tokens.Length - 1;
-                Forward(tokens[i], startPos + i, last && computeLogits ? logits : Span<float>.Empty, last && computeLogits);
-            }
-            return;
-        }
-
-        EnsureBatchState();
-        bool wantLogits = computeLogits && logits.Length >= _vocab;
-
-        var w = _w;
-        int dim = _dim, nH = w.HeadCount, nKv = w.HeadCountKv;
-        int kvDim = nKv * HeadDim, qDim = nH * HeadDim;
-        int nK = w.SsmGroupCount, nV = w.SsmTimeStepRank, ch = (2 * nK + nV) * StateDim, inner = w.SsmInnerSize;
-        uint epsBits = VulkanCompute.F(w.RmsNormEps);
-        uint freqBits = VulkanCompute.F(w.RopeFreqBase);
-        uint scaleBits = VulkanCompute.F(1f / MathF.Sqrt(HeadDim));
-        uint gxDim = (uint)((dim + 255) / 256);
-
-        uint* tokUpload = stackalloc uint[BatchMax];
-        int offset = 0;
-        while (offset < tokens.Length)
-        {
-            int b = Math.Min(BatchMax, tokens.Length - offset);
-            int chunkPos = startPos + offset;
-            bool isLastChunk = offset + b == tokens.Length;
-
-            for (int i = 0; i < b; i++) tokUpload[i] = (uint)tokens[offset + i];
-            _bTokens!.UploadFrom(tokUpload, b * 4L);
-
-            _vk.Begin();
-            _vk.Dispatch(_kEmbedB[QIdx(w.EmbdType)], _bEmbedSet, new uint[] { (uint)dim, (uint)b }, (uint)b);
-
-            uint gxBDim = (uint)((b * dim + 255) / 256);
-            uint gxCh = (uint)((ch + 255) / 256);
-            uint gyB8 = (uint)((b + 7) / 8);
-
-            for (int l = 0; l < _batchMeta.Count; l++)
-            {
-                var m = _batchMeta[l];
-                _vk.Dispatch(_kRms, m.BAttnNormSet, new uint[] { (uint)dim, (uint)b, epsBits }, (uint)b);
-
-                if (m.IsGdn)
-                {
-                    DispatchQmm(m.Qkv!, m.BQkvSet, b);
-                    if (m.QkvBias != null) DispatchBiasBatch(m.BQkvBiasSet, ch, b);
-                    DispatchQmm(m.Gate!, m.BGateSet, b);
-                    _vk.Dispatch(_kF32Mm, m.BAlphaSet, new uint[] { (uint)dim, (uint)nV, (uint)b }, (uint)((nV + 3) / 4), gyB8);
-                    _vk.Dispatch(_kF32Mm, m.BBetaSet, new uint[] { (uint)dim, (uint)nV, (uint)b }, (uint)((nV + 3) / 4), gyB8);
-
-                    for (int t = 0; t < b; t++)
-                    {
-                        _vk.Dispatch(_kConvB, m.BConvSet, new uint[] { (uint)ch, (uint)t }, gxCh);
-                    }
-                    _vk.Dispatch(_kL2B, m.BL2Set, new uint[] { (uint)nK, (uint)ch }, (uint)nK, (uint)b);
-                    for (int t = 0; t < b; t++)
-                    {
-                        _vk.Dispatch(_kRecB, m.BRecSet, new uint[] { (uint)nK, (uint)nV, (uint)ch, (uint)t }, (uint)nV);
-                    }
-
-                    _vk.Dispatch(_kRms, m.BSsmNormSet, new uint[] { (uint)StateDim, (uint)(b * nV), epsBits }, (uint)(b * nV));
-                    _vk.Dispatch(_kSwi, m.BSwiGdnSet, new uint[] { (uint)(b * inner) }, (uint)((b * inner + 255) / 256));
-                    DispatchQmm(m.OutW!, m.BOutSet, b);
-                    _vk.Dispatch(_kAdd, _bAddProjSet, new uint[] { (uint)(b * dim) }, gxBDim);
-                }
-                else
-                {
-                    DispatchQmm(m.QW!, m.BQSet, b);
-                    DispatchQmm(m.KW!, m.BKSet, b);
-                    DispatchQmm(m.VW!, m.BVSet, b);
-                    if (m.QBias != null) DispatchBiasBatch(m.BQBiasSet, 2 * qDim, b);
-                    if (m.KBias != null) DispatchBiasBatch(m.BKBiasSet, kvDim, b);
-                    if (m.VBias != null) DispatchBiasBatch(m.BVBiasSet, kvDim, b);
-
-                    _vk.Dispatch(
-                        _kPrep,
-                        m.BPrepSet,
-                        new uint[] { (uint)chunkPos, (uint)nH, (uint)nKv, (uint)_maxSeq, (uint)w.RopeDimensionCount, epsBits, freqBits },
-                        (uint)(nH + 2 * nKv),
-                        (uint)b);
-                    _vk.Dispatch(
-                        _kDec,
-                        m.BDecSet,
-                        new uint[] { (uint)(chunkPos + 1), (uint)nH, (uint)nKv, (uint)_maxSeq, scaleBits },
-                        (uint)nH,
-                        (uint)b);
-                    DispatchQmm(m.OW!, m.BOSet, b);
-                    if (m.OBias != null) DispatchBiasBatch(m.BOBiasSet, dim, b);
-                    _vk.Dispatch(_kAdd, _bAddProjSet, new uint[] { (uint)(b * dim) }, gxBDim);
-                }
-
-                // FFN
-                _vk.Dispatch(_kRms, m.BFfnNormSet, new uint[] { (uint)dim, (uint)b, epsBits }, (uint)b);
-                if (m.IsMoe)
-                {
-                    for (int t = 0; t < b; t++)
-                    {
-                        _vk.Dispatch(_kCopy, _bCopyBXToGX, new uint[] { (uint)dim, (uint)(t * dim), 0u }, gxDim);
-                        _vk.Dispatch(_kCopy, _bCopyBNormToGNorm, new uint[] { (uint)dim, (uint)(t * dim), 0u }, gxDim);
-                        for (int oi = 0; oi < m.MoeOpsCount; oi++)
-                        {
-                            var op = _layerOps[m.MoeOpsStart + oi];
-                            _vk.Dispatch(op.K, op.Set, op.Push, op.Gx, op.Gy);
-                        }
-                        _vk.Dispatch(_kCopy, _bCopyGXToBX, new uint[] { (uint)dim, 0u, (uint)(t * dim) }, gxDim);
-                    }
-                }
-                else
-                {
-                    DispatchQmm(m.GW!, m.BGSet, b);
-                    DispatchQmm(m.UW!, m.BUSet, b);
-                    if (m.GBias != null) DispatchBiasBatch(m.BGBiasSet, m.FfnDim, b);
-                    if (m.UBias != null) DispatchBiasBatch(m.BUBiasSet, m.FfnDim, b);
-                    _vk.Dispatch(_kSwi, m.BSwiFfnSet, new uint[] { (uint)(b * m.FfnDim) }, (uint)((b * m.FfnDim + 255) / 256));
-                    DispatchQmm(m.DW!, m.BDSet, b);
-                    _vk.Dispatch(_kAdd, _bAddProjSet, new uint[] { (uint)(b * dim) }, gxBDim);
-                }
-
-                // Flush periodically on deep models (e.g. 64-layer 27B) so a single vkQueueSubmit never trips AMDGPU's ~2s CS watchdog.
-                if ((l & 7) == 7 && l + 1 < _batchMeta.Count)
-                {
-                    _vk.SubmitAndWait();
-                    _vk.Begin();
-                }
-            }
-
-            if (isLastChunk)
-            {
-                _vk.Dispatch(_kCopy, _bCopyBXToGX, new uint[] { (uint)dim, (uint)((b - 1) * dim), 0u }, gxDim);
-                if (wantLogits)
-                {
-                    Run(_finalOps, tokens[^1], startPos + tokens.Length - 1);
-                }
-            }
-
-            _vk.SubmitAndWait();
-            offset += b;
-        }
-
-        if (wantLogits)
-        {
-            fixed (float* p = logits) _gLogits.DownloadTo(p, (long)_vocab * 4);
-            fixed (float* pHid = _lastHidden) _gX.DownloadTo(pHid, (long)_dim * 4);
-        }
-    }
-
-    public void SaveRecurrentState(Span<byte> destination)
-    {
-        long required = StateSnapshotBytes;
-        if (destination.Length < required)
-            throw new ArgumentException($"Destination span length {destination.Length} < required {required} bytes.", nameof(destination));
-        if (required == 0) return;
-
-        long offset = 0;
-        fixed (byte* p = destination)
-        {
-            foreach (var (conv, rec) in _states)
-            {
-                conv.DownloadTo(p + offset, (long)conv.Size);
-                offset += (long)conv.Size;
-                rec.DownloadTo(p + offset, (long)rec.Size);
-                offset += (long)rec.Size;
-            }
-        }
-    }
-
-    public void RestoreRecurrentState(ReadOnlySpan<byte> snapshot)
-    {
-        long required = StateSnapshotBytes;
-        if (snapshot.Length < required)
-            throw new ArgumentException($"Snapshot span length {snapshot.Length} < required {required} bytes.", nameof(snapshot));
-        if (required == 0) return;
-
-        long offset = 0;
-        fixed (byte* p = snapshot)
-        {
-            foreach (var (conv, rec) in _states)
-            {
-                conv.UploadFrom(p + offset, (long)conv.Size);
-                offset += (long)conv.Size;
-                rec.UploadFrom(p + offset, (long)rec.Size);
-                offset += (long)rec.Size;
-            }
-        }
-    }
-
-    public void VerifyBatch(
-        ReadOnlySpan<int> tokens,
-        int startPos,
-        Span<int> predictedTokens,
-        byte[][]? perStepSnapshots = null)
-    {
-        if (tokens.IsEmpty) return;
-        if (predictedTokens.Length < tokens.Length)
-            throw new ArgumentException($"predictedTokens length {predictedTokens.Length} < tokens length {tokens.Length}.", nameof(predictedTokens));
-
-        float[] row = new float[_vocab];
-        long snapBytes = perStepSnapshots != null ? StateSnapshotBytes : 0L;
-        for (int t = 0; t < tokens.Length; t++)
-        {
-            Forward(tokens[t], startPos + t, row, computeLogits: true);
-            int bestId = 0;
-            float bestVal = row[0];
-            for (int v = 1; v < _vocab; v++)
-            {
-                if (row[v] > bestVal)
-                {
-                    bestVal = row[v];
-                    bestId = v;
-                }
-            }
-            predictedTokens[t] = bestId;
-            if (perStepSnapshots != null && t < perStepSnapshots.Length && perStepSnapshots[t] != null && snapBytes > 0)
-            {
-                SaveRecurrentState(perStepSnapshots[t]);
-            }
-        }
-    }
-
-    public void VerifyBatchLogits(
-        ReadOnlySpan<int> tokens,
-        int startPos,
-        Span<float> flatLogits,
-        int vocabStride,
-        byte[][]? perStepSnapshots = null)
-    {
-        if (tokens.IsEmpty) return;
-        if (vocabStride < _vocab)
-            throw new ArgumentException($"vocabStride ({vocabStride}) must be >= VocabSize ({_vocab}).", nameof(vocabStride));
-        if (flatLogits.Length < (tokens.Length - 1) * vocabStride + _vocab)
-            throw new ArgumentException("flatLogits buffer is too small.", nameof(flatLogits));
-
-        long snapBytes = perStepSnapshots != null ? StateSnapshotBytes : 0L;
-        for (int t = 0; t < tokens.Length; t++)
-        {
-            Forward(tokens[t], startPos + t, flatLogits.Slice(t * vocabStride, _vocab), computeLogits: true);
-            if (perStepSnapshots != null && t < perStepSnapshots.Length && perStepSnapshots[t] != null && snapBytes > 0)
-            {
-                SaveRecurrentState(perStepSnapshots[t]);
-            }
-        }
-    }
-
     public void ResetKvCache()
     {
+        _mtpFusedGreedyReady = false;
         // KV positions are overwritten as new tokens are processed and attention only reads [0, pos],
         // so only the recurrent / convolution states need clearing.
         foreach (var (conv, rec) in _states)
@@ -1252,7 +786,10 @@ public sealed unsafe class Qwen35VulkanModel : ID3D12Model, IHiddenStateSource
             rec.Zero();
         }
         Array.Clear(_lastHidden);
+        _lastHiddenDirty = false;
         if (_historyValid != null) Array.Clear(_historyValid);
+        ResetGpuMtpState();
+        ResetQwen4ExpState();
     }
 
     /// <summary>
@@ -1270,6 +807,19 @@ public sealed unsafe class Qwen35VulkanModel : ID3D12Model, IHiddenStateSource
         {
             foreach (var op in list)
             {
+                if (op.TieredMoeLayer >= 0)
+                {
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    ExecuteTieredCpuMoe(op.TieredMoeLayer);
+                    sw.Stop();
+                    totals.TryGetValue(op.Name, out var ct);
+                    totals[op.Name] = (ct.Count + 1, ct.Ms + sw.Elapsed.TotalMilliseconds);
+                    continue;
+                }
+                if (op.PleLayer >= 0 || op.QsaLayer >= 0)
+                {
+                    continue;
+                }
                 switch (op.Patch)
                 {
                     case Patch.Pos: op.Push[0] = (uint)pos; break;
@@ -1299,6 +849,9 @@ public sealed unsafe class Qwen35VulkanModel : ID3D12Model, IHiddenStateSource
     {
         if (_disposed) return;
         _disposed = true;
+        _deviceSampler?.Dispose();
+        DisposeGpuMtp();
+        DisposeQwen4Exp();
         _vk.Dispose();
         _ctx.Dispose();
     }

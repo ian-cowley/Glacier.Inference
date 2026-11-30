@@ -42,4 +42,39 @@ public static class KernelCompiler
         throw new FileNotFoundException(
             $"Compiled CUDA kernels for architecture {targetArch} not found. Ensure kernels.cubin is present.");
     }
+
+    public static byte[] GetHipKernels(string targetArch = "gfx1150")
+    {
+        string normalized = string.IsNullOrWhiteSpace(targetArch) ? "gfx1150" : targetArch.Split(':')[0].Trim();
+        var asm = Assembly.GetExecutingAssembly();
+
+        foreach (string resName in new[]
+        {
+            $"Glacier.Inference.Gpu.Kernels.kernels_{normalized}.hsaco",
+            "Glacier.Inference.Gpu.Kernels.kernels_gfx1150.hsaco"
+        })
+        {
+            using var stream = asm.GetManifestResourceStream(resName);
+            if (stream != null)
+            {
+                using var ms = new MemoryStream();
+                stream.CopyTo(ms);
+                return ms.ToArray();
+            }
+        }
+
+        foreach (string fileName in new[] { $"kernels_{normalized}.hsaco", "kernels_gfx1150.hsaco" })
+        {
+            string localPath = Path.Combine(AppContext.BaseDirectory, "Gpu", "Kernels", fileName);
+            if (File.Exists(localPath))
+                return File.ReadAllBytes(localPath);
+
+            string cachedPath = Path.Combine(CacheDir, fileName);
+            if (File.Exists(cachedPath))
+                return File.ReadAllBytes(cachedPath);
+        }
+
+        throw new FileNotFoundException(
+            $"Compiled HIP kernels for architecture {normalized} not found. Ensure kernels_gfx1150.hsaco is embedded.");
+    }
 }

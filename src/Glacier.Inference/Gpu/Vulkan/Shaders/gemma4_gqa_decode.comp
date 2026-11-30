@@ -1,0 +1,51 @@
+#version 450
+// Gemma 4 GQA decode for one token, one workgroup per Q head: supports headDim <= 512,
+// sliding-window attention (slidingWindow > 0), and optional attention logit softcapping.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer QO { float qOut[]; };    // [nQ][headDim]
+layout(std430, binding = 1) readonly buffer KC { float kCache[]; };  // [nKv][maxSeq][headDim]
+layout(std430, binding = 2) readonly buffer VC { float vCache[]; };  // [nKv][maxSeq][headDim]
+layout(std430, binding = 3) writeonly buffer AO { float outBuf[]; }; // [nQ][headDim]
+layout(push_constant) uniform PC {
+    uint seqLen; uint nQ; uint nKv; uint maxSeq;
+    uint headDim; uint slidingWindow; float scale; float softcap;
+} pc;
+shared float red[256];
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint d0 = gl_LocalInvocationID.x;
+    uint d1 = d0 + 256u;
+    uint kh = h / (pc.nQ / pc.nKv);
+    uint kBase = kh * pc.maxSeq * pc.headDim;
+
+    float q0 = (d0 < pc.headDim) ? (qOut[h * pc.headDim + d0] * pc.scale) : 0.0;
+    float q1 = (d1 < pc.headDim) ? (qOut[h * pc.headDim + d1] * pc.scale) : 0.0;
+
+    uint startT = (pc.slidingWindow > 0u && pc.seqLen > pc.slidingWindow) ? (pc.seqLen - pc.slidingWindow) : 0u;
+    float m = -1e30;
+    float l = 0.0;
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+    for (uint t = startT; t < pc.seqLen; t++) {
+        uint off0 = kBase + t * pc.headDim + d0;
+        uint off1 = off0 + 256u;
+        float dp = (d0 < pc.headDim ? q0 * kCache[off0] : 0.0) + (d1 < pc.headDim ? q1 * kCache[off1] : 0.0);
+        red[d0] = dp;
+        barrier();
+        for (uint o = 128u; o > 0u; o >>= 1) { if (d0 < o) red[d0] += red[d0 + o]; barrier(); }
+        float s = red[0];
+        barrier();
+        if (pc.softcap > 0.0) s = pc.softcap * tanh(s / pc.softcap);
+
+        float mNew = max(m, s);
+        float alpha = exp(m - mNew);
+        float p = exp(s - mNew);
+        l = l * alpha + p;
+        acc0 = acc0 * alpha + ((d0 < pc.headDim) ? (p * vCache[off0]) : 0.0);
+        acc1 = acc1 * alpha + ((d1 < pc.headDim) ? (p * vCache[off1]) : 0.0);
+        m = mNew;
+    }
+    if (d0 < pc.headDim) outBuf[h * pc.headDim + d0] = acc0 / l;
+    if (d1 < pc.headDim) outBuf[h * pc.headDim + d1] = acc1 / l;
+}

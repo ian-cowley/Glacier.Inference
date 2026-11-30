@@ -102,6 +102,12 @@ public sealed class HipContext : IDisposable
         return ((ulong)free, (ulong)total);
     }
 
+    public void MakeCurrent()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        HipDriver.Check(HipDriver.CtxSetCurrent(_ctx), "hipCtxSetCurrent");
+    }
+
     public IntPtr AllocateDevice(nuint bytes)
     {
         HipDriver.CtxSetCurrent(_ctx);

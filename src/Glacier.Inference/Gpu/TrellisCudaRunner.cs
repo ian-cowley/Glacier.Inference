@@ -23,9 +23,42 @@ public sealed unsafe class TrellisCudaRunner : IDisposable
     private IntPtr _fnGemvSplitK8;
     private IntPtr _fnPostRht;
     private IntPtr _fnGather;
+    private bool _hasMma;
+    private IntPtr _fnMmaPrep;
+    private IntPtr _fnMmaPrepSwiglu;
+    private IntPtr _fnMmaPrepDual;
+    private IntPtr _fnMmaQuantXRot;
+    // [bitsIdx: 0=2b, 1=3b, 2=4b][groupIdx: 0=r1, 1=g1(2..8), 2=g2(9..16), 3=g4(17..32), 4=g8(33..64)]
+    private readonly IntPtr[,] _fnMmaGemv = new IntPtr[3, 5];
+    private readonly int[,] _mmaSmemBytes = new int[3, 5];
     private bool _disposed;
 
     public string DeviceName => _ctx.DeviceName;
+    public bool SupportsTensorCoreMma => _hasMma;
+
+    public sealed class MmaWorkspace : IDisposable
+    {
+        private readonly GpuContext _ctx;
+        public IntPtr Counters, Xf, Xs, Part;
+        public IntPtr Counters2, Xf2, Xs2;
+        public int MaxCounters, MaxK, MaxN, MaxRows;
+        private bool _disposed;
+
+        internal MmaWorkspace(GpuContext ctx) => _ctx = ctx;
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _ctx.FreeDevice(Counters); Counters = IntPtr.Zero;
+            _ctx.FreeDevice(Xf); Xf = IntPtr.Zero;
+            _ctx.FreeDevice(Xs); Xs = IntPtr.Zero;
+            _ctx.FreeDevice(Counters2); Counters2 = IntPtr.Zero;
+            _ctx.FreeDevice(Xf2); Xf2 = IntPtr.Zero;
+            _ctx.FreeDevice(Xs2); Xs2 = IntPtr.Zero;
+            _ctx.FreeDevice(Part); Part = IntPtr.Zero;
+        }
+    }
 
     public sealed class DeviceMatrix : IDisposable
     {
@@ -65,6 +98,136 @@ public sealed unsafe class TrellisCudaRunner : IDisposable
         CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvSplitK8, _module, "trellis_gemv_splitk8"), "cuModuleGetFunction(trellis_gemv_splitk8)");
         CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPostRht, _module, "trellis_post_rht"), "cuModuleGetFunction(trellis_post_rht)");
         CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGather, _module, "trellis_gather_f32"), "cuModuleGetFunction(trellis_gather_f32)");
+
+        if (_ctx.ComputeCapability.Major >= 8 &&
+            CuDriver.ModuleGetFunction(out _fnMmaPrep, _module, "trellis_mma_prepare_f32") == 0)
+        {
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnMmaPrepSwiglu, _module, "trellis_mma_prepare_swiglu_f32"), "cuModuleGetFunction(trellis_mma_prepare_swiglu_f32)");
+            CuDriver.ModuleGetFunction(out _fnMmaPrepDual, _module, "trellis_mma_prepare_dual_f32");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnMmaQuantXRot, _module, "trellis_mma_quantize_xrot_f32"), "cuModuleGetFunction(trellis_mma_quantize_xrot_f32)");
+
+            int[] rms = { 1, 1, 2, 4, 8 };
+            string[] suffixes = { "r1", "g1", "g2", "g4", "g8" };
+            for (int bi = 0; bi < 3; bi++)
+            {
+                int bits = bi + 2;
+                for (int gi = 0; gi < 5; gi++)
+                {
+                    bool single = gi == 0;
+                    string name = $"trellis_mma_gemv_b{bits}_{suffixes[gi]}";
+                    CuDriver.Check(CuDriver.ModuleGetFunction(out IntPtr fn, _module, name), $"cuModuleGetFunction({name})");
+                    int smem = GetMmaSmemBytes(bits, rms[gi], single);
+                    if (smem > 48 * 1024)
+                    {
+                        CuDriver.Check(CuDriver.FuncSetAttribute(fn, CuDriver.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_MEMORY_SIZE, smem), $"cuFuncSetAttribute(MAX_SMEM,{name})");
+                        CuDriver.Check(CuDriver.FuncSetAttribute(fn, CuDriver.CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVE_OUT, 100), $"cuFuncSetAttribute(CARVEOUT,{name})");
+                    }
+                    _fnMmaGemv[bi, gi] = fn;
+                    _mmaSmemBytes[bi, gi] = smem;
+                }
+            }
+            _hasMma = true;
+        }
+    }
+
+    private static long Align256(long bytes) => (bytes + 255L) & ~255L;
+
+    private static int GetMmaSmemBytes(int bits, int rm, bool single)
+    {
+        int stageWords = 8 * 8 * (8 * bits) + rm * (8 * (single ? 8 : 64) + 16);
+        int stageBytes = stageWords * 4;
+        if (single) return 2 * stageBytes;
+        int ctas = rm >= 4 ? 2 : 0;
+        if (ctas == 0)
+        {
+            for (int s = 4; s >= 2; s--)
+            {
+                int b = ((s * stageBytes + 16 + 255) / 256) * 256 + 1024;
+                if (4 * b <= 102400) { ctas = 4; break; }
+            }
+            if (ctas == 0)
+            {
+                for (int s = 4; s >= 2; s--)
+                {
+                    int b = ((s * stageBytes + 16 + 255) / 256) * 256 + 1024;
+                    if (3 * b <= 102400) { ctas = 3; break; }
+                }
+            }
+            if (ctas == 0) ctas = 2;
+        }
+        int stages = 2;
+        for (int s = 4; s >= 2; s--)
+        {
+            int b = ((s * stageBytes + 16 + 255) / 256) * 256 + 1024;
+            if (ctas * b <= 102400) { stages = s; break; }
+        }
+        return stages * stageBytes;
+    }
+
+    public MmaWorkspace CreateWorkspace(int maxK, int maxN, int maxRows, bool dual = false)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        _ctx.MakeCurrent();
+        int groups = (maxRows + 7) / 8;
+        int cbs = (maxN + 127) / 128;
+        int kt = maxK / 16;
+        int outDim = ((maxN + 15) / 16) * 16;
+        int maxSplits = Math.Max(4, 16 / groups);
+        int boundSplits = Math.Max((kt + 127) / 128, maxSplits);
+
+        long counterBytes = Align256((long)Math.Max(cbs, 1) * sizeof(int));
+        long xfBytes = Align256((long)(maxK / 128) * groups * 2048);
+        long xsBytes = Align256((long)(maxK / 128) * 16 * groups * sizeof(float));
+        long partBytes = Align256((long)boundSplits * maxRows * outDim * sizeof(float));
+
+        IntPtr dCounters = _ctx.AllocateDevice((nuint)counterBytes);
+        CuDriver.Check(CuDriver.MemsetD8(dCounters, 0, (nuint)counterBytes), "zero(mma_counters)");
+        IntPtr dCounters2 = IntPtr.Zero, dXf2 = IntPtr.Zero, dXs2 = IntPtr.Zero;
+        if (dual)
+        {
+            dCounters2 = _ctx.AllocateDevice((nuint)counterBytes);
+            CuDriver.Check(CuDriver.MemsetD8(dCounters2, 0, (nuint)counterBytes), "zero(mma_counters2)");
+            dXf2 = _ctx.AllocateDevice((nuint)xfBytes);
+            dXs2 = _ctx.AllocateDevice((nuint)xsBytes);
+        }
+        return new MmaWorkspace(_ctx)
+        {
+            MaxCounters = cbs,
+            MaxK = maxK,
+            MaxN = maxN,
+            MaxRows = maxRows,
+            Counters = dCounters,
+            Xf = _ctx.AllocateDevice((nuint)xfBytes),
+            Xs = _ctx.AllocateDevice((nuint)xsBytes),
+            Counters2 = dCounters2,
+            Xf2 = dXf2,
+            Xs2 = dXs2,
+            Part = _ctx.AllocateDevice((nuint)partBytes),
+        };
+    }
+
+    private bool CanUseMma(DeviceMatrix m, int rows, MmaWorkspace? ws) =>
+        _hasMma && ws != null && rows >= 1 && rows <= Math.Min(64, ws.MaxRows) &&
+        m.Bits >= 2 && m.Bits <= 4 &&
+        (m.K & 127) == 0 && (m.N & 15) == 0 &&
+        m.K <= ws.MaxK && m.N <= ws.MaxN;
+
+    private void ComputeSplitKb(int kt, int nt, int rows, out int kb, out int splits)
+    {
+        int groups = (rows + 7) / 8;
+        int cbs = (nt + 7) / 8;
+        int maxSplits = cbs < _ctx.MultiprocessorCount ? Math.Max(4, 16 / groups) : Math.Max(2, 16 / groups);
+        int target = 2 * _ctx.MultiprocessorCount;
+        kb = Math.Min(kt, 128);
+        while (kb > 8)
+        {
+            int next = kb - 8;
+            int splitsNext = (kt + next - 1) / next;
+            if (cbs * ((kt + kb - 1) / kb) >= target || splitsNext > maxSplits)
+                break;
+            kb = next;
+        }
+        splits = (kt + kb - 1) / kb;
     }
 
     public DeviceMatrix Upload(TrellisWeightBinding b)
@@ -110,27 +273,37 @@ public sealed unsafe class TrellisCudaRunner : IDisposable
     /// Executes <c>y = gather_pout(post * T_rows^T(W_rotated * T_cols(pre * gather_pin(x))))</c> on CUDA.
     /// </summary>
     public void MatVecMul(DeviceMatrix m, ReadOnlySpan<float> xHost, Span<float> yHost)
+        => MatMulBatch(m, xHost, yHost, rows: 1);
+
+    public void MatMulBatch(DeviceMatrix m, ReadOnlySpan<float> xHost, Span<float> yHost, int rows, MmaWorkspace? ws = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        if (rows < 1) throw new ArgumentOutOfRangeException(nameof(rows));
         if (m.ColsKind > 1 || m.RowsKind > 1)
             throw new NotSupportedException($"CUDA kernel currently supports kind=0 (identity) and kind=1 (block RHT <= 2048); got cols={m.ColsKind}, rows={m.RowsKind}.");
 
         _ctx.MakeCurrent();
-        nuint xBytes = (nuint)((long)m.K * sizeof(float));
-        nuint yBytes = (nuint)((long)m.N * sizeof(float));
+        nuint xBytes = (nuint)((long)rows * m.K * sizeof(float));
+        nuint yBytes = (nuint)((long)rows * m.N * sizeof(float));
 
         IntPtr dX = _ctx.AllocateDevice(xBytes);
         IntPtr dXRot = _ctx.AllocateDevice(xBytes);
         IntPtr dYRot = _ctx.AllocateDevice(yBytes);
         IntPtr dYScaled = _ctx.AllocateDevice(yBytes);
         IntPtr dYFinal = m.HasPout ? _ctx.AllocateDevice(yBytes) : dYScaled;
+        MmaWorkspace? ownedWs = null;
+        if (ws == null && _hasMma && m.Bits >= 2 && m.Bits <= 4 && (m.K & 127) == 0 && (m.N & 15) == 0 && rows <= 64)
+        {
+            ownedWs = CreateWorkspace(m.K, m.N, rows);
+            ws = ownedWs;
+        }
 
         try
         {
             fixed (float* px = xHost)
                 CuDriver.Check(CuDriver.MemcpyHtoD(dX, (IntPtr)px, xBytes), "HtoD(x)");
 
-            DispatchDevice(m, dX, dXRot, dYRot, dYScaled, dYFinal);
+            DispatchDevice(m, dX, dXRot, dYRot, dYScaled, dYFinal, outOffset: 0, stream: default, rows: rows, mmaWs: ws);
             CuDriver.Check(CuDriver.CtxSynchronize(), "cuCtxSynchronize");
 
             fixed (float* py = yHost)
@@ -138,6 +311,7 @@ public sealed unsafe class TrellisCudaRunner : IDisposable
         }
         finally
         {
+            ownedWs?.Dispose();
             _ctx.FreeDevice(dX);
             _ctx.FreeDevice(dXRot);
             _ctx.FreeDevice(dYRot);
@@ -185,9 +359,17 @@ public sealed unsafe class TrellisCudaRunner : IDisposable
         }
     }
 
-    public void DispatchDevice(DeviceMatrix m, IntPtr dX, IntPtr dXRot, IntPtr dYRot, IntPtr dYScaled, IntPtr dYFinal, int outOffset = 0, IntPtr stream = default)
+    public void DispatchDevice(
+        DeviceMatrix m, IntPtr dX, IntPtr dXRot, IntPtr dYRot, IntPtr dYScaled, IntPtr dYFinal,
+        int outOffset = 0, IntPtr stream = default, int rows = 1, MmaWorkspace? mmaWs = null)
     {
-        // 1. Pre-RHT with fused s16 scaling and dynamic SMEM (512 B for block_len == 128!)
+        if (CanUseMma(m, rows, mmaWs))
+        {
+            DispatchMmaCore(m, isSwiglu: false, dX, IntPtr.Zero, dXRot, dYRot, dYScaled, dYFinal, outOffset, stream, rows, mmaWs!);
+            return;
+        }
+
+        // Fallback FP32 path (sm_75, bits in {1,5,6}, or K % 128 != 0)
         IntPtr pX = dX, pPre = m.Pre, pPin = m.Pin, pS16 = m.S16, pXRot = dXRot;
         int k = m.K, cKind = m.ColsKind, cBlock = m.ColsBlock, hasPin = m.HasPin ? 1 : 0;
         uint preGrid = cKind == 1 ? (uint)(k / cBlock) : (uint)((k + 255) / 256);
@@ -203,14 +385,32 @@ public sealed unsafe class TrellisCudaRunner : IDisposable
         preArgs[6] = (IntPtr)(&cKind);
         preArgs[7] = (IntPtr)(&cBlock);
         preArgs[8] = (IntPtr)(&hasPin);
-        CuDriver.Check(CuDriver.LaunchKernel(_fnPreRht, preGrid, 1, 1, preBlock, 1, 1, preSmem, stream, (IntPtr)preArgs, IntPtr.Zero), "launch(trellis_pre_rht)");
+        CuDriver.Check(CuDriver.LaunchKernel(_fnPreRht, preGrid, (uint)rows, 1, preBlock, 1, 1, preSmem, stream, (IntPtr)preArgs, IntPtr.Zero), "launch(trellis_pre_rht)");
 
-        DispatchGemvAndPost(m, dXRot, dYRot, dYScaled, dYFinal, outOffset, stream);
+        for (int r = 0; r < rows; r++)
+        {
+            DispatchGemvAndPost(
+                m,
+                dXRot + r * k * sizeof(float),
+                dYRot + r * m.N * sizeof(float),
+                dYScaled + r * m.N * sizeof(float),
+                dYFinal + r * m.N * sizeof(float),
+                r == 0 ? outOffset : 0,
+                stream);
+        }
     }
 
-    public void DispatchDeviceSwiglu(DeviceMatrix m, IntPtr dGate, IntPtr dUp, IntPtr dXRot, IntPtr dYRot, IntPtr dYScaled, IntPtr dYFinal, int outOffset = 0, IntPtr stream = default)
+    public void DispatchDeviceSwiglu(
+        DeviceMatrix m, IntPtr dGate, IntPtr dUp, IntPtr dXRot, IntPtr dYRot, IntPtr dYScaled, IntPtr dYFinal,
+        int outOffset = 0, IntPtr stream = default, int rows = 1, MmaWorkspace? mmaWs = null)
     {
-        // 1. Fused SwiGLU + Pre-RHT + s16 scaling (eliminates separate q35_swiglu kernel + global round-trip!)
+        if (CanUseMma(m, rows, mmaWs))
+        {
+            DispatchMmaCore(m, isSwiglu: true, dGate, dUp, dXRot, dYRot, dYScaled, dYFinal, outOffset, stream, rows, mmaWs!);
+            return;
+        }
+
+        // Fallback FP32 fused SwiGLU + Pre-RHT
         IntPtr pGate = dGate, pUp = dUp, pPre = m.Pre, pPin = m.Pin, pS16 = m.S16, pXRot = dXRot;
         int k = m.K, cKind = m.ColsKind, cBlock = m.ColsBlock, hasPin = m.HasPin ? 1 : 0;
         uint preGrid = cKind == 1 ? (uint)(k / cBlock) : (uint)((k + 255) / 256);
@@ -227,9 +427,186 @@ public sealed unsafe class TrellisCudaRunner : IDisposable
         preArgs[7] = (IntPtr)(&cKind);
         preArgs[8] = (IntPtr)(&cBlock);
         preArgs[9] = (IntPtr)(&hasPin);
-        CuDriver.Check(CuDriver.LaunchKernel(_fnPreRhtSwiglu, preGrid, 1, 1, preBlock, 1, 1, preSmem, stream, (IntPtr)preArgs, IntPtr.Zero), "launch(trellis_pre_rht_swiglu)");
+        CuDriver.Check(CuDriver.LaunchKernel(_fnPreRhtSwiglu, preGrid, (uint)rows, 1, preBlock, 1, 1, preSmem, stream, (IntPtr)preArgs, IntPtr.Zero), "launch(trellis_pre_rht_swiglu)");
 
-        DispatchGemvAndPost(m, dXRot, dYRot, dYScaled, dYFinal, outOffset, stream);
+        for (int r = 0; r < rows; r++)
+        {
+            DispatchGemvAndPost(
+                m,
+                dXRot + r * k * sizeof(float),
+                dYRot + r * m.N * sizeof(float),
+                dYScaled + r * m.N * sizeof(float),
+                dYFinal + r * m.N * sizeof(float),
+                r == 0 ? outOffset : 0,
+                stream);
+        }
+    }
+
+    private void DispatchMmaCore(
+        DeviceMatrix m, bool isSwiglu, IntPtr dIn0, IntPtr dIn1,
+        IntPtr dXRot, IntPtr dYRot, IntPtr dYScaled, IntPtr dYFinal,
+        int outOffset, IntPtr stream, int rows, MmaWorkspace ws)
+    {
+        int k = m.K, n = m.N, kt = k >> 4, nt = n >> 4;
+        int cbs = (nt + 7) / 8;
+        int nb = k >> 7;
+
+        // 1. Prepare / quantize activations into m16n8k16 B-fragment layout + zero split counters
+        uint prepWarps = (uint)(rows * nb);
+        uint prepGrid = Math.Max(1u, (prepWarps + 7u) / 8u);
+        IntPtr pXf = ws.Xf, pXs = ws.Xs, pCnt = ws.Counters;
+
+        if (m.ColsKind == 1 && m.ColsBlock != 128)
+        {
+            IntPtr pPre = m.Pre, pPin = m.Pin, pS16 = m.S16, pXRot = dXRot;
+            int cKind = m.ColsKind, cBlock = m.ColsBlock, hasPin = m.HasPin ? 1 : 0;
+            uint preGrid = (uint)(k / cBlock);
+            uint preSmem = (uint)(cBlock * sizeof(float));
+            if (isSwiglu)
+            {
+                IntPtr* preArgs = stackalloc IntPtr[10];
+                preArgs[0] = (IntPtr)(&dIn0); preArgs[1] = (IntPtr)(&dIn1); preArgs[2] = (IntPtr)(&pPre);
+                preArgs[3] = (IntPtr)(&pPin); preArgs[4] = (IntPtr)(&pS16); preArgs[5] = (IntPtr)(&pXRot);
+                preArgs[6] = (IntPtr)(&k); preArgs[7] = (IntPtr)(&cKind); preArgs[8] = (IntPtr)(&cBlock); preArgs[9] = (IntPtr)(&hasPin);
+                CuDriver.Check(CuDriver.LaunchKernel(_fnPreRhtSwiglu, preGrid, (uint)rows, 1, 256, 1, 1, preSmem, stream, (IntPtr)preArgs, IntPtr.Zero), "launch(trellis_pre_rht_swiglu)");
+            }
+            else
+            {
+                IntPtr* preArgs = stackalloc IntPtr[9];
+                preArgs[0] = (IntPtr)(&dIn0); preArgs[1] = (IntPtr)(&pPre); preArgs[2] = (IntPtr)(&pPin);
+                preArgs[3] = (IntPtr)(&pS16); preArgs[4] = (IntPtr)(&pXRot);
+                preArgs[5] = (IntPtr)(&k); preArgs[6] = (IntPtr)(&cKind); preArgs[7] = (IntPtr)(&cBlock); preArgs[8] = (IntPtr)(&hasPin);
+                CuDriver.Check(CuDriver.LaunchKernel(_fnPreRht, preGrid, (uint)rows, 1, 256, 1, 1, preSmem, stream, (IntPtr)preArgs, IntPtr.Zero), "launch(trellis_pre_rht)");
+            }
+
+            IntPtr* qArgs = stackalloc IntPtr[7];
+            qArgs[0] = (IntPtr)(&pXRot); qArgs[1] = (IntPtr)(&pXf); qArgs[2] = (IntPtr)(&pXs);
+            qArgs[3] = (IntPtr)(&pCnt); qArgs[4] = (IntPtr)(&cbs); qArgs[5] = (IntPtr)(&rows); qArgs[6] = (IntPtr)(&k);
+            CuDriver.Check(CuDriver.LaunchKernel(_fnMmaQuantXRot, prepGrid, 1, 1, 256, 1, 1, 0, stream, (IntPtr)qArgs, IntPtr.Zero), "launch(trellis_mma_quantize_xrot)");
+        }
+        else
+        {
+            int had128 = (m.ColsKind == 1 && m.ColsBlock == 128) ? 1 : 0;
+            int hasPin = m.HasPin ? 1 : 0;
+            IntPtr pPin = m.Pin, pPre = m.Pre, pS16 = m.S16;
+            if (isSwiglu)
+            {
+                IntPtr* pArgs = stackalloc IntPtr[13];
+                pArgs[0] = (IntPtr)(&dIn0); pArgs[1] = (IntPtr)(&dIn1); pArgs[2] = (IntPtr)(&pPin);
+                pArgs[3] = (IntPtr)(&pPre); pArgs[4] = (IntPtr)(&pS16); pArgs[5] = (IntPtr)(&pXf);
+                pArgs[6] = (IntPtr)(&pXs); pArgs[7] = (IntPtr)(&pCnt); pArgs[8] = (IntPtr)(&cbs);
+                pArgs[9] = (IntPtr)(&rows); pArgs[10] = (IntPtr)(&k); pArgs[11] = (IntPtr)(&had128); pArgs[12] = (IntPtr)(&hasPin);
+                CuDriver.Check(CuDriver.LaunchKernel(_fnMmaPrepSwiglu, prepGrid, 1, 1, 256, 1, 1, 0, stream, (IntPtr)pArgs, IntPtr.Zero), "launch(trellis_mma_prepare_swiglu)");
+            }
+            else
+            {
+                IntPtr* pArgs = stackalloc IntPtr[12];
+                pArgs[0] = (IntPtr)(&dIn0); pArgs[1] = (IntPtr)(&pPin); pArgs[2] = (IntPtr)(&pPre);
+                pArgs[3] = (IntPtr)(&pS16); pArgs[4] = (IntPtr)(&pXf); pArgs[5] = (IntPtr)(&pXs);
+                pArgs[6] = (IntPtr)(&pCnt); pArgs[7] = (IntPtr)(&cbs);
+                pArgs[8] = (IntPtr)(&rows); pArgs[9] = (IntPtr)(&k); pArgs[10] = (IntPtr)(&had128); pArgs[11] = (IntPtr)(&hasPin);
+                CuDriver.Check(CuDriver.LaunchKernel(_fnMmaPrep, prepGrid, 1, 1, 256, 1, 1, 0, stream, (IntPtr)pArgs, IntPtr.Zero), "launch(trellis_mma_prepare)");
+            }
+        }
+
+        // 2. Tensor Core MMA GEMV/GEMM with fused epilogue + optional Post-RHT + optional Gather
+        LaunchMmaGemvAndEpilogue(m, pXf, pXs, pCnt, cbs, dYRot, dYScaled, dYFinal, outOffset, stream, rows, ws);
+    }
+
+    public void DispatchDeviceDual(
+        DeviceMatrix mA, DeviceMatrix mB,
+        IntPtr dX, IntPtr dXRot, IntPtr dYRot, IntPtr dYScaled, IntPtr dYFinalA, IntPtr dYFinalB,
+        IntPtr stream = default, int rows = 1, MmaWorkspace? mmaWs = null)
+    {
+        if (_fnMmaPrepDual != IntPtr.Zero &&
+            mA.K == mB.K &&
+            CanUseMma(mA, rows, mmaWs) &&
+            CanUseMma(mB, rows, mmaWs) &&
+            mmaWs!.Xf2 != IntPtr.Zero &&
+            !(mA.ColsKind == 1 && mA.ColsBlock != 128) &&
+            !(mB.ColsKind == 1 && mB.ColsBlock != 128))
+        {
+            int k = mA.K, nb = k >> 7;
+            int cbsA = ((mA.N >> 4) + 7) / 8;
+            int cbsB = ((mB.N >> 4) + 7) / 8;
+            uint prepWarps = (uint)(rows * nb);
+            uint prepGrid = Math.Max(1u, (prepWarps + 7u) / 8u);
+
+            IntPtr pPinA = mA.Pin, pPreA = mA.Pre, pS16A = mA.S16, pXfA = mmaWs.Xf, pXsA = mmaWs.Xs, pCntA = mmaWs.Counters;
+            IntPtr pPinB = mB.Pin, pPreB = mB.Pre, pS16B = mB.S16, pXfB = mmaWs.Xf2, pXsB = mmaWs.Xs2, pCntB = mmaWs.Counters2;
+            int had128A = (mA.ColsKind == 1 && mA.ColsBlock == 128) ? 1 : 0, hasPinA = mA.HasPin ? 1 : 0;
+            int had128B = (mB.ColsKind == 1 && mB.ColsBlock == 128) ? 1 : 0, hasPinB = mB.HasPin ? 1 : 0;
+
+            IntPtr* pArgs = stackalloc IntPtr[21];
+            pArgs[0] = (IntPtr)(&dX);
+            pArgs[1] = (IntPtr)(&pPinA); pArgs[2] = (IntPtr)(&pPreA); pArgs[3] = (IntPtr)(&pS16A);
+            pArgs[4] = (IntPtr)(&pXfA); pArgs[5] = (IntPtr)(&pXsA); pArgs[6] = (IntPtr)(&pCntA);
+            pArgs[7] = (IntPtr)(&cbsA); pArgs[8] = (IntPtr)(&had128A); pArgs[9] = (IntPtr)(&hasPinA);
+            pArgs[10] = (IntPtr)(&pPinB); pArgs[11] = (IntPtr)(&pPreB); pArgs[12] = (IntPtr)(&pS16B);
+            pArgs[13] = (IntPtr)(&pXfB); pArgs[14] = (IntPtr)(&pXsB); pArgs[15] = (IntPtr)(&pCntB);
+            pArgs[16] = (IntPtr)(&cbsB); pArgs[17] = (IntPtr)(&had128B); pArgs[18] = (IntPtr)(&hasPinB);
+            pArgs[19] = (IntPtr)(&rows); pArgs[20] = (IntPtr)(&k);
+            CuDriver.Check(CuDriver.LaunchKernel(_fnMmaPrepDual, prepGrid, 1, 1, 256, 1, 1, 0, stream, (IntPtr)pArgs, IntPtr.Zero), "launch(trellis_mma_prepare_dual)");
+
+            LaunchMmaGemvAndEpilogue(mA, pXfA, pXsA, pCntA, cbsA, dYRot, dYScaled, dYFinalA, outOffset: 0, stream, rows, mmaWs);
+            LaunchMmaGemvAndEpilogue(mB, pXfB, pXsB, pCntB, cbsB, dYRot, dYScaled, dYFinalB, outOffset: 0, stream, rows, mmaWs);
+            return;
+        }
+
+        DispatchDevice(mA, dX, dXRot, dYRot, dYScaled, dYFinalA, outOffset: 0, stream, rows, mmaWs);
+        DispatchDevice(mB, dX, dXRot, dYRot, dYScaled, dYFinalB, outOffset: 0, stream, rows, mmaWs);
+    }
+
+    private void LaunchMmaGemvAndEpilogue(
+        DeviceMatrix m, IntPtr pXf, IntPtr pXs, IntPtr pCnt, int cbs,
+        IntPtr dYRot, IntPtr dYScaled, IntPtr dYFinal,
+        int outOffset, IntPtr stream, int rows, MmaWorkspace ws)
+    {
+        int k = m.K, n = m.N, kt = k >> 4, nt = n >> 4;
+        bool fusedEpilogue = m.RowsKind == 0 || (m.RowsKind == 1 && m.RowsBlock == 128);
+        int hadOut = (fusedEpilogue && m.RowsKind == 1) ? 1 : 0;
+        IntPtr pPost = fusedEpilogue ? m.Post : IntPtr.Zero;
+        IntPtr pOut = fusedEpilogue ? (m.HasPout ? dYScaled : dYFinal) : dYRot;
+        int outStride = n;
+        int outOff = (fusedEpilogue && !m.HasPout) ? outOffset : 0;
+
+        ComputeSplitKb(kt, nt, rows, out int kb, out int splits);
+        int bi = m.Bits - 2;
+        int gi = rows == 1 ? 0 : (rows <= 8 ? 1 : (rows <= 16 ? 2 : (rows <= 32 ? 3 : 4)));
+        IntPtr fnGemv = _fnMmaGemv[bi, gi];
+        uint smemBytes = (uint)_mmaSmemBytes[bi, gi];
+
+        IntPtr pCode = m.CodeWords, pPart = ws.Part;
+        IntPtr* gArgs = stackalloc IntPtr[15];
+        gArgs[0] = (IntPtr)(&pCode); gArgs[1] = (IntPtr)(&pXf); gArgs[2] = (IntPtr)(&pXs);
+        gArgs[3] = (IntPtr)(&pPart); gArgs[4] = (IntPtr)(&pCnt); gArgs[5] = (IntPtr)(&pPost);
+        gArgs[6] = (IntPtr)(&pOut); gArgs[7] = (IntPtr)(&k); gArgs[8] = (IntPtr)(&n);
+        gArgs[9] = (IntPtr)(&rows); gArgs[10] = (IntPtr)(&kb); gArgs[11] = (IntPtr)(&splits);
+        gArgs[12] = (IntPtr)(&hadOut); gArgs[13] = (IntPtr)(&outStride); gArgs[14] = (IntPtr)(&outOff);
+        CuDriver.Check(CuDriver.LaunchKernel(fnGemv, (uint)cbs, (uint)splits, 1, 256, 1, 1, smemBytes, stream, (IntPtr)gArgs, IntPtr.Zero), "launch(trellis_mma_gemv)");
+
+        if (!fusedEpilogue)
+        {
+            IntPtr pMPost = m.Post, pYScaled = m.HasPout ? dYScaled : dYFinal;
+            int rKind = m.RowsKind, rBlock = m.RowsBlock;
+            int off = m.HasPout ? 0 : outOffset;
+            uint postGrid = (uint)(n / rBlock);
+            uint postSmem = (uint)(rBlock * sizeof(float));
+            IntPtr* postArgs = stackalloc IntPtr[7];
+            postArgs[0] = (IntPtr)(&dYRot); postArgs[1] = (IntPtr)(&pMPost); postArgs[2] = (IntPtr)(&pYScaled);
+            postArgs[3] = (IntPtr)(&n); postArgs[4] = (IntPtr)(&rKind); postArgs[5] = (IntPtr)(&rBlock); postArgs[6] = (IntPtr)(&off);
+            CuDriver.Check(CuDriver.LaunchKernel(_fnPostRht, postGrid, (uint)rows, 1, 256, 1, 1, postSmem, stream, (IntPtr)postArgs, IntPtr.Zero), "launch(trellis_post_rht)");
+        }
+
+        if (m.HasPout)
+        {
+            IntPtr pPout = m.Pout;
+            uint gGrid = (uint)((n + 255) / 256);
+            IntPtr* gatherArgs = stackalloc IntPtr[4];
+            gatherArgs[0] = (IntPtr)(&dYScaled); gatherArgs[1] = (IntPtr)(&pPout);
+            gatherArgs[2] = (IntPtr)(&dYFinal); gatherArgs[3] = (IntPtr)(&n);
+            CuDriver.Check(CuDriver.LaunchKernel(_fnGather, gGrid, (uint)rows, 1, 256, 1, 1, 0, stream, (IntPtr)gatherArgs, IntPtr.Zero), "launch(trellis_gather_f32)");
+        }
     }
 
     private void DispatchGemvAndPost(DeviceMatrix m, IntPtr dXRot, IntPtr dYRot, IntPtr dYScaled, IntPtr dYFinal, int outOffset, IntPtr stream)

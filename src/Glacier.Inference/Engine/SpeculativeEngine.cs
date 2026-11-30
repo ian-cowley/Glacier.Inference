@@ -93,6 +93,7 @@ public sealed class SpeculativeEngine : IDisposable
         // 2. Prefill prompt in target session
         _targetSession.Prefill(promptTokens);
         promptStopwatch.Stop();
+        int cachedPromptTokens = (_targetSession as InferenceSession)?.LastPrefillCachedTokens ?? 0;
 
         // 3. Generate first token from prompt prefill
         int firstToken = _targetSession.SampleNextToken(sampling);
@@ -117,6 +118,7 @@ public sealed class SpeculativeEngine : IDisposable
                 Metrics = new GenerationMetrics
                 {
                     PromptTokens = promptTokens.Length,
+                    CachedPromptTokens = cachedPromptTokens,
                     GeneratedTokens = 0,
                     PromptEvalDuration = promptStopwatch.Elapsed,
                     GenerationDuration = genStopwatch.Elapsed,
@@ -163,9 +165,10 @@ public sealed class SpeculativeEngine : IDisposable
         float[]? residualProbs = useLeviathanRejection ? System.Buffers.ArrayPool<float>.Shared.Rent(vocabSize) : null;
 
         long ssmStateBytes = _targetSession.StateSnapshotBytes;
-        bool usePerStepSnapshots = ssmStateBytes > 0 && _targetSession.SupportsPerStepVerificationSnapshots;
+        bool useDeviceSnapshots = ssmStateBytes > 0 && _targetSession.SupportsDeviceVerificationSnapshots && (maxDraftCfg + 1) <= _targetSession.MaxDeviceVerificationBatch;
+        bool usePerStepSnapshots = !useDeviceSnapshots && ssmStateBytes > 0 && _targetSession.SupportsPerStepVerificationSnapshots;
         int ssmLen = ssmStateBytes > 0 ? checked((int)ssmStateBytes) : 0;
-        byte[]? ssmSnapshot = ssmStateBytes > 0 && !usePerStepSnapshots ? System.Buffers.ArrayPool<byte>.Shared.Rent(ssmLen) : null;
+        byte[]? ssmSnapshot = ssmStateBytes > 0 && !usePerStepSnapshots && !useDeviceSnapshots ? System.Buffers.ArrayPool<byte>.Shared.Rent(ssmLen) : null;
         byte[][]? stepSnapshots = null;
         if (usePerStepSnapshots && maxDraftCfg > 0)
         {
@@ -190,6 +193,11 @@ public sealed class SpeculativeEngine : IDisposable
             int draftedCount = 0;
             if (maxDraftThisStep > 0)
             {
+                if (_draftProvider is AdaptiveCompositeDraftProvider adaptivePolicyProvider)
+                {
+                    adaptivePolicyProvider.Policy.UpdateTargetOffloadState(_targetSession.IsRamOffloadedMoe, _targetSession.ExpertVramHitRate);
+                }
+
                 if (useLeviathanRejection)
                 {
                     draftedCount = _draftProvider.DraftWithProbabilities(
@@ -315,7 +323,11 @@ public sealed class SpeculativeEngine : IDisposable
                             allTokens.Add(correctionToken);
                             generatedTokens.Add(correctionToken);
 
-                            if (stepSnapshots != null)
+                            if (useDeviceSnapshots)
+                            {
+                                _targetSession.RestoreVerificationSnapshot(i);
+                            }
+                            else if (stepSnapshots != null)
                             {
                                 _targetSession.RestoreRecurrentState(stepSnapshots[i]);
                             }
@@ -407,7 +419,11 @@ public sealed class SpeculativeEngine : IDisposable
                             allTokens.Add(targetPrediction);
                             generatedTokens.Add(targetPrediction);
 
-                            if (stepSnapshots != null)
+                            if (useDeviceSnapshots)
+                            {
+                                _targetSession.RestoreVerificationSnapshot(i);
+                            }
+                            else if (stepSnapshots != null)
                             {
                                 _targetSession.RestoreRecurrentState(stepSnapshots[i]);
                             }
@@ -491,6 +507,11 @@ public sealed class SpeculativeEngine : IDisposable
 
         genStopwatch.Stop();
         totalStopwatch.Stop();
+        if (_targetSession is InferenceSession completedSession)
+        {
+            completedSession.TruncateLivePrefix(currentPos);
+            completedSession.TrySavePrefixCheckpoint();
+        }
 
         return new SpeculativeGenerationResult
         {
@@ -499,6 +520,7 @@ public sealed class SpeculativeEngine : IDisposable
             Metrics = new GenerationMetrics
             {
                 PromptTokens = promptTokens.Length,
+                CachedPromptTokens = cachedPromptTokens,
                 GeneratedTokens = generatedTokens.Count,
                 PromptEvalDuration = promptStopwatch.Elapsed,
                 GenerationDuration = genStopwatch.Elapsed,

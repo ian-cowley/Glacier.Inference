@@ -1,0 +1,133 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#ifdef F16_KV
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#define KV_T float16_t
+#else
+#define KV_T float
+#endif
+// Batched standard GQA decode for causal prefill:
+// Wave32 fast path: 4 subgroups (128 threads) process 4 tokens in parallel with zero barriers via subgroupAdd.
+// Dispatch: gx = nQ, gy = (B + 3) / 4, gz = 1, local_size_x = 128.
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer QO { float qOut[]; };    // [B][nQ][headDim]
+layout(std430, binding = 1) readonly buffer KC { KV_T kCache[]; };  // [nKv][maxSeq][headDim]
+layout(std430, binding = 2) readonly buffer VC { KV_T vCache[]; };  // [nKv][maxSeq][headDim]
+layout(std430, binding = 3) writeonly buffer AO { float outBuf[]; }; // [B][nQ][headDim]
+layout(push_constant) uniform PC { uint startPos; uint B; uint nQ; uint nKv; uint maxSeq; uint headDim; float scale; } pc;
+shared float red[128];
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    if (h >= pc.nQ) return;
+    uint kh = h / (pc.nQ / pc.nKv);
+    uint kBase = kh * pc.maxSeq * pc.headDim;
+
+    if (gl_SubgroupSize == 32u && (pc.headDim & 3u) == 0u && pc.headDim <= 256u) {
+        uint sg = gl_SubgroupID;
+        uint b = gl_WorkGroupID.y * 4u + sg;
+        if (b >= pc.B) return;
+
+        uint lane = gl_SubgroupInvocationID;
+        uint seqLen = pc.startPos + b + 1u;
+        uint qBase = (b * pc.nQ + h) * pc.headDim;
+        uint d0 = lane * 4u;
+        uint d1 = d0 + 128u;
+        bool has0 = d0 < pc.headDim;
+        bool has1 = d1 < pc.headDim;
+
+        vec4 qv0 = has0 ? vec4(qOut[qBase + d0], qOut[qBase + d0 + 1u], qOut[qBase + d0 + 2u], qOut[qBase + d0 + 3u]) * pc.scale : vec4(0.0);
+        vec4 qv1 = has1 ? vec4(qOut[qBase + d1], qOut[qBase + d1 + 1u], qOut[qBase + d1 + 2u], qOut[qBase + d1 + 3u]) * pc.scale : vec4(0.0);
+
+        float m = -1e30;
+        float l = 0.0;
+        vec4 acc0 = vec4(0.0);
+        vec4 acc1 = vec4(0.0);
+        for (uint t = 0u; t < seqLen; t++) {
+            uint rowBase = kBase + t * pc.headDim;
+            float part = 0.0;
+            if (has0) {
+                vec4 k0 = vec4(float(kCache[rowBase + d0]), float(kCache[rowBase + d0 + 1u]), float(kCache[rowBase + d0 + 2u]), float(kCache[rowBase + d0 + 3u]));
+                part += dot(qv0, k0);
+            }
+            if (has1) {
+                vec4 k1 = vec4(float(kCache[rowBase + d1]), float(kCache[rowBase + d1 + 1u]), float(kCache[rowBase + d1 + 2u]), float(kCache[rowBase + d1 + 3u]));
+                part += dot(qv1, k1);
+            }
+            float s = subgroupAdd(part);
+
+            float mNew = max(m, s);
+            float alpha = exp(m - mNew);
+            float p = exp(s - mNew);
+            l = l * alpha + p;
+            if (has0) {
+                vec4 v0 = vec4(float(vCache[rowBase + d0]), float(vCache[rowBase + d0 + 1u]), float(vCache[rowBase + d0 + 2u]), float(vCache[rowBase + d0 + 3u]));
+                acc0 = acc0 * alpha + p * v0;
+            }
+            if (has1) {
+                vec4 v1 = vec4(float(vCache[rowBase + d1]), float(vCache[rowBase + d1 + 1u]), float(vCache[rowBase + d1 + 2u]), float(vCache[rowBase + d1 + 3u]));
+                acc1 = acc1 * alpha + p * v1;
+            }
+            m = mNew;
+        }
+        float invL = 1.0 / l;
+        if (has0) {
+            vec4 o0 = acc0 * invL;
+            outBuf[qBase + d0 + 0u] = o0.x;
+            outBuf[qBase + d0 + 1u] = o0.y;
+            outBuf[qBase + d0 + 2u] = o0.z;
+            outBuf[qBase + d0 + 3u] = o0.w;
+        }
+        if (has1) {
+            vec4 o1 = acc1 * invL;
+            outBuf[qBase + d1 + 0u] = o1.x;
+            outBuf[qBase + d1 + 1u] = o1.y;
+            outBuf[qBase + d1 + 2u] = o1.z;
+            outBuf[qBase + d1 + 3u] = o1.w;
+        }
+        return;
+    }
+
+    // Fallback for non-Wave32 or non-4-aligned headDim: workgroup handles up to 4 tokens sequentially.
+    uint tid = gl_LocalInvocationID.x;
+    uint d0 = tid;
+    uint d1 = tid + 128u;
+    bool has0 = d0 < pc.headDim;
+    bool has1 = d1 < pc.headDim;
+    for (uint bi = 0u; bi < 4u; bi++) {
+        uint b = gl_WorkGroupID.y * 4u + bi;
+        if (b >= pc.B) break;
+        uint seqLen = pc.startPos + b + 1u;
+        uint qBase = (b * pc.nQ + h) * pc.headDim;
+        float qv0 = has0 ? (qOut[qBase + d0] * pc.scale) : 0.0;
+        float qv1 = has1 ? (qOut[qBase + d1] * pc.scale) : 0.0;
+
+        float m = -1e30;
+        float l = 0.0;
+        float acc0 = 0.0;
+        float acc1 = 0.0;
+        for (uint t = 0u; t < seqLen; t++) {
+            uint rowBase = kBase + t * pc.headDim;
+            float p0 = has0 ? (qv0 * float(kCache[rowBase + d0])) : 0.0;
+            float p1 = has1 ? (qv1 * float(kCache[rowBase + d1])) : 0.0;
+            red[tid] = p0 + p1;
+            barrier();
+            for (uint o = 64u; o > 0u; o >>= 1) { if (tid < o) red[tid] += red[tid + o]; barrier(); }
+            float s = red[0];
+            barrier();
+
+            float mNew = max(m, s);
+            float alpha = exp(m - mNew);
+            float p = exp(s - mNew);
+            l = l * alpha + p;
+            acc0 = acc0 * alpha + (has0 ? (p * float(vCache[rowBase + d0])) : 0.0);
+            acc1 = acc1 * alpha + (has1 ? (p * float(vCache[rowBase + d1])) : 0.0);
+            m = mNew;
+        }
+        if (has0) outBuf[qBase + d0] = acc0 / l;
+        if (has1) outBuf[qBase + d1] = acc1 / l;
+        barrier();
+    }
+}

@@ -1,4 +1,13 @@
 #version 450
+#ifdef F16_KV
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#define KV_TYPE float16_t
+#define TO_KV(v) float16_t(clamp((v), -65504.0, 65504.0))
+#else
+#define KV_TYPE float
+#define TO_KV(v) (v)
+#endif
 // Standard GQA attention prep for one token (supports headDim <= 256, optional QK-norm, NEOX or interleaved RoPE).
 // workgroup id: [0,nQ) q heads, [nQ,nQ+nKv) k heads, [nQ+nKv,nQ+2nKv) v heads.
 layout(local_size_x = 256) in;
@@ -8,8 +17,8 @@ layout(std430, binding = 2) readonly buffer VR { float vRaw[]; };     // [nKv][h
 layout(std430, binding = 3) readonly buffer QN { float qNormW[]; };   // [headDim] (unused if hasQkNorm==0)
 layout(std430, binding = 4) readonly buffer KN { float kNormW[]; };   // [headDim] (unused if hasQkNorm==0)
 layout(std430, binding = 5) writeonly buffer QO { float qOut[]; };    // [nQ][headDim]
-layout(std430, binding = 6) buffer KC { float kCache[]; };            // [nKv][maxSeq][headDim]
-layout(std430, binding = 7) buffer VC { float vCache[]; };            // [nKv][maxSeq][headDim]
+layout(std430, binding = 6) buffer KC { KV_TYPE kCache[]; };          // [nKv][maxSeq][headDim]
+layout(std430, binding = 7) buffer VC { KV_TYPE vCache[]; };          // [nKv][maxSeq][headDim]
 layout(push_constant) uniform PC {
     uint pos; uint nQ; uint nKv; uint maxSeq;
     uint headDim; uint ropeDim; uint hasQkNorm; uint isNeox;
@@ -71,9 +80,9 @@ void main() {
             if (d < pc.headDim) sh[d] = k;
         }
         barrier();
-        if (d < pc.headDim) kCache[(kh * pc.maxSeq + pc.pos) * pc.headDim + d] = ropeApply(d);
+        if (d < pc.headDim) kCache[(kh * pc.maxSeq + pc.pos) * pc.headDim + d] = TO_KV(ropeApply(d));
     } else {
         uint kh = w - pc.nQ - pc.nKv;
-        if (d < pc.headDim) vCache[(kh * pc.maxSeq + pc.pos) * pc.headDim + d] = vRaw[kh * pc.headDim + d];
+        if (d < pc.headDim) vCache[(kh * pc.maxSeq + pc.pos) * pc.headDim + d] = TO_KV(vRaw[kh * pc.headDim + d]);
     }
 }

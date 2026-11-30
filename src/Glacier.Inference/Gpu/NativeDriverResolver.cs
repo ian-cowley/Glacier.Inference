@@ -67,8 +67,11 @@ public static class NativeDriverResolver
             else if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
             {
                 if (NativeLibrary.TryLoad("libamdhip64.so", out IntPtr handle) ||
+                    NativeLibrary.TryLoad("libamdhip64.so.7", out handle) ||
                     NativeLibrary.TryLoad("libamdhip64.so.6", out handle) ||
-                    NativeLibrary.TryLoad("/opt/rocm/lib/libamdhip64.so", out handle))
+                    NativeLibrary.TryLoad("/usr/lib64/libamdhip64.so.7", out handle) ||
+                    NativeLibrary.TryLoad("/opt/rocm/lib/libamdhip64.so", out handle) ||
+                    NativeLibrary.TryLoad("/usr/local/lib/ollama/rocm/libamdhip64.so.7", out handle))
                     return handle;
             }
         }

@@ -141,6 +141,166 @@ public sealed class Sampler
         return 0;
     }
 
+    internal static void ValidateOptions(SamplingOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        if (options.Temperature < 0f || float.IsNaN(options.Temperature))
+            throw new ArgumentOutOfRangeException(nameof(options), options.Temperature, "Temperature must be non-negative.");
+        if (options.TopP < 0f || options.TopP > 1f || float.IsNaN(options.TopP))
+            throw new ArgumentOutOfRangeException(nameof(options), options.TopP, "TopP must be between 0.0 and 1.0.");
+        if (options.RepetitionPenalty <= 0f || float.IsNaN(options.RepetitionPenalty))
+            throw new ArgumentOutOfRangeException(nameof(options), options.RepetitionPenalty, "RepetitionPenalty must be greater than zero.");
+    }
+
+    internal static void PrepareRepetitionPenaltyWindow(
+        SamplingOptions options,
+        ReadOnlySpan<int> recentTokens,
+        int vocabSize,
+        out float effectivePenalty,
+        Span<int> uniqueIdsOut,
+        out int uniqueCount)
+    {
+        effectivePenalty = options.RepetitionPenalty;
+        ReadOnlySpan<int> penaltyWindow = recentTokens;
+
+        if (options.EnableReasoningLoopGuard && !recentTokens.IsEmpty)
+        {
+            int loopPeriod = DetectPeriodicReasoningLoop(recentTokens, minPeriod: options.ReasoningLoopMinPeriod);
+            if (loopPeriod > 0)
+            {
+                effectivePenalty = Math.Max(effectivePenalty, options.LoopRecoveryRepetitionPenalty);
+                int windowLen = Math.Min(recentTokens.Length, loopPeriod * 3);
+                penaltyWindow = recentTokens.Slice(recentTokens.Length - windowLen, windowLen);
+            }
+        }
+
+        uniqueCount = 0;
+        if (effectivePenalty == 1.0f || penaltyWindow.IsEmpty || uniqueIdsOut.IsEmpty)
+            return;
+
+        if (penaltyWindow.Length <= 128)
+        {
+            for (int i = 0; i < penaltyWindow.Length && uniqueCount < uniqueIdsOut.Length; i++)
+            {
+                int tid = penaltyWindow[i];
+                if ((uint)tid >= (uint)vocabSize) continue;
+                bool seen = false;
+                for (int j = 0; j < uniqueCount; j++)
+                {
+                    if (uniqueIdsOut[j] == tid)
+                    {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen) uniqueIdsOut[uniqueCount++] = tid;
+            }
+            return;
+        }
+
+        int bitSetWords = (vocabSize + 63) / 64;
+        ulong[]? rentedBitSet = null;
+        Span<ulong> bitSet = bitSetWords <= 512
+            ? stackalloc ulong[bitSetWords]
+            : (rentedBitSet = ArrayPool<ulong>.Shared.Rent(bitSetWords)).AsSpan(0, bitSetWords);
+        bitSet.Clear();
+        try
+        {
+            for (int i = 0; i < penaltyWindow.Length && uniqueCount < uniqueIdsOut.Length; i++)
+            {
+                int tid = penaltyWindow[i];
+                if ((uint)tid >= (uint)vocabSize) continue;
+                int wordIdx = tid >> 6;
+                ulong bitMask = 1UL << (tid & 63);
+                if ((bitSet[wordIdx] & bitMask) == 0)
+                {
+                    bitSet[wordIdx] |= bitMask;
+                    uniqueIdsOut[uniqueCount++] = tid;
+                }
+            }
+        }
+        finally
+        {
+            if (rentedBitSet != null) ArrayPool<ulong>.Shared.Return(rentedBitSet);
+        }
+    }
+
+    internal int SampleFromShortlist(
+        ReadOnlySpan<int> candidateIds,
+        ReadOnlySpan<float> candidateLogits,
+        SamplingOptions options)
+    {
+        int count = Math.Min(candidateIds.Length, candidateLogits.Length);
+        if (count <= 0) throw new ArgumentException("Shortlist must not be empty.", nameof(candidateIds));
+
+        (int Id, float Logit)[]? rented = null;
+        Span<(int Id, float Logit)> candidates = count <= 256
+            ? stackalloc (int, float)[count]
+            : (rented = ArrayPool<(int Id, float Logit)>.Shared.Rent(count)).AsSpan(0, count);
+        try
+        {
+            for (int i = 0; i < count; i++)
+            {
+                candidates[i] = (candidateIds[i], candidateLogits[i]);
+            }
+            candidates.Sort(default(LogitDescendingIdAscendingComparer));
+
+            int k = options.TopK <= 0 ? count : Math.Min(options.TopK, count);
+            float invTemp = 1.0f / options.Temperature;
+            for (int i = 0; i < k; i++)
+            {
+                candidates[i].Logit *= invTemp;
+            }
+
+            float maxLogit = candidates[0].Logit;
+            float sumExp = 0f;
+            for (int i = 0; i < k; i++)
+            {
+                float exp = MathF.Exp(candidates[i].Logit - maxLogit);
+                candidates[i].Logit = exp;
+                sumExp += exp;
+            }
+
+            if (!(sumExp > 0f) || !float.IsFinite(sumExp))
+                return candidates[0].Id;
+
+            float invSum = 1.0f / sumExp;
+            float cumProb = 0f;
+            int activeCount = 0;
+            for (int i = 0; i < k; i++)
+            {
+                float prob = candidates[i].Logit * invSum;
+                candidates[i].Logit = prob;
+                cumProb += prob;
+                activeCount++;
+                if (cumProb >= options.TopP) break;
+            }
+
+            float r = (float)_random.NextDouble() * cumProb;
+            float acc = 0f;
+            for (int i = 0; i < activeCount; i++)
+            {
+                acc += candidates[i].Logit;
+                if (r <= acc) return candidates[i].Id;
+            }
+            return candidates[0].Id;
+        }
+        finally
+        {
+            if (rented != null) ArrayPool<(int Id, float Logit)>.Shared.Return(rented);
+        }
+    }
+
+    private readonly struct LogitDescendingIdAscendingComparer : IComparer<(int Id, float Logit)>
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public int Compare((int Id, float Logit) x, (int Id, float Logit) y)
+        {
+            int cmp = y.Logit.CompareTo(x.Logit);
+            return cmp != 0 ? cmp : x.Id.CompareTo(y.Id);
+        }
+    }
+
     /// <summary>
     /// Samples a next token from raw logits.
     /// NOTE: when a repetition penalty applies, <paramref name="logits"/> is modified in place.
@@ -148,14 +308,8 @@ public sealed class Sampler
     /// </summary>
     public int Sample(Span<float> logits, SamplingOptions options, ReadOnlySpan<int> recentTokens = default)
     {
-        ArgumentNullException.ThrowIfNull(options);
+        ValidateOptions(options);
         if (logits.IsEmpty) throw new ArgumentException("Logits must not be empty.", nameof(logits));
-        if (options.Temperature < 0f || float.IsNaN(options.Temperature))
-            throw new ArgumentOutOfRangeException(nameof(options), options.Temperature, "Temperature must be non-negative.");
-        if (options.TopP < 0f || options.TopP > 1f || float.IsNaN(options.TopP))
-            throw new ArgumentOutOfRangeException(nameof(options), options.TopP, "TopP must be between 0.0 and 1.0.");
-        if (options.RepetitionPenalty <= 0f || float.IsNaN(options.RepetitionPenalty))
-            throw new ArgumentOutOfRangeException(nameof(options), options.RepetitionPenalty, "RepetitionPenalty must be greater than zero.");
 
         int vocabSize = logits.Length;
 

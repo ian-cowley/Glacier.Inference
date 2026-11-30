@@ -29,9 +29,11 @@ layout(push_constant) uniform PC {
 shared float s128[128];
 
 void main() {
+    int t = int(gl_WorkGroupID.y);
+    int base = t * N;
     int tid = int(gl_LocalInvocationID.x); // 0..127
     int gi = int(gl_WorkGroupID.x) * 128 + tid;
-    float v = y_rot[gi];
+    float v = y_rot[base + gi];
 
     uint sg = gl_SubgroupSize;
     for (uint h = 1u; h < 128u && h < sg; h <<= 1u) {
@@ -49,7 +51,7 @@ void main() {
         }
     }
 
-    y_scaled[out_offset + gi] = (v * inversesqrt(128.0)) * post[gi];
+    y_scaled[base + out_offset + gi] = (v * inversesqrt(128.0)) * post[gi];
 }
 
 #else
@@ -57,18 +59,20 @@ void main() {
 shared float smem[4096];
 
 void main() {
+    int t = int(gl_WorkGroupID.y);
+    int base = t * N;
     uint tid = gl_LocalInvocationID.x;
     if (kind == 0) {
         int idx = int(gl_GlobalInvocationID.x);
         if (idx < N) {
-            y_scaled[out_offset + idx] = y_rot[idx] * post[idx];
+            y_scaled[base + out_offset + idx] = y_rot[base + idx] * post[idx];
         }
         return;
     }
 
     int b0 = int(gl_WorkGroupID.x) * block_len;
     for (int i = int(tid); i < block_len; i += 256) {
-        smem[i] = y_rot[b0 + i];
+        smem[i] = y_rot[base + b0 + i];
     }
     barrier();
 
@@ -89,7 +93,7 @@ void main() {
     float c = inversesqrt(float(block_len));
     for (int i = int(tid); i < block_len; i += 256) {
         int gi = b0 + i;
-        y_scaled[out_offset + gi] = (smem[i] * c) * post[gi];
+        y_scaled[base + out_offset + gi] = (smem[i] * c) * post[gi];
     }
 }
 
