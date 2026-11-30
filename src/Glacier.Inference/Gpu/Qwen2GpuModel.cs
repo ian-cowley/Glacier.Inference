@@ -31,6 +31,7 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     private readonly bool _useLogitScale;
     private readonly bool _useQ8Gemv;
     private readonly bool _useMmaQ8;
+    private readonly bool _useMmaQ8K;
     private readonly bool _useFusedQkvQ8;
     private readonly bool _useDequantF16Mma;
     private readonly bool _useF16MmaFast;
@@ -101,6 +102,10 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     private IntPtr _fnGemmQ5KMmaQ8;
     private IntPtr _fnGemmQ6KMmaQ8;
     private IntPtr _fnGemmQ8_0MmaQ8;
+    private IntPtr _fnQuantQ8_KBatch;
+    private IntPtr _fnGemmQ4KMmaQ8K;
+    private IntPtr _fnGemmQ5KMmaQ8K;
+    private IntPtr _fnGemmQ6KMmaQ8K;
     private IntPtr _fnF32ToF16Batch;
     private IntPtr _fnDequantQ4KToF16;
     private IntPtr _fnDequantQ5KToF16;
@@ -214,6 +219,8 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     private IntPtr _dFfnOutBatch;
     private IntPtr _dBatchQ8Q;
     private IntPtr _dBatchQ8DS;
+    private IntPtr _dBatchQ8KD;
+    private IntPtr _dBatchQ8KBsum;
     private IntPtr _dTmpWF16;
     private IntPtr _dTmpXF16;
     private nuint _tmpWF16Bytes;
@@ -330,6 +337,9 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
         _useLogitScale = weights.LogitScale is > 0f and not 1f;
         _useQ8Gemv = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_NO_CUDA_Q8_GEMV"), "1", StringComparison.Ordinal);
         _useMmaQ8 = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_NO_CUDA_MMA_Q8"), "1", StringComparison.Ordinal);
+        _useMmaQ8K = _gpu.ComputeCapability.Major >= 8
+            && _useMmaQ8
+            && !string.Equals(Environment.GetEnvironmentVariable("GLACIER_NO_CUDA_MMA_Q8K"), "1", StringComparison.Ordinal);
         _useFusedQkvQ8 = string.Equals(Environment.GetEnvironmentVariable("GLACIER_CUDA_FUSED_QKV"), "1", StringComparison.Ordinal);
         _useDequantF16Mma = _gpu.ComputeCapability.Major >= 8
             && string.Equals(Environment.GetEnvironmentVariable("GLACIER_CUDA_DEQUANT_F16_MMA"), "1", StringComparison.Ordinal);
@@ -467,6 +477,10 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmQ5KMmaQ8, _module, "gemm_q5_k_mma_q8"), "ModuleGetFunction(gemm_q5_k_mma_q8)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmQ6KMmaQ8, _module, "gemm_q6_k_mma_q8"), "ModuleGetFunction(gemm_q6_k_mma_q8)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmQ8_0MmaQ8, _module, "gemm_q8_0_mma_q8"), "ModuleGetFunction(gemm_q8_0_mma_q8)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnQuantQ8_KBatch, _module, "quantize_q8_k_batch"), "ModuleGetFunction(quantize_q8_k_batch)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmQ4KMmaQ8K, _module, "gemm_q4_k_mma_q8k"), "ModuleGetFunction(gemm_q4_k_mma_q8k)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmQ5KMmaQ8K, _module, "gemm_q5_k_mma_q8k"), "ModuleGetFunction(gemm_q5_k_mma_q8k)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmQ6KMmaQ8K, _module, "gemm_q6_k_mma_q8k"), "ModuleGetFunction(gemm_q6_k_mma_q8k)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnF32ToF16Batch, _module, "f32_to_f16_batch"), "ModuleGetFunction(f32_to_f16_batch)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnDequantQ4KToF16, _module, "dequant_q4_k_to_f16"), "ModuleGetFunction(dequant_q4_k_to_f16)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnDequantQ5KToF16, _module, "dequant_q5_k_to_f16"), "ModuleGetFunction(dequant_q5_k_to_f16)");
@@ -565,6 +579,9 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             _dFfnOutBatch = _gpu.AllocateDevice((nuint)(MaxBatchSize * _dim * sizeof(float)));
             _dBatchQ8Q = _gpu.AllocateDevice((nuint)(MaxBatchSize * maxQ8K));
             _dBatchQ8DS = _gpu.AllocateDevice((nuint)(MaxBatchSize * ((maxQ8K + 31) / 32) * 8));
+            int maxQ8KBlocks = (maxQ8K + 255) / 256;
+            _dBatchQ8KD = _gpu.AllocateDevice((nuint)(MaxBatchSize * maxQ8KBlocks * sizeof(float)));
+            _dBatchQ8KBsum = _gpu.AllocateDevice((nuint)(MaxBatchSize * maxQ8KBlocks * 8 * sizeof(short)));
 
             // 4. Allocate GPU VRAM KV Cache per layer with precision-specific byte footprint (skipped in PagedAttention pool mode)
             if (_allocateContiguousKvCache)
@@ -817,6 +834,8 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
                 _gpu.FreeDevice(_dFfnOutBatch); _dFfnOutBatch = IntPtr.Zero;
                 _gpu.FreeDevice(_dBatchQ8Q); _dBatchQ8Q = IntPtr.Zero;
                 _gpu.FreeDevice(_dBatchQ8DS); _dBatchQ8DS = IntPtr.Zero;
+                _gpu.FreeDevice(_dBatchQ8KD); _dBatchQ8KD = IntPtr.Zero;
+                _gpu.FreeDevice(_dBatchQ8KBsum); _dBatchQ8KBsum = IntPtr.Zero;
                 _gpu.FreeDevice(_dTmpWF16); _dTmpWF16 = IntPtr.Zero; _tmpWF16Bytes = 0;
                 _gpu.FreeDevice(_dTmpXF16); _dTmpXF16 = IntPtr.Zero; _tmpXF16Bytes = 0;
 

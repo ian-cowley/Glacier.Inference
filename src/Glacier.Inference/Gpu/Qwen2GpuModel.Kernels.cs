@@ -536,6 +536,106 @@ public sealed unsafe partial class Qwen2GpuModel
             IntPtr.Zero), "LaunchKernel(gemm_mma_q8)");
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool CanUseMmaQ8K(GgufType type, int kCols, int batchSize)
+    {
+        if (!_useMmaQ8K || batchSize < 16 || (kCols & 255) != 0) return false;
+        return type is GgufType.Q4_K or GgufType.Q5_K or GgufType.Q6_K;
+    }
+
+    private void LaunchQuantQ8_KBatch(IntPtr dX, int kCols, int batchSize, IntPtr hStream = default)
+    {
+        uint blockSize = 256;
+        uint gridX = (uint)(kCols >> 8);
+        IntPtr dQ = _dBatchQ8Q;
+        IntPtr dD = _dBatchQ8KD;
+        IntPtr dBsum = _dBatchQ8KBsum;
+
+        void** pArgs = stackalloc void*[6];
+        pArgs[0] = &dX;
+        pArgs[1] = &dQ;
+        pArgs[2] = &dD;
+        pArgs[3] = &dBsum;
+        pArgs[4] = &kCols;
+        pArgs[5] = &batchSize;
+
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnQuantQ8_KBatch,
+            gridX, (uint)batchSize, 1,
+            blockSize, 1, 1,
+            0, hStream,
+            (IntPtr)pArgs,
+            IntPtr.Zero), "LaunchKernel(quantize_q8_k_batch)");
+    }
+
+    private void LaunchGemmMmaQ8K(
+        GgufType type,
+        IntPtr dY,
+        IntPtr dW,
+        int kCols,
+        int mRows,
+        int batchSize,
+        IntPtr dBias = default,
+        IntPtr dResidual = default,
+        IntPtr hStream = default)
+    {
+        uint mmaGridX = (uint)((mRows + 127) / 128);
+        uint mmaGridY = (uint)((batchSize + 63) / 64);
+        IntPtr dQ = _dBatchQ8Q;
+        IntPtr dD = _dBatchQ8KD;
+        IntPtr dBsum = _dBatchQ8KBsum;
+
+        if (type == GgufType.Q6_K)
+        {
+            void** pArgs6 = stackalloc void*[9];
+            pArgs6[0] = &dY;
+            pArgs6[1] = &dQ;
+            pArgs6[2] = &dD;
+            pArgs6[3] = &dW;
+            pArgs6[4] = &kCols;
+            pArgs6[5] = &mRows;
+            pArgs6[6] = &batchSize;
+            pArgs6[7] = &dBias;
+            pArgs6[8] = &dResidual;
+
+            CuDriver.Check(CuDriver.LaunchKernel(
+                _fnGemmQ6KMmaQ8K,
+                mmaGridX, mmaGridY, 1,
+                256, 1, 1,
+                0, hStream,
+                (IntPtr)pArgs6,
+                IntPtr.Zero), "LaunchKernel(gemm_q6_k_mma_q8k)");
+            return;
+        }
+
+        IntPtr fn = type switch
+        {
+            GgufType.Q4_K => _fnGemmQ4KMmaQ8K,
+            GgufType.Q5_K => _fnGemmQ5KMmaQ8K,
+            _ => throw new NotSupportedException($"GPU Q8_K MMA GEMM does not support type {type}")
+        };
+
+        void** pArgs = stackalloc void*[10];
+        pArgs[0] = &dY;
+        pArgs[1] = &dQ;
+        pArgs[2] = &dD;
+        pArgs[3] = &dBsum;
+        pArgs[4] = &dW;
+        pArgs[5] = &kCols;
+        pArgs[6] = &mRows;
+        pArgs[7] = &batchSize;
+        pArgs[8] = &dBias;
+        pArgs[9] = &dResidual;
+
+        CuDriver.Check(CuDriver.LaunchKernel(
+            fn,
+            mmaGridX, mmaGridY, 1,
+            256, 1, 1,
+            0, hStream,
+            (IntPtr)pArgs,
+            IntPtr.Zero), "LaunchKernel(gemm_mma_q8k)");
+    }
+
     private void LaunchQkvFusedQ8(GpuLayerWeights lw, int qDim, int kvDim, IntPtr hStream = default)
     {
         int totalRows = qDim + 2 * kvDim;
@@ -1102,6 +1202,13 @@ public sealed unsafe partial class Qwen2GpuModel
         {
             LaunchF32ToF16Batch(dX, batchSize * kCols, hStream);
             LaunchGemmF16MmaFast(type, dY, _dTmpXF16, dW, kCols, mRows, batchSize, dBias, dResidual, hStream);
+            return;
+        }
+
+        if (CanUseMmaQ8K(type, kCols, batchSize))
+        {
+            LaunchQuantQ8_KBatch(dX, kCols, batchSize, hStream);
+            LaunchGemmMmaQ8K(type, dY, dW, kCols, mRows, batchSize, dBias, dResidual, hStream);
             return;
         }
 

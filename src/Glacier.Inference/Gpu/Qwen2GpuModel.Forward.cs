@@ -145,6 +145,23 @@ public sealed unsafe partial class Qwen2GpuModel
             return;
         }
 
+        if (CanUseMmaQ8K(lw.QType, _dim, batchSize) && CanUseMmaQ8K(lw.KType, _dim, batchSize) && CanUseMmaQ8K(lw.VType, _dim, batchSize))
+        {
+            LaunchQuantQ8_KBatch(_dNormXBatch, _dim, batchSize);
+            CuDriver.EventRecord(_eventNormDone, IntPtr.Zero);
+            CuDriver.StreamWaitEvent(_streamK, _eventNormDone, 0);
+            CuDriver.StreamWaitEvent(_streamV, _eventNormDone, 0);
+
+            LaunchGemmMmaQ8K(lw.QType, _dQBatch, lw.QWeight, _dim, qDim, batchSize, lw.QBias);
+            LaunchGemmMmaQ8K(lw.KType, _dKBatch, lw.KWeight, _dim, kvDim, batchSize, lw.KBias, hStream: _streamK);
+            LaunchGemmMmaQ8K(lw.VType, _dVBatch, lw.VWeight, _dim, kvDim, batchSize, lw.VBias, hStream: _streamV);
+            CuDriver.EventRecord(_eventKDone, _streamK);
+            CuDriver.EventRecord(_eventVDone, _streamV);
+            CuDriver.StreamWaitEvent(IntPtr.Zero, _eventKDone, 0);
+            CuDriver.StreamWaitEvent(IntPtr.Zero, _eventVDone, 0);
+            return;
+        }
+
         if (CanUseMmaQ8(lw.QType, _dim, batchSize) && CanUseMmaQ8(lw.KType, _dim, batchSize) && CanUseMmaQ8(lw.VType, _dim, batchSize))
         {
             LaunchQuantQ8_1Batch(_dNormXBatch, _dim, batchSize);
@@ -248,6 +265,13 @@ public sealed unsafe partial class Qwen2GpuModel
             LaunchF32ToF16Batch(_dNormXBatch, batchSize * _dim);
             LaunchGemmF16MmaFast(lw.FfnGateType, _dGateBatch, _dTmpXF16, lw.FfnGateWeight, _dim, _ffnDim, batchSize);
             LaunchGemmF16MmaFast(lw.FfnUpType, _dUpBatch, _dTmpXF16, lw.FfnUpWeight, _dim, _ffnDim, batchSize);
+            LaunchSwiglu(_dGateBatch, _dUpBatch, _dFfnActBatch, batchSize * _ffnDim);
+        }
+        else if (CanUseMmaQ8K(lw.FfnGateType, _dim, batchSize) && CanUseMmaQ8K(lw.FfnUpType, _dim, batchSize))
+        {
+            LaunchQuantQ8_KBatch(_dNormXBatch, _dim, batchSize);
+            LaunchGemmMmaQ8K(lw.FfnGateType, _dGateBatch, lw.FfnGateWeight, _dim, _ffnDim, batchSize);
+            LaunchGemmMmaQ8K(lw.FfnUpType, _dUpBatch, lw.FfnUpWeight, _dim, _ffnDim, batchSize);
             LaunchSwiglu(_dGateBatch, _dUpBatch, _dFfnActBatch, batchSize * _ffnDim);
         }
         else if (CanUseMmaQ8(lw.FfnGateType, _dim, batchSize) && CanUseMmaQ8(lw.FfnUpType, _dim, batchSize))
