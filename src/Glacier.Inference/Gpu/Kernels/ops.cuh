@@ -414,8 +414,19 @@ __global__ void argmax_kernel(
     float best_val = -1e30f;
     int best_idx = -1;
 
-    // Grid-stride loop over vocab_size
-    for (int i = tid; i < vocab_size; i += blockDim.x) {
+    // Vectorized float4 scan over logits
+    int v4 = vocab_size >> 2;
+    const float4* logits4 = (const float4*)logits;
+    for (int i4 = tid; i4 < v4; i4 += blockDim.x) {
+        float4 v = logits4[i4];
+        int base = i4 << 2;
+        if (v.x > best_val) { best_val = v.x; best_idx = base; }
+        if (v.y > best_val) { best_val = v.y; best_idx = base + 1; }
+        if (v.z > best_val) { best_val = v.z; best_idx = base + 2; }
+        if (v.w > best_val) { best_val = v.w; best_idx = base + 3; }
+    }
+    int tailStart = v4 << 2;
+    for (int i = tailStart + tid; i < vocab_size; i += blockDim.x) {
         float v = logits[i];
         if (v > best_val) {
             best_val = v;

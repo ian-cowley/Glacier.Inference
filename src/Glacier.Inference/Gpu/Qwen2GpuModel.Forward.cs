@@ -109,6 +109,42 @@ public sealed unsafe partial class Qwen2GpuModel
 
     private void LaunchQkvBatch(GpuLayerWeights lw, int qDim, int kvDim, int batchSize)
     {
+        if (CanUseDequantF16Mma(lw.QType, _dim, qDim, batchSize)
+            && CanUseDequantF16Mma(lw.KType, _dim, kvDim, batchSize)
+            && CanUseDequantF16Mma(lw.VType, _dim, kvDim, batchSize))
+        {
+            LaunchF32ToF16Batch(_dNormXBatch, batchSize * _dim);
+
+            LaunchDequantToF16(lw.QType, lw.QWeight, _dim, qDim);
+            LaunchGemmF16MmaAsync(_dQBatch, _dTmpXF16, _dTmpWF16, _dim, qDim, batchSize, lw.QBias);
+
+            LaunchDequantToF16(lw.KType, lw.KWeight, _dim, kvDim);
+            LaunchGemmF16MmaAsync(_dKBatch, _dTmpXF16, _dTmpWF16, _dim, kvDim, batchSize, lw.KBias);
+
+            LaunchDequantToF16(lw.VType, lw.VWeight, _dim, kvDim);
+            LaunchGemmF16MmaAsync(_dVBatch, _dTmpXF16, _dTmpWF16, _dim, kvDim, batchSize, lw.VBias);
+            return;
+        }
+
+        if (CanUseF16MmaFast(lw.QType, _dim, batchSize)
+            && CanUseF16MmaFast(lw.KType, _dim, batchSize)
+            && CanUseF16MmaFast(lw.VType, _dim, batchSize))
+        {
+            LaunchF32ToF16Batch(_dNormXBatch, batchSize * _dim);
+            CuDriver.EventRecord(_eventNormDone, IntPtr.Zero);
+            CuDriver.StreamWaitEvent(_streamK, _eventNormDone, 0);
+            CuDriver.StreamWaitEvent(_streamV, _eventNormDone, 0);
+
+            LaunchGemmF16MmaFast(lw.QType, _dQBatch, _dTmpXF16, lw.QWeight, _dim, qDim, batchSize, lw.QBias);
+            LaunchGemmF16MmaFast(lw.KType, _dKBatch, _dTmpXF16, lw.KWeight, _dim, kvDim, batchSize, lw.KBias, hStream: _streamK);
+            LaunchGemmF16MmaFast(lw.VType, _dVBatch, _dTmpXF16, lw.VWeight, _dim, kvDim, batchSize, lw.VBias, hStream: _streamV);
+            CuDriver.EventRecord(_eventKDone, _streamK);
+            CuDriver.EventRecord(_eventVDone, _streamV);
+            CuDriver.StreamWaitEvent(IntPtr.Zero, _eventKDone, 0);
+            CuDriver.StreamWaitEvent(IntPtr.Zero, _eventVDone, 0);
+            return;
+        }
+
         if (CanUseMmaQ8(lw.QType, _dim, batchSize) && CanUseMmaQ8(lw.KType, _dim, batchSize) && CanUseMmaQ8(lw.VType, _dim, batchSize))
         {
             LaunchQuantQ8_1Batch(_dNormXBatch, _dim, batchSize);
@@ -192,6 +228,27 @@ public sealed unsafe partial class Qwen2GpuModel
         if (batchSize < 16 && lw.FfnGateType == GgufType.Q4_K && lw.FfnUpType == GgufType.Q4_K)
         {
             LaunchSwigluBatch(_dFfnActBatch, _dNormXBatch, lw.FfnGateWeight, lw.FfnUpWeight, _dim, _ffnDim, batchSize);
+        }
+        else if (CanUseDequantF16Mma(lw.FfnGateType, _dim, _ffnDim, batchSize)
+            && CanUseDequantF16Mma(lw.FfnUpType, _dim, _ffnDim, batchSize))
+        {
+            LaunchF32ToF16Batch(_dNormXBatch, batchSize * _dim);
+
+            LaunchDequantToF16(lw.FfnGateType, lw.FfnGateWeight, _dim, _ffnDim);
+            LaunchGemmF16MmaAsync(_dGateBatch, _dTmpXF16, _dTmpWF16, _dim, _ffnDim, batchSize);
+
+            LaunchDequantToF16(lw.FfnUpType, lw.FfnUpWeight, _dim, _ffnDim);
+            LaunchGemmF16MmaAsync(_dUpBatch, _dTmpXF16, _dTmpWF16, _dim, _ffnDim, batchSize);
+
+            LaunchSwiglu(_dGateBatch, _dUpBatch, _dFfnActBatch, batchSize * _ffnDim);
+        }
+        else if (CanUseF16MmaFast(lw.FfnGateType, _dim, batchSize)
+            && CanUseF16MmaFast(lw.FfnUpType, _dim, batchSize))
+        {
+            LaunchF32ToF16Batch(_dNormXBatch, batchSize * _dim);
+            LaunchGemmF16MmaFast(lw.FfnGateType, _dGateBatch, _dTmpXF16, lw.FfnGateWeight, _dim, _ffnDim, batchSize);
+            LaunchGemmF16MmaFast(lw.FfnUpType, _dUpBatch, _dTmpXF16, lw.FfnUpWeight, _dim, _ffnDim, batchSize);
+            LaunchSwiglu(_dGateBatch, _dUpBatch, _dFfnActBatch, batchSize * _ffnDim);
         }
         else if (CanUseMmaQ8(lw.FfnGateType, _dim, batchSize) && CanUseMmaQ8(lw.FfnUpType, _dim, batchSize))
         {
@@ -615,7 +672,7 @@ public sealed unsafe partial class Qwen2GpuModel
 
             if (count > 0)
             {
-                _gpu.CopyToDevice(dRecentTokens, (IntPtr)uniqueBuf, (nuint)(count * sizeof(int)));
+                CuDriver.Check(CuDriver.MemcpyHtoDAsync(dRecentTokens, (IntPtr)uniqueBuf, (nuint)(count * sizeof(int)), _streamMain), "MemcpyHtoDAsync(recentTokens)");
 
                 void** pPenArgs = stackalloc void*[5];
                 pPenArgs[0] = &dLogits;
@@ -631,7 +688,7 @@ public sealed unsafe partial class Qwen2GpuModel
                     _fnRepetitionPenalty,
                     gridSize, 1, 1,
                     blockSize, 1, 1,
-                    0, IntPtr.Zero,
+                    0, _streamMain,
                     (IntPtr)pPenArgs,
                     IntPtr.Zero), "LaunchKernel(apply_repetition_penalty)");
             }
@@ -647,12 +704,13 @@ public sealed unsafe partial class Qwen2GpuModel
             _fnArgmax,
             1, 1, 1,
             512, 1, 1,
-            0, IntPtr.Zero,
+            0, _streamMain,
             (IntPtr)pArgs,
             IntPtr.Zero), "LaunchKernel(argmax)");
 
         int bestToken = 0;
-        _gpu.CopyToHost((IntPtr)(&bestToken), dBestToken, (nuint)sizeof(int));
+        CuDriver.Check(CuDriver.MemcpyDtoHAsync((IntPtr)(&bestToken), dBestToken, (nuint)sizeof(int), _streamMain), "MemcpyDtoHAsync(bestToken)");
+        CuDriver.Check(CuDriver.StreamSynchronize(_streamMain), "StreamSynchronize(SampleGreedy)");
         return bestToken;
     }
 

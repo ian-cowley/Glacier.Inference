@@ -80,29 +80,78 @@ __global__ void rms_norm_q8_1_kernel(
     float eps
 ) {
     int tid = (int)threadIdx.x;
+    int nb32 = size >> 5;
+    int lane8 = tid & 7;
+    int n4 = size >> 2;
+
+    if (size <= 4096 && (size & 31) == 0) {
+        float4 xc[4];
+        float local_sum = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            int i4 = tid + k * 256;
+            if (i4 < n4) {
+                float4 xv = ((const float4*)x)[i4];
+                xc[k] = xv;
+                local_sum = fmaf(xv.x, xv.x, local_sum);
+                local_sum = fmaf(xv.y, xv.y, local_sum);
+                local_sum = fmaf(xv.z, xv.z, local_sum);
+                local_sum = fmaf(xv.w, xv.w, local_sum);
+            }
+        }
+
+        float total_sum = block_reduce_sum(local_sum);
+        float rms = rsqrtf((total_sum / (float)size) + eps);
+
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            int blk = (tid >> 3) + k * 32;
+            if (blk < nb32) {
+                int i4 = tid + k * 256;
+                float4 xv = xc[k];
+                float4 wv = ((const float4*)weight)[i4];
+                float4 v;
+                v.x = xv.x * rms * wv.x;
+                v.y = xv.y * rms * wv.y;
+                v.z = xv.z * rms * wv.z;
+                v.w = xv.w * rms * wv.w;
+                ((float4*)dst)[i4] = v;
+
+                float d, s;
+                ((int*)xQ)[i4] = q8_quantize_lane8_pack(v, d, s);
+                if (lane8 == 0) {
+                    xDS[blk] = make_float2(d, s);
+                }
+            }
+        }
+        return;
+    }
+
     float local_sum = 0.0f;
-    for (int i = tid; i < size; i += blockDim.x) {
-        float val = x[i];
-        local_sum += val * val;
+    for (int i4 = tid; i4 < n4; i4 += blockDim.x) {
+        float4 xv = ((const float4*)x)[i4];
+        local_sum = fmaf(xv.x, xv.x, local_sum);
+        local_sum = fmaf(xv.y, xv.y, local_sum);
+        local_sum = fmaf(xv.z, xv.z, local_sum);
+        local_sum = fmaf(xv.w, xv.w, local_sum);
     }
 
     float total_sum = block_reduce_sum(local_sum);
     float rms = rsqrtf((total_sum / (float)size) + eps);
-    int nb32 = size >> 5;
-    int lane8 = tid & 7;
 
     for (int blk = tid >> 3; blk < nb32; blk += 32) {
-        float4 xv = ((const float4*)x)[(size_t)blk * 8 + lane8];
-        float4 wv = ((const float4*)weight)[(size_t)blk * 8 + lane8];
+        size_t idx4 = (size_t)blk * 8 + lane8;
+        float4 xv = ((const float4*)x)[idx4];
+        float4 wv = ((const float4*)weight)[idx4];
         float4 v;
         v.x = xv.x * rms * wv.x;
         v.y = xv.y * rms * wv.y;
         v.z = xv.z * rms * wv.z;
         v.w = xv.w * rms * wv.w;
-        ((float4*)dst)[(size_t)blk * 8 + lane8] = v;
+        ((float4*)dst)[idx4] = v;
 
         float d, s;
-        ((int*)xQ)[(size_t)blk * 8 + lane8] = q8_quantize_lane8_pack(v, d, s);
+        ((int*)xQ)[idx4] = q8_quantize_lane8_pack(v, d, s);
         if (lane8 == 0) {
             xDS[blk] = make_float2(d, s);
         }
@@ -169,15 +218,15 @@ __device__ __forceinline__ float q4k_block_dp4a(
     q4_5_k_scales(chunk, s0, s1, s2, sc0, m0, sc1, m1);
 
     float d1 = dm_f.x * (float)sc0;
-    float min1 = dm_f.y * (float)m0;
     float d2 = dm_f.x * (float)sc1;
-    float min2 = dm_f.y * (float)m1;
 
     int idot1 = glacier_dp4a((int)(q & 0x0F0F0F0Fu), x1, 0);
     int idot2 = glacier_dp4a((int)((q >> 4) & 0x0F0F0F0Fu), x2, 0);
 
     float s = fmaf(d1 * ds1.x, (float)idot1, d2 * ds2.x * (float)idot2);
     if (chunk_lane == 0) {
+        float min1 = dm_f.y * (float)m0;
+        float min2 = dm_f.y * (float)m1;
         s -= (min1 * ds1.y + min2 * ds2.y);
     }
     return s;
@@ -367,9 +416,9 @@ __global__ void __launch_bounds__(128) gemv_q5_k_q8(
     }
 }
 
-__device__ __forceinline__ float q6k_block_dp4a(
+__device__ __forceinline__ float q6k_block_dp4a_aligned(
+    bool aligned4,
     const BlockQ6_K* blk,
-    int lane_id,
     int step,
     int sub,
     int l4,
@@ -384,19 +433,23 @@ __device__ __forceinline__ float q6k_block_dp4a(
     const int8_t* sc = blk->scales + step * 8;
     float s_lo = (float)__ldg(&sc[sub * 2 + is_16]);
     float s_hi = (float)__ldg(&sc[(sub + 2) * 2 + is_16]);
+    uint32_t ql4 = aligned4
+        ? __ldg((const uint32_t*)(blk->ql + step * 64 + sub * 32 + l4))
+        : load_u32_unaligned_2b(blk->ql + step * 64 + sub * 32 + l4);
+    uint32_t qh4 = aligned4
+        ? __ldg((const uint32_t*)(blk->qh + step * 32 + l4))
+        : load_u32_unaligned_2b(blk->qh + step * 32 + l4);
 #else
     float d = __half2float(blk->d);
     const int8_t* sc = blk->scales + step * 8;
     float s_lo = (float)sc[sub * 2 + is_16];
     float s_hi = (float)sc[(sub + 2) * 2 + is_16];
-#endif
-
-    uint32_t ql4 = load_u32_unaligned_2b(blk->ql + step * 64 + sub * 32 + l4);
-    uint32_t qh4 = (sub == 0) ? load_u32_unaligned_2b(blk->qh + step * 32 + l4) : 0u;
-#if !defined(__HIP_PLATFORM_AMD__)
-    qh4 = __shfl_sync(0xFFFFFFFFu, qh4, lane_id & ~8);
-#else
-    qh4 = __shfl(qh4, lane_id & ~8);
+    uint32_t ql4 = aligned4
+        ? *(const uint32_t*)(blk->ql + step * 64 + sub * 32 + l4)
+        : load_u32_unaligned_2b(blk->ql + step * 64 + sub * 32 + l4);
+    uint32_t qh4 = aligned4
+        ? *(const uint32_t*)(blk->qh + step * 32 + l4)
+        : load_u32_unaligned_2b(blk->qh + step * 32 + l4);
 #endif
 
     uint32_t q_lo_u = (ql4 & 0x0F0F0F0Fu) | (((qh4 >> (sub * 2)) & 0x03030303u) << 4);
@@ -407,11 +460,11 @@ __device__ __forceinline__ float q6k_block_dp4a(
     int q_hi_s = (int)(((q_hi_u | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
     int idot_hi = glacier_dp4a(q_hi_s, x_hi, 0);
 
-    return d * (s_lo * dx_lo * (float)idot_lo + s_hi * dx_hi * (float)idot_hi);
+    return d * fmaf(s_lo * dx_lo, (float)idot_lo, s_hi * dx_hi * (float)idot_hi);
 }
 
 // =========================================================================
-// 5. GEMV Q6_K (Q8_1 dp4a, 1 row/warp, 4 rows/block)
+// 5. GEMV Q6_K (Q8_1 dp4a, 1 row/warp, 4 rows/block, 2-block aligned unroll)
 // =========================================================================
 __global__ void __launch_bounds__(128) gemv_q6_k_q8(
     float* __restrict__ y,
@@ -439,14 +492,52 @@ __global__ void __launch_bounds__(128) gemv_q6_k_q8(
     int el_lo = step * 128 + sub * 32 + l4;
     int el_hi = step * 128 + (sub + 2) * 32 + l4;
 
-    #pragma unroll 4
-    for (int b = 0; b < nb; b++) {
-        int x_lo = *(const int*)(xQ + (size_t)b * QK_K + el_lo);
-        int x_hi = *(const int*)(xQ + (size_t)b * QK_K + el_hi);
-        float dx_lo = xDS[(size_t)b * 8 + step * 4 + sub].x;
-        float dx_hi = xDS[(size_t)b * 8 + step * 4 + sub + 2].x;
+    bool even_align = (((uintptr_t)row_w & 2u) == 0u);
+    int b = 0;
+    if (even_align) {
+        #pragma unroll 2
+        for (; b + 1 < nb; b += 2) {
+            int x_lo0 = *(const int*)(xQ + (size_t)b * QK_K + el_lo);
+            int x_hi0 = *(const int*)(xQ + (size_t)b * QK_K + el_hi);
+            float dx_lo0 = xDS[(size_t)b * 8 + step * 4 + sub].x;
+            float dx_hi0 = xDS[(size_t)b * 8 + step * 4 + sub + 2].x;
+            sum += q6k_block_dp4a_aligned(true, &row_w[b], step, sub, l4, is_16, x_lo0, x_hi0, dx_lo0, dx_hi0);
 
-        sum += q6k_block_dp4a(&row_w[b], lane_id, step, sub, l4, is_16, x_lo, x_hi, dx_lo, dx_hi);
+            int x_lo1 = *(const int*)(xQ + (size_t)(b + 1) * QK_K + el_lo);
+            int x_hi1 = *(const int*)(xQ + (size_t)(b + 1) * QK_K + el_hi);
+            float dx_lo1 = xDS[(size_t)(b + 1) * 8 + step * 4 + sub].x;
+            float dx_hi1 = xDS[(size_t)(b + 1) * 8 + step * 4 + sub + 2].x;
+            sum += q6k_block_dp4a_aligned(false, &row_w[b + 1], step, sub, l4, is_16, x_lo1, x_hi1, dx_lo1, dx_hi1);
+        }
+        if (b < nb) {
+            int x_lo = *(const int*)(xQ + (size_t)b * QK_K + el_lo);
+            int x_hi = *(const int*)(xQ + (size_t)b * QK_K + el_hi);
+            float dx_lo = xDS[(size_t)b * 8 + step * 4 + sub].x;
+            float dx_hi = xDS[(size_t)b * 8 + step * 4 + sub + 2].x;
+            sum += q6k_block_dp4a_aligned(true, &row_w[b], step, sub, l4, is_16, x_lo, x_hi, dx_lo, dx_hi);
+        }
+    } else {
+        #pragma unroll 2
+        for (; b + 1 < nb; b += 2) {
+            int x_lo0 = *(const int*)(xQ + (size_t)b * QK_K + el_lo);
+            int x_hi0 = *(const int*)(xQ + (size_t)b * QK_K + el_hi);
+            float dx_lo0 = xDS[(size_t)b * 8 + step * 4 + sub].x;
+            float dx_hi0 = xDS[(size_t)b * 8 + step * 4 + sub + 2].x;
+            sum += q6k_block_dp4a_aligned(false, &row_w[b], step, sub, l4, is_16, x_lo0, x_hi0, dx_lo0, dx_hi0);
+
+            int x_lo1 = *(const int*)(xQ + (size_t)(b + 1) * QK_K + el_lo);
+            int x_hi1 = *(const int*)(xQ + (size_t)(b + 1) * QK_K + el_hi);
+            float dx_lo1 = xDS[(size_t)(b + 1) * 8 + step * 4 + sub].x;
+            float dx_hi1 = xDS[(size_t)(b + 1) * 8 + step * 4 + sub + 2].x;
+            sum += q6k_block_dp4a_aligned(true, &row_w[b + 1], step, sub, l4, is_16, x_lo1, x_hi1, dx_lo1, dx_hi1);
+        }
+        if (b < nb) {
+            int x_lo = *(const int*)(xQ + (size_t)b * QK_K + el_lo);
+            int x_hi = *(const int*)(xQ + (size_t)b * QK_K + el_hi);
+            float dx_lo = xDS[(size_t)b * 8 + step * 4 + sub].x;
+            float dx_hi = xDS[(size_t)b * 8 + step * 4 + sub + 2].x;
+            sum += q6k_block_dp4a_aligned(false, &row_w[b], step, sub, l4, is_16, x_lo, x_hi, dx_lo, dx_hi);
+        }
     }
 
     sum = warp_reduce_sum(sum);
@@ -600,6 +691,193 @@ __global__ void __launch_bounds__(128) gemv_qkv_q4_k_q8(
     if (lane_id == 0) {
         if (bias != nullptr) sum += bias[local_row];
         y[local_row] = sum;
+    }
+}
+
+// =========================================================================
+// 9. 2-Row/Warp GEMV Q4_K (Q8_1 dp4a, 2 rows/warp, 8 rows/block)
+// =========================================================================
+__global__ void __launch_bounds__(128) gemv_q4_k_q8_2r(
+    float* __restrict__ y,
+    const int8_t* __restrict__ xQ,
+    const float2* __restrict__ xDS,
+    const BlockQ4_K* __restrict__ W,
+    int k_cols,
+    int m_rows,
+    const float* __restrict__ bias,
+    float* __restrict__ residual
+) {
+    int row0 = ((int)(blockIdx.x * blockDim.x + threadIdx.x) / WARP_SIZE) * 2;
+    int lane_id = (int)threadIdx.x % WARP_SIZE;
+    if (row0 >= m_rows) return;
+    int row1 = row0 + 1;
+    bool has_row1 = (row1 < m_rows);
+
+    int nb = k_cols / QK_K;
+    const BlockQ4_K* w0 = W + (size_t)row0 * nb;
+    const BlockQ4_K* w1 = has_row1 ? (w0 + nb) : w0;
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+
+    int chunk = lane_id >> 3;
+    int chunk_lane = lane_id & 7;
+    int x_offset1 = chunk * 64 + chunk_lane * 4;
+    int x_offset2 = x_offset1 + 32;
+
+    if (has_row1) {
+        #pragma unroll 4
+        for (int b = 0; b < nb; b++) {
+            int x1 = *(const int*)(xQ + (size_t)b * QK_K + x_offset1);
+            int x2 = *(const int*)(xQ + (size_t)b * QK_K + x_offset2);
+            float2 ds1 = xDS[(size_t)b * 8 + 2 * chunk];
+            float2 ds2 = xDS[(size_t)b * 8 + 2 * chunk + 1];
+
+            sum0 += q4k_block_dp4a(&w0[b], chunk, chunk_lane, lane_id, x1, x2, ds1, ds2);
+            sum1 += q4k_block_dp4a(&w1[b], chunk, chunk_lane, lane_id, x1, x2, ds1, ds2);
+        }
+    } else {
+        #pragma unroll 4
+        for (int b = 0; b < nb; b++) {
+            int x1 = *(const int*)(xQ + (size_t)b * QK_K + x_offset1);
+            int x2 = *(const int*)(xQ + (size_t)b * QK_K + x_offset2);
+            float2 ds1 = xDS[(size_t)b * 8 + 2 * chunk];
+            float2 ds2 = xDS[(size_t)b * 8 + 2 * chunk + 1];
+
+            sum0 += q4k_block_dp4a(&w0[b], chunk, chunk_lane, lane_id, x1, x2, ds1, ds2);
+        }
+    }
+
+    sum0 = warp_reduce_sum(sum0);
+    sum1 = warp_reduce_sum(sum1);
+
+    if (lane_id == 0) {
+        if (bias != nullptr) sum0 += bias[row0];
+        if (residual != nullptr) residual[row0] += sum0;
+        if (y != nullptr) y[row0] = sum0;
+        if (has_row1) {
+            if (bias != nullptr) sum1 += bias[row1];
+            if (residual != nullptr) residual[row1] += sum1;
+            if (y != nullptr) y[row1] = sum1;
+        }
+    }
+}
+
+// =========================================================================
+// 10. 2-Row/Warp GEMV Q6_K (Q8_1 dp4a, zero-shfl qh read, 2 rows/warp, 8 rows/block)
+// =========================================================================
+__global__ void __launch_bounds__(128) gemv_q6_k_q8_2r(
+    float* __restrict__ y,
+    const int8_t* __restrict__ xQ,
+    const float2* __restrict__ xDS,
+    const BlockQ6_K* __restrict__ W,
+    int k_cols,
+    int m_rows,
+    const float* __restrict__ bias,
+    float* __restrict__ residual
+) {
+    int row0 = ((int)(blockIdx.x * blockDim.x + threadIdx.x) / WARP_SIZE) * 2;
+    int lane_id = (int)threadIdx.x % WARP_SIZE;
+    if (row0 >= m_rows) return;
+    int row1 = row0 + 1;
+    bool has_row1 = (row1 < m_rows);
+
+    int nb = k_cols / QK_K;
+    const BlockQ6_K* w0 = W + (size_t)row0 * nb;
+    const BlockQ6_K* w1 = has_row1 ? (w0 + nb) : w0;
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+
+    int q_group = lane_id >> 3;
+    int step = q_group >> 1;
+    int sub = q_group & 1;
+    int l4 = (lane_id & 7) * 4;
+    int is_16 = (l4 >= 16) ? 1 : 0;
+    int el_lo = step * 128 + sub * 32 + l4;
+    int el_hi = step * 128 + (sub + 2) * 32 + l4;
+
+    if (has_row1) {
+        bool a0 = (((uintptr_t)w0 & 2u) == 0u);
+        bool same_parity = ((nb & 1) == 0);
+        if (same_parity) {
+            int b = 0;
+            if (a0) {
+                #pragma unroll 1
+                for (; b + 1 < nb; b += 2) {
+                    int x_lo0 = *(const int*)(xQ + (size_t)b * QK_K + el_lo);
+                    int x_hi0 = *(const int*)(xQ + (size_t)b * QK_K + el_hi);
+                    float dx_lo0 = xDS[(size_t)b * 8 + step * 4 + sub].x;
+                    float dx_hi0 = xDS[(size_t)b * 8 + step * 4 + sub + 2].x;
+                    sum0 += q6k_block_dp4a_aligned(true, &w0[b], step, sub, l4, is_16, x_lo0, x_hi0, dx_lo0, dx_hi0);
+                    sum1 += q6k_block_dp4a_aligned(true, &w1[b], step, sub, l4, is_16, x_lo0, x_hi0, dx_lo0, dx_hi0);
+
+                    int x_lo1 = *(const int*)(xQ + (size_t)(b + 1) * QK_K + el_lo);
+                    int x_hi1 = *(const int*)(xQ + (size_t)(b + 1) * QK_K + el_hi);
+                    float dx_lo1 = xDS[(size_t)(b + 1) * 8 + step * 4 + sub].x;
+                    float dx_hi1 = xDS[(size_t)(b + 1) * 8 + step * 4 + sub + 2].x;
+                    sum0 += q6k_block_dp4a_aligned(false, &w0[b + 1], step, sub, l4, is_16, x_lo1, x_hi1, dx_lo1, dx_hi1);
+                    sum1 += q6k_block_dp4a_aligned(false, &w1[b + 1], step, sub, l4, is_16, x_lo1, x_hi1, dx_lo1, dx_hi1);
+                }
+            } else {
+                #pragma unroll 1
+                for (; b + 1 < nb; b += 2) {
+                    int x_lo0 = *(const int*)(xQ + (size_t)b * QK_K + el_lo);
+                    int x_hi0 = *(const int*)(xQ + (size_t)b * QK_K + el_hi);
+                    float dx_lo0 = xDS[(size_t)b * 8 + step * 4 + sub].x;
+                    float dx_hi0 = xDS[(size_t)b * 8 + step * 4 + sub + 2].x;
+                    sum0 += q6k_block_dp4a_aligned(false, &w0[b], step, sub, l4, is_16, x_lo0, x_hi0, dx_lo0, dx_hi0);
+                    sum1 += q6k_block_dp4a_aligned(false, &w1[b], step, sub, l4, is_16, x_lo0, x_hi0, dx_lo0, dx_hi0);
+
+                    int x_lo1 = *(const int*)(xQ + (size_t)(b + 1) * QK_K + el_lo);
+                    int x_hi1 = *(const int*)(xQ + (size_t)(b + 1) * QK_K + el_hi);
+                    float dx_lo1 = xDS[(size_t)(b + 1) * 8 + step * 4 + sub].x;
+                    float dx_hi1 = xDS[(size_t)(b + 1) * 8 + step * 4 + sub + 2].x;
+                    sum0 += q6k_block_dp4a_aligned(true, &w0[b + 1], step, sub, l4, is_16, x_lo1, x_hi1, dx_lo1, dx_hi1);
+                    sum1 += q6k_block_dp4a_aligned(true, &w1[b + 1], step, sub, l4, is_16, x_lo1, x_hi1, dx_lo1, dx_hi1);
+                }
+            }
+            if (b < nb) {
+                int x_lo = *(const int*)(xQ + (size_t)b * QK_K + el_lo);
+                int x_hi = *(const int*)(xQ + (size_t)b * QK_K + el_hi);
+                float dx_lo = xDS[(size_t)b * 8 + step * 4 + sub].x;
+                float dx_hi = xDS[(size_t)b * 8 + step * 4 + sub + 2].x;
+                sum0 += q6k_block_dp4a_aligned(false, &w0[b], step, sub, l4, is_16, x_lo, x_hi, dx_lo, dx_hi);
+                sum1 += q6k_block_dp4a_aligned(false, &w1[b], step, sub, l4, is_16, x_lo, x_hi, dx_lo, dx_hi);
+            }
+        } else {
+            #pragma unroll 4
+            for (int b = 0; b < nb; b++) {
+                int x_lo = *(const int*)(xQ + (size_t)b * QK_K + el_lo);
+                int x_hi = *(const int*)(xQ + (size_t)b * QK_K + el_hi);
+                float dx_lo = xDS[(size_t)b * 8 + step * 4 + sub].x;
+                float dx_hi = xDS[(size_t)b * 8 + step * 4 + sub + 2].x;
+                sum0 += q6k_block_dp4a_aligned(false, &w0[b], step, sub, l4, is_16, x_lo, x_hi, dx_lo, dx_hi);
+                sum1 += q6k_block_dp4a_aligned(false, &w1[b], step, sub, l4, is_16, x_lo, x_hi, dx_lo, dx_hi);
+            }
+        }
+    } else {
+        #pragma unroll 4
+        for (int b = 0; b < nb; b++) {
+            int x_lo = *(const int*)(xQ + (size_t)b * QK_K + el_lo);
+            int x_hi = *(const int*)(xQ + (size_t)b * QK_K + el_hi);
+            float dx_lo = xDS[(size_t)b * 8 + step * 4 + sub].x;
+            float dx_hi = xDS[(size_t)b * 8 + step * 4 + sub + 2].x;
+
+            sum0 += q6k_block_dp4a_aligned(false, &w0[b], step, sub, l4, is_16, x_lo, x_hi, dx_lo, dx_hi);
+        }
+    }
+
+    sum0 = warp_reduce_sum(sum0);
+    sum1 = warp_reduce_sum(sum1);
+
+    if (lane_id == 0) {
+        if (bias != nullptr) sum0 += bias[row0];
+        if (residual != nullptr) residual[row0] += sum0;
+        if (y != nullptr) y[row0] = sum0;
+        if (has_row1) {
+            if (bias != nullptr) sum1 += bias[row1];
+            if (residual != nullptr) residual[row1] += sum1;
+            if (y != nullptr) y[row1] = sum1;
+        }
     }
 }
 

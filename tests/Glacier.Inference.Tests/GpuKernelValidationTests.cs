@@ -1518,4 +1518,343 @@ public unsafe class GpuKernelValidationTests
             CuDriver.ModuleUnload(module);
         }
     }
+
+    [CudaFact]
+    public void TestF16DequantMmaAndFlashAttnParity()
+    {
+        if (!GpuContext.IsSupported) return;
+
+        using var gpu = new GpuContext();
+        byte[] cubin = KernelCompiler.GetOrCompileKernels(gpu.ArchString);
+        CuDriver.Check(CuDriver.ModuleLoadData(out IntPtr module, cubin), "ModuleLoadData");
+
+        var rng = new Random(4242);
+        byte[] MakeBlocks(int blocks, int blkBytes, double maxScale, params int[] halfOffsets)
+        {
+            var data = new byte[blocks * blkBytes];
+            rng.NextBytes(data);
+            for (int b = 0; b < blocks; b++)
+            {
+                foreach (int ho in halfOffsets)
+                {
+                    float s = (float)((rng.NextDouble() * 2.0 - 1.0) * maxScale);
+                    BitConverter.TryWriteBytes(data.AsSpan(b * blkBytes + ho, 2), (Half)s);
+                }
+            }
+            return data;
+        }
+
+        float[] MakeFloats(int n, float amp = 0.4f)
+        {
+            var f = new float[n];
+            for (int i = 0; i < n; i++) f[i] = amp * (float)(rng.NextDouble() * 2.0 - 1.0);
+            return f;
+        }
+
+        void AssertRelClose(string name, float[] expected, float[] actual, double absTol, double relTol)
+        {
+            double maxAbs = 0, maxRel = 0;
+            for (int i = 0; i < expected.Length; i++)
+            {
+                Assert.False(float.IsNaN(actual[i]) || float.IsInfinity(actual[i]), $"{name}[{i}] non-finite: {actual[i]}");
+                double err = Math.Abs(expected[i] - actual[i]);
+                double den = Math.Max(absTol, Math.Abs(expected[i]));
+                maxAbs = Math.Max(maxAbs, err);
+                maxRel = Math.Max(maxRel, err / den);
+                Assert.True(err <= absTol + relTol * Math.Abs(expected[i]),
+                    $"{name}[{i}] mismatch: exp={expected[i]:F5}, act={actual[i]:F5}, err={err:F5}");
+            }
+            _output.WriteLine($"[PARITY OK] {name}: len={expected.Length}, maxAbs={maxAbs:E2}, maxRel={maxRel:P2}");
+        }
+
+        try
+        {
+            // 1. Dequant_*_to_f16 + f32_to_f16_batch + gemm_f16_mma_async (non-128 M=192, B=174 + bias + residual) vs gemm_*_batch
+            const int K = 512, M = 192, B = 174;
+            int nbK = K / 256, nb32 = K / 32;
+            float[] xMat = MakeFloats(B * K);
+            float[] biasVec = MakeFloats(M, 0.25f);
+            float[] resInit = MakeFloats(B * M, 0.35f);
+
+            IntPtr dX = gpu.AllocateDevice((nuint)(B * K * sizeof(float)));
+            IntPtr dXF16 = gpu.AllocateDevice((nuint)(B * K * 2));
+            IntPtr dWF16 = gpu.AllocateDevice((nuint)(M * K * 2));
+            IntPtr dBias = gpu.AllocateDevice((nuint)(M * sizeof(float)));
+            IntPtr dYRef = gpu.AllocateDevice((nuint)(B * M * sizeof(float)));
+            IntPtr dYMma = gpu.AllocateDevice((nuint)(B * M * sizeof(float)));
+            IntPtr dRRef = gpu.AllocateDevice((nuint)(B * M * sizeof(float)));
+            IntPtr dRMma = gpu.AllocateDevice((nuint)(B * M * sizeof(float)));
+            IntPtr dNull = IntPtr.Zero;
+
+            try
+            {
+                fixed (float* px = xMat, pb = biasVec)
+                {
+                    gpu.CopyToDevice(dX, (IntPtr)px, (nuint)(xMat.Length * sizeof(float)));
+                    gpu.CopyToDevice(dBias, (IntPtr)pb, (nuint)(biasVec.Length * sizeof(float)));
+                }
+
+                CuDriver.Check(CuDriver.ModuleGetFunction(out IntPtr fnF32ToF16, module, "f32_to_f16_batch"), "f32_to_f16_batch");
+                CuDriver.Check(CuDriver.ModuleGetFunction(out IntPtr fnGemmF16, module, "gemm_f16_mma_async"), "gemm_f16_mma_async");
+
+                int totalX = B * K;
+                void** aF16 = stackalloc void*[3];
+                aF16[0] = &dX; aF16[1] = &dXF16; aF16[2] = &totalX;
+                CuDriver.Check(CuDriver.LaunchKernel(fnF32ToF16, (uint)(((totalX + 3) / 4 + 255) / 256), 1, 1, 256, 1, 1, 0, IntPtr.Zero, (IntPtr)aF16, IntPtr.Zero), "f32_to_f16_batch");
+
+                void RunF16MmaPair(
+                    IntPtr pX, IntPtr pXF16, IntPtr pWF16, IntPtr pBias,
+                    IntPtr pYRef, IntPtr pYMma, IntPtr pRRef, IntPtr pRMma,
+                    string refBatchName, string dequantName, byte[] wBytes, bool isQ8_0)
+                {
+                    IntPtr dW = gpu.AllocateDevice((nuint)wBytes.Length);
+                    try
+                    {
+                        fixed (byte* pw = wBytes) gpu.CopyToDevice(dW, (IntPtr)pw, (nuint)wBytes.Length);
+                        fixed (float* pr = resInit)
+                        {
+                            gpu.CopyToDevice(pRRef, (IntPtr)pr, (nuint)(resInit.Length * sizeof(float)));
+                            gpu.CopyToDevice(pRMma, (IntPtr)pr, (nuint)(resInit.Length * sizeof(float)));
+                        }
+
+                        CuDriver.Check(CuDriver.ModuleGetFunction(out IntPtr fnRef, module, refBatchName), refBatchName);
+                        CuDriver.Check(CuDriver.ModuleGetFunction(out IntPtr fnDeq, module, dequantName), dequantName);
+
+                        int k = K, m = M, b = B;
+                        void** aRef = stackalloc void*[8];
+                        aRef[0] = &pYRef; aRef[1] = &pX; aRef[2] = &dW; aRef[3] = &k; aRef[4] = &m; aRef[5] = &b; aRef[6] = &pBias; aRef[7] = &pRRef;
+                        uint gxRef = (uint)((m + 3) / 4);
+                        uint gyRef = (uint)((b + (refBatchName == "gemm_q4_k_batch" ? 15 : 7)) / (refBatchName == "gemm_q4_k_batch" ? 16 : 8));
+                        CuDriver.Check(CuDriver.LaunchKernel(fnRef, gxRef, gyRef, 1, 128, 1, 1, 0, IntPtr.Zero, (IntPtr)aRef, IntPtr.Zero), refBatchName);
+
+                        void** aDeq = stackalloc void*[4];
+                        aDeq[0] = &dW; aDeq[1] = &pWF16; aDeq[2] = &k; aDeq[3] = &m;
+                        int totalBlks = m * (isQ8_0 ? nb32 : nbK);
+                        uint gridDeq = isQ8_0 ? (uint)((totalBlks + 15) / 16) : (uint)((totalBlks + 3) / 4);
+                        CuDriver.Check(CuDriver.LaunchKernel(fnDeq, gridDeq, 1, 1, 128, 1, 1, 0, IntPtr.Zero, (IntPtr)aDeq, IntPtr.Zero), dequantName);
+
+                        void** aMma = stackalloc void*[8];
+                        aMma[0] = &pYMma; aMma[1] = &pXF16; aMma[2] = &pWF16; aMma[3] = &k; aMma[4] = &m; aMma[5] = &b; aMma[6] = &pBias; aMma[7] = &pRMma;
+                        CuDriver.Check(CuDriver.LaunchKernel(fnGemmF16, (uint)((m + 127) / 128), (uint)((b + 127) / 128), 1, 256, 1, 1, 0, IntPtr.Zero, (IntPtr)aMma, IntPtr.Zero), "gemm_f16_mma_async");
+
+                        float[] y1 = new float[B * M], y2 = new float[B * M];
+                        float[] r1 = new float[B * M], r2 = new float[B * M];
+                        fixed (float* py1 = y1, py2 = y2, pr1 = r1, pr2 = r2)
+                        {
+                            gpu.CopyToHost((IntPtr)py1, pYRef, (nuint)(y1.Length * sizeof(float)));
+                            gpu.CopyToHost((IntPtr)py2, pYMma, (nuint)(y2.Length * sizeof(float)));
+                            gpu.CopyToHost((IntPtr)pr1, pRRef, (nuint)(r1.Length * sizeof(float)));
+                            gpu.CopyToHost((IntPtr)pr2, pRMma, (nuint)(r2.Length * sizeof(float)));
+                        }
+                        AssertRelClose($"{dequantName}+gemm_f16_mma_async (y)", y1, y2, 0.05, 0.005);
+                        AssertRelClose($"{dequantName}+gemm_f16_mma_async (res)", r1, r2, 0.05, 0.005);
+                    }
+                    finally { gpu.FreeDevice(dW); }
+                }
+
+                RunF16MmaPair(dX, dXF16, dWF16, dBias, dYRef, dYMma, dRRef, dRMma, "gemm_q4_k_batch", "dequant_q4_k_to_f16", MakeBlocks(M * nbK, 144, 0.004, 0, 2), isQ8_0: false);
+                RunF16MmaPair(dX, dXF16, dWF16, dBias, dYRef, dYMma, dRRef, dRMma, "gemm_q5_k_batch", "dequant_q5_k_to_f16", MakeBlocks(M * nbK, 176, 0.004, 0, 2), isQ8_0: false);
+                RunF16MmaPair(dX, dXF16, dWF16, dBias, dYRef, dYMma, dRRef, dRMma, "gemm_q6_k_batch", "dequant_q6_k_to_f16", MakeBlocks(M * nbK, 210, 0.001, 208), isQ8_0: false);
+                RunF16MmaPair(dX, dXF16, dWF16, dBias, dYRef, dYMma, dRRef, dRMma, "gemm_q8_0_batch", "dequant_q8_0_to_f16", MakeBlocks(M * nb32, 34, 0.01, 0), isQ8_0: true);
+
+                void RunF16FastPair(
+                    IntPtr pX, IntPtr pXF16, IntPtr pBias,
+                    IntPtr pYRef, IntPtr pYMma, IntPtr pRRef, IntPtr pRMma,
+                    string refBatchName, string fastName, byte[] wBytes)
+                {
+                    IntPtr dW = gpu.AllocateDevice((nuint)wBytes.Length);
+                    try
+                    {
+                        fixed (byte* pw = wBytes) gpu.CopyToDevice(dW, (IntPtr)pw, (nuint)wBytes.Length);
+                        fixed (float* pr = resInit)
+                        {
+                            gpu.CopyToDevice(pRRef, (IntPtr)pr, (nuint)(resInit.Length * sizeof(float)));
+                            gpu.CopyToDevice(pRMma, (IntPtr)pr, (nuint)(resInit.Length * sizeof(float)));
+                        }
+                        CuDriver.Check(CuDriver.ModuleGetFunction(out IntPtr fnRef, module, refBatchName), refBatchName);
+                        CuDriver.Check(CuDriver.ModuleGetFunction(out IntPtr fnFast, module, fastName), fastName);
+
+                        int k = K, m = M, b = B;
+                        void** aRef = stackalloc void*[8];
+                        aRef[0] = &pYRef; aRef[1] = &pX; aRef[2] = &dW; aRef[3] = &k; aRef[4] = &m; aRef[5] = &b; aRef[6] = &pBias; aRef[7] = &pRRef;
+                        uint gxRef = (uint)((m + 3) / 4);
+                        uint gyRef = (uint)((b + (refBatchName == "gemm_q4_k_batch" ? 15 : 7)) / (refBatchName == "gemm_q4_k_batch" ? 16 : 8));
+                        CuDriver.Check(CuDriver.LaunchKernel(fnRef, gxRef, gyRef, 1, 128, 1, 1, 0, IntPtr.Zero, (IntPtr)aRef, IntPtr.Zero), refBatchName);
+
+                        void** aFast = stackalloc void*[8];
+                        aFast[0] = &pYMma; aFast[1] = &pXF16; aFast[2] = &dW; aFast[3] = &k; aFast[4] = &m; aFast[5] = &b; aFast[6] = &pBias; aFast[7] = &pRMma;
+                        CuDriver.Check(CuDriver.LaunchKernel(fnFast, (uint)((m + 127) / 128), (uint)((b + 63) / 64), 1, 256, 1, 1, 0, IntPtr.Zero, (IntPtr)aFast, IntPtr.Zero), fastName);
+
+                        float[] y1 = new float[B * M], y2 = new float[B * M];
+                        float[] r1 = new float[B * M], r2 = new float[B * M];
+                        fixed (float* py1 = y1, py2 = y2, pr1 = r1, pr2 = r2)
+                        {
+                            gpu.CopyToHost((IntPtr)py1, pYRef, (nuint)(y1.Length * sizeof(float)));
+                            gpu.CopyToHost((IntPtr)py2, pYMma, (nuint)(y2.Length * sizeof(float)));
+                            gpu.CopyToHost((IntPtr)pr1, pRRef, (nuint)(r1.Length * sizeof(float)));
+                            gpu.CopyToHost((IntPtr)pr2, pRMma, (nuint)(r2.Length * sizeof(float)));
+                        }
+                        AssertRelClose($"{fastName} (y)", y1, y2, 0.05, 0.005);
+                        AssertRelClose($"{fastName} (res)", r1, r2, 0.05, 0.005);
+                    }
+                    finally { gpu.FreeDevice(dW); }
+                }
+
+                RunF16FastPair(dX, dXF16, dBias, dYRef, dYMma, dRRef, dRMma, "gemm_q4_k_batch", "gemm_q4_k_f16_mma_fast", MakeBlocks(M * nbK, 144, 0.004, 0, 2));
+                RunF16FastPair(dX, dXF16, dBias, dYRef, dYMma, dRRef, dRMma, "gemm_q5_k_batch", "gemm_q5_k_f16_mma_fast", MakeBlocks(M * nbK, 176, 0.004, 0, 2));
+                RunF16FastPair(dX, dXF16, dBias, dYRef, dYMma, dRRef, dRMma, "gemm_q6_k_batch", "gemm_q6_k_f16_mma_fast", MakeBlocks(M * nbK, 210, 0.001, 208));
+                RunF16FastPair(dX, dXF16, dBias, dYRef, dYMma, dRRef, dRMma, "gemm_q8_0_batch", "gemm_q8_0_f16_mma_fast", MakeBlocks(M * nb32, 34, 0.01, 0));
+            }
+            finally
+            {
+                gpu.FreeDevice(dX); gpu.FreeDevice(dXF16); gpu.FreeDevice(dWF16); gpu.FreeDevice(dBias);
+                gpu.FreeDevice(dYRef); gpu.FreeDevice(dYMma); gpu.FreeDevice(dRRef); gpu.FreeDevice(dRMma);
+            }
+
+            // 2. attention_gqa_batch_f16_flash & attention_gqa_f16 (256 threads) vs reference
+            const int NH = 8, NKV = 2, HD = 128, MAX_SEQ = 128, ATTN_B = 45, START_POS = 17;
+            float attnScale = 1.0f / MathF.Sqrt(HD);
+            float[] qBat = MakeFloats(ATTN_B * NH * HD, 0.3f);
+            float[] kvK = MakeFloats(NKV * MAX_SEQ * HD, 0.3f);
+            float[] kvV = MakeFloats(NKV * MAX_SEQ * HD, 0.3f);
+            Half[] kvKH = new Half[kvK.Length];
+            Half[] kvVH = new Half[kvV.Length];
+            for (int i = 0; i < kvK.Length; i++) { kvKH[i] = (Half)kvK[i]; kvVH[i] = (Half)kvV[i]; }
+
+            IntPtr dQBat = gpu.AllocateDevice((nuint)(qBat.Length * sizeof(float)));
+            IntPtr dKCache = gpu.AllocateDevice((nuint)(kvKH.Length * sizeof(ushort)));
+            IntPtr dVCache = gpu.AllocateDevice((nuint)(kvVH.Length * sizeof(ushort)));
+            IntPtr dOutBase = gpu.AllocateDevice((nuint)(qBat.Length * sizeof(float)));
+            IntPtr dOutFlash = gpu.AllocateDevice((nuint)(qBat.Length * sizeof(float)));
+            IntPtr dOutSingle = gpu.AllocateDevice((nuint)(NH * HD * sizeof(float)));
+            try
+            {
+                fixed (float* pqb = qBat) gpu.CopyToDevice(dQBat, (IntPtr)pqb, (nuint)(qBat.Length * sizeof(float)));
+                fixed (Half* pk = kvKH, pv = kvVH)
+                {
+                    gpu.CopyToDevice(dKCache, (IntPtr)pk, (nuint)(kvKH.Length * sizeof(ushort)));
+                    gpu.CopyToDevice(dVCache, (IntPtr)pv, (nuint)(kvVH.Length * sizeof(ushort)));
+                }
+
+                CuDriver.Check(CuDriver.ModuleGetFunction(out IntPtr fnAttnBase, module, "attention_gqa_batch_f16"), "attention_gqa_batch_f16");
+                CuDriver.Check(CuDriver.ModuleGetFunction(out IntPtr fnAttnFlash, module, "attention_gqa_batch_f16_flash"), "attention_gqa_batch_f16_flash");
+                CuDriver.Check(CuDriver.ModuleGetFunction(out IntPtr fnAttnSingle, module, "attention_gqa_f16"), "attention_gqa_f16");
+
+                int nh = NH, nkv = NKV, hd = HD, ms = MAX_SEQ, sp = START_POS, ab = ATTN_B;
+                float sc = attnScale;
+                void** aAttnB = stackalloc void*[12];
+                aAttnB[0] = &dQBat; aAttnB[1] = &dKCache; aAttnB[2] = &dVCache; aAttnB[3] = &dOutBase;
+                aAttnB[4] = &dNull; aAttnB[5] = &nh; aAttnB[6] = &nkv; aAttnB[7] = &hd;
+                aAttnB[8] = &ms; aAttnB[9] = &sp; aAttnB[10] = &ab; aAttnB[11] = &sc;
+                CuDriver.Check(CuDriver.LaunchKernel(fnAttnBase, (uint)NH, (uint)ATTN_B, 1, 128, 1, 1, 0, IntPtr.Zero, (IntPtr)aAttnB, IntPtr.Zero), "attn_base");
+
+                aAttnB[3] = &dOutFlash;
+                CuDriver.Check(CuDriver.LaunchKernel(fnAttnFlash, (uint)NH, (uint)((ATTN_B + 7) / 8), 1, 256, 1, 1, 0, IntPtr.Zero, (IntPtr)aAttnB, IntPtr.Zero), "attn_flash");
+
+                float[] oBase = new float[qBat.Length], oFlash = new float[qBat.Length];
+                fixed (float* pob = oBase, pof = oFlash)
+                {
+                    gpu.CopyToHost((IntPtr)pob, dOutBase, (nuint)(oBase.Length * sizeof(float)));
+                    gpu.CopyToHost((IntPtr)pof, dOutFlash, (nuint)(oFlash.Length * sizeof(float)));
+                }
+                AssertRelClose("attention_gqa_batch_f16_flash vs base", oBase, oFlash, 1e-4, 1e-4);
+
+                // Check vectorized 8-warp single-token decode attention_gqa_f16 on last token (pos = START_POS + ATTN_B - 1)
+                int lastPos = START_POS + ATTN_B - 1;
+                IntPtr dQLast = dQBat + (nint)((ATTN_B - 1) * NH * HD * sizeof(float));
+                void** aAttnS = stackalloc void*[11];
+                aAttnS[0] = &dQLast; aAttnS[1] = &dKCache; aAttnS[2] = &dVCache; aAttnS[3] = &dOutSingle;
+                aAttnS[4] = &dNull; aAttnS[5] = &nh; aAttnS[6] = &nkv; aAttnS[7] = &hd;
+                aAttnS[8] = &ms; aAttnS[9] = &lastPos; aAttnS[10] = &sc;
+                CuDriver.Check(CuDriver.LaunchKernel(fnAttnSingle, (uint)NH, 1, 1, 256, 1, 1, 0, IntPtr.Zero, (IntPtr)aAttnS, IntPtr.Zero), "attn_single_256");
+
+                float[] oLastExpected = oBase.AsSpan((ATTN_B - 1) * NH * HD, NH * HD).ToArray();
+                float[] oSingle = new float[NH * HD];
+                fixed (float* pos = oSingle) gpu.CopyToHost((IntPtr)pos, dOutSingle, (nuint)(oSingle.Length * sizeof(float)));
+                AssertRelClose("attention_gqa_f16 (256-thread vectorized) vs batch last token", oLastExpected, oSingle, 1e-4, 1e-4);
+            }
+            finally
+            {
+                gpu.FreeDevice(dQBat); gpu.FreeDevice(dKCache); gpu.FreeDevice(dVCache);
+                gpu.FreeDevice(dOutBase); gpu.FreeDevice(dOutFlash); gpu.FreeDevice(dOutSingle);
+            }
+
+            // 3. gemv_q4_k_q8_2r & gemv_q6_k_q8_2r (including odd m_rows=131) vs 1r
+            const int GK = 2048, GM = 131;
+            int gnb = GK / 256, gnb32 = GK / 32;
+            float[] gx = MakeFloats(GK, 0.3f);
+            float[] gBias = MakeFloats(GM, 0.2f);
+            float[] gRes = MakeFloats(GM, 0.4f);
+            IntPtr dGX = gpu.AllocateDevice((nuint)(GK * sizeof(float)));
+            IntPtr dGQ = gpu.AllocateDevice((nuint)GK);
+            IntPtr dGDS = gpu.AllocateDevice((nuint)(gnb32 * 8));
+            IntPtr dGBias = gpu.AllocateDevice((nuint)(GM * sizeof(float)));
+            IntPtr dGY1 = gpu.AllocateDevice((nuint)(GM * sizeof(float)));
+            IntPtr dGY2 = gpu.AllocateDevice((nuint)(GM * sizeof(float)));
+            IntPtr dGR1 = gpu.AllocateDevice((nuint)(GM * sizeof(float)));
+            IntPtr dGR2 = gpu.AllocateDevice((nuint)(GM * sizeof(float)));
+            try
+            {
+                fixed (float* pgx = gx, pgb = gBias)
+                {
+                    gpu.CopyToDevice(dGX, (IntPtr)pgx, (nuint)(GK * sizeof(float)));
+                    gpu.CopyToDevice(dGBias, (IntPtr)pgb, (nuint)(GM * sizeof(float)));
+                }
+                CuDriver.Check(CuDriver.ModuleGetFunction(out IntPtr fnQuant, module, "quantize_q8_1_vec"), "quantize_q8_1_vec");
+                int gk = GK;
+                void** aQ = stackalloc void*[4];
+                aQ[0] = &dGX; aQ[1] = &dGQ; aQ[2] = &dGDS; aQ[3] = &gk;
+                CuDriver.Check(CuDriver.LaunchKernel(fnQuant, (uint)((gnb32 + 31) / 32), 1, 1, 256, 1, 1, 0, IntPtr.Zero, (IntPtr)aQ, IntPtr.Zero), "quant_gemv");
+
+                void Run2rCheck(
+                    IntPtr pGQ, IntPtr pGDS, IntPtr pGBias,
+                    IntPtr pGY1, IntPtr pGY2, IntPtr pGR1, IntPtr pGR2,
+                    string name1r, string name2r, byte[] wBytes)
+                {
+                    IntPtr dW = gpu.AllocateDevice((nuint)wBytes.Length);
+                    try
+                    {
+                        fixed (byte* pw = wBytes) gpu.CopyToDevice(dW, (IntPtr)pw, (nuint)wBytes.Length);
+                        fixed (float* pr = gRes)
+                        {
+                            gpu.CopyToDevice(pGR1, (IntPtr)pr, (nuint)(GM * sizeof(float)));
+                            gpu.CopyToDevice(pGR2, (IntPtr)pr, (nuint)(GM * sizeof(float)));
+                        }
+                        CuDriver.Check(CuDriver.ModuleGetFunction(out IntPtr fn1, module, name1r), name1r);
+                        CuDriver.Check(CuDriver.ModuleGetFunction(out IntPtr fn2, module, name2r), name2r);
+                        int k = GK, m = GM;
+                        void** a1 = stackalloc void*[8];
+                        a1[0] = &pGY1; a1[1] = &pGQ; a1[2] = &pGDS; a1[3] = &dW; a1[4] = &k; a1[5] = &m; a1[6] = &pGBias; a1[7] = &pGR1;
+                        CuDriver.Check(CuDriver.LaunchKernel(fn1, (uint)((GM + 3) / 4), 1, 1, 128, 1, 1, 0, IntPtr.Zero, (IntPtr)a1, IntPtr.Zero), name1r);
+                        a1[0] = &pGY2; a1[7] = &pGR2;
+                        CuDriver.Check(CuDriver.LaunchKernel(fn2, (uint)((GM + 7) / 8), 1, 1, 128, 1, 1, 0, IntPtr.Zero, (IntPtr)a1, IntPtr.Zero), name2r);
+
+                        float[] y1 = new float[GM], y2 = new float[GM], r1 = new float[GM], r2 = new float[GM];
+                        fixed (float* py1 = y1, py2 = y2, pr1 = r1, pr2 = r2)
+                        {
+                            gpu.CopyToHost((IntPtr)py1, pGY1, (nuint)(GM * sizeof(float)));
+                            gpu.CopyToHost((IntPtr)py2, pGY2, (nuint)(GM * sizeof(float)));
+                            gpu.CopyToHost((IntPtr)pr1, pGR1, (nuint)(GM * sizeof(float)));
+                            gpu.CopyToHost((IntPtr)pr2, pGR2, (nuint)(GM * sizeof(float)));
+                        }
+                        AssertRelClose($"{name2r} vs {name1r} (y)", y1, y2, 1e-4, 1e-4);
+                        AssertRelClose($"{name2r} vs {name1r} (res)", r1, r2, 1e-4, 1e-4);
+                    }
+                    finally { gpu.FreeDevice(dW); }
+                }
+
+                Run2rCheck(dGQ, dGDS, dGBias, dGY1, dGY2, dGR1, dGR2, "gemv_q4_k_q8", "gemv_q4_k_q8_2r", MakeBlocks(GM * gnb, 144, 0.004, 0, 2));
+                Run2rCheck(dGQ, dGDS, dGBias, dGY1, dGY2, dGR1, dGR2, "gemv_q6_k_q8", "gemv_q6_k_q8_2r", MakeBlocks(GM * gnb, 210, 0.001, 208));
+            }
+            finally
+            {
+                gpu.FreeDevice(dGX); gpu.FreeDevice(dGQ); gpu.FreeDevice(dGDS); gpu.FreeDevice(dGBias);
+                gpu.FreeDevice(dGY1); gpu.FreeDevice(dGY2); gpu.FreeDevice(dGR1); gpu.FreeDevice(dGR2);
+            }
+        }
+        finally
+        {
+            CuDriver.ModuleUnload(module);
+        }
+    }
 }

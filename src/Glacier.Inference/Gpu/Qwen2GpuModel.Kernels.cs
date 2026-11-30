@@ -195,7 +195,9 @@ public sealed unsafe partial class Qwen2GpuModel
     private void LaunchAttention(int layer, int pos, IntPtr dQ, IntPtr dOut, IntPtr hStream = default)
     {
         uint gridSize = (uint)_nHeads;
-        uint blockSize = GetAttentionBlockSize();
+        uint blockSize = (KvPrecision == KvCachePrecision.Fp16 && (_headDim == 128 || _headDim == 64))
+            ? 256u
+            : GetAttentionBlockSize();
 
         IntPtr dKCache = _dKeyCache[layer];
         IntPtr dVCache = _dValCache[layer];
@@ -240,7 +242,9 @@ public sealed unsafe partial class Qwen2GpuModel
     private void LaunchAttentionDpos(int layer, IntPtr dPos, IntPtr hStream = default)
     {
         uint gridSize = (uint)_nHeads;
-        uint blockSize = GetAttentionBlockSize();
+        uint blockSize = (KvPrecision == KvCachePrecision.Fp16 && (_headDim == 128 || _headDim == 64))
+            ? 256u
+            : GetAttentionBlockSize();
 
         IntPtr dQ = _dQ;
         IntPtr dKCache = _dKeyCache[layer];
@@ -286,10 +290,6 @@ public sealed unsafe partial class Qwen2GpuModel
 
     private void LaunchAttentionBatch(int layer, int chunkStartPos, int batchSize)
     {
-        uint gridX = (uint)_nHeads;
-        uint gridY = (uint)batchSize;
-        uint blockSize = GetAttentionBlockSize();
-
         IntPtr dQ = _dQBatch;
         IntPtr dKCache = _dKeyCache[layer];
         IntPtr dVCache = _dValCache[layer];
@@ -314,6 +314,24 @@ public sealed unsafe partial class Qwen2GpuModel
         pArgs[9] = &chunkStartPos;
         pArgs[10] = &batchSize;
         pArgs[11] = &attnScale;
+
+        if (_useFlashAttnPrefill && KvPrecision == KvCachePrecision.Fp16 && _headDim <= 128 && batchSize >= 8)
+        {
+            uint flashGridX = (uint)_nHeads;
+            uint flashGridY = (uint)((batchSize + 7) / 8);
+            CuDriver.Check(CuDriver.LaunchKernel(
+                _fnAttentionGqaBatchF16Flash,
+                flashGridX, flashGridY, 1,
+                256, 1, 1,
+                0, IntPtr.Zero,
+                (IntPtr)pArgs,
+                IntPtr.Zero), "LaunchKernel(attention_gqa_batch_f16_flash)");
+            return;
+        }
+
+        uint gridX = (uint)_nHeads;
+        uint gridY = (uint)batchSize;
+        uint blockSize = GetAttentionBlockSize();
 
         IntPtr fnAttnBatch = KvPrecision switch
         {
@@ -612,17 +630,27 @@ public sealed unsafe partial class Qwen2GpuModel
         IntPtr dResidual = default,
         IntPtr hStream = default)
     {
-        IntPtr fn = type switch
+        IntPtr fn;
+        uint rowsPerBlock;
+        if (_useGemv2r && type == GgufType.Q6_K && mRows >= 32768)
         {
-            GgufType.Q4_K => _fnGemvQ4KQ8,
-            GgufType.Q5_K => _fnGemvQ5KQ8,
-            GgufType.Q6_K => _fnGemvQ6KQ8,
-            GgufType.Q8_0 => _fnGemvQ8_0Q8,
-            _ => throw new NotSupportedException($"GPU Q8 GEMV does not support type {type}")
-        };
+            fn = _fnGemvQ6KQ8_2r;
+            rowsPerBlock = 8; // 4 warps/block x 2 rows/warp (faster on large LM Head)
+        }
+        else
+        {
+            fn = type switch
+            {
+                GgufType.Q4_K => _fnGemvQ4KQ8,
+                GgufType.Q5_K => _fnGemvQ5KQ8,
+                GgufType.Q6_K => _fnGemvQ6KQ8,
+                GgufType.Q8_0 => _fnGemvQ8_0Q8,
+                _ => throw new NotSupportedException($"GPU Q8 GEMV does not support type {type}")
+            };
+            rowsPerBlock = 4; // 4 warps/block x 1 row/warp
+        }
 
         uint blockSize = 128;
-        uint rowsPerBlock = 4; // 4 warps/block x 1 row/warp
         uint gridSize = (uint)((mRows + (int)rowsPerBlock - 1) / (int)rowsPerBlock);
         IntPtr dQ = _dQ8Q;
         IntPtr dDS = _dQ8DS;
@@ -812,6 +840,244 @@ public sealed unsafe partial class Qwen2GpuModel
             IntPtr.Zero), "LaunchKernel(vec_scale)");
     }
 
+    private bool EnsureTmpF16Buffers(int maxWeightElems, int maxActElems)
+    {
+        if (!_useDequantF16Mma || _tmpF16Disabled) return false;
+        nuint needW = checked((nuint)maxWeightElems * 2);
+        nuint needX = checked((nuint)maxActElems * 2);
+        if (needW <= _tmpWF16Bytes && needX <= _tmpXF16Bytes) return true;
+
+        nuint addW = needW > _tmpWF16Bytes ? needW - _tmpWF16Bytes : 0;
+        nuint addX = needX > _tmpXF16Bytes ? needX - _tmpXF16Bytes : 0;
+        var (freeBytes, _) = _gpu.GetMemoryInfo();
+        if (freeBytes < (ulong)(addW + addX) + 256UL * 1024 * 1024)
+        {
+            _tmpF16Disabled = true;
+            return false;
+        }
+
+        if (needW > _tmpWF16Bytes)
+        {
+            if (_dTmpWF16 != IntPtr.Zero)
+            {
+                CuDriver.CtxSynchronize();
+                _gpu.FreeDevice(_dTmpWF16);
+                _dTmpWF16 = IntPtr.Zero;
+                _tmpWF16Bytes = 0;
+            }
+            _dTmpWF16 = _gpu.AllocateDevice(needW);
+            _tmpWF16Bytes = needW;
+        }
+
+        if (needX > _tmpXF16Bytes)
+        {
+            if (_dTmpXF16 != IntPtr.Zero)
+            {
+                CuDriver.CtxSynchronize();
+                _gpu.FreeDevice(_dTmpXF16);
+                _dTmpXF16 = IntPtr.Zero;
+                _tmpXF16Bytes = 0;
+            }
+            _dTmpXF16 = _gpu.AllocateDevice(needX);
+            _tmpXF16Bytes = needX;
+        }
+
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool CanUseDequantF16Mma(GgufType type, int kCols, int mRows, int batchSize, IntPtr hStream = default)
+    {
+        if (!_useDequantF16Mma || _tmpF16Disabled || hStream != IntPtr.Zero || batchSize < 64 || (kCols & 31) != 0)
+            return false;
+
+        bool supportedType = type switch
+        {
+            GgufType.Q4_K or GgufType.Q5_K or GgufType.Q6_K => (kCols & 255) == 0,
+            GgufType.Q8_0 => (kCols & 31) == 0,
+            _ => false
+        };
+        if (!supportedType) return false;
+
+        int maxW = Math.Max(Math.Max(mRows * kCols, _dim * _ffnDim), _dim * (_nHeads * _headDim));
+        int maxX = MaxBatchSize * Math.Max(_dim, Math.Max(_nHeads * _headDim, _ffnDim));
+        return EnsureTmpF16Buffers(maxW, maxX);
+    }
+
+    private void LaunchF32ToF16Batch(IntPtr dX, int totalElems, IntPtr hStream = default)
+    {
+        uint blockSize = 256;
+        int vecCount = (totalElems + 3) / 4;
+        uint gridSize = (uint)((vecCount + (int)blockSize - 1) / (int)blockSize);
+        IntPtr dst = _dTmpXF16;
+
+        void** pArgs = stackalloc void*[3];
+        pArgs[0] = &dX;
+        pArgs[1] = &dst;
+        pArgs[2] = &totalElems;
+
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnF32ToF16Batch,
+            gridSize, 1, 1,
+            blockSize, 1, 1,
+            0, hStream,
+            (IntPtr)pArgs,
+            IntPtr.Zero), "LaunchKernel(f32_to_f16_batch)");
+    }
+
+    private void LaunchDequantToF16(GgufType type, IntPtr dW, int kCols, int mRows, IntPtr hStream = default)
+    {
+        IntPtr fn = type switch
+        {
+            GgufType.Q4_K => _fnDequantQ4KToF16,
+            GgufType.Q5_K => _fnDequantQ5KToF16,
+            GgufType.Q6_K => _fnDequantQ6KToF16,
+            GgufType.Q8_0 => _fnDequantQ8_0ToF16,
+            _ => throw new NotSupportedException($"GPU dequant_to_f16 does not support type {type}")
+        };
+
+        int blocksPerRow = type == GgufType.Q8_0 ? (kCols / 32) : (kCols / 256);
+        int totalBlocks = mRows * blocksPerRow;
+        uint gridSize = type == GgufType.Q8_0
+            ? (uint)((totalBlocks + 15) / 16)
+            : (uint)((totalBlocks + 3) / 4);
+        IntPtr dst = _dTmpWF16;
+
+        void** pArgs = stackalloc void*[4];
+        pArgs[0] = &dW;
+        pArgs[1] = &dst;
+        pArgs[2] = &kCols;
+        pArgs[3] = &mRows;
+
+        CuDriver.Check(CuDriver.LaunchKernel(
+            fn,
+            gridSize, 1, 1,
+            128, 1, 1,
+            0, hStream,
+            (IntPtr)pArgs,
+            IntPtr.Zero), "LaunchKernel(dequant_to_f16)");
+    }
+
+    private void LaunchGemmF16MmaAsync(
+        IntPtr dY,
+        IntPtr dXF16,
+        IntPtr dWF16,
+        int kCols,
+        int mRows,
+        int batchSize,
+        IntPtr dBias = default,
+        IntPtr dResidual = default,
+        IntPtr hStream = default)
+    {
+        uint gridX = (uint)((mRows + 127) / 128);
+        uint gridY = (uint)((batchSize + 127) / 128);
+
+        void** pArgs = stackalloc void*[8];
+        pArgs[0] = &dY;
+        pArgs[1] = &dXF16;
+        pArgs[2] = &dWF16;
+        pArgs[3] = &kCols;
+        pArgs[4] = &mRows;
+        pArgs[5] = &batchSize;
+        pArgs[6] = &dBias;
+        pArgs[7] = &dResidual;
+
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnGemmF16MmaAsync,
+            gridX, gridY, 1,
+            256, 1, 1,
+            0, hStream,
+            (IntPtr)pArgs,
+            IntPtr.Zero), "LaunchKernel(gemm_f16_mma_async)");
+    }
+
+    private bool EnsureTmpXF16Buffer()
+    {
+        if (_tmpF16Disabled) return false;
+        int maxActElems = MaxBatchSize * Math.Max(_dim, Math.Max(_nHeads * _headDim, _ffnDim));
+        nuint needX = checked((nuint)maxActElems * 2);
+        if (needX <= _tmpXF16Bytes) return true;
+
+        nuint addX = needX - _tmpXF16Bytes;
+        var (freeBytes, _) = _gpu.GetMemoryInfo();
+        if (freeBytes < (ulong)addX + 128UL * 1024 * 1024)
+        {
+            _tmpF16Disabled = true;
+            return false;
+        }
+
+        if (_dTmpXF16 != IntPtr.Zero)
+        {
+            CuDriver.CtxSynchronize();
+            _gpu.FreeDevice(_dTmpXF16);
+            _dTmpXF16 = IntPtr.Zero;
+            _tmpXF16Bytes = 0;
+        }
+        _dTmpXF16 = _gpu.AllocateDevice(needX);
+        _tmpXF16Bytes = needX;
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool CanUseF16MmaFast(GgufType type, int kCols, int batchSize)
+    {
+        if (!_useF16MmaFast || _tmpF16Disabled || batchSize < 16)
+            return false;
+
+        bool supportedType = type switch
+        {
+            GgufType.Q4_K or GgufType.Q5_K or GgufType.Q6_K => (kCols & 255) == 0,
+            GgufType.Q8_0 => (kCols & 31) == 0,
+            _ => false
+        };
+        if (!supportedType) return false;
+
+        return EnsureTmpXF16Buffer();
+    }
+
+    private void LaunchGemmF16MmaFast(
+        GgufType type,
+        IntPtr dY,
+        IntPtr dXF16,
+        IntPtr dW,
+        int kCols,
+        int mRows,
+        int batchSize,
+        IntPtr dBias = default,
+        IntPtr dResidual = default,
+        IntPtr hStream = default)
+    {
+        IntPtr fn = type switch
+        {
+            GgufType.Q4_K => _fnGemmQ4KF16MmaFast,
+            GgufType.Q5_K => _fnGemmQ5KF16MmaFast,
+            GgufType.Q6_K => _fnGemmQ6KF16MmaFast,
+            GgufType.Q8_0 => _fnGemmQ8_0F16MmaFast,
+            _ => throw new NotSupportedException($"GPU F16 MMA Fast does not support type {type}")
+        };
+
+        uint gridX = (uint)((mRows + 127) / 128);
+        uint gridY = (uint)((batchSize + 63) / 64);
+
+        void** pArgs = stackalloc void*[8];
+        pArgs[0] = &dY;
+        pArgs[1] = &dXF16;
+        pArgs[2] = &dW;
+        pArgs[3] = &kCols;
+        pArgs[4] = &mRows;
+        pArgs[5] = &batchSize;
+        pArgs[6] = &dBias;
+        pArgs[7] = &dResidual;
+
+        CuDriver.Check(CuDriver.LaunchKernel(
+            fn,
+            gridX, gridY, 1,
+            256, 1, 1,
+            0, hStream,
+            (IntPtr)pArgs,
+            IntPtr.Zero), "LaunchKernel(gemm_f16_mma_fast)");
+    }
+
     private void LaunchGemmBatch(
         GgufType type,
         IntPtr dY,
@@ -824,6 +1090,21 @@ public sealed unsafe partial class Qwen2GpuModel
         IntPtr dResidual = default,
         IntPtr hStream = default)
     {
+        if (CanUseDequantF16Mma(type, kCols, mRows, batchSize, hStream))
+        {
+            LaunchF32ToF16Batch(dX, batchSize * kCols, hStream);
+            LaunchDequantToF16(type, dW, kCols, mRows, hStream);
+            LaunchGemmF16MmaAsync(dY, _dTmpXF16, _dTmpWF16, kCols, mRows, batchSize, dBias, dResidual, hStream);
+            return;
+        }
+
+        if (CanUseF16MmaFast(type, kCols, batchSize))
+        {
+            LaunchF32ToF16Batch(dX, batchSize * kCols, hStream);
+            LaunchGemmF16MmaFast(type, dY, _dTmpXF16, dW, kCols, mRows, batchSize, dBias, dResidual, hStream);
+            return;
+        }
+
         if (CanUseMmaQ8(type, kCols, batchSize))
         {
             LaunchQuantQ8_1Batch(dX, kCols, batchSize, hStream);
