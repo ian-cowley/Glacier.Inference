@@ -6,6 +6,7 @@ using Glacier.Inference.Cli;
 using Glacier.Inference.Hardware;
 using Xunit;
 
+[Trait("Category", "Smoke")]
 public sealed class InferenceCliDevicesParityTests
 {
     private static DeviceInfo MakeCpu() => new()

@@ -4,6 +4,7 @@ using System;
 using Glacier.Inference.Memory;
 using Xunit;
 
+[Trait("Category", "Smoke")]
 public unsafe class KVCacheTests
 {
     [Fact]

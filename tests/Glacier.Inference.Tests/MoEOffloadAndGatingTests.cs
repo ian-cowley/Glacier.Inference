@@ -6,6 +6,7 @@ using Glacier.Inference.Engine;
 using Glacier.Inference.Memory;
 using Xunit;
 
+[Trait("Category", "Smoke")]
 public class MoEOffloadAndGatingTests
 {
     [Fact]

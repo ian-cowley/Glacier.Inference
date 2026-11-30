@@ -11,6 +11,7 @@ using Xunit;
 
 namespace Glacier.Inference.Tests;
 
+[Trait("Category", "Smoke")]
 public class UniversalArchitectureTests
 {
     private const string Llama3Path = @"D:\lmstudio\models\lmstudio-community\Meta-Llama-3.1-8B-Instruct-GGUF\Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf";

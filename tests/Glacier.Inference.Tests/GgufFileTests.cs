@@ -8,6 +8,7 @@ using Glacier.Inference.Gguf;
 using Xunit;
 
 [Collection("SequentialGpu")]
+[Trait("Category", "Smoke")]
 public class GgufFileTests
 {
     private static readonly string LocalQwenPath = CudaFactAttribute.ModelPath;

@@ -4,6 +4,7 @@ using System;
 using Glacier.Inference.Sampling;
 using Xunit;
 
+[Trait("Category", "Smoke")]
 public class SamplingTests
 {
     [Fact]

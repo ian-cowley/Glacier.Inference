@@ -4,6 +4,7 @@ using Xunit;
 
 namespace Glacier.Inference.Tests;
 
+[Trait("Category", "Smoke")]
 public class ChatFormattingTests
 {
     [Fact]

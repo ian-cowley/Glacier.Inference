@@ -8,6 +8,7 @@ using Glacier.Inference.Memory;
 using Glacier.Inference.Tokenizer;
 using Xunit;
 
+[Trait("Category", "Smoke")]
 public class SafetensorsTests
 {
     [Fact]

@@ -4,6 +4,7 @@ using System;
 using Glacier.Inference.Quant;
 using Xunit;
 
+[Trait("Category", "Smoke")]
 public unsafe class QuantKernelTests
 {
     [Fact]

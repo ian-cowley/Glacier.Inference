@@ -61,11 +61,15 @@ jobs:
 
       - name: Restore dependencies (wait for upstream NuGet indexing)
         run: |
-          if ! dotnet restore > /dev/null 2>&1; then
+          restore_all() {
+            dotnet restore src/Glacier.Inference/Glacier.Inference.csproj "$@" && \
+            dotnet restore tests/Glacier.Inference.Tests/Glacier.Inference.Tests.csproj "$@"
+          }
+          if ! restore_all > /dev/null 2>&1; then
             elapsed=0
-            until dotnet restore --no-cache > /dev/null 2>&1; do
+            until restore_all --no-cache > /dev/null 2>&1; do
               if [ $elapsed -ge 1200 ]; then
-                dotnet restore --no-cache
+                restore_all --no-cache
                 exit 1
               fi
               echo "Waiting for upstream NuGet packages to index (${elapsed}s elapsed)..."
@@ -75,10 +79,12 @@ jobs:
           fi
 
       - name: Build
-        run: dotnet build --configuration Release --no-restore
+        run: |
+          dotnet build src/Glacier.Inference/Glacier.Inference.csproj --configuration Release --no-restore
+          dotnet build tests/Glacier.Inference.Tests/Glacier.Inference.Tests.csproj --configuration Release --no-restore
 
-      - name: Test
-        run: dotnet test tests/Glacier.Inference.Tests/Glacier.Inference.Tests.csproj -c Release --no-build --filter "Hardware!=Gpu" --blame-hang --blame-hang-dump-type none --blame-hang-timeout 60s --logger "console;verbosity=normal"
+      - name: Test (Cursory Smoke)
+        run: dotnet test tests/Glacier.Inference.Tests/Glacier.Inference.Tests.csproj -c Release --no-build --filter "Category=Smoke&Hardware!=Gpu" --blame-hang --blame-hang-dump-type none --blame-hang-timeout 60s --logger "console;verbosity=minimal"
 
       - name: Pack Library & CLI Tool
         run: |

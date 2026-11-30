@@ -5,6 +5,7 @@ using System.Text.Json;
 using Glacier.Inference.Engine;
 using Xunit;
 
+[Trait("Category", "Smoke")]
 public sealed class OpenAiToolCallHelperTests
 {
     private const string WeatherToolsJson = """
