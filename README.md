@@ -70,18 +70,29 @@ glacier-ai serve "models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf" --port 11434 --
 
 ## Benchmarks
 
-Every number below comes from executed runs on physical machines using greedy decoding (`--temp 0`, `--ctx 4096`). Time to First Word covers prompt processing; Typing Speed covers steady answer generation (`tg`). Full CLI flags, prompt text, and environment switches live in [benchmarks.md](docs/benchmarks.md).
+Every number below comes from executed runs on physical machines using greedy decoding (`--temp 0`, `--ctx 4096`) or BenchmarkDotNet (`ShortRun`). Full CLI flags, prompt text, and environment switches live in [benchmarks.md](docs/benchmarks.md).
 
-| Workload | Hardware & Backend | Time to First Word | Typing Speed | Notes |
+### GPU End-to-End LLM Speeds
+
+| Model | Hardware & Backend | Prompt Read | Typing Speed | Notes |
 | :--- | :--- | :---: | :---: | :--- |
-| `Qwen3.6-35B-A3B` (`Q4_K_M`, MoE + MTP-3) | Radeon 890M 64 GB Linux (Vulkan) | `1.21 s` (`343 tok/s`) | **34.1–43.8 tok/s** | Beats `llama.cpp` plain (`14.7 tok/s`) and V2 MTP (`40.6 tok/s`) on code (`Code256`: `10.50 s` wall) |
-| `Gemma-4-26B-A4B-it` (`Q4_K_M`, MoE) | Radeon 890M 64 GB Linux (Vulkan) | `285.4 tok/s` read | **29.0 tok/s** | `llama.cpp` Vulkan V2 baseline: `147.2` read / `15.9 tok/s` |
-| `Ternary-Bonsai-2.5` (`Q2_0`, 27B + MTP-4) | RTX 3060 12 GB Windows (CUDA) | `0.31 s` (`217 tok/s`) | **56.7 tok/s** | `60.0%` draft accept, `3.41x` speedup, `0` fallbacks (`4.83 s` answer) |
-| `TwIL-8B` (`Q4_K_M`, 40-layer Granite) | RTX 3060 12 GB Windows (CUDA `Q8_1` + `MMA_Q8`) | `0.10–0.23 s` (`321–772 tok/s`) | **45.3–46.5 tok/s** | **15.1x** faster prompt read via INT8 Tensor Core `mma_q8` (`llama.cpp`: `1447` read / `51.6 tok/s`) |
-| `Qwen2.5-7B-Instruct` (`Q4_K_M`) | RTX 4060 8 GB Laptop (CUDA `Q8_1` + `MMA_Q8`) | `19.6–20.0 ms/tok` step | **50.0–51.0 tok/s** | `1,088.6 tok/s` prefill (128 tok); `+11.3%` decode over FP32 (`45.8 tok/s`) |
-| `Qwen3-4B-Instruct-2507` (`Q4_K_M`) | RTX 3060 12 GB Windows (CUDA Graph) | `114.2 tok/s` read | **71.0 tok/s** | `glacier-ai bench`, 128 tokens |
-| `VecDotF32` / `VecDotQ8_0` / `VecDotQ4_K` / `VecDotF16` (`Dim=3584`) | Ryzen AI 9 HX 370 (`.NET 10.0.15`) | `137.6` / `353.6` / `425.2` / `505.1 ns` | `0 B` alloc | `9.3x` faster `VecDotF16` via bit-exact AVX-512 widening ([benchmarks.md](docs/benchmarks.md)) |
-| `MatVecMul_Q4_K` / `MatVecMul_Q8_0` (`3584x3584`) | Ryzen AI 9 HX 370 (`.NET 10.0.15`) | `284.3 us` / `245.5 us` | Multithreaded CPU | `GemvBenchmarks` ([benchmarks.md](docs/benchmarks.md)) |
+| `Qwen3.6-35B-A3B` (`Q4_K_M`, MoE + MTP-3) | Radeon 890M 64 GB Linux (Vulkan) | `343 tok/s` | **34.1–43.8 tok/s** | Beats `llama.cpp` plain (`14.7 tok/s`) and V2 MTP (`40.6 tok/s`) on code (`Code256`: `10.50 s` wall) |
+| `Gemma-4-26B-A4B-it` (`Q4_K_M`, MoE) | Radeon 890M 64 GB Linux (Vulkan) | `285.4 tok/s` | **29.0 tok/s** | `llama.cpp` Vulkan V2 baseline: `147.2` read / `15.9 tok/s` |
+| `Ternary-Bonsai-2.5` (`Q2_0`, 27B + MTP-4) | RTX 3060 12 GB Windows (CUDA) | `216.7 tok/s` | **56.7 tok/s** | `60.0%` draft accept, `3.41x` speedup, `0` fallbacks (`4.83 s` answer) |
+| `TwIL-8B` (`Q4_K_M`, 40-layer Granite) | RTX 3060 12 GB Windows (CUDA `Q8_1` + `MMA_Q8`) | `320.6–771.7 tok/s` | **45.3–46.5 tok/s** | **15.1x** faster prompt read via INT8 Tensor Core `mma_q8` (`llama.cpp`: `1,447` read / `51.6 tok/s`) |
+| `Qwen2.5-7B-Instruct` (`Q4_K_M`) | RTX 4060 8 GB Laptop (CUDA `Q8_1` + `MMA_Q8`) | `1,088.6 tok/s` | **50.0–51.0 tok/s** | Prefill at 128 tok; `+11.3%` decode over FP32 (`45.8 tok/s`) |
+| `Qwen3-4B-Instruct-2507` (`Q4_K_M`) | RTX 3060 12 GB Windows (CUDA Graph) | `114.2 tok/s` | **71.0 tok/s** | `glacier-ai bench`, 128 tokens |
+
+### CPU Microbenchmarks (Ryzen AI 9 HX 370, .NET 10.0.15, Dim = 3584)
+
+| Kernel | Mean Latency | Allocated | Notes |
+| :--- | :---: | :---: | :--- |
+| `VecDotF32` | `137.6 ns` | `0 B` | Single-row FP32 AVX-512 dot product ([benchmarks.md](docs/benchmarks.md)) |
+| `VecDotQ8_0` | `353.6 ns` | `0 B` | Quantized `Q8_0` dot product |
+| `VecDotQ4_K` | `425.2 ns` | `0 B` | Quantized `Q4_K` dot product |
+| `VecDotF16` | `505.1 ns` | `0 B` | **9.3x** faster via bit-exact AVX-512 widening |
+| `MatVecMul_Q8_0` | `245.5 us` | `5.32 KB` | `3584×3584` multithreaded CPU GEMV |
+| `MatVecMul_Q4_K` | `284.3 us` | `5.54 KB` | `3584×3584` multithreaded CPU GEMV |
 
 Reproduce CPU microbenchmarks locally:
 
