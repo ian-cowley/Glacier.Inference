@@ -266,43 +266,123 @@ void main() {
 
 #if QTYPE == 0
     uint nb = pc.K >> 8;
-    for (uint blk = 0u; blk < nb; blk++) {
-        uint wi4 = ((row * nb + blk) * 144u) >> 2;
-        vec2 dm = (row < pc.N) ? unpackHalf2x16(w[wi4]) : vec2(0.0);
-        uint s0 = (row < pc.N) ? w[wi4 + 1u] : 0u;
-        uint s1 = (row < pc.N) ? w[wi4 + 2u] : 0u;
-        uint s2 = (row < pc.N) ? w[wi4 + 3u] : 0u;
+    uint total64 = nb * 4u;
+    if (total64 > 0u) {
+        uint wi0 = ((row * nb) * 144u) >> 2;
+        vec2 c_dm = (row < pc.N) ? unpackHalf2x16(w[wi0]) : vec2(0.0);
+        uint c_s0 = (row < pc.N) ? w[wi0 + 1u] : 0u;
+        uint c_s1 = (row < pc.N) ? w[wi0 + 2u] : 0u;
+        uint c_s2 = (row < pc.N) ? w[wi0 + 3u] : 0u;
+        vec2 n_dm = c_dm;
+        uint n_s0 = c_s0, n_s1 = c_s1, n_s2 = c_s2;
 
-        for (uint g = 0u; g < 4u; g++) {
-            loadXTile64(blk * 256u + g * 64u, t, bBase, k4, nb32);
+        uint fw0 = 0u, fw1 = 0u, fw2 = 0u, fw3 = 0u;
+#if BM != 128
+        uint fx0, fx1, fx2, fx3;
+        vec2 fxds = vec2(0.0);
+#endif
+
+        // Step 0 fetch + store into LDS
+        {
+#if BM == 128
+            loadXTile64(0u, t, bBase, k4, nb32);
+#else
+            uint tok = t >> 2, q4 = t & 3u, halfX = q4 >> 1;
+            if (bBase + tok < pc.B) {
+                uint src = (bBase + tok) * k4 + q4 * 4u;
+                fx0 = xQ[src + 0u]; fx1 = xQ[src + 1u]; fx2 = xQ[src + 2u]; fx3 = xQ[src + 3u];
+                if ((q4 & 1u) == 0u) fxds = xDS[(bBase + tok) * nb32 + halfX];
+            } else {
+                fx0 = 0u; fx1 = 0u; fx2 = 0u; fx3 = 0u;
+            }
+            uint dstX = tok * QPITCH + q4 * 4u;
+            sXQ[dstX + 0u] = fx0; sXQ[dstX + 1u] = fx1; sXQ[dstX + 2u] = fx2; sXQ[dstX + 3u] = fx3;
+            if ((q4 & 1u) == 0u) sXDS[halfX][tok] = fxds;
+#endif
             uint wDst0 = rLoc * QPITCH + halfK * 4u;
             uint wDst1 = wDst0 + 8u;
             if (row < pc.N) {
-                uint qOff = wi4 + 4u + g * 8u + halfK * 4u;
-                uint q0 = w[qOff + 0u], q1 = w[qOff + 1u], q2 = w[qOff + 2u], q3 = w[qOff + 3u];
-                sWQ[wDst0 + 0u] = q0 & 0x0F0F0F0Fu;
-                sWQ[wDst0 + 1u] = q1 & 0x0F0F0F0Fu;
-                sWQ[wDst0 + 2u] = q2 & 0x0F0F0F0Fu;
-                sWQ[wDst0 + 3u] = q3 & 0x0F0F0F0Fu;
-                sWQ[wDst1 + 0u] = (q0 >> 4) & 0x0F0F0F0Fu;
-                sWQ[wDst1 + 1u] = (q1 >> 4) & 0x0F0F0F0Fu;
-                sWQ[wDst1 + 2u] = (q2 >> 4) & 0x0F0F0F0Fu;
-                sWQ[wDst1 + 3u] = (q3 >> 4) & 0x0F0F0F0Fu;
+                uint qOff = wi0 + 4u + halfK * 4u;
+                fw0 = w[qOff + 0u]; fw1 = w[qOff + 1u]; fw2 = w[qOff + 2u]; fw3 = w[qOff + 3u];
+                sWQ[wDst0 + 0u] = fw0 & 0x0F0F0F0Fu; sWQ[wDst0 + 1u] = fw1 & 0x0F0F0F0Fu;
+                sWQ[wDst0 + 2u] = fw2 & 0x0F0F0F0Fu; sWQ[wDst0 + 3u] = fw3 & 0x0F0F0F0Fu;
+                sWQ[wDst1 + 0u] = (fw0 >> 4) & 0x0F0F0F0Fu; sWQ[wDst1 + 1u] = (fw1 >> 4) & 0x0F0F0F0Fu;
+                sWQ[wDst1 + 2u] = (fw2 >> 4) & 0x0F0F0F0Fu; sWQ[wDst1 + 3u] = (fw3 >> 4) & 0x0F0F0F0Fu;
                 if (halfK == 0u) {
                     float sc0, mn0, sc1, mn1;
-                    scaleMinK(2u * g, s0, s1, s2, sc0, mn0);
-                    scaleMinK(2u * g + 1u, s0, s1, s2, sc1, mn1);
-                    sWDM[0][rLoc] = vec2(dm.x * sc0, -(dm.y * mn0));
-                    sWDM[1][rLoc] = vec2(dm.x * sc1, -(dm.y * mn1));
+                    scaleMinK(0u, c_s0, c_s1, c_s2, sc0, mn0);
+                    scaleMinK(1u, c_s0, c_s1, c_s2, sc1, mn1);
+                    sWDM[0][rLoc] = vec2(c_dm.x * sc0, -(c_dm.y * mn0));
+                    sWDM[1][rLoc] = vec2(c_dm.x * sc1, -(c_dm.y * mn1));
                 }
             } else {
                 for (uint z = 0u; z < 4u; z++) { sWQ[wDst0 + z] = 0u; sWQ[wDst1 + z] = 0u; }
                 if (halfK == 0u) { sWDM[0][rLoc] = vec2(0.0); sWDM[1][rLoc] = vec2(0.0); }
             }
             barrier();
+        }
+
+        for (uint s = 0u; s < total64; s++) {
+            uint ns = s + 1u;
+            if (ns < total64) {
+                uint nblk = ns >> 2;
+                uint ng = ns & 3u;
+#if BM != 128
+                uint tok = t >> 2, q4 = t & 3u, halfX = q4 >> 1;
+                if (bBase + tok < pc.B) {
+                    uint src = (bBase + tok) * k4 + (ns * 16u) + q4 * 4u;
+                    fx0 = xQ[src + 0u]; fx1 = xQ[src + 1u]; fx2 = xQ[src + 2u]; fx3 = xQ[src + 3u];
+                    if ((q4 & 1u) == 0u) fxds = xDS[(bBase + tok) * nb32 + ns * 2u + halfX];
+                } else {
+                    fx0 = 0u; fx1 = 0u; fx2 = 0u; fx3 = 0u;
+                    fxds = vec2(0.0);
+                }
+#endif
+                if (row < pc.N) {
+                    uint nwi4 = ((row * nb + nblk) * 144u) >> 2;
+                    if (ng == 0u) {
+                        n_dm = unpackHalf2x16(w[nwi4]);
+                        n_s0 = w[nwi4 + 1u]; n_s1 = w[nwi4 + 2u]; n_s2 = w[nwi4 + 3u];
+                    }
+                    uint qOff = nwi4 + 4u + ng * 8u + halfK * 4u;
+                    fw0 = w[qOff + 0u]; fw1 = w[qOff + 1u]; fw2 = w[qOff + 2u]; fw3 = w[qOff + 3u];
+                }
+            }
+
             RUN_HALF_WMMA(0u);
             RUN_HALF_WMMA(1u);
-            barrier();
+
+            if (ns < total64) {
+                barrier();
+#if BM == 128
+                loadXTile64(ns * 64u, t, bBase, k4, nb32);
+#else
+                uint tok = t >> 2, q4 = t & 3u, halfX = q4 >> 1;
+                uint dstX = tok * QPITCH + q4 * 4u;
+                sXQ[dstX + 0u] = fx0; sXQ[dstX + 1u] = fx1; sXQ[dstX + 2u] = fx2; sXQ[dstX + 3u] = fx3;
+                if ((q4 & 1u) == 0u) sXDS[halfX][tok] = fxds;
+#endif
+                uint ng = ns & 3u;
+                uint wDst0 = rLoc * QPITCH + halfK * 4u;
+                uint wDst1 = wDst0 + 8u;
+                if (row < pc.N) {
+                    if (ng == 0u) {
+                        c_dm = n_dm; c_s0 = n_s0; c_s1 = n_s1; c_s2 = n_s2;
+                    }
+                    sWQ[wDst0 + 0u] = fw0 & 0x0F0F0F0Fu; sWQ[wDst0 + 1u] = fw1 & 0x0F0F0F0Fu;
+                    sWQ[wDst0 + 2u] = fw2 & 0x0F0F0F0Fu; sWQ[wDst0 + 3u] = fw3 & 0x0F0F0F0Fu;
+                    sWQ[wDst1 + 0u] = (fw0 >> 4) & 0x0F0F0F0Fu; sWQ[wDst1 + 1u] = (fw1 >> 4) & 0x0F0F0F0Fu;
+                    sWQ[wDst1 + 2u] = (fw2 >> 4) & 0x0F0F0F0Fu; sWQ[wDst1 + 3u] = (fw3 >> 4) & 0x0F0F0F0Fu;
+                    if (halfK == 0u) {
+                        float sc0, mn0, sc1, mn1;
+                        scaleMinK(2u * ng, c_s0, c_s1, c_s2, sc0, mn0);
+                        scaleMinK(2u * ng + 1u, c_s0, c_s1, c_s2, sc1, mn1);
+                        sWDM[0][rLoc] = vec2(c_dm.x * sc0, -(c_dm.y * mn0));
+                        sWDM[1][rLoc] = vec2(c_dm.x * sc1, -(c_dm.y * mn1));
+                    }
+                }
+                barrier();
+            }
         }
     }
 #elif QTYPE == 1
@@ -353,28 +433,64 @@ void main() {
     }
 #elif QTYPE == 2
     uint nb = pc.K >> 8;
+    bool evenNb = (nb & 1u) == 0u;
     for (uint blk = 0u; blk < nb; blk++) {
         uint bo = (row * nb + blk) * 210u;
-        float d = (row < pc.N) ? halfAt(bo + 208u) : 0.0;
+        bool blkEven = evenNb && ((blk & 1u) == 0u);
+        bool blkOdd  = evenNb && ((blk & 1u) == 1u);
+        float d = 0.0;
+        if (row < pc.N) {
+            if (blkEven) d = unpackHalf2x16(w[(bo >> 2) + 52u]).x;
+            else if (blkOdd) d = unpackHalf2x16(w[((bo - 2u) >> 2) + 52u]).y;
+            else d = halfAt(bo + 208u);
+        }
         for (uint n = 0u; n < 2u; n++) {
-            uint scB = bo + 192u + n * 8u;
-            uint scW0 = (row < pc.N) ? u32at(scB) : 0u;
-            uint scW1 = (row < pc.N) ? u32at(scB + 4u) : 0u;
-            uint qhB = bo + 128u + n * 32u + halfK * 16u;
-            uint qh0 = (row < pc.N) ? u32at(qhB + 0u) : 0u;
-            uint qh1 = (row < pc.N) ? u32at(qhB + 4u) : 0u;
-            uint qh2 = (row < pc.N) ? u32at(qhB + 8u) : 0u;
-            uint qh3 = (row < pc.N) ? u32at(qhB + 12u) : 0u;
-            uint qlB0 = bo + n * 64u + halfK * 16u;
-            uint qlB1 = qlB0 + 32u;
-            uint qlA0 = (row < pc.N) ? u32at(qlB0 + 0u) : 0u;
-            uint qlA1 = (row < pc.N) ? u32at(qlB0 + 4u) : 0u;
-            uint qlA2 = (row < pc.N) ? u32at(qlB0 + 8u) : 0u;
-            uint qlA3 = (row < pc.N) ? u32at(qlB0 + 12u) : 0u;
-            uint qlC0 = (row < pc.N) ? u32at(qlB1 + 0u) : 0u;
-            uint qlC1 = (row < pc.N) ? u32at(qlB1 + 4u) : 0u;
-            uint qlC2 = (row < pc.N) ? u32at(qlB1 + 8u) : 0u;
-            uint qlC3 = (row < pc.N) ? u32at(qlB1 + 12u) : 0u;
+            uint scW0 = 0u, scW1 = 0u;
+            uint qh0 = 0u, qh1 = 0u, qh2 = 0u, qh3 = 0u;
+            uint qlA0 = 0u, qlA1 = 0u, qlA2 = 0u, qlA3 = 0u;
+            uint qlC0 = 0u, qlC1 = 0u, qlC2 = 0u, qlC3 = 0u;
+            if (row < pc.N) {
+                if (blkEven) {
+                    uint b4 = bo >> 2;
+                    uint scB4 = b4 + 48u + n * 2u;
+                    scW0 = w[scB4];
+                    scW1 = w[scB4 + 1u];
+                    uint qhB4 = b4 + 32u + n * 8u + halfK * 4u;
+                    qh0 = w[qhB4 + 0u]; qh1 = w[qhB4 + 1u]; qh2 = w[qhB4 + 2u]; qh3 = w[qhB4 + 3u];
+                    uint qlB4 = b4 + n * 16u + halfK * 4u;
+                    qlA0 = w[qlB4 + 0u]; qlA1 = w[qlB4 + 1u]; qlA2 = w[qlB4 + 2u]; qlA3 = w[qlB4 + 3u];
+                    uint qlC4 = qlB4 + 8u;
+                    qlC0 = w[qlC4 + 0u]; qlC1 = w[qlC4 + 1u]; qlC2 = w[qlC4 + 2u]; qlC3 = w[qlC4 + 3u];
+                } else if (blkOdd) {
+                    uint b2 = (bo - 2u) >> 2;
+                    uint scB4 = b2 + 48u + n * 2u;
+                    uint sw0 = w[scB4], sw1 = w[scB4 + 1u], sw2 = w[scB4 + 2u];
+                    scW0 = (sw0 >> 16) | (sw1 << 16);
+                    scW1 = (sw1 >> 16) | (sw2 << 16);
+                    uint qhB4 = b2 + 32u + n * 8u + halfK * 4u;
+                    uint h0 = w[qhB4], h1 = w[qhB4 + 1u], h2 = w[qhB4 + 2u], h3 = w[qhB4 + 3u], h4 = w[qhB4 + 4u];
+                    qh0 = (h0 >> 16) | (h1 << 16); qh1 = (h1 >> 16) | (h2 << 16);
+                    qh2 = (h2 >> 16) | (h3 << 16); qh3 = (h3 >> 16) | (h4 << 16);
+                    uint qlB4 = b2 + n * 16u + halfK * 4u;
+                    uint a0 = w[qlB4], a1 = w[qlB4 + 1u], a2 = w[qlB4 + 2u], a3 = w[qlB4 + 3u], a4 = w[qlB4 + 4u];
+                    qlA0 = (a0 >> 16) | (a1 << 16); qlA1 = (a1 >> 16) | (a2 << 16);
+                    qlA2 = (a2 >> 16) | (a3 << 16); qlA3 = (a3 >> 16) | (a4 << 16);
+                    uint qlC4 = qlB4 + 8u;
+                    uint c0 = w[qlC4], c1 = w[qlC4 + 1u], c2 = w[qlC4 + 2u], c3 = w[qlC4 + 3u], c4 = w[qlC4 + 4u];
+                    qlC0 = (c0 >> 16) | (c1 << 16); qlC1 = (c1 >> 16) | (c2 << 16);
+                    qlC2 = (c2 >> 16) | (c3 << 16); qlC3 = (c3 >> 16) | (c4 << 16);
+                } else {
+                    uint scB = bo + 192u + n * 8u;
+                    scW0 = u32at(scB);
+                    scW1 = u32at(scB + 4u);
+                    uint qhB = bo + 128u + n * 32u + halfK * 16u;
+                    qh0 = u32at(qhB + 0u); qh1 = u32at(qhB + 4u); qh2 = u32at(qhB + 8u); qh3 = u32at(qhB + 12u);
+                    uint qlB0 = bo + n * 64u + halfK * 16u;
+                    uint qlB1 = qlB0 + 32u;
+                    qlA0 = u32at(qlB0 + 0u); qlA1 = u32at(qlB0 + 4u); qlA2 = u32at(qlB0 + 8u); qlA3 = u32at(qlB0 + 12u);
+                    qlC0 = u32at(qlB1 + 0u); qlC1 = u32at(qlB1 + 4u); qlC2 = u32at(qlB1 + 8u); qlC3 = u32at(qlB1 + 12u);
+                }
+            }
 
             for (uint hi = 0u; hi < 2u; hi++) {
                 loadXTile64(blk * 256u + n * 128u + hi * 64u, t, bBase, k4, nb32);

@@ -36,7 +36,9 @@ for t in 0 1 2 3 14; do
   $G13 -DQTYPE=$t qmatmat_moe_wmma.comp -o qmatmat_moe_wmma_q$t.spv
 done
 for t in 0 2 3; do
-  $G13 -DQTYPE=$t qmatmat_moe_wmma_q8.comp -o qmatmat_moe_wmma_q8_q$t.spv
+  $G13 -DBMOE=32 -DQTYPE=$t qmatmat_moe_wmma_q8.comp -o qmatmat_moe_wmma_q8_q$t.spv
+  $G13 -DBMOE=16 -DQTYPE=$t qmatmat_moe_wmma_q8.comp -o qmatmat_moe_wmma_q8_16_q$t.spv
+  $G13 -DQTYPE=$t qmatmat_moe_sparse_q8.comp -o qmatmat_moe_sparse_q8_q$t.spv
   $G13 -DQTYPE=$t qmatmat_b5_q8.comp -o qmatmat_b5_q8_q$t.spv
 done
 for t in 0 1 2 3 9; do

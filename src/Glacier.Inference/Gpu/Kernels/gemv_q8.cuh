@@ -303,12 +303,19 @@ __global__ void __launch_bounds__(128) gemv_q4_k_q8_swiglu(
     int x_offset1 = chunk * 64 + chunk_lane * 4;
     int x_offset2 = x_offset1 + 32;
 
-    #pragma unroll 2
+    #pragma unroll 4
     for (int b = 0; b < nb; b++) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+        int x1 = __ldg((const int*)(xQ + (size_t)b * QK_K + x_offset1));
+        int x2 = __ldg((const int*)(xQ + (size_t)b * QK_K + x_offset2));
+        float2 ds1 = __ldg(&xDS[(size_t)b * 8 + 2 * chunk]);
+        float2 ds2 = __ldg(&xDS[(size_t)b * 8 + 2 * chunk + 1]);
+#else
         int x1 = *(const int*)(xQ + (size_t)b * QK_K + x_offset1);
         int x2 = *(const int*)(xQ + (size_t)b * QK_K + x_offset2);
         float2 ds1 = xDS[(size_t)b * 8 + 2 * chunk];
         float2 ds2 = xDS[(size_t)b * 8 + 2 * chunk + 1];
+#endif
 
         sg += q4k_block_dp4a(&g[b], chunk, chunk_lane, lane_id, x1, x2, ds1, ds2);
         su += q4k_block_dp4a(&u[b], chunk, chunk_lane, lane_id, x1, x2, ds1, ds2);
@@ -691,6 +698,130 @@ __global__ void __launch_bounds__(128) gemv_qkv_q4_k_q8(
     if (lane_id == 0) {
         if (bias != nullptr) sum += bias[local_row];
         y[local_row] = sum;
+    }
+}
+
+// =========================================================================
+// 8b. Fused Mixed Q/K (Q4_K) + V (Q6_K) GEMV (Q8_1 dp4a, 1 row/warp, 4 rows/block)
+// =========================================================================
+__global__ void __launch_bounds__(128) gemv_qkv_q4k_q6k_q8(
+    float* __restrict__ y_q,
+    float* __restrict__ y_k,
+    float* __restrict__ y_v,
+    const int8_t* __restrict__ xQ,
+    const float2* __restrict__ xDS,
+    const BlockQ4_K* __restrict__ W_q,
+    const BlockQ4_K* __restrict__ W_k,
+    const BlockQ6_K* __restrict__ W_v,
+    const float* __restrict__ bias_q,
+    const float* __restrict__ bias_k,
+    const float* __restrict__ bias_v,
+    int k_cols,
+    int q_rows,
+    int kv_rows
+) {
+    int global_row = (blockIdx.x * blockDim.x + threadIdx.x) / WARP_SIZE;
+    int lane_id = threadIdx.x % WARP_SIZE;
+    int total_rows = q_rows + 2 * kv_rows;
+    if (global_row >= total_rows) return;
+
+    int nb = k_cols / QK_K;
+
+    if (global_row < q_rows + kv_rows) {
+        bool is_q = (global_row < q_rows);
+        int local_row = is_q ? global_row : (global_row - q_rows);
+        const BlockQ4_K* W = is_q ? W_q : W_k;
+        float* y = is_q ? y_q : y_k;
+        const float* bias = is_q ? bias_q : bias_k;
+        const BlockQ4_K* row_w = W + (size_t)local_row * nb;
+        float sum = 0.0f;
+
+        int chunk = lane_id >> 3;
+        int chunk_lane = lane_id & 7;
+        int x_offset1 = chunk * 64 + chunk_lane * 4;
+        int x_offset2 = x_offset1 + 32;
+
+        #pragma unroll 4
+        for (int b = 0; b < nb; b++) {
+            int x1 = *(const int*)(xQ + (size_t)b * QK_K + x_offset1);
+            int x2 = *(const int*)(xQ + (size_t)b * QK_K + x_offset2);
+            float2 ds1 = xDS[(size_t)b * 8 + 2 * chunk];
+            float2 ds2 = xDS[(size_t)b * 8 + 2 * chunk + 1];
+            sum += q4k_block_dp4a(&row_w[b], chunk, chunk_lane, lane_id, x1, x2, ds1, ds2);
+        }
+
+        sum = warp_reduce_sum(sum);
+        if (lane_id == 0) {
+            if (bias != nullptr) sum += bias[local_row];
+            y[local_row] = sum;
+        }
+        return;
+    }
+
+    int local_row = global_row - q_rows - kv_rows;
+    const BlockQ6_K* row_w = W_v + (size_t)local_row * nb;
+    float sum = 0.0f;
+
+    int q_group = lane_id >> 3;
+    int step = q_group >> 1;
+    int sub = q_group & 1;
+    int l4 = (lane_id & 7) * 4;
+    int is_16 = (l4 >= 16) ? 1 : 0;
+    int el_lo = step * 128 + sub * 32 + l4;
+    int el_hi = step * 128 + (sub + 2) * 32 + l4;
+
+    bool even_align = (((uintptr_t)row_w & 2u) == 0u);
+    int b = 0;
+    if (even_align) {
+        #pragma unroll 2
+        for (; b + 1 < nb; b += 2) {
+            int x_lo0 = *(const int*)(xQ + (size_t)b * QK_K + el_lo);
+            int x_hi0 = *(const int*)(xQ + (size_t)b * QK_K + el_hi);
+            float dx_lo0 = xDS[(size_t)b * 8 + step * 4 + sub].x;
+            float dx_hi0 = xDS[(size_t)b * 8 + step * 4 + sub + 2].x;
+            sum += q6k_block_dp4a_aligned(true, &row_w[b], step, sub, l4, is_16, x_lo0, x_hi0, dx_lo0, dx_hi0);
+
+            int x_lo1 = *(const int*)(xQ + (size_t)(b + 1) * QK_K + el_lo);
+            int x_hi1 = *(const int*)(xQ + (size_t)(b + 1) * QK_K + el_hi);
+            float dx_lo1 = xDS[(size_t)(b + 1) * 8 + step * 4 + sub].x;
+            float dx_hi1 = xDS[(size_t)(b + 1) * 8 + step * 4 + sub + 2].x;
+            sum += q6k_block_dp4a_aligned(false, &row_w[b + 1], step, sub, l4, is_16, x_lo1, x_hi1, dx_lo1, dx_hi1);
+        }
+        if (b < nb) {
+            int x_lo = *(const int*)(xQ + (size_t)b * QK_K + el_lo);
+            int x_hi = *(const int*)(xQ + (size_t)b * QK_K + el_hi);
+            float dx_lo = xDS[(size_t)b * 8 + step * 4 + sub].x;
+            float dx_hi = xDS[(size_t)b * 8 + step * 4 + sub + 2].x;
+            sum += q6k_block_dp4a_aligned(true, &row_w[b], step, sub, l4, is_16, x_lo, x_hi, dx_lo, dx_hi);
+        }
+    } else {
+        #pragma unroll 2
+        for (; b + 1 < nb; b += 2) {
+            int x_lo0 = *(const int*)(xQ + (size_t)b * QK_K + el_lo);
+            int x_hi0 = *(const int*)(xQ + (size_t)b * QK_K + el_hi);
+            float dx_lo0 = xDS[(size_t)b * 8 + step * 4 + sub].x;
+            float dx_hi0 = xDS[(size_t)b * 8 + step * 4 + sub + 2].x;
+            sum += q6k_block_dp4a_aligned(false, &row_w[b], step, sub, l4, is_16, x_lo0, x_hi0, dx_lo0, dx_hi0);
+
+            int x_lo1 = *(const int*)(xQ + (size_t)(b + 1) * QK_K + el_lo);
+            int x_hi1 = *(const int*)(xQ + (size_t)(b + 1) * QK_K + el_hi);
+            float dx_lo1 = xDS[(size_t)(b + 1) * 8 + step * 4 + sub].x;
+            float dx_hi1 = xDS[(size_t)(b + 1) * 8 + step * 4 + sub + 2].x;
+            sum += q6k_block_dp4a_aligned(true, &row_w[b + 1], step, sub, l4, is_16, x_lo1, x_hi1, dx_lo1, dx_hi1);
+        }
+        if (b < nb) {
+            int x_lo = *(const int*)(xQ + (size_t)b * QK_K + el_lo);
+            int x_hi = *(const int*)(xQ + (size_t)b * QK_K + el_hi);
+            float dx_lo = xDS[(size_t)b * 8 + step * 4 + sub].x;
+            float dx_hi = xDS[(size_t)b * 8 + step * 4 + sub + 2].x;
+            sum += q6k_block_dp4a_aligned(false, &row_w[b], step, sub, l4, is_16, x_lo, x_hi, dx_lo, dx_hi);
+        }
+    }
+
+    sum = warp_reduce_sum(sum);
+    if (lane_id == 0) {
+        if (bias_v != nullptr) sum += bias_v[local_row];
+        y_v[local_row] = sum;
     }
 }
 

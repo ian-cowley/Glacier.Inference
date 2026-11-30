@@ -434,7 +434,7 @@ public sealed unsafe class Gemma4VulkanModel : VulkanRunnerBase
         if (_hasAnyMoe)
         {
             int maxPairs = _batchMax * _topK;
-            _pF32Mm = _vk.LoadEmbedded("f32_matmat", 3, 12, writeBindingMask: 1u << 2);
+            _pF32Mm = _vk.LoadEmbedded("f32_matmat", 3, 12, writeBindingMask: 1u << 2, requiredSubgroupSize: 32);
             _pTopkB = _vk.LoadEmbedded("moe_topk_batch", 3, 12, writeBindingMask: (1u << 1) | (1u << 2));
             _pMoeGroup = _vk.LoadEmbedded("moe_group_tokens", 7, 8, writeBindingMask: 0x7Eu);
             _pMoeCombB = _vk.LoadEmbedded("gemma4_moe_combine_batch", 5, 16, writeBindingMask: 1u << 0);
@@ -557,7 +557,7 @@ public sealed unsafe class Gemma4VulkanModel : VulkanRunnerBase
             _vk.Dispatch(_pScale, _bEmbedScaleSet, [(uint)(b * _E), 0u, embedScaleBits], gxBE);
 
             uint gxFfn = (uint)((b * _ffnDim + 255) / 256);
-            uint gyB8 = (uint)((b + 7) / 8);
+            uint gyB16 = (uint)((b + 15) / 16);
             uint pairCount = (uint)(b * _topK);
             uint maxGroups = (uint)Math.Min((int)pairCount, Math.Max(1, _nExp));
 
@@ -594,7 +594,7 @@ public sealed unsafe class Gemma4VulkanModel : VulkanRunnerBase
                 {
                     _vk.Dispatch(_pRmsNorm, m.MoePreNorm2Set, [(uint)_E, (uint)b, epsBits], (uint)b);
                     _vk.Dispatch(_pRmsNorm, m.RouterScaleSet, [(uint)_E, (uint)b, epsBits], (uint)b);
-                    _vk.Dispatch(_pF32Mm!, m.RouterSet, [(uint)_E, (uint)_nExp, (uint)b], (uint)((_nExp + 3) / 4), gyB8);
+                    _vk.Dispatch(_pF32Mm!, m.RouterSet, [(uint)_E, (uint)_nExp, (uint)b], (uint)((_nExp + 3) / 4), gyB16);
                     _vk.Dispatch(_pTopkB!, _bTopkSet, [(uint)_nExp, (uint)_topK, 1u], (uint)b);
                     _vk.Dispatch(_pMoeGroup!, _bMoeGroupSet, [pairCount, (uint)_topK], 1u);
 

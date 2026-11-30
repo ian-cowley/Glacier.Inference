@@ -115,8 +115,8 @@ public sealed unsafe partial class Qwen35VulkanModel : ID3D12Model, IHiddenState
     // Kernels
     private readonly VulkanCompute.Kernel[] _kMv = new VulkanCompute.Kernel[14], _kMoe = new VulkanCompute.Kernel[14], _kEmbed = new VulkanCompute.Kernel[14];
     private readonly VulkanCompute.Kernel?[] _kMvQ8 = new VulkanCompute.Kernel?[14], _kMmB5Q8 = new VulkanCompute.Kernel?[14];
-    private readonly VulkanCompute.Kernel?[] _kQmmMoe = new VulkanCompute.Kernel?[14], _kMoeGateUpSwiglu = new VulkanCompute.Kernel?[14], _kQmmMoeWmma = new VulkanCompute.Kernel?[14], _kQmmMoeWmmaQ8 = new VulkanCompute.Kernel?[14];
-    private readonly Dictionary<IntPtr, IntPtr> _qmmMoeWmmaSets = new(), _qmmMoeWmmaQ8Sets = new();
+    private readonly VulkanCompute.Kernel?[] _kQmmMoe = new VulkanCompute.Kernel?[14], _kMoeGateUpSwiglu = new VulkanCompute.Kernel?[14], _kQmmMoeWmma = new VulkanCompute.Kernel?[14], _kQmmMoeWmmaQ8 = new VulkanCompute.Kernel?[14], _kQmmMoeWmmaQ8_16 = new VulkanCompute.Kernel?[14], _kQmmMoeSparseQ8 = new VulkanCompute.Kernel?[14];
+    private readonly Dictionary<IntPtr, IntPtr> _qmmMoeWmmaSets = new(), _qmmMoeWmmaQ8Sets = new(), _qmmMoeWmmaQ8_16Sets = new(), _qmmMoeSparseQ8Sets = new();
     private readonly VulkanCompute.Kernel _kF32, _kRms, _kSwi, _kAdd, _kConv, _kL2, _kRec, _kTopk, _kComb, _kPrep, _kDec;
     private readonly VulkanCompute.Kernel? _kTopkB, _kMoeGroup, _kCombB, _kQuantQ8_1;
     private readonly VulkanCompute.Kernel[] _kMm = new VulkanCompute.Kernel[14], _kEmbedB = new VulkanCompute.Kernel[14];
@@ -127,6 +127,8 @@ public sealed unsafe partial class Qwen35VulkanModel : ID3D12Model, IHiddenState
     private readonly bool _enableQmmB4 = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_NO_QMM_B4"), "1", StringComparison.Ordinal);
     private readonly bool _enableVkQ8Gemv = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_NO_VK_Q8_GEMV"), "1", StringComparison.Ordinal);
     private readonly bool _enableVkQ8Gemm = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_NO_VK_Q8_GEMM"), "1", StringComparison.Ordinal);
+    private readonly bool _vkBatchProfile = string.Equals(Environment.GetEnvironmentVariable("GLACIER_VK_BATCH_PROFILE"), "1", StringComparison.Ordinal);
+    private bool _vkBatchProfileDone;
     private VulkanCompute.GBuf? _gQ8Q, _gQ8D, _bQ8Q, _bQ8D, _bMoeActQ8Q, _bMoeActQ8D;
     private IntPtr _bNormQ8Set, _bGatedQ8Set, _bAttnOutQ8Set, _bActQ8Set, _bSActQ8Set, _bMoeActQ8Set;
     private bool _mtpFusedGreedyReady;
@@ -371,17 +373,31 @@ public sealed unsafe partial class Qwen35VulkanModel : ID3D12Model, IHiddenState
                 }
                 if (HasEmbeddedShader($"embed_batch_q{t}")) _kEmbedB[t] = _vk.LoadEmbedded($"embed_batch_q{t}", 3, 8, 1u << 1);
                 if (HasEmbeddedShader($"qmatmat_moe_grouped_q{t}")) _kQmmMoe[t] = _vk.LoadEmbedded($"qmatmat_moe_grouped_q{t}", 9, 16, 1u << 2);
+                if (loadQ8Gemv && _ctx.SupportsRequiredSubgroupSize32 && HasEmbeddedShader($"qmatmat_moe_sparse_q8_q{t}"))
+                {
+                    try
+                    {
+                        _kQmmMoeSparseQ8[t] = _vk.LoadEmbedded($"qmatmat_moe_sparse_q8_q{t}", 10, 16, 1u << 3, requiredSubgroupSize: 32);
+                    }
+                    catch (Exception ex)
+                    {
+                        GlacierDiagnostics.LogInformation($"[Vulkan Q35 Sparse] Failed to load qmatmat_moe_sparse_q8_q{t}: {ex.Message}");
+                        _kQmmMoeSparseQ8[t] = null;
+                    }
+                }
                 if (loadQ8Wmma && HasEmbeddedShader($"qmatmat_moe_wmma_q8_q{t}"))
                 {
                     try
                     {
                         _kQmmMoeWmmaQ8[t] = _vk.LoadEmbedded($"qmatmat_moe_wmma_q8_q{t}", 10, 16, 1u << 3, requiredSubgroupSize: 32);
+                        if (HasEmbeddedShader($"qmatmat_moe_wmma_q8_16_q{t}"))
+                            _kQmmMoeWmmaQ8_16[t] = _vk.LoadEmbedded($"qmatmat_moe_wmma_q8_16_q{t}", 10, 16, 1u << 3, requiredSubgroupSize: 32);
                         loadedMoeQ8Wmma++;
                     }
                     catch (Exception ex)
                     {
                         GlacierDiagnostics.LogInformation($"[Vulkan Q35 WMMA] Failed to load qmatmat_moe_wmma_q8_q{t}: {ex.Message}");
-                        _kQmmMoeWmmaQ8[t] = null;
+                        _kQmmMoeWmmaQ8[t] = null; _kQmmMoeWmmaQ8_16[t] = null;
                     }
                 }
                 if (_enableWmmaPrefill && _ctx.HasCooperativeMatrix && _ctx.SupportsFloat16 &&
@@ -409,8 +425,10 @@ public sealed unsafe partial class Qwen35VulkanModel : ID3D12Model, IHiddenState
             _useFp16Kv = HasEmbeddedShader("attn_prep_f16") && HasEmbeddedShader("attn_decode_f16")
                 && (_qsaIndexers == null || HasEmbeddedShader("qsa_sparse_decode_f16"));
             _kPrep = _vk.LoadEmbedded(_useFp16Kv ? "attn_prep_f16" : "attn_prep", 9, 28, (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8));
-            _kDec = _vk.LoadEmbedded(_useFp16Kv ? "attn_decode_f16" : "attn_decode", 6, 20, (1u << 4) | (1u << 5));
-            _kF32Mm = _vk.LoadEmbedded("f32_matmat", 3, 12, 1u << 2);
+            _kDec = _useFp16Kv
+                ? _vk.LoadEmbedded("attn_decode_f16", 6, 20, (1u << 4) | (1u << 5), requiredSubgroupSize: 32)
+                : _vk.LoadEmbedded("attn_decode", 6, 20, (1u << 4) | (1u << 5));
+            _kF32Mm = _vk.LoadEmbedded("f32_matmat", 3, 12, 1u << 2, requiredSubgroupSize: 32);
             _kBiasBatch = _vk.LoadEmbedded("bias_add_batch", 2, 8, 1u << 0);
             _kCopy = _vk.LoadEmbedded("copy_f32", 2, 12, 1u << 1);
             _kConvB = _vk.LoadEmbedded("gdn_conv_b", 4, 8, (1u << 2) | (1u << 3));
@@ -659,6 +677,20 @@ public sealed unsafe partial class Qwen35VulkanModel : ID3D12Model, IHiddenState
         int qi = QIdx(t);
         return (uint)qi < (uint)_kQmmMoeWmmaQ8.Length && _kQmmMoeWmmaQ8[qi] != null && (k & Q8WmmaKAlignMask(t)) == 0;
     }
+
+    private bool CanUseMoeQ8Sparse(GgufType t, int k)
+    {
+        if (_kQuantQ8_1 == null || !_enableVkQ8Gemv)
+            return false;
+        int qi = QIdx(t);
+        return (uint)qi < (uint)_kQmmMoeSparseQ8.Length && _kQmmMoeSparseQ8[qi] != null && (k & Q8GemvKAlignMask(t)) == 0;
+    }
+
+    private bool ShouldUseMoeQ8Sparse(GgufType t, int k, uint pCount) =>
+        pCount >= 8u && pCount <= 64u && CanUseMoeQ8Sparse(t, k);
+
+    private bool CanUseMoeQ8(GgufType t, int k, uint pCount) =>
+        ShouldUseMoeQ8Sparse(t, k, pCount) || (pCount >= 32u && CanUseMoeQ8Wmma(t, k));
 
     private bool NeedsQ8Batch(Mat? m, int b) =>
         (b >= 16 && CanUseQ8Wmma(m)) || (b >= 2 && b <= 5 && CanUseQ8B5(m));

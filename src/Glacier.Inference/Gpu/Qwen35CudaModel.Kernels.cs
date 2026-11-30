@@ -251,9 +251,15 @@ public sealed unsafe partial class Qwen35CudaModel
         args[0] = (IntPtr)(&y); args[1] = (IntPtr)(&xQ); args[2] = (IntPtr)(&xD); args[3] = (IntPtr)(&w);
         args[4] = (IntPtr)(&k); args[5] = (IntPtr)(&n); args[6] = (IntPtr)(&rows);
         args[7] = (IntPtr)(&bias); args[8] = (IntPtr)(&residual);
+        if (_ctx.IsHip && rows > 64 && rows <= 128 && _fnGemmGgmlQ2_0MmaQ8_128 != IntPtr.Zero)
+        {
+            _ctx.Check(_ctx.LaunchKernel(_fnGemmGgmlQ2_0MmaQ8_128, (uint)((n + 127) / 128), (uint)((rows + 127) / 128), 1, 256, 1, 1, 0, _stream, (IntPtr)args, IntPtr.Zero), "gemm_ggml_q2_0_mma_q8_128");
+            return;
+        }
         if (rows >= 16 && _fnGemmGgmlQ2_0MmaQ8 != IntPtr.Zero)
         {
-            _ctx.Check(_ctx.LaunchKernel(_fnGemmGgmlQ2_0MmaQ8, (uint)((n + 127) / 128), (uint)((rows + 63) / 64), 1, 256, 1, 1, 0, _stream, (IntPtr)args, IntPtr.Zero), "gemm_ggml_q2_0_mma_q8");
+            uint q2MmaSmem = _ctx.IsHip ? 0u : 29184u;
+            _ctx.Check(_ctx.LaunchKernel(_fnGemmGgmlQ2_0MmaQ8, (uint)((n + 127) / 128), (uint)((rows + 63) / 64), 1, 256, 1, 1, q2MmaSmem, _stream, (IntPtr)args, IntPtr.Zero), "gemm_ggml_q2_0_mma_q8");
             return;
         }
         if (rows == 5 && !_useQ2B5Smem && _fnGemmGgmlQ2_0Q8B5 != IntPtr.Zero)

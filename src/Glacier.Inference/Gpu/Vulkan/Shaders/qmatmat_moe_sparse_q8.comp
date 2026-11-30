@@ -1,0 +1,254 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Ultra-lean zero-LDS, zero-coopmat Wave32 Q8_1 MoE GEMM for sparse active expert groups.
+// Maps 1 Wave32 subgroup per output row (4 rows/WG) with scalar accumulators across up to 8 tokens.
+// Compile with -DQTYPE=0 (Q4_K), 2 (Q6_K), 3 (Q8_0) via vulkan1.3 (loaded with requiredSubgroupSize: 32).
+// Dispatch: gx = (N + 3) / 4, gy = maxGroups, gz = 1, local_size_x = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer W  { uint w[]; };
+layout(std430, binding = 1) readonly buffer XQ { uint xQ[]; };
+layout(std430, binding = 2) readonly buffer XDS { vec2 xDS[]; };
+layout(std430, binding = 3) writeonly buffer Y { float y[]; };
+layout(std430, binding = 4) readonly buffer SP { uint sortedPairs[]; };
+layout(std430, binding = 5) readonly buffer ST { uint sortedToks[]; };
+layout(std430, binding = 6) readonly buffer GE { uint groupExpert[]; };
+layout(std430, binding = 7) readonly buffer GS { uint groupStart[]; };
+layout(std430, binding = 8) readonly buffer GC { uint groupCount[]; };
+layout(std430, binding = 9) readonly buffer GM { uint groupMeta[]; };
+
+layout(push_constant) uniform PC { uint K; uint N; uint sliceBytes; uint inputMode; } pc;
+
+uint u32at(uint o) {
+    uint i = o >> 2, s = (o & 3u) * 8u;
+    uint a = w[i];
+    return s == 0u ? a : ((a >> s) | (w[i + 1u] << (32u - s)));
+}
+float halfAt(uint o) {
+    uint i = o >> 2, rem = o & 3u;
+    uint a = w[i];
+    uint v = rem <= 2u ? (a >> (rem * 8u)) : ((a >> 24) | (w[i + 1u] << 8));
+    return unpackHalf2x16(v & 0xFFFFu).x;
+}
+
+#if QTYPE == 0
+uint sbk(uint j, uint s0, uint s1, uint s2) {
+    uint word = j < 4u ? s0 : (j < 8u ? s1 : s2);
+    return (word >> ((j & 3u) * 8u)) & 0xFFu;
+}
+void scaleMinK(uint j, uint s0, uint s1, uint s2, out float sc, out float mn) {
+    if (j < 4u) {
+        sc = float(sbk(j, s0, s1, s2) & 63u);
+        mn = float(sbk(j + 4u, s0, s1, s2) & 63u);
+    } else {
+        sc = float((sbk(j + 4u, s0, s1, s2) & 0x0Fu) | ((sbk(j - 4u, s0, s1, s2) >> 6) << 4));
+        mn = float((sbk(j + 4u, s0, s1, s2) >> 4) | ((sbk(j, s0, s1, s2) >> 6) << 4));
+    }
+}
+#endif
+
+void main() {
+    uint gId = gl_WorkGroupID.y;
+    if (gId >= groupMeta[0]) return;
+    uint cnt = groupCount[gId];
+    if (cnt == 0u) return;
+
+    uint sg = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint row = gl_WorkGroupID.x * 4u + sg;
+    if (row >= pc.N) return;
+
+    uint ex = groupExpert[gId];
+    uint start = groupStart[gId];
+    uint wbase = ex * pc.sliceBytes;
+    uint k4 = pc.K >> 2;
+    uint nb32 = pc.K >> 5;
+
+    for (uint off = 0u; off < cnt; off += 8u) {
+        uint bCnt = min(8u, cnt - off);
+        uint yPair0 = 0u, yPair1 = 0u, yPair2 = 0u, yPair3 = 0u;
+        uint yPair4 = 0u, yPair5 = 0u, yPair6 = 0u, yPair7 = 0u;
+        uint xTok0 = 0u, xTok1 = 0u, xTok2 = 0u, xTok3 = 0u;
+        uint xTok4 = 0u, xTok5 = 0u, xTok6 = 0u, xTok7 = 0u;
+
+#define LOAD_PAIR(IDX, KIDX)                                                \
+        if (bCnt > (KIDX)) {                                                \
+            uint si = start + off + (KIDX);                                 \
+            uint p = sortedPairs[si];                                       \
+            uint tok = sortedToks[si];                                      \
+            yPair##IDX = p;                                                 \
+            xTok##IDX = (pc.inputMode == 0u ? tok : p);                     \
+        }
+        LOAD_PAIR(0, 0u)
+        LOAD_PAIR(1, 1u)
+        LOAD_PAIR(2, 2u)
+        LOAD_PAIR(3, 3u)
+        LOAD_PAIR(4, 4u)
+        LOAD_PAIR(5, 5u)
+        LOAD_PAIR(6, 6u)
+        LOAD_PAIR(7, 7u)
+#undef LOAD_PAIR
+
+        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+        float a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+
+#if QTYPE == 0
+        uint nb = pc.K >> 8;
+        uint g = lane >> 3, lb4 = lane & 7u;
+        for (uint blk = 0u; blk < nb; blk++) {
+            uint wi = (wbase + (row * nb + blk) * 144u) >> 2;
+            vec2 dm = unpackHalf2x16(w[wi]);
+            uint s0 = w[wi + 1u], s1 = w[wi + 2u], s2 = w[wi + 3u];
+            float sc0, m0, sc1, m1;
+            scaleMinK(2u * g, s0, s1, s2, sc0, m0);
+            scaleMinK(2u * g + 1u, s0, s1, s2, sc1, m1);
+            float dsc0 = dm.x * sc0, dsc1 = dm.x * sc1;
+            float dm0 = dm.y * m0, dm1 = dm.y * m1;
+
+            uint q = w[wi + 4u + lane];
+            int ql = int(q & 0x0F0F0F0Fu);
+            int qh = int((q >> 4) & 0x0F0F0F0Fu);
+            uint xblk = blk * 8u + g * 2u;
+            uint xb = xblk * 8u + lb4;
+
+#define ACC_Q4K(KIDX, AK, XTOK)                                             \
+            if (bCnt > (KIDX)) {                                            \
+                uint xOff = (XTOK) * k4 + xb;                               \
+                uint dsOff = (XTOK) * nb32 + xblk;                          \
+                vec2 ds0 = xDS[dsOff];                                      \
+                vec2 ds1 = xDS[dsOff + 1u];                                 \
+                (AK) += dsc0 * ds0.x * float(dotPacked4x8EXT(ql, int(xQ[xOff])))        \
+                      + dsc1 * ds1.x * float(dotPacked4x8EXT(qh, int(xQ[xOff + 8u])));  \
+                if (lb4 == 0u) (AK) -= (dm0 * ds0.y + dm1 * ds1.y);         \
+            }
+            ACC_Q4K(0u, a0, xTok0)
+            ACC_Q4K(1u, a1, xTok1)
+            ACC_Q4K(2u, a2, xTok2)
+            ACC_Q4K(3u, a3, xTok3)
+            ACC_Q4K(4u, a4, xTok4)
+            ACC_Q4K(5u, a5, xTok5)
+            ACC_Q4K(6u, a6, xTok6)
+            ACC_Q4K(7u, a7, xTok7)
+#undef ACC_Q4K
+        }
+#elif QTYPE == 2
+        uint nb = pc.K >> 8;
+        bool evenRow = ((wbase & 3u) == 0u) && ((nb & 1u) == 0u);
+        uint q16 = lane & 15u, n = q16 >> 3, lb4 = q16 & 7u, lb = lb4 * 4u, is = lb >> 4;
+        int sh0 = int(is) * 8;
+        int sh1 = sh0 + 16;
+        for (uint blk = lane >> 4; blk < nb; blk += 2u) {
+            bool blkEven = evenRow && ((blk & 1u) == 0u);
+            bool blkOdd  = evenRow && ((blk & 1u) == 1u);
+
+            uint b0 = wbase + (row * nb + blk) * 210u;
+            float d;
+            uint ql0, ql1, qhw, sa, sb;
+            if (blkEven) {
+                uint b4 = b0 >> 2;
+                d = unpackHalf2x16(w[b4 + 52u]).x;
+                ql0 = w[b4 + n * 16u + lb4];
+                ql1 = w[b4 + n * 16u + 8u + lb4];
+                qhw = w[b4 + 32u + n * 8u + lb4];
+                uint scB4 = b4 + 48u + n * 2u;
+                sa = w[scB4];
+                sb = w[scB4 + 1u];
+            } else if (blkOdd) {
+                uint b2 = (b0 - 2u) >> 2;
+                d = unpackHalf2x16(w[b2 + 52u]).y;
+                uint qlB4 = b2 + n * 16u + lb4;
+                uint a_0 = w[qlB4], a_1 = w[qlB4 + 1u];
+                ql0 = (a_0 >> 16) | (a_1 << 16);
+                uint c_0 = w[qlB4 + 8u], c_1 = w[qlB4 + 9u];
+                ql1 = (c_0 >> 16) | (c_1 << 16);
+                uint qhB4 = b2 + 32u + n * 8u + lb4;
+                uint h_0 = w[qhB4], h_1 = w[qhB4 + 1u];
+                qhw = (h_0 >> 16) | (h_1 << 16);
+                uint scB4 = b2 + 48u + n * 2u;
+                uint sw0 = w[scB4], sw1 = w[scB4 + 1u], sw2 = w[scB4 + 2u];
+                sa = (sw0 >> 16) | (sw1 << 16);
+                sb = (sw1 >> 16) | (sw2 << 16);
+            } else {
+                d = halfAt(b0 + 208u);
+                ql0 = u32at(b0 + n * 64u + lb);
+                ql1 = u32at(b0 + n * 64u + 32u + lb);
+                qhw = u32at(b0 + 128u + n * 32u + lb);
+                uint scb = b0 + 192u + n * 8u;
+                sa = u32at(scb);
+                sb = u32at(scb + 4u);
+            }
+            float sc0 = d * float(bitfieldExtract(int(sa), sh0, 8));
+            float sc2 = d * float(bitfieldExtract(int(sa), sh1, 8));
+            float sc4 = d * float(bitfieldExtract(int(sb), sh0, 8));
+            float sc6 = d * float(bitfieldExtract(int(sb), sh1, 8));
+            int w0 = int((((ql0 & 0x0F0F0F0Fu) | ((qhw & 0x03030303u) << 4) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+            int w1 = int((((ql1 & 0x0F0F0F0Fu) | (((qhw >> 2) & 0x03030303u) << 4) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+            int w2 = int(((((ql0 >> 4) & 0x0F0F0F0Fu) | (((qhw >> 4) & 0x03030303u) << 4) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+            int w3 = int(((((ql1 >> 4) & 0x0F0F0F0Fu) | (((qhw >> 6) & 0x03030303u) << 4) | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+
+            uint xblk = blk * 8u + n * 4u;
+            uint xb = xblk * 8u + lb4;
+
+#define ACC_Q6K(KIDX, AK, XTOK)                                             \
+            if (bCnt > (KIDX)) {                                            \
+                uint xOff = (XTOK) * k4 + xb;                               \
+                uint dsOff = (XTOK) * nb32 + xblk;                          \
+                (AK) += sc0 * xDS[dsOff + 0u].x * float(dotPacked4x8EXT(w0, int(xQ[xOff + 0u])))   \
+                      + sc2 * xDS[dsOff + 1u].x * float(dotPacked4x8EXT(w1, int(xQ[xOff + 8u])))   \
+                      + sc4 * xDS[dsOff + 2u].x * float(dotPacked4x8EXT(w2, int(xQ[xOff + 16u])))  \
+                      + sc6 * xDS[dsOff + 3u].x * float(dotPacked4x8EXT(w3, int(xQ[xOff + 24u]))); \
+            }
+            ACC_Q6K(0u, a0, xTok0)
+            ACC_Q6K(1u, a1, xTok1)
+            ACC_Q6K(2u, a2, xTok2)
+            ACC_Q6K(3u, a3, xTok3)
+            ACC_Q6K(4u, a4, xTok4)
+            ACC_Q6K(5u, a5, xTok5)
+            ACC_Q6K(6u, a6, xTok6)
+            ACC_Q6K(7u, a7, xTok7)
+#undef ACC_Q6K
+        }
+#elif QTYPE == 3
+        uint j = lane & 7u;
+        for (uint blk = lane >> 3; blk < nb32; blk += 4u) {
+            uint b = wbase + (row * nb32 + blk) * 34u;
+            float d = halfAt(b);
+            int q = int(u32at(b + 2u + 4u * j));
+            uint xb = blk * 8u + j;
+
+#define ACC_Q8(KIDX, AK, XTOK)                                              \
+            if (bCnt > (KIDX)) {                                            \
+                (AK) += d * xDS[(XTOK) * nb32 + blk].x * float(dotPacked4x8EXT(q, int(xQ[(XTOK) * k4 + xb]))); \
+            }
+            ACC_Q8(0u, a0, xTok0)
+            ACC_Q8(1u, a1, xTok1)
+            ACC_Q8(2u, a2, xTok2)
+            ACC_Q8(3u, a3, xTok3)
+            ACC_Q8(4u, a4, xTok4)
+            ACC_Q8(5u, a5, xTok5)
+            ACC_Q8(6u, a6, xTok6)
+            ACC_Q8(7u, a7, xTok7)
+#undef ACC_Q8
+        }
+#endif
+
+#define STORE_Y(KIDX, AK, YPAIR)                                            \
+        if (bCnt > (KIDX)) {                                                \
+            float s = subgroupAdd(AK);                                      \
+            if (lane == 0u) y[(YPAIR) * pc.N + row] = s;                    \
+        }
+        STORE_Y(0u, a0, yPair0)
+        STORE_Y(1u, a1, yPair1)
+        STORE_Y(2u, a2, yPair2)
+        STORE_Y(3u, a3, yPair3)
+        STORE_Y(4u, a4, yPair4)
+        STORE_Y(5u, a5, yPair5)
+        STORE_Y(6u, a6, yPair6)
+        STORE_Y(7u, a7, yPair7)
+#undef STORE_Y
+    }
+}

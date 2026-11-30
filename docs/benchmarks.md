@@ -131,6 +131,7 @@ All production optimizations in `Gpu/` and `Gpu/Vulkan/` default to enabled unle
 | `GLACIER_NO_CUDA_MMA_Q8` | off (`MMA_Q8` ON) | Disables INT8 Tensor Core `mma_q8` prefill (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`), falling back to FP16 MMA |
 | `GLACIER_NO_CUDA_MMA_Q8K` | off (`MMA_Q8K` ON) | Disables `Q8_K` 256-element superblock integer-accumulated Tensor Core prefill, falling back to `Q8_1` `mma_q8` |
 | `GLACIER_NO_CUDA_FLASH_ATTN` | off (`FlashAttn` ON) | Disables tiled shared-memory FlashAttention prefill on CUDA `Qwen2GpuModel` |
+| `GLACIER_NO_CUDA_FLASH_ATTN_MMA` | off (`FlashAttn MMA` ON) | Disables `sm_80+` Tensor Core `attention_gqa_batch_f16_mma` prefill (`batch >= 32`, `headDim == 128`) |
 | `GLACIER_CUDA_GEMV_1R` | off (`2r` LM Head ON) | Disables `2-row/warp` `Q6_K` GEMV on large LM Heads (`vocab >= 32,768`) |
 | `GLACIER_CUDA_F16_MMA_FAST` | off (opt-in) | Uses on-the-fly FP16 dequant Tensor Core prefill instead of INT8 `mma_q8` |
 | `GLACIER_CUDA_DEQUANT_F16_MMA` | off (opt-in) | Dequantizes weights into FP16 scratch buffers for async-copy FP16 Tensor Core prefill |
@@ -155,14 +156,16 @@ All production optimizations in `Gpu/` and `Gpu/Vulkan/` default to enabled unle
 | Model & Suite Task | Engine Mode | Time to First Word | Prompt Read (`pp`) | Typing Speed (`tg`) | Total Answer Time | Full Wall Time | Output Notes |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
 | **`TwIL-8B` — `Code256`** | `Glacier` FP32 (`NO_CUDA_Q8_GEMV=1`) | `0.10 s` | `471.92 tok/s` | `38.52 tok/s` | `6.65 s` | `9.72 s` | Repeats `{"task": ...}` JSON prefix |
-| **`TwIL-8B` — `Code256`** | **`Glacier` `Q8_K` + FlashAttn + `MMA_Q8K`** | **`0.09 s`** | **`545.24 tok/s`** | **`48.52 tok/s`** | **`5.36 s`** | — | Up from `495.16` pp / `46.50` tg |
+| **`TwIL-8B` — `Code256`** | `Glacier` `Q8_K` + FlashAttn + `MMA_Q8K` (initial) | `0.09 s` | `545.24 tok/s` | `48.52 tok/s` | `5.36 s` | — | Up from `495.16` pp / `46.50` tg |
 | **`TwIL-8B` — `Debug256`** | `Glacier` FP32 (`NO_CUDA_Q8_GEMV=1`) | `0.55 s` | `639.37 tok/s` | `35.84 tok/s` | `7.14 s` | `10.70 s` | Clean English concurrency review |
-| **`TwIL-8B` — `Debug256`** | **`Glacier` `Q8_K` + FlashAttn + `MMA_Q8K`** | **`0.26 s`** | **`941.42 tok/s`** | **`46.85 tok/s`** | **`5.73 s`** | — | **+22.0%** prefill over initial `771.67 tok/s` (`Q8_1`) |
-| **`TwIL-8B` — `QA200`** | **`Glacier` `Q8_K` + FlashAttn + `MMA_Q8K`** | **`0.08 s`** | **`365.77 tok/s`** | **`47.83 tok/s`** | **`4.26 s`** | — | Clean MVCC answer (up from `320.59` pp / `46.45` tg) |
-| **`TwIL-8B` — `Prompt516_Gen128`** | **`Glacier` `Q8_K` + FlashAttn + `MMA_Q8K`** | **`0.49 s`** | **`1,002.76 tok/s`** | **`46.78 tok/s`** | **`3.23 s`** | — | `516` prompt / `128` generated (`494.6 ms` prefill; `951.90 tok/s` with `GLACIER_NO_CUDA_MMA_Q8K=1`) |
-| **`TwIL-8B` (30-task V2 suite)** | `llama.cpp` CUDA reference | — | `1,447.3 tok/s` | `51.6 tok/s` | — | — | Remaining `pp` gap comes from cuBLAS-style pipelined MMA |
-| **`Bonsai-2.5` (27B) — `Code256`** | **`Glacier` CUDA + MTP-4** | **`0.31 s`** | **`216.73 tok/s`** | **`56.70 tok/s`** | **`4.83 s`** | **`9.60 s`** | `60.0%` accept (`3.41x`), `0` fallbacks; valid C# `LruCache<TKey, TValue>` (`QA200`: `168.88 pp` / `41.28 tg`, `2.49x`) |
-| **`Bonsai-2.5` (27B) (V2 suite)** | `llama.cpp` CUDA + MTP-4 ref | — | `410.8 tok/s` | `59.4 tok/s` | — | — | Reference from 30-task V2 suite |
+| **`TwIL-8B` — `Debug256`** | `Glacier` `Q8_K` + FlashAttn + `MMA_Q8K` (initial) | `0.26 s` | `941.42 tok/s` | `46.85 tok/s` | `5.73 s` | — | **+22.0%** prefill over `771.67 tok/s` (`Q8_1`) |
+| **`TwIL-8B` — `QA200`** | `Glacier` `Q8_K` + FlashAttn + `MMA_Q8K` (initial) | `0.08 s` | `365.77 tok/s` | `47.83 tok/s` | `4.26 s` | — | Clean MVCC answer (up from `320.59` pp / `46.45` tg) |
+| **`TwIL-8B` — `Prompt516_Gen128`** | `Glacier` `Q8_K` + FlashAttn + `MMA_Q8K` | `0.49 s` | `1,002.76 tok/s` | `46.78 tok/s` | `3.23 s` | — | `516` prompt / `128` generated (`494.6 ms` prefill) |
+| **`TwIL-8B` — Fused `Q8_K` + FlashAttn MMA** | **`Glacier` CUDA (Current)** | — | **`1,410.48 tok/s`** | **`47.85–48.22 tok/s`** | — | — | Warmed `496`-tok batch hits **`1,503.6 tok/s`**; `50.0 tok/s` kernel-only (`-2.5%` pp, `-3.1%` kernel tg vs `llama.cpp`; `~0.8 ms/tok` CLI host loop) |
+| **`TwIL-8B` (30-task V2 suite)** | `llama.cpp` CUDA reference | — | `1,447.3 tok/s` | `51.6 tok/s` | — | — | Reference from 30-task V2 suite |
+| **`Bonsai-2.5` (27B) — `Code256`** | **`Glacier` CUDA + MTP-4 (Current)** | — | **`405.05 tok/s`** | **`54.31 tok/s`** | — | — | `60.0%` accept (`3.41x`), `0` fallbacks; `-1.4%` prefill vs `llama.cpp` (earlier short-prompt run: `216.73 pp` / `56.70 tg`, `4.83 s` answer) |
+| **`Bonsai-2.5` (27B) (V2 suite)** | `llama.cpp` CUDA + MTP-4 ref | — | `410.8 tok/s` | `59.4 tok/s` | — | — | Reference from 30-task V2 suite (`-8.6%` decode gap vs custom `llama.cpp` `Q2_0` path) |
+| **`Qwen3.8-27B-NariQ` (`2.5` / `3.0 bpw`)** | **`Glacier` CUDA Graph (Current)** | — | **`140–168`** / **`117–134 tok/s`** | **`22.79`** (`23.8` graph) / **`21.71 tok/s`** | — | — | Within `-0.8%` (`2.5 bpw`) and `-4.4%` (`3.0 bpw`) of `nari-llama.cpp` (`24.0` / `22.7 tok/s`) |
 
 *Bare `TwIL-8B` (`granite`) prompts without a model-specific system message emit a brief `<extra_ {"task": ...}` header before `</think>` on `Code256`; both `Debug256` and `QA200` answer directly.*
 
@@ -174,21 +177,25 @@ All production optimizations in `Gpu/` and `Gpu/Vulkan/` default to enabled unle
 - **FP32 baseline (`GLACIER_NO_CUDA_Q8_GEMV=1`):** `21.81 ms/token` (`45.8 tok/s`).
 - **After (`1-row/warp Q8_1` layers + `2-row/warp Q6_K` LM Head + vectorized FP16 decode attention):** **`19.58 ms/token` (`51.1 tok/s`)**, `+11.6%` faster than FP32 (`28` layers: `18.05 ms`, `152K` LM head: `1.53 ms`).
 - **Batched prefill (`ProfileBatchedPrefill`, `Q8_K` INT32-accumulated `mma_q8k` + FlashAttention):** `545.0 tok/s` (`58.71 ms`) at `32` tokens, `1,021.1 tok/s` (`62.68 ms`) at `64` tokens, and **`1,317.6 tok/s`** (`97.15 ms`, up to `1,319.5 tok/s`) at `128` tokens (`+21.0%` over initial `1,088.6 tok/s`).
-- **Determinism fix:** Replacing non-deterministic `atomicAdd` inside all 5 RMSNorm CUDA kernels with tree-based `block_reduce_sum` and preserving associative float accumulation in `q4k_block_dp4a` keeps batched prefill vs sequential logits aligned (`TestBatchedPromptPrefillVsSequential`: `17.7321` sequential vs `17.7315` batched, `MaxDiff = 1.074525`).
+- **Determinism & parity:** Replacing `atomicAdd` in all 5 RMSNorm CUDA kernels with tree-based `block_reduce_sum` keeps FP32 sequential and batched prefill aligned within `0.05` (`GLACIER_NO_CUDA_Q8_GEMV=1`); default `Q8_1` sequential vs FP32 batched matches argmax token (`9707`, `18.0230` vs `17.7315`, `MaxDiff = 1.836574`).
 
-#### Machine C — AMD Radeon 890M (Fedora 43 Vulkan RADV `STRIX1`, `DPM: high`)
+#### Machine C — AMD Radeon 890M (Fedora 43 Vulkan RADV `STRIX1` & ROCm HIP, `DPM: high`)
 
-| Model & Suite Task | Engine Mode | Time to First Word | Prompt Read (`pp`) | Typing Speed (`tg`) | Total Answer Time | Full Wall Time | Output Notes |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **`Qwen3.6-35B-A3B` — `Debug256`** | `Glacier` Vulkan Plain | `1.19 s` | `349.24 tok/s` | `31.81 tok/s` | `9.24 s` | `12.76 s` | `KV: Fp16`, `Q8Wmma=6`, `MoeQ8Wmma=3` (Wave32 Q8 MoE unlocked) |
-| **`Qwen3.6-35B-A3B` — `Debug256`** | **`Glacier` Vulkan + MTP-3** | **`1.21 s`** | **`342.96 tok/s`** | **`34.14 tok/s`** | **`8.72 s`** | **`12.19 s`** | `54.3%` draft accept; `llama.cpp` plain: `0.91 s` / `14.6 tok/s` / `20.78 s` wall |
-| **`Qwen3.6-35B-A3B` — `Code256`** | `Glacier` Vulkan Plain | — | — | `32.73 tok/s` | `8.56 s` | `14.81 s` | Up from `9.4 tok/s` single-token baseline |
-| **`Qwen3.6-35B-A3B` — `Code256`** | **`Glacier` Vulkan + MTP-3** | — | — | **`43.79 tok/s`** | **`6.59 s`** | **`10.50 s`** | `80.4%` accept vs `llama.cpp` plain `14.7 tok/s` (`20.16 s` wall) and V2 MTP `40.6 tok/s` |
-| **`Qwen3.6-35B-A3B` — `QA200`** | `Glacier` Vulkan Plain | — | — | `33.14 tok/s` | `6.59 s` | `10.01 s` | Clean MVCC answer |
-| **`Qwen3.6-35B-A3B` — `QA200`** | **`Glacier` Vulkan + MTP-3** | — | — | **`36.10 tok/s`** | **`6.11 s`** | **`9.54 s`** | `57.5%` accept vs `llama.cpp` plain `14.6 tok/s` (`16.39 s` wall); 128-tok smoke: `37.66 tok/s` (`58.7%`) |
-| **`Gemma-4-26B-A4B-it` (`Q4_K_M`)** | `llama.cpp` Vulkan V2 ref | — | `147.2 tok/s` | `15.9 tok/s` | — | — | `Glacier` plain Vulkan baseline in Section 3: `285.41 tok/s` pp / `29.00 tok/s` tg |
-| **`Bonsai-2.5` (27B)** | `llama.cpp` ROCm + MTP ref | — | `123.7 tok/s` | `21.0 tok/s` | — | — | Reference from 30-task V2 suite |
-| **`TwIL-8B` Vulkan** | `llama.cpp` Vulkan V2 ref | — | `375.8 tok/s` | `17.3 tok/s` | — | — | `Qwen2VulkanModel` `KvPrecision` override now keeps KV in `FP16` (`| KV: Fp16`) |
+All Machine C measurements below come from direct paired runs against `llama.cpp` on the same workstation with `power_dpm_force_performance_level` pinned to `high`:
+
+| Model & Suite Task | Engine Mode | Prefill Latency | Prompt Read (`pp`) | Typing Speed (`tg`) | Notes |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **`TwIL-8B` — `Code256`** | **`Glacier` Vulkan** | `136.6 ms` | **`351.33 tok/s`** | **`16.32 tok/s`** | `llama.cpp` Vulkan: `285.0 pp / 14.6 tg` (**`+23.3%` pp, `+11.8%` tg**) |
+| **`TwIL-8B` — `Debug256`** | **`Glacier` Vulkan** | `829.0 ms` | **`424.60 tok/s`** | **`14.04 tok/s`** | `llama.cpp` Vulkan: `416.0 pp / 14.6 tg` (`+2.1%` pp, `-3.8%` tg) |
+| **`Qwen3.6-35B-A3B` — `QA200`** | **`Glacier` Vulkan Plain** | `186.5 ms` | **`268.10 tok/s`** | **`33.49 tok/s`** | `llama.cpp` plain: `118.0 pp / 14.6 tg` (**`+127.2%` pp, `+129.4%` tg**) |
+| **`Qwen3.6-35B-A3B` — `Code256`** | **`Glacier` Vulkan Plain** | `222.9 ms` | **`300.52 tok/s`** | **`33.39 tok/s`** | `llama.cpp` plain: `152.6 pp / 14.7 tg` (**`+96.9%` pp, `+127.1%` tg**) |
+| **`Qwen3.6-35B-A3B` — `Code256`** | **`Glacier` Vulkan + MTP-3** | `239.1 ms` | **`280.24 tok/s`** | **`43.38 tok/s`** | `78.9%` accept (`3.37x`, `0` fallbacks); `2.95x` `llama.cpp` plain and beats V2 MTP (`40.6 tg`) |
+| **`Qwen3.6-35B-A3B` — `Debug256`** | **`Glacier` Vulkan Plain** | `668.5 ms` | **`622.32 tok/s`** | **`32.96 tok/s`** | `llama.cpp` plain: `452.1 pp / 14.6 tg` (**`+37.6%` pp, `+125.8%` tg**) |
+| **`Gemma-4-26B-A4B-it` (`UD-Q4_K_M`) — `QA200`** | **`Glacier` Vulkan** | `190.7 ms` | **`178.27 tok/s`** | **`21.87 tok/s`** | `llama.cpp` Vulkan: `69.2 pp / 10.1 tg` (**`2.58x` pp, `2.17x` tg**) |
+| **`Gemma-4-26B-A4B-it` (`UD-Q4_K_M`) — `Code256`** | **`Glacier` Vulkan** | `230.6 ms` | **`247.13 tok/s`** | **`21.03 tok/s`** | `llama.cpp` Vulkan: `85.5 pp / 10.1 tg` (**`2.89x` pp, `2.08x` tg**) |
+| **`Gemma-4-26B-A4B-it` (`UD-Q4_K_M`) — `Debug256`** | **`Glacier` Vulkan** | `1,183.0 ms` | **`367.72 tok/s`** | **`16.85 tok/s`** | `llama.cpp` Vulkan: `154.3 pp / 10.0 tg` (**`2.38x` pp, `1.69x` tg**) |
+| **`Bonsai-2.5` (27B `Q2_0`) — `Code256`** | **`Glacier` ROCm HIP + MTP-4** | `816.1 ms` | **`82.10 tok/s`** | **`15.12 tok/s`** | `57.1%` accept (`3.28x`, `0` fallbacks); `llama.cpp` `77.3 pp / 9.9 tg` (**`+6.2%` pp, `+52.7%` tg**) |
+| **`Bonsai-2.5` (27B `Q2_0`) — `Debug256`** | **`Glacier` ROCm HIP + MTP-4** | `3,414.9 ms` | **`121.82 tok/s`** | **`11.37 tok/s`** | `39.0%` accept (`2.56x`, `0` fallbacks); `llama.cpp` `125.5 pp / 9.8 tg` (`-2.9%` pp, **`+16.0%` tg**) |
 
 ---
 

@@ -52,7 +52,7 @@ void main() {
         if (tid == 0u) {
             float a = alpha[headOff + h] + dtb;
             float dt = a > 20.0 ? a : log(1.0 + exp(a));
-            sDecay = exp(awh * dt);
+            sDecay = exp2(awh * dt * 1.4426950408889634);
             sBeta = 1.0 / (1.0 + exp(-betaIn[headOff + h]));
         }
         barrier();
@@ -87,7 +87,6 @@ void main() {
         if (kChunk == 0u) {
             y[yOff + h * 128u + vGlobal] = sRed[0][vLocal] + sRed[1][vLocal] + sRed[2][vLocal] + sRed[3][vLocal];
         }
-        barrier();
     }
 
     for (uint j = 0u; j < 32u; j++) {

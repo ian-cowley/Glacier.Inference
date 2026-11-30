@@ -559,15 +559,15 @@ public sealed unsafe partial class Qwen35VulkanModel
         int convKernel = _w.PleHashConfig != null ? Math.Max(1, _w.PleHashConfig.ConvKernel) : 4;
         int ngramSize = _w.PleHashConfig != null ? Math.Max(1, _w.PleHashConfig.NgramSize) : 1;
         int histSlots = _pleProcessor.HistorySlots;
-        uint gyB8 = (uint)((b + 7) / 8);
+        uint gyB16 = (uint)((b + 15) / 16);
 
         if (pl.KeyMat.Type == GgufType.F32 && pl.KeyMat.Trellis == null)
-            _vk.Dispatch(_kF32Mm, pl.BKeySet, new uint[] { (uint)pl.KeyMat.K, (uint)pl.KeyMat.N, (uint)b }, (uint)((pl.KeyMat.N + 3) / 4), gyB8);
+            _vk.Dispatch(_kF32Mm, pl.BKeySet, new uint[] { (uint)pl.KeyMat.K, (uint)pl.KeyMat.N, (uint)b }, (uint)((pl.KeyMat.N + 3) / 4), gyB16);
         else
             DispatchMatBatch(pl.KeyMat, pl.BKeySet, pl.BKeyTrl, b);
 
         if (pl.ValMat.Type == GgufType.F32 && pl.ValMat.Trellis == null)
-            _vk.Dispatch(_kF32Mm, pl.BValSet, new uint[] { (uint)pl.ValMat.K, (uint)pl.ValMat.N, (uint)b }, (uint)((pl.ValMat.N + 3) / 4), gyB8);
+            _vk.Dispatch(_kF32Mm, pl.BValSet, new uint[] { (uint)pl.ValMat.K, (uint)pl.ValMat.N, (uint)b }, (uint)((pl.ValMat.N + 3) / 4), gyB16);
         else
             DispatchMatBatch(pl.ValMat, pl.BValSet, pl.BValTrl, b);
 

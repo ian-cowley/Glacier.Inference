@@ -1,15 +1,22 @@
 #version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
 // Full-attention decode reading packed FP16 KV cache (128 uints per head = 256 halves).
-layout(local_size_x = 256) in;
+// Wave32 fast path: 4 subgroups stream online FlashAttention directly in registers with zero global scores[] I/O.
+layout(local_size_x = 128) in;
 layout(std430, binding = 0) readonly buffer Q { float q[]; };          // [nHeads][256]
 layout(std430, binding = 1) readonly buffer G { float gate[]; };       // [nHeads][256]
 layout(std430, binding = 2) readonly buffer KC { uint kCache[]; };     // [nKv][maxSeq][128]
 layout(std430, binding = 3) readonly buffer VC { uint vCache[]; };     // [nKv][maxSeq][128]
-layout(std430, binding = 4) buffer SC { float scores[]; };             // [nHeads][maxSeq] scratch
+layout(std430, binding = 4) buffer SC { float scores[]; };             // [nHeads][maxSeq] scratch (fallback only)
 layout(std430, binding = 5) writeonly buffer O { float o[]; };         // [nHeads][256]
 layout(push_constant) uniform PC { uint kvLen; uint nHeads; uint nKv; uint maxSeq; float scale; } pc;
 shared float sq[256];
-shared float red[256];
+shared float red[128];
+shared float sM[4];
+shared float sL[4];
+shared float sOut[4][256];
+
 void main() {
     uint h = gl_WorkGroupID.x;
     uint b = gl_WorkGroupID.y;
@@ -17,12 +24,80 @@ void main() {
     uint t = gl_LocalInvocationID.x;
     uint kvh = h / (pc.nHeads / pc.nKv);
     uint qBase = (b * pc.nHeads + h) * 256u;
+    uint kb = kvh * pc.maxSeq * 128u;
+
+    if (gl_SubgroupSize == 32u) {
+        uint sg = gl_SubgroupID;
+        uint lane = gl_SubgroupInvocationID;
+        uint qb = qBase + lane * 8u;
+        float log2Scale = pc.scale * 1.4426950408889634;
+        vec4 q0 = vec4(q[qb + 0u], q[qb + 1u], q[qb + 2u], q[qb + 3u]) * log2Scale;
+        vec4 q1 = vec4(q[qb + 4u], q[qb + 5u], q[qb + 6u], q[qb + 7u]) * log2Scale;
+
+        float m = -3.4e38;
+        float l = 0.0;
+        vec4 acc0 = vec4(0.0);
+        vec4 acc1 = vec4(0.0);
+        uint koBase = lane * 4u;
+        for (uint p = sg; p < kvLen; p += 4u) {
+            uint ko = kb + p * 128u + koBase;
+            vec2 k0a = unpackHalf2x16(kCache[ko + 0u]);
+            vec2 k0b = unpackHalf2x16(kCache[ko + 1u]);
+            vec2 k1a = unpackHalf2x16(kCache[ko + 2u]);
+            vec2 k1b = unpackHalf2x16(kCache[ko + 3u]);
+            float part = dot(q0, vec4(k0a, k0b)) + dot(q1, vec4(k1a, k1b));
+            float s = subgroupAdd(part);
+
+            float mNew = max(m, s);
+            float alpha = exp2(m - mNew);
+            float w = exp2(s - mNew);
+            l = l * alpha + w;
+
+            vec2 v0a = unpackHalf2x16(vCache[ko + 0u]);
+            vec2 v0b = unpackHalf2x16(vCache[ko + 1u]);
+            vec2 v1a = unpackHalf2x16(vCache[ko + 2u]);
+            vec2 v1b = unpackHalf2x16(vCache[ko + 3u]);
+            acc0 = acc0 * alpha + w * vec4(v0a, v0b);
+            acc1 = acc1 * alpha + w * vec4(v1a, v1b);
+            m = mNew;
+        }
+
+        if (lane == 0u) {
+            sM[sg] = m;
+            sL[sg] = l;
+        }
+        uint ob = lane * 8u;
+        sOut[sg][ob + 0u] = acc0.x;
+        sOut[sg][ob + 1u] = acc0.y;
+        sOut[sg][ob + 2u] = acc0.z;
+        sOut[sg][ob + 3u] = acc0.w;
+        sOut[sg][ob + 4u] = acc1.x;
+        sOut[sg][ob + 5u] = acc1.y;
+        sOut[sg][ob + 6u] = acc1.z;
+        sOut[sg][ob + 7u] = acc1.w;
+        barrier();
+
+        float mMax = max(max(sM[0], sM[1]), max(sM[2], sM[3]));
+        float sc0 = sL[0] > 0.0 ? exp2(sM[0] - mMax) : 0.0;
+        float sc1 = sL[1] > 0.0 ? exp2(sM[1] - mMax) : 0.0;
+        float sc2 = sL[2] > 0.0 ? exp2(sM[2] - mMax) : 0.0;
+        float sc3 = sL[3] > 0.0 ? exp2(sM[3] - mMax) : 0.0;
+        float invL = 1.0 / (sL[0] * sc0 + sL[1] * sc1 + sL[2] * sc2 + sL[3] * sc3);
+
+        for (uint d = t; d < 256u; d += 128u) {
+            float val = (sc0 * sOut[0][d] + sc1 * sOut[1][d] + sc2 * sOut[2][d] + sc3 * sOut[3][d]) * invL;
+            float g = gate[qBase + d];
+            o[qBase + d] = val * (1.0 / (1.0 + exp(-g)));
+        }
+        return;
+    }
+
     sq[t] = q[qBase + t];
+    sq[t + 128u] = q[qBase + t + 128u];
     barrier();
     uint sb = (b * pc.nHeads + h) * pc.maxSeq;
-    uint kb = kvh * pc.maxSeq * 128u;
     float mx = -3.4e38;
-    for (uint p = t; p < kvLen; p += 256u) {
+    for (uint p = t; p < kvLen; p += 128u) {
         float dotv = 0.0;
         uint ko = kb + p * 128u;
         for (uint d = 0u; d < 128u; d++) {
@@ -35,28 +110,30 @@ void main() {
     }
     red[t] = mx;
     barrier();
-    for (uint s = 128u; s > 0u; s >>= 1) { if (t < s) red[t] = max(red[t], red[t + s]); barrier(); }
+    for (uint s = 64u; s > 0u; s >>= 1) { if (t < s) red[t] = max(red[t], red[t + s]); barrier(); }
     float m = red[0];
     barrier();
     float sum = 0.0;
-    for (uint p = t; p < kvLen; p += 256u) {
+    for (uint p = t; p < kvLen; p += 128u) {
         float e = exp(scores[sb + p] - m);
         scores[sb + p] = e;
         sum += e;
     }
     red[t] = sum;
     barrier();
-    for (uint s = 128u; s > 0u; s >>= 1) { if (t < s) red[t] += red[t + s]; barrier(); }
+    for (uint s = 64u; s > 0u; s >>= 1) { if (t < s) red[t] += red[t + s]; barrier(); }
     float inv = 1.0 / red[0];
     memoryBarrierBuffer();
     barrier();
-    uint vSub = t >> 1;
-    bool even = (t & 1u) == 0u;
-    float acc = 0.0;
-    for (uint p = 0u; p < kvLen; p++) {
-        vec2 vp = unpackHalf2x16(vCache[kb + p * 128u + vSub]);
-        acc += scores[sb + p] * (even ? vp.x : vp.y);
+    for (uint idx = t; idx < 256u; idx += 128u) {
+        uint vSub = idx >> 1;
+        bool even = (idx & 1u) == 0u;
+        float acc = 0.0;
+        for (uint p = 0u; p < kvLen; p++) {
+            vec2 vp = unpackHalf2x16(vCache[kb + p * 128u + vSub]);
+            acc += scores[sb + p] * (even ? vp.x : vp.y);
+        }
+        float g = gate[qBase + idx];
+        o[qBase + idx] = acc * inv * (1.0 / (1.0 + exp(-g)));
     }
-    float g = gate[qBase + t];
-    o[qBase + t] = acc * inv * (1.0 / (1.0 + exp(-g)));
 }

@@ -76,10 +76,13 @@ Every number below comes from executed runs on physical machines using greedy de
 
 | Model | Hardware & Backend | Prompt Read | Typing Speed | Notes |
 | :--- | :--- | :---: | :---: | :--- |
-| `Qwen3.6-35B-A3B` (`Q4_K_M`, MoE + MTP-3) | Radeon 890M 64 GB Linux (Vulkan) | `343 tok/s` | **34.1–43.8 tok/s** | Beats `llama.cpp` plain (`14.7 tok/s`) and V2 MTP (`40.6 tok/s`) on code (`Code256`: `10.50 s` wall) |
-| `Gemma-4-26B-A4B-it` (`Q4_K_M`, MoE) | Radeon 890M 64 GB Linux (Vulkan) | `285.4 tok/s` | **29.0 tok/s** | `llama.cpp` Vulkan V2 baseline: `147.2` read / `15.9 tok/s` |
-| `Ternary-Bonsai-2.5` (`Q2_0`, 27B + MTP-4) | RTX 3060 12 GB Windows (CUDA) | `216.7 tok/s` | **56.7 tok/s** | `60.0%` draft accept, `3.41x` speedup, `0` fallbacks (`4.83 s` answer) |
-| `TwIL-8B` (`Q4_K_M`, 40-layer Granite) | RTX 3060 12 GB Windows (CUDA `Q8_K` + `MMA_Q8K`) | `365.8–1,002.8 tok/s` | **46.7–48.5 tok/s** | `Q8_K` INT32-accumulated Tensor Core prefill + FlashAttention (`llama.cpp`: `1,447` read / `51.6 tok/s`) |
+| `Qwen3.6-35B-A3B` (`Q4_K_M`, MoE + MTP-3) | Radeon 890M 64 GB Linux (Vulkan) | `268.1–622.3 tok/s` | **33.0–43.4 tok/s** | Plain `33.0–33.5 tok/s` (`2.2–2.3x` `llama.cpp`); MTP-3 `Code256`: `43.4 tok/s` (`78.9%` accept, `3.37x`) beats V2 MTP (`40.6 tok/s`) |
+| `Gemma-4-26B-A4B-it` (`UD-Q4_K_M`, MoE) | Radeon 890M 64 GB Linux (Vulkan) | `178.3–367.7 tok/s` | **16.9–21.9 tok/s** | `1.69–2.17x` decode and `2.38–2.89x` prefill vs `llama.cpp` (`69.2–154.3` read / `10.0–10.1 tok/s`) |
+| `Ternary-Bonsai-2.5` (`Q2_0`, 27B + MTP-4) | Radeon 890M 64 GB Linux (ROCm HIP) | `82.1–121.8 tok/s` | **11.4–15.1 tok/s** | `Code256` `+6.2%` read / `+52.7%` decode (`3.28x`); `Debug256` `-2.9%` read / `+16.0%` decode vs `llama.cpp` (`77.3–125.5` / `9.8–9.9`) |
+| `TwIL-8B` (`Q4_K_M`, 40-layer Granite) | Radeon 890M 64 GB Linux (Vulkan) | `351.3–424.6 tok/s` | **14.0–16.3 tok/s** | `Code256` `+23.3%` read / `+11.8%` decode; `Debug256` `+2.1%` read / `-3.8%` decode vs `llama.cpp` (`285.0–416.0` / `14.6`) |
+| `TwIL-8B` (`Q4_K_M`, 40-layer Granite) | RTX 3060 12 GB Windows (CUDA `Q8_K` + `MMA_Q8K`) | `1,410.5 tok/s` (`1,503.6` batch) | **47.9–48.2 tok/s** (`50.0` kernel) | `-2.5%` prefill and `-3.1%` kernel decode vs `llama.cpp` (`1,447.3` read / `51.6 tok/s`); CLI decode includes `~0.8 ms/tok` host loop |
+| `Ternary-Bonsai-2.5` (`Q2_0`, 27B + MTP-4) | RTX 3060 12 GB Windows (CUDA) | `405.1 tok/s` | **54.3–56.7 tok/s** | `60.0%` draft accept (`3.41x`), `0` fallbacks; `-1.4%` prefill vs `llama.cpp` (`410.8` read / `59.4 tok/s`) |
+| `Qwen3.8-27B-NariQ` (`2.5` / `3.0 bpw`) | RTX 3060 12 GB Windows (CUDA Graph) | `117–168 tok/s` | **21.7–22.8 tok/s** (`23.8` graph) | Within `0.8%` (`2.5 bpw`) and `4.4%` (`3.0 bpw`) of `nari-llama.cpp` (`24.0` / `22.7 tok/s`) |
 | `Qwen2.5-7B-Instruct` (`Q4_K_M`) | RTX 4060 8 GB Laptop (CUDA `Q8_K` + `MMA_Q8K`) | `1,317.6 tok/s` | **51.1 tok/s** | Prefill at 128 tok (`64` tok: `1,021.1 tok/s`); `+11.6%` decode over FP32 (`45.8 tok/s`) |
 | `Qwen3-4B-Instruct-2507` (`Q4_K_M`) | RTX 3060 12 GB Windows (CUDA Graph) | `114.2 tok/s` | **71.0 tok/s** | `glacier-ai bench`, 128 tokens |
 

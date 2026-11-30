@@ -535,7 +535,7 @@ public sealed unsafe class Qwen2VulkanModel : VulkanRunnerBase
         }
 
         _pGqaPrepB = _vk.LoadEmbedded(_useFp16Kv ? "gqa_prep_batch_f16" : "gqa_prep_batch", 8, 44, writeBindingMask: (1u << 5) | (1u << 6) | (1u << 7));
-        _pGqaDecodeB = _vk.LoadEmbedded(_useFp16Kv ? "gqa_decode_batch_f16" : "gqa_decode_batch", 4, 28, writeBindingMask: 1u << 3);
+        _pGqaDecodeB = _vk.LoadEmbedded(_useFp16Kv ? "gqa_decode_batch_f16" : "gqa_decode_batch", 4, 28, writeBindingMask: 1u << 3, requiredSubgroupSize: 32);
 
         _dTokIds = _vk.Alloc(BatchMax * 4L);
         _bX = _vk.AllocDeviceOnly((long)BatchMax * _E * 4);
@@ -670,7 +670,7 @@ public sealed unsafe class Qwen2VulkanModel : VulkanRunnerBase
                 if (_useResidualScale) _vk.Dispatch(_pScale!, _bResScaleSet, [(uint)(b * _E), 0u, resScaleBits], gxBE);
                 _vk.Dispatch(_pAdd, _bAddProjSet, [(uint)(b * _E)], gxBE);
 
-                if (b >= 256 && (li & 15) == 15 && li + 1 < _batchLayers.Count)
+                if (b >= 1024 && (li & 15) == 15 && li + 1 < _batchLayers.Count)
                 {
                     _vk.SubmitAndWait();
                     _vk.Begin();

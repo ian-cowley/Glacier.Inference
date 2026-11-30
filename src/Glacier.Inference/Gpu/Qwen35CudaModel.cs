@@ -85,7 +85,7 @@ public sealed unsafe partial class Qwen35CudaModel : ID3D12Model, IHiddenStateSo
     private readonly IntPtr _fnGemvGgmlQ2_0, _fnGemvGgmlQ2_0Q8, _fnGemvQ4_0, _fnGemvQ4_0Q8, _fnGemvQ8_0, _fnGemvQ4K, _fnGemvQ5K, _fnGemvQ6K, _fnGemvQ3K, _fnGemvQ2K, _fnGemvF16, _fnGemvBf16, _fnGemvF32;
     private readonly IntPtr _fnGemvQ4KQ8, _fnGemvQ5KQ8, _fnGemvQ6KQ8, _fnGemvQ8_0Q8;
     private readonly IntPtr _fnGemmGgmlQ2_0B, _fnGemmGgmlQ2_0Q8B, _fnGemmGgmlQ2_0Q8B5, _fnGemmGgmlQ2_0Q8Small, _fnGemmQ4_0B, _fnGemmQ4_0Q8Small, _fnGemmQ8_0B, _fnGemmQ4KB, _fnGemmQ5KB, _fnGemmQ6KB, _fnGemmQ3KB, _fnGemmQ2KB, _fnGemmF16B, _fnGemmBf16B, _fnGemmF32B;
-    private readonly IntPtr _fnGemmGgmlQ2_0Mma, _fnGemmGgmlQ2_0MmaQ8, _fnGemmGgmlQ2_0MmaQ8B16, _fnGemmQ4KMma, _fnGemmQ5KMma, _fnGemmQ6KMma;
+    private readonly IntPtr _fnGemmGgmlQ2_0Mma, _fnGemmGgmlQ2_0MmaQ8, _fnGemmGgmlQ2_0MmaQ8_128, _fnGemmGgmlQ2_0MmaQ8B16, _fnGemmQ4KMma, _fnGemmQ5KMma, _fnGemmQ6KMma;
     private readonly IntPtr _fnGemmQ4KMmaQ8, _fnGemmQ5KMmaQ8, _fnGemmQ6KMmaQ8, _fnGemmQ8_0MmaQ8;
     private readonly bool _useQ8Kv;
     private readonly bool _hasQ2;
@@ -374,6 +374,13 @@ public sealed unsafe partial class Qwen35CudaModel : ID3D12Model, IHiddenStateSo
         {
             _ctx.ModuleGetFunction(out _fnGemmGgmlQ2_0Mma, _module, "gemm_ggml_q2_0_mma");
             _ctx.ModuleGetFunction(out _fnGemmGgmlQ2_0MmaQ8, _module, "gemm_ggml_q2_0_mma_q8");
+            if (_ctx.IsHip)
+                _ctx.ModuleGetFunction(out _fnGemmGgmlQ2_0MmaQ8_128, _module, "gemm_ggml_q2_0_mma_q8_128");
+            if (!_ctx.IsHip && _fnGemmGgmlQ2_0MmaQ8 != IntPtr.Zero && _ctx.CudaContext!.ComputeCapability.Major >= 8)
+            {
+                CuDriver.Check(CuDriver.FuncSetAttribute(_fnGemmGgmlQ2_0MmaQ8, CuDriver.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_MEMORY_SIZE, 29184), "FuncSetAttr(q2_0_mma_q8, smem)");
+                CuDriver.Check(CuDriver.FuncSetAttribute(_fnGemmGgmlQ2_0MmaQ8, CuDriver.CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVE_OUT, 100), "FuncSetAttr(q2_0_mma_q8, carve)");
+            }
             _ctx.ModuleGetFunction(out _fnGemmGgmlQ2_0MmaQ8B16, _module, "gemm_ggml_q2_0_mma_q8_b16");
             _ctx.ModuleGetFunction(out _fnGemmQ4KMma, _module, "gemm_q4_k_mma");
             _ctx.ModuleGetFunction(out _fnGemmQ5KMma, _module, "gemm_q5_k_mma");

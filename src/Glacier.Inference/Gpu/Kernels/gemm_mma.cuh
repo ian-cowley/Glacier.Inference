@@ -412,7 +412,29 @@ __global__ void gemm_q4_k_mma(
 //   - HIP gfx1150: __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32
 //   - Pre-sm_80 (sm_75 / PTX JIT): glacier_dp4a register-tiled fallback
 // Dispatch: Grid = ((m_rows + 127) / 128, (batch_size + 63) / 64, 1), Block = 256
-__global__ void gemm_ggml_q2_0_mma_q8(
+__device__ __forceinline__ uint32_t q2_ldg_u32(const uint32_t* p) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+    return __ldg(p);
+#else
+    return *p;
+#endif
+}
+
+__device__ __forceinline__ uint16_t q2_ldg_u16(const uint16_t* p) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+    return __ldg(p);
+#else
+    return *p;
+#endif
+}
+
+__global__ void
+#ifdef __HIP_PLATFORM_AMD__
+__launch_bounds__(256, 3)
+#else
+__launch_bounds__(256, 2)
+#endif
+gemm_ggml_q2_0_mma_q8(
     float* __restrict__ Y,
     const int8_t* __restrict__ xQ,
     const float* __restrict__ xD,
@@ -426,24 +448,44 @@ __global__ void gemm_ggml_q2_0_mma_q8(
     int tid = threadIdx.x;
     int warp_id = tid / WARP_SIZE; // 0..7
     int lane_id = tid % WARP_SIZE; // 0..31
-    int row_base = blockIdx.x * 128;
-    int t_base = blockIdx.y * 64;
+
+    // L2-friendly CTA tile swizzle across M (rows) & N (tokens)
+    int row_base, t_base;
+    {
+        int pid_m = (int)blockIdx.x;
+        int pid_n = (int)blockIdx.y;
+        int num_pid_m = (int)gridDim.x;
+        int num_pid_n = (int)gridDim.y;
+        int GROUP_M = (num_pid_n >= 4) ? 2 : 4;
+        int linear_id = pid_n * num_pid_m + pid_m;
+        int num_pid_in_group = GROUP_M * num_pid_n;
+        int group_id = linear_id / num_pid_in_group;
+        int first_pid_m = group_id * GROUP_M;
+        int group_size_m = min(num_pid_m - first_pid_m, GROUP_M);
+        int swz_m = first_pid_m + (linear_id % group_size_m);
+        int swz_n = (linear_id % num_pid_in_group) / group_size_m;
+        row_base = swz_m * 128;
+        t_base = swz_n * 64;
+    }
     if (t_base >= batch_size || row_base >= m_rows) return;
 
 #ifdef __HIP_PLATFORM_AMD__
-    __shared__ uint32_t sXQ[1][64][17]; // Single-buffered on RDNA3.5 for higher WGP occupancy (~23 KB LDS)
-    __shared__ uint32_t sWQ[1][128][17];
-    __shared__ float sXD[1][64];
-    __shared__ float sWD[1][128];
+    __shared__ uint32_t sXQ[1][64][17];               // 4,352 B
+    __shared__ uint32_t sWQ[1][128][17];              // 8,704 B
+    __shared__ float sXD[1][64];                      // 256 B
+    __shared__ float sWD[1][128];                     // 512 B
+    __shared__ __align__(4) uint16_t sRawW[128][36];  // 9,216 B (23,040 B total LDS -> 8 waves/SIMD)
 #else
-    __shared__ uint32_t sXQ[2][64][17]; // Double-buffered: 64 tokens x 64 int8s (+1 pad)
-    __shared__ uint32_t sWQ[2][128][17];// Double-buffered: 128 rows x 64 int8s (+1 pad)
-    __shared__ float sXD[2][64];
-    __shared__ float sWD[2][128];
+    // Dynamic SMEM: 2-stage double buffer (29,184 B -> 2 CTAs/SM guaranteed on sm_86 with carveout=100)
+    // sXQ uses [2][64][20] (80B/row) so every token row is 16B-aligned for cp.async.cg with 0 bank conflicts.
+    extern __shared__ __align__(16) uint8_t q2_smem[];
+    uint32_t (*sXQ)[64][20]  = reinterpret_cast<uint32_t (*)[64][20]>(q2_smem);           // 10,240 B
+    uint32_t (*sWQ)[128][17] = reinterpret_cast<uint32_t (*)[128][17]>(q2_smem + 10240);  // 17,408 B
+    float    (*sXD)[64]      = reinterpret_cast<float (*)[64]>(q2_smem + 27648);          // 512 B
+    float    (*sWD)[128]     = reinterpret_cast<float (*)[128]>(q2_smem + 28160);         // 1,024 B
 #endif
-    __shared__ uint16_t sRawW[128][36]; // 4-block coalesced weight staging = 9,216 B
 
-    int wB = warp_id & 1;   // 0..1 (32 tokens/warp)
+    int wB = warp_id & 1;   // 0..1 (32 tokens/warp -> 64 tokens total)
     int wN = warp_id >> 1;  // 0..3 (32 rows/warp -> 128 rows total)
     int rLoc = tid >> 1;    // 0..127
     int halfK = tid & 1;    // 0..1
@@ -524,15 +566,15 @@ __global__ void gemm_ggml_q2_0_mma_q8(
         int idx16 = lane_id & 15;                                                               \
         int halfW = lane_id >> 4;                                                               \
         mma_i32x8_t ci00 = {0}, ci01 = {0}, ci10 = {0}, ci11 = {0};                             \
-        _Pragma("unroll")                                                                       \
+        _Pragma("nounroll")                                                                     \
         for (int kp = 0; kp < 4; kp++) {                                                        \
             int kwBase = kp * 4;                                                                \
             mma_i32x4_t a0, a1, b0, b1;                                                         \
             _Pragma("unroll")                                                                   \
             for (int kw = 0; kw < 4; kw++) {                                                    \
-                a0[kw] = (int)sXQ[(BUF)][wB * 32 + idx16][kwBase + kw];                         \
+                a0[kw] = (int)sXQ[(BUF)][wB * 32 + 0  + idx16][kwBase + kw];                    \
                 a1[kw] = (int)sXQ[(BUF)][wB * 32 + 16 + idx16][kwBase + kw];                    \
-                b0[kw] = (int)sWQ[(BUF)][wN * 32 + idx16][kwBase + kw];                         \
+                b0[kw] = (int)sWQ[(BUF)][wN * 32 + 0  + idx16][kwBase + kw];                    \
                 b1[kw] = (int)sWQ[(BUF)][wN * 32 + 16 + idx16][kwBase + kw];                    \
             }                                                                                   \
             ci00 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, ci00, false); \
@@ -540,11 +582,11 @@ __global__ void gemm_ggml_q2_0_mma_q8(
             ci10 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b0, ci10, false); \
             ci11 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, ci11, false); \
         }                                                                                       \
-        float wd0 = sWD[(BUF)][wN * 32 + 0 + idx16];                                            \
+        float wd0 = sWD[(BUF)][wN * 32 + 0  + idx16];                                           \
         float wd1 = sWD[(BUF)][wN * 32 + 16 + idx16];                                           \
         _Pragma("unroll")                                                                       \
         for (int rr = 0; rr < 8; rr++) {                                                        \
-            float xd0 = sXD[(BUF)][wB * 32 + 0 + rr * 2 + halfW];                               \
+            float xd0 = sXD[(BUF)][wB * 32 + 0  + rr * 2 + halfW];                              \
             float xd1 = sXD[(BUF)][wB * 32 + 16 + rr * 2 + halfW];                              \
             c00[rr] = fmaf((float)ci00[rr], xd0 * wd0, c00[rr]);                                \
             c01[rr] = fmaf((float)ci01[rr], xd0 * wd1, c01[rr]);                                \
@@ -572,15 +614,95 @@ __global__ void gemm_ggml_q2_0_mma_q8(
     } while (0)
 #endif
 
-    int r0Load = tid >> 3;  // 0..31
-    int tInR = tid & 7;     // 0..7
     int tokLoad = tid >> 2; // 0..63
     int w4Load = (tid & 3) << 2;
+    bool aligned4 = ((nb & 1) == 0) && (((uintptr_t)W & 3u) == 0);
 
+#ifndef __HIP_PLATFORM_AMD__
+    uint32_t w_lo = 0u, w_hi = 0u;
+    uint16_t w_d = 0u;
+
+    auto fetch_w = [&](int blk) {
+        if (row < m_rows) {
+            const uint8_t* bo = row_w + (size_t)blk * 18;
+            if (aligned4) {
+                if ((blk & 1) == 0) {
+                    if (halfK == 0) {
+                        uint32_t a0 = q2_ldg_u32((const uint32_t*)(bo + 0));
+                        uint32_t a1 = q2_ldg_u32((const uint32_t*)(bo + 4));
+                        uint16_t a2 = q2_ldg_u16((const uint16_t*)(bo + 8));
+                        w_d  = (uint16_t)(a0 & 0xFFFFu);
+                        w_lo = (a0 >> 16) | (a1 << 16);
+                        w_hi = (a1 >> 16) | ((uint32_t)a2 << 16);
+                    } else {
+                        uint16_t b0 = q2_ldg_u16((const uint16_t*)(bo + 10));
+                        uint32_t b1 = q2_ldg_u32((const uint32_t*)(bo + 12));
+                        uint16_t b2 = q2_ldg_u16((const uint16_t*)(bo + 16));
+                        w_lo = (uint32_t)b0 | (b1 << 16);
+                        w_hi = (b1 >> 16) | ((uint32_t)b2 << 16);
+                    }
+                } else {
+                    if (halfK == 0) {
+                        w_d  = q2_ldg_u16((const uint16_t*)(bo + 0));
+                        w_lo = q2_ldg_u32((const uint32_t*)(bo + 2));
+                        w_hi = q2_ldg_u32((const uint32_t*)(bo + 6));
+                    } else {
+                        w_lo = q2_ldg_u32((const uint32_t*)(bo + 10));
+                        w_hi = q2_ldg_u32((const uint32_t*)(bo + 14));
+                    }
+                }
+            } else {
+                w_d = (halfK == 0) ? q2_ldg_u16((const uint16_t*)bo) : 0u;
+                const uint16_t* qp = (const uint16_t*)(bo + 2 + halfK * 8);
+                w_lo = (uint32_t)q2_ldg_u16(&qp[0]) | ((uint32_t)q2_ldg_u16(&qp[1]) << 16);
+                w_hi = (uint32_t)q2_ldg_u16(&qp[2]) | ((uint32_t)q2_ldg_u16(&qp[3]) << 16);
+            }
+        } else {
+            w_d = 0u;
+            w_lo = 0u;
+            w_hi = 0u;
+        }
+    };
+
+    auto store_w = [&](int buf, int blk) {
+        if (tid < 64) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+            sXD[buf][tid] = (t_base + tid < batch_size)
+                ? __ldg(&xD[(size_t)(t_base + tid) * nb + blk])
+                : 0.0f;
+#else
+            sXD[buf][tid] = (t_base + tid < batch_size)
+                ? xD[(size_t)(t_base + tid) * nb + blk]
+                : 0.0f;
+#endif
+        }
+        if (row < m_rows) {
+            if (halfK == 0) {
+                union { uint16_t u; __half h; } dh;
+                dh.u = w_d;
+                sWD[buf][rLoc] = __half2float(dh.h);
+            }
+            sWQ[buf][rLoc][halfK * 8 + 0] = unpack_ggml_q2_0_byte_s8x4((uint8_t)(w_lo & 0xFFu));
+            sWQ[buf][rLoc][halfK * 8 + 1] = unpack_ggml_q2_0_byte_s8x4((uint8_t)((w_lo >> 8) & 0xFFu));
+            sWQ[buf][rLoc][halfK * 8 + 2] = unpack_ggml_q2_0_byte_s8x4((uint8_t)((w_lo >> 16) & 0xFFu));
+            sWQ[buf][rLoc][halfK * 8 + 3] = unpack_ggml_q2_0_byte_s8x4((uint8_t)(w_lo >> 24));
+            sWQ[buf][rLoc][halfK * 8 + 4] = unpack_ggml_q2_0_byte_s8x4((uint8_t)(w_hi & 0xFFu));
+            sWQ[buf][rLoc][halfK * 8 + 5] = unpack_ggml_q2_0_byte_s8x4((uint8_t)((w_hi >> 8) & 0xFFu));
+            sWQ[buf][rLoc][halfK * 8 + 6] = unpack_ggml_q2_0_byte_s8x4((uint8_t)((w_hi >> 16) & 0xFFu));
+            sWQ[buf][rLoc][halfK * 8 + 7] = unpack_ggml_q2_0_byte_s8x4((uint8_t)(w_hi >> 24));
+        } else {
+            if (halfK == 0) sWD[buf][rLoc] = 0.0f;
+            #pragma unroll
+            for (int bi = 0; bi < 8; bi++) sWQ[buf][rLoc][halfK * 8 + bi] = 0u;
+        }
+    };
+#endif
+
+#ifdef __HIP_PLATFORM_AMD__
+    int r0Load = tid >> 3;  // 0..31 (4 rows per iter, 8 threads/row -> 128 rows total)
+    int tInR = tid & 7;     // 0..7
     int blkBase = 0;
-    bool aligned4 = ((nb & 1) == 0);
     for (; blkBase + 4 <= nb; blkBase += 4) {
-        // Coalesced 4-block weight load (8 threads/row -> 4 rows/warp)
         #pragma unroll
         for (int rr = 0; rr < 4; rr++) {
             int r = rr * 32 + r0Load;
@@ -608,69 +730,54 @@ __global__ void gemm_ggml_q2_0_mma_q8(
         }
         __syncthreads();
 
+        _Pragma("nounroll")
         for (int sub = 0; sub < 4; sub++) {
-#ifdef __HIP_PLATFORM_AMD__
-            int buf = 0;
-#else
-            int buf = sub & 1;
-#endif
             int blk = blkBase + sub;
             uint4 xv = (t_base + tokLoad < batch_size)
-                ? *((const uint4*)(xQ + (size_t)(t_base + tokLoad) * k_cols + blk * 64 + (w4Load << 2)))
+                ? *((const uint4*)(xQ + (size_t)(t_base + tokLoad) * k_cols + (size_t)blk * 64 + (w4Load << 2)))
                 : make_uint4(0u, 0u, 0u, 0u);
-            sXQ[buf][tokLoad][w4Load + 0] = xv.x;
-            sXQ[buf][tokLoad][w4Load + 1] = xv.y;
-            sXQ[buf][tokLoad][w4Load + 2] = xv.z;
-            sXQ[buf][tokLoad][w4Load + 3] = xv.w;
+            sXQ[0][tokLoad][w4Load + 0] = xv.x;
+            sXQ[0][tokLoad][w4Load + 1] = xv.y;
+            sXQ[0][tokLoad][w4Load + 2] = xv.z;
+            sXQ[0][tokLoad][w4Load + 3] = xv.w;
             if (tid < 64) {
-                sXD[buf][tid] = (t_base + tid < batch_size)
-                    ? xD[(size_t)(t_base + tid) * nb + blk]
-                    : 0.0f;
+                sXD[0][tid] = (t_base + tid < batch_size) ? xD[(size_t)(t_base + tid) * nb + blk] : 0.0f;
             }
-
             if (row < m_rows) {
                 if (halfK == 0) {
                     union { uint16_t u; __half h; } dh;
                     dh.u = sRawW[rLoc][sub * 9];
-                    sWD[buf][rLoc] = __half2float(dh.h);
+                    sWD[0][rLoc] = __half2float(dh.h);
                 }
                 #pragma unroll
                 for (int wi = 0; wi < 4; wi++) {
                     uint16_t uw = sRawW[rLoc][sub * 9 + 1 + halfK * 4 + wi];
-                    sWQ[buf][rLoc][halfK * 8 + wi * 2 + 0] = unpack_ggml_q2_0_byte_s8x4((uint8_t)(uw & 0xFFu));
-                    sWQ[buf][rLoc][halfK * 8 + wi * 2 + 1] = unpack_ggml_q2_0_byte_s8x4((uint8_t)(uw >> 8));
+                    sWQ[0][rLoc][halfK * 8 + wi * 2 + 0] = unpack_ggml_q2_0_byte_s8x4((uint8_t)(uw & 0xFFu));
+                    sWQ[0][rLoc][halfK * 8 + wi * 2 + 1] = unpack_ggml_q2_0_byte_s8x4((uint8_t)(uw >> 8));
                 }
             } else {
-                if (halfK == 0) sWD[buf][rLoc] = 0.0f;
+                if (halfK == 0) sWD[0][rLoc] = 0.0f;
                 #pragma unroll
-                for (int bi = 0; bi < 8; bi++) sWQ[buf][rLoc][halfK * 8 + bi] = 0u;
+                for (int bi = 0; bi < 8; bi++) sWQ[0][rLoc][halfK * 8 + bi] = 0u;
             }
             __syncthreads();
 
-            GEMM_MMA_Q8_BODY(buf);
-#ifdef __HIP_PLATFORM_AMD__
+            GEMM_MMA_Q8_BODY(0);
             __syncthreads();
-#endif
         }
-#ifndef __HIP_PLATFORM_AMD__
-        __syncthreads();
-#endif
     }
 
     for (int blk = blkBase; blk < nb; blk++) {
         uint4 xv = (t_base + tokLoad < batch_size)
-            ? *((const uint4*)(xQ + (size_t)(t_base + tokLoad) * k_cols + blk * 64 + (w4Load << 2)))
+            ? *((const uint4*)(xQ + (size_t)(t_base + tokLoad) * k_cols + (size_t)blk * 64 + (w4Load << 2)))
             : make_uint4(0u, 0u, 0u, 0u);
         sXQ[0][tokLoad][w4Load + 0] = xv.x;
         sXQ[0][tokLoad][w4Load + 1] = xv.y;
         sXQ[0][tokLoad][w4Load + 2] = xv.z;
         sXQ[0][tokLoad][w4Load + 3] = xv.w;
         if (tid < 64) {
-            sXD[0][tid] = (t_base + tid < batch_size)
-                ? xD[(size_t)(t_base + tid) * nb + blk]
-                : 0.0f;
+            sXD[0][tid] = (t_base + tid < batch_size) ? xD[(size_t)(t_base + tid) * nb + blk] : 0.0f;
         }
-
         if (row < m_rows) {
             const uint8_t* bo = row_w + (size_t)blk * 18;
             if (halfK == 0) {
@@ -689,10 +796,65 @@ __global__ void gemm_ggml_q2_0_mma_q8(
             for (int bi = 0; bi < 8; bi++) sWQ[0][rLoc][halfK * 8 + bi] = 0u;
         }
         __syncthreads();
-
         GEMM_MMA_Q8_BODY(0);
         __syncthreads();
     }
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    auto async_x = [&](int buf, int blk) {
+        bool inRange = (t_base + tokLoad < batch_size);
+        int safeTok = inRange ? (t_base + tokLoad) : 0;
+        const void* gPtr = (const void*)(xQ + (size_t)safeTok * k_cols + (size_t)blk * 64 + (w4Load << 2));
+        uint32_t sAddr = (uint32_t)__cvta_generic_to_shared(&sXQ[buf][tokLoad][w4Load]);
+        int srcBytes = inRange ? 16 : 0;
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+            :: "r"(sAddr), "l"(gPtr), "r"(srcBytes) : "memory");
+    };
+
+    if (nb > 0) {
+        async_x(0, 0);
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+        fetch_w(0);
+        store_w(0, 0);
+        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        __syncthreads();
+
+        for (int blk = 0; blk < nb; blk++) {
+            int nblk = blk + 1;
+            int nbuf = nblk & 1;
+            if (nblk < nb) {
+                async_x(nbuf, nblk);
+                asm volatile("cp.async.commit_group;\n" ::: "memory");
+                fetch_w(nblk);
+            }
+            GEMM_MMA_Q8_BODY(blk & 1);
+            if (nblk < nb) {
+                store_w(nbuf, nblk);
+                asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+                __syncthreads();
+            }
+        }
+    }
+#else
+    if (nb > 0) {
+        for (int blk = 0; blk < nb; blk++) {
+            int buf = blk & 1;
+            uint4 xv = (t_base + tokLoad < batch_size)
+                ? __ldg((const uint4*)(xQ + (size_t)(t_base + tokLoad) * k_cols + (size_t)blk * 64 + (w4Load << 2)))
+                : make_uint4(0u, 0u, 0u, 0u);
+            sXQ[buf][tokLoad][w4Load + 0] = xv.x;
+            sXQ[buf][tokLoad][w4Load + 1] = xv.y;
+            sXQ[buf][tokLoad][w4Load + 2] = xv.z;
+            sXQ[buf][tokLoad][w4Load + 3] = xv.w;
+            fetch_w(blk);
+            store_w(buf, blk);
+            __syncthreads();
+            GEMM_MMA_Q8_BODY(buf);
+            if (blk + 1 < nb) {
+                __syncthreads();
+            }
+        }
+    }
+#endif
 #undef GEMM_MMA_Q8_BODY
 
 #if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -737,9 +899,9 @@ __global__ void gemm_ggml_q2_0_mma_q8(
         }
     }
 #elif defined(__HIP_PLATFORM_AMD__)
-    mma_hip_store_tile(c00, 0, 0, t_base, row_base, wB, wN, lane_id, m_rows, batch_size, bias, residual, Y);
-    mma_hip_store_tile(c01, 0, 16, t_base, row_base, wB, wN, lane_id, m_rows, batch_size, bias, residual, Y);
-    mma_hip_store_tile(c10, 16, 0, t_base, row_base, wB, wN, lane_id, m_rows, batch_size, bias, residual, Y);
+    mma_hip_store_tile(c00, 0,  0,  t_base, row_base, wB, wN, lane_id, m_rows, batch_size, bias, residual, Y);
+    mma_hip_store_tile(c01, 0,  16, t_base, row_base, wB, wN, lane_id, m_rows, batch_size, bias, residual, Y);
+    mma_hip_store_tile(c10, 16, 0,  t_base, row_base, wB, wN, lane_id, m_rows, batch_size, bias, residual, Y);
     mma_hip_store_tile(c11, 16, 16, t_base, row_base, wB, wN, lane_id, m_rows, batch_size, bias, residual, Y);
 #else
     int rOut = row_base + wN * 32 + lane_id;
@@ -757,6 +919,246 @@ __global__ void gemm_ggml_q2_0_mma_q8(
     }
 #endif
 }
+
+#ifdef __HIP_PLATFORM_AMD__
+// Large-batch HIP 128x128x64 INT8 WMMA GEMM matching llama.cpp mmq 16 rows/warp x 128 tokens (reuses w0..w3).
+// Grid = ((m_rows + 127) / 128, (batch_size + 127) / 128, 1), Block = 256, Smem = 0.
+__global__ void
+__launch_bounds__(256, 2)
+gemm_ggml_q2_0_mma_q8_128(
+    float* __restrict__ Y,
+    const int8_t* __restrict__ xQ,
+    const float* __restrict__ xD,
+    const uint8_t* __restrict__ W,
+    int k_cols,
+    int m_rows,
+    int batch_size,
+    const float* __restrict__ bias,
+    float* __restrict__ residual
+) {
+    int tid = threadIdx.x;
+    int warp_id = tid / WARP_SIZE; // 0..7 (16 rows/warp -> 128 rows total)
+    int lane_id = tid % WARP_SIZE; // 0..31
+
+    int row_base, t_base;
+    {
+        int pid_m = (int)blockIdx.x;
+        int pid_n = (int)blockIdx.y;
+        int num_pid_m = (int)gridDim.x;
+        int num_pid_n = (int)gridDim.y;
+        int GROUP_M = (num_pid_n >= 4) ? 2 : 4;
+        int linear_id = pid_n * num_pid_m + pid_m;
+        int num_pid_in_group = GROUP_M * num_pid_n;
+        int group_id = linear_id / num_pid_in_group;
+        int first_pid_m = group_id * GROUP_M;
+        int group_size_m = min(num_pid_m - first_pid_m, GROUP_M);
+        int swz_m = first_pid_m + (linear_id % group_size_m);
+        int swz_n = (linear_id % num_pid_in_group) / group_size_m;
+        row_base = swz_m * 128;
+        t_base = swz_n * 128;
+    }
+    if (t_base >= batch_size || row_base >= m_rows) return;
+
+    __shared__ uint32_t sXQ[128][17];               // 8,704 B
+    __shared__ uint32_t sWQ[128][17];               // 8,704 B
+    __shared__ __align__(4) uint16_t sRawW[128][36]; // 9,216 B
+    __shared__ float sXD[128];                      // 512 B
+    __shared__ float sWD[128];                      // 512 B  (27,648 B total LDS -> 8 waves/SIMD)
+
+    int rLoc = tid >> 1;    // 0..127
+    int halfK = tid & 1;    // 0..1
+    int row = row_base + rLoc;
+    int nb = k_cols >> 6;
+    const uint8_t* row_w = (row < m_rows) ? (W + (size_t)row * nb * 18) : nullptr;
+
+    mma_float8_t c0 = {0}, c1 = {0}, c2 = {0}, c3 = {0};
+    mma_float8_t c4 = {0}, c5 = {0}, c6 = {0}, c7 = {0};
+
+#define Q2_128_TOK(TM, C)                                                                       \
+    if (t_base + (TM) * 16 < batch_size) {                                                      \
+        mma_i32x8_t ci = {0};                                                                   \
+        mma_i32x4_t x;                                                                          \
+        _Pragma("unroll") for (int kw = 0; kw < 4; kw++) x[kw] = (int)sXQ[(TM) * 16 + idx16][0  + kw]; \
+        ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, x, true, w0, ci, false);          \
+        _Pragma("unroll") for (int kw = 0; kw < 4; kw++) x[kw] = (int)sXQ[(TM) * 16 + idx16][4  + kw]; \
+        ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, x, true, w1, ci, false);          \
+        _Pragma("unroll") for (int kw = 0; kw < 4; kw++) x[kw] = (int)sXQ[(TM) * 16 + idx16][8  + kw]; \
+        ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, x, true, w2, ci, false);          \
+        _Pragma("unroll") for (int kw = 0; kw < 4; kw++) x[kw] = (int)sXQ[(TM) * 16 + idx16][12 + kw]; \
+        ci = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, x, true, w3, ci, false);          \
+        _Pragma("unroll")                                                                       \
+        for (int rr = 0; rr < 8; rr++) {                                                        \
+            (C)[rr] = fmaf((float)ci[rr], sXD[(TM) * 16 + rr * 2 + halfW] * wd, (C)[rr]);       \
+        }                                                                                       \
+        __builtin_amdgcn_sched_barrier(0);                                                      \
+    }
+
+#define GEMM_MMA_Q8_128_BODY()                                                                  \
+    do {                                                                                        \
+        int idx16 = lane_id & 15;                                                               \
+        int halfW = lane_id >> 4;                                                               \
+        int warpRowBase = warp_id * 16 + idx16;                                                 \
+        float wd = sWD[warpRowBase];                                                            \
+        mma_i32x4_t w0, w1, w2, w3;                                                             \
+        _Pragma("unroll")                                                                       \
+        for (int kw = 0; kw < 4; kw++) {                                                        \
+            w0[kw] = (int)sWQ[warpRowBase][0  + kw];                                            \
+            w1[kw] = (int)sWQ[warpRowBase][4  + kw];                                            \
+            w2[kw] = (int)sWQ[warpRowBase][8  + kw];                                            \
+            w3[kw] = (int)sWQ[warpRowBase][12 + kw];                                            \
+        }                                                                                       \
+        Q2_128_TOK(0, c0);                                                                      \
+        Q2_128_TOK(1, c1);                                                                      \
+        Q2_128_TOK(2, c2);                                                                      \
+        Q2_128_TOK(3, c3);                                                                      \
+        Q2_128_TOK(4, c4);                                                                      \
+        Q2_128_TOK(5, c5);                                                                      \
+        Q2_128_TOK(6, c6);                                                                      \
+        Q2_128_TOK(7, c7);                                                                      \
+    } while (0)
+
+    int r0Load = tid >> 3;  // 0..31 (4 rows per iter, 8 threads/row -> 128 rows total)
+    int tInR = tid & 7;     // 0..7
+    int tok0 = tid >> 2;    // 0..63
+    int tok1 = tok0 + 64;   // 64..127
+    int w4Load = (tid & 3) << 2;
+    bool aligned4 = ((nb & 1) == 0) && (((uintptr_t)W & 3u) == 0);
+    bool hasSecondHalf = (t_base + 64 < batch_size);
+
+    int blkBase = 0;
+    for (; blkBase + 4 <= nb; blkBase += 4) {
+        #pragma unroll
+        for (int rr = 0; rr < 4; rr++) {
+            int r = rr * 32 + r0Load;
+            int gRow = row_base + r;
+            if (gRow < m_rows) {
+                const uint8_t* srcB = W + (size_t)gRow * nb * 18 + (size_t)blkBase * 18;
+                if (aligned4) {
+                    const uint32_t* src32 = (const uint32_t*)srcB;
+                    uint32_t* dst32 = (uint32_t*)sRawW[r];
+                    dst32[tInR * 2 + 0] = src32[tInR * 2 + 0];
+                    dst32[tInR * 2 + 1] = src32[tInR * 2 + 1];
+                    if (tInR < 2) dst32[16 + tInR] = src32[16 + tInR];
+                } else {
+                    const uint16_t* src = (const uint16_t*)srcB;
+                    #pragma unroll
+                    for (int wi = 0; wi < 4; wi++) sRawW[r][tInR * 4 + wi] = src[tInR * 4 + wi];
+                    if (tInR < 4) sRawW[r][32 + tInR] = src[32 + tInR];
+                }
+            } else {
+                uint32_t* dst32 = (uint32_t*)sRawW[r];
+                dst32[tInR * 2 + 0] = 0u;
+                dst32[tInR * 2 + 1] = 0u;
+                if (tInR < 2) dst32[16 + tInR] = 0u;
+            }
+        }
+        __syncthreads();
+
+        _Pragma("nounroll")
+        for (int sub = 0; sub < 4; sub++) {
+            int blk = blkBase + sub;
+            uint4 xv0 = (t_base + tok0 < batch_size)
+                ? *((const uint4*)(xQ + (size_t)(t_base + tok0) * k_cols + (size_t)blk * 64 + (w4Load << 2)))
+                : make_uint4(0u, 0u, 0u, 0u);
+            sXQ[tok0][w4Load + 0] = xv0.x;
+            sXQ[tok0][w4Load + 1] = xv0.y;
+            sXQ[tok0][w4Load + 2] = xv0.z;
+            sXQ[tok0][w4Load + 3] = xv0.w;
+            if (hasSecondHalf) {
+                uint4 xv1 = (t_base + tok1 < batch_size)
+                    ? *((const uint4*)(xQ + (size_t)(t_base + tok1) * k_cols + (size_t)blk * 64 + (w4Load << 2)))
+                    : make_uint4(0u, 0u, 0u, 0u);
+                sXQ[tok1][w4Load + 0] = xv1.x;
+                sXQ[tok1][w4Load + 1] = xv1.y;
+                sXQ[tok1][w4Load + 2] = xv1.z;
+                sXQ[tok1][w4Load + 3] = xv1.w;
+            }
+            if (tid < 128) {
+                sXD[tid] = (t_base + tid < batch_size) ? xD[(size_t)(t_base + tid) * nb + blk] : 0.0f;
+            }
+            if (row < m_rows) {
+                if (halfK == 0) {
+                    union { uint16_t u; __half h; } dh;
+                    dh.u = sRawW[rLoc][sub * 9];
+                    sWD[rLoc] = __half2float(dh.h);
+                }
+                #pragma unroll
+                for (int wi = 0; wi < 4; wi++) {
+                    uint16_t uw = sRawW[rLoc][sub * 9 + 1 + halfK * 4 + wi];
+                    sWQ[rLoc][halfK * 8 + wi * 2 + 0] = unpack_ggml_q2_0_byte_s8x4((uint8_t)(uw & 0xFFu));
+                    sWQ[rLoc][halfK * 8 + wi * 2 + 1] = unpack_ggml_q2_0_byte_s8x4((uint8_t)(uw >> 8));
+                }
+            } else {
+                if (halfK == 0) sWD[rLoc] = 0.0f;
+                #pragma unroll
+                for (int bi = 0; bi < 8; bi++) sWQ[rLoc][halfK * 8 + bi] = 0u;
+            }
+            __syncthreads();
+
+            GEMM_MMA_Q8_128_BODY();
+            __syncthreads();
+        }
+    }
+
+    for (int blk = blkBase; blk < nb; blk++) {
+        uint4 xv0 = (t_base + tok0 < batch_size)
+            ? *((const uint4*)(xQ + (size_t)(t_base + tok0) * k_cols + (size_t)blk * 64 + (w4Load << 2)))
+            : make_uint4(0u, 0u, 0u, 0u);
+        sXQ[tok0][w4Load + 0] = xv0.x;
+        sXQ[tok0][w4Load + 1] = xv0.y;
+        sXQ[tok0][w4Load + 2] = xv0.z;
+        sXQ[tok0][w4Load + 3] = xv0.w;
+        if (hasSecondHalf) {
+            uint4 xv1 = (t_base + tok1 < batch_size)
+                ? *((const uint4*)(xQ + (size_t)(t_base + tok1) * k_cols + (size_t)blk * 64 + (w4Load << 2)))
+                : make_uint4(0u, 0u, 0u, 0u);
+            sXQ[tok1][w4Load + 0] = xv1.x;
+            sXQ[tok1][w4Load + 1] = xv1.y;
+            sXQ[tok1][w4Load + 2] = xv1.z;
+            sXQ[tok1][w4Load + 3] = xv1.w;
+        }
+        if (tid < 128) {
+            sXD[tid] = (t_base + tid < batch_size) ? xD[(size_t)(t_base + tid) * nb + blk] : 0.0f;
+        }
+        if (row < m_rows) {
+            const uint8_t* bo = row_w + (size_t)blk * 18;
+            if (halfK == 0) {
+                sWD[rLoc] = __half2float(*(const __half*)bo);
+            }
+            const uint16_t* qp = (const uint16_t*)(bo + 2 + halfK * 8);
+            #pragma unroll
+            for (int wi = 0; wi < 4; wi++) {
+                uint16_t uw = qp[wi];
+                sWQ[rLoc][halfK * 8 + wi * 2 + 0] = unpack_ggml_q2_0_byte_s8x4((uint8_t)(uw & 0xFFu));
+                sWQ[rLoc][halfK * 8 + wi * 2 + 1] = unpack_ggml_q2_0_byte_s8x4((uint8_t)(uw >> 8));
+            }
+        } else {
+            if (halfK == 0) sWD[rLoc] = 0.0f;
+            #pragma unroll
+            for (int bi = 0; bi < 8; bi++) sWQ[rLoc][halfK * 8 + bi] = 0u;
+        }
+        __syncthreads();
+        GEMM_MMA_Q8_128_BODY();
+        __syncthreads();
+    }
+#undef GEMM_MMA_Q8_128_BODY
+#undef Q2_128_TOK
+
+#define Q2_128_STORE(TM, C)                                                                     \
+    if (t_base + (TM) * 16 < batch_size) {                                                      \
+        mma_hip_store_tile((C), 0, 0, t_base + (TM) * 16, row_base + warp_id * 16, 0, 0, lane_id, m_rows, batch_size, bias, residual, Y); \
+    }
+    Q2_128_STORE(0, c0);
+    Q2_128_STORE(1, c1);
+    Q2_128_STORE(2, c2);
+    Q2_128_STORE(3, c3);
+    Q2_128_STORE(4, c4);
+    Q2_128_STORE(5, c5);
+    Q2_128_STORE(6, c6);
+    Q2_128_STORE(7, c7);
+#undef Q2_128_STORE
+}
+#endif
 
 // Small-batch (2 <= rows < 16) INT8 Tensor Core GEMM for GgmlQ2_0 x Q8_64 SoA:
 // Compact 64x16x64 tile, 4 warps (128 threads): 16 output rows/warp, coalesced 4-block weight staging.
@@ -928,6 +1330,7 @@ __global__ void gemm_ggml_q2_0_mma_q8_b16(
         }
         __syncthreads();
 
+        _Pragma("nounroll")
         for (int sub = 0; sub < 4; sub++) {
             int blk = blkBase + sub;
             if (tid < 64) {
@@ -1258,6 +1661,7 @@ __global__ void gemm_ggml_q2_0_mma_q8_b8(
         }
         __syncthreads();
 
+        _Pragma("nounroll")
         for (int sub = 0; sub < 4; sub++) {
             int blk = blkBase + sub;
             if (tokLoad < TOK_CAP) {

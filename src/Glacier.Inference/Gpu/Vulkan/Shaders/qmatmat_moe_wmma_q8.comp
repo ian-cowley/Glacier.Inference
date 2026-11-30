@@ -2,50 +2,51 @@
 #extension GL_KHR_memory_scope_semantics : enable
 #extension GL_KHR_cooperative_matrix : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : enable
+#extension GL_EXT_shader_16bit_storage : enable
 #extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
 
-// Grouped batched MoE Cooperative Matrix GEMM using pre-quantized Q8_1 activations on RDNA3/3.5 Wave32 (16x64x64):
+// Grouped batched MoE Cooperative Matrix GEMM using pre-quantized Q8_1 activations on RDNA3/3.5 Wave32 (BMOEx64x64):
 // Direct Wave32 coopmat<int8_t> register accumulation with ZERO coopMatStore/sOut/subgroupBarrier.
-// Compile with -DQTYPE=0 (Q4_K), 2 (Q6_K), 3 (Q8_0) via vulkan1.3.
+// Compile with -DBMOE=16 or 32, and -DQTYPE=0 (Q4_K), 2 (Q6_K), 3 (Q8_0) via vulkan1.3 (requiredSubgroupSize: 32).
 // Dispatch: gx = (N + 63) / 64, gy = maxGroups, gz = 1, local_size_x = 128 (4 Wave32 subgroups).
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
-layout(std430, binding = 0) readonly buffer W  { uint w[]; };
-layout(std430, binding = 1) readonly buffer XQ { uint xQ[]; };
+#ifndef BMOE
+#define BMOE 32
+#endif
+
+layout(std430, binding = 0) readonly buffer W   { uint w[]; };
+layout(std430, binding = 0) readonly buffer W16 { uint16_t w16[]; };
+layout(std430, binding = 1) readonly buffer XQ  { uint xQ[]; };
 layout(std430, binding = 2) readonly buffer XDS { vec2 xDS[]; };
-layout(std430, binding = 3) writeonly buffer Y { float y[]; };
-layout(std430, binding = 4) readonly buffer SP { uint sortedPairs[]; };
-layout(std430, binding = 5) readonly buffer ST { uint sortedToks[]; };
-layout(std430, binding = 6) readonly buffer GE { uint groupExpert[]; };
-layout(std430, binding = 7) readonly buffer GS { uint groupStart[]; };
-layout(std430, binding = 8) readonly buffer GC { uint groupCount[]; };
-layout(std430, binding = 9) readonly buffer GM { uint groupMeta[]; };
+layout(std430, binding = 3) writeonly buffer Y  { float y[]; };
+layout(std430, binding = 4) readonly buffer SP  { uint sortedPairs[]; };
+layout(std430, binding = 5) readonly buffer ST  { uint sortedToks[]; };
+layout(std430, binding = 6) readonly buffer GE  { uint groupExpert[]; };
+layout(std430, binding = 7) readonly buffer GS  { uint groupStart[]; };
+layout(std430, binding = 8) readonly buffer GC  { uint groupCount[]; };
+layout(std430, binding = 9) readonly buffer GM  { uint groupMeta[]; };
 
 layout(push_constant) uniform PC { uint K; uint N; uint sliceBytes; uint inputMode; } pc;
 
 const uint QPITCH = 20u;
-shared uint sXQ[16u * QPITCH];
+shared uint sXQ[BMOE * QPITCH];
 shared uint sWQ[64u * QPITCH];
-shared vec2 sXDS[2][16];
+shared vec2 sXDS[2][BMOE];
 #if QTYPE == 2
 shared float sWScale[4][64];
 #else
 shared vec2 sWDM[2][64];
 #endif
-shared uint sXTok[16];
-shared uint sYPair[16];
+shared uint sXTok[BMOE];
+shared uint sYPair[BMOE];
 
-uint u32at(uint o) {
-    uint i = o >> 2, s = (o & 3u) * 8u;
-    uint a = w[i];
-    return s == 0u ? a : ((a >> s) | (w[i + 1u] << (32u - s)));
-}
-float halfAt(uint o) {
-    uint i = o >> 2, rem = o & 3u;
-    uint a = w[i];
-    uint v = rem <= 2u ? (a >> (rem * 8u)) : ((a >> 24) | (w[i + 1u] << 8));
-    return unpackHalf2x16(v & 0xFFFFu).x;
+uint u32w16(uint idx16) {
+    return uint(w16[idx16]) | (uint(w16[idx16 + 1u]) << 16);
 }
 
 #if QTYPE == 0
@@ -64,28 +65,6 @@ void scaleMinK(uint j, uint s0, uint s1, uint s2, out float sc, out float mn) {
 }
 #endif
 
-void loadMoeXTile64(uint kBase, uint t, uint bCnt, uint k4, uint nb32) {
-    uint tok = t >> 3;     // 0..15
-    uint q8 = t & 7u;      // 0..7 -> 2 uint32_t each = 16 uint32_t = 64 cols
-    uint halfX = q8 >> 2;  // 0..1
-    uint dst = tok * QPITCH + q8 * 2u;
-    if (tok < bCnt) {
-        uint xTok = sXTok[tok];
-        uint src = xTok * k4 + (kBase >> 2) + q8 * 2u;
-        sXQ[dst + 0u] = xQ[src + 0u];
-        sXQ[dst + 1u] = xQ[src + 1u];
-        if ((q8 & 3u) == 0u) {
-            sXDS[halfX][tok] = xDS[xTok * nb32 + (kBase >> 5) + halfX];
-        }
-    } else {
-        sXQ[dst + 0u] = 0u;
-        sXQ[dst + 1u] = 0u;
-        if ((q8 & 3u) == 0u) {
-            sXDS[halfX][tok] = vec2(0.0);
-        }
-    }
-}
-
 void main() {
     uint gId = gl_WorkGroupID.y;
     if (gId >= groupMeta[0]) return;
@@ -102,48 +81,122 @@ void main() {
     uint k4 = pc.K >> 2;
     uint nb32 = pc.K >> 5;
 
-    uint rLoc = t >> 1;   // 0..63 rows
-    uint halfK = t & 1u;  // 0..1
-    uint row = rowBase + rLoc;
+    uint rBase32 = t >> 2; // 0..31
+    uint qLane = t & 3u;   // 0..3 (4 threads/row, coalesced 32B loads)
+    uint r0 = rBase32;
+    uint r1 = 32u + rBase32;
+    uint gRow0 = rowBase + r0;
+    uint gRow1 = rowBase + r1;
+    bool v0 = (gRow0 < pc.N);
+    bool v1 = (gRow1 < pc.N);
 
-    // 4 Wave32 subgroups: sg = nTile (0..3 -> 4 x 16 rows = 64 rows), all process same 16 tokens
+    // 4 Wave32 subgroups: sg = nTile (0..3 -> 4 x 16 rows = 64 rows), all process same up to BMOE tokens
     uint sg = gl_SubgroupID;
     uint lane = gl_SubgroupInvocationID;
+    uint quadBase = lane & ~3u;
     uint col = lane & 15u;
     uint rowHalf = lane >> 4;
     uint rL = sg * 16u + col;
 
 #if QTYPE == 0
-#define MOE_ACC_M(H_IDX, TOKL, WM) acc[e] = fma(sXDS[(H_IDX)][(TOKL)].y, (WM), acc[e]);
+#define MOE_ACC_M0(H_IDX, TOKL, WM) acc0[e] = fma(sXDS[(H_IDX)][(TOKL)].y, (WM), acc0[e]);
+#define MOE_ACC_M1(H_IDX, TOKL, WM) acc1[e] = fma(sXDS[(H_IDX)][16u + (TOKL)].y, (WM), acc1[e]);
 #else
-#define MOE_ACC_M(H_IDX, TOKL, WM)
+#define MOE_ACC_M0(H_IDX, TOKL, WM)
+#define MOE_ACC_M1(H_IDX, TOKL, WM)
 #endif
 
 #if QTYPE == 2
+#if BMOE == 32
+#define RUN_MOE_HALF_Q6K_SUB(H_IDX, KSUB, WDSCALE)                                               \
+    {                                                                                            \
+        uint kSub4 = (H_IDX) * 8u + (KSUB);                                                      \
+        coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> ci0 =                \
+            coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);              \
+        coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> ci1 =                \
+            coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);              \
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA;                             \
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB;                             \
+        coopMatLoad(mB, sWQ, sg * 16u * QPITCH + kSub4, QPITCH, gl_CooperativeMatrixLayoutColumnMajor); \
+        coopMatLoad(mA, sXQ, kSub4, QPITCH, gl_CooperativeMatrixLayoutRowMajor);                 \
+        ci0 = coopMatMulAdd(mA, mB, ci0);                                                        \
+        if (hasM1) {                                                                             \
+            coopMatLoad(mA, sXQ, 16u * QPITCH + kSub4, QPITCH, gl_CooperativeMatrixLayoutRowMajor); \
+            ci1 = coopMatMulAdd(mA, mB, ci1);                                                    \
+        }                                                                                        \
+        for (uint e = 0u; e < 8u; e++) {                                                         \
+            uint tokL = rowHalf + 2u * e;                                                        \
+            float xd0 = sXDS[(H_IDX)][tokL].x;                                                   \
+            acc0[e] = fma(float(ci0[e]), xd0 * (WDSCALE), acc0[e]);                              \
+            if (hasM1) {                                                                         \
+                float xd1 = sXDS[(H_IDX)][16u + tokL].x;                                         \
+                acc1[e] = fma(float(ci1[e]), xd1 * (WDSCALE), acc1[e]);                          \
+            }                                                                                    \
+        }                                                                                        \
+    }
+#else
+#define RUN_MOE_HALF_Q6K_SUB(H_IDX, KSUB, WDSCALE)                                               \
+    {                                                                                            \
+        uint kSub4 = (H_IDX) * 8u + (KSUB);                                                      \
+        coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> ci0 =                \
+            coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);              \
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA;                             \
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB;                             \
+        coopMatLoad(mB, sWQ, sg * 16u * QPITCH + kSub4, QPITCH, gl_CooperativeMatrixLayoutColumnMajor); \
+        coopMatLoad(mA, sXQ, kSub4, QPITCH, gl_CooperativeMatrixLayoutRowMajor);                 \
+        ci0 = coopMatMulAdd(mA, mB, ci0);                                                        \
+        for (uint e = 0u; e < 8u; e++) {                                                         \
+            uint tokL = rowHalf + 2u * e;                                                        \
+            float xd0 = sXDS[(H_IDX)][tokL].x;                                                   \
+            acc0[e] = fma(float(ci0[e]), xd0 * (WDSCALE), acc0[e]);                              \
+        }                                                                                        \
+    }
+#endif
 #define RUN_MOE_HALF_Q6K(H_IDX)                                                                  \
     {                                                                                            \
-        uint kOff4 = (H_IDX) * 8u;                                                               \
         uint sb0 = (H_IDX) * 2u;                                                                 \
         uint sb1 = sb0 + 1u;                                                                     \
         float wd0 = sWScale[sb0][rL];                                                            \
         float wd1 = sWScale[sb1][rL];                                                            \
-        coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c0 =                 \
+        RUN_MOE_HALF_Q6K_SUB((H_IDX), 0u, wd0)                                                   \
+        RUN_MOE_HALF_Q6K_SUB((H_IDX), 4u, wd1)                                                   \
+    }
+#else
+#if BMOE == 32
+#define RUN_MOE_HALF(H_IDX)                                                                      \
+    {                                                                                            \
+        uint kOff4 = (H_IDX) * 8u;                                                               \
+        vec2 wdm = sWDM[(H_IDX)][rL];                                                            \
+        coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> ci0 =                \
             coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);              \
-        coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c1 =                 \
+        coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> ci1 =                \
             coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);              \
-        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mAa, mAb;                       \
-        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mBa, mBb;                       \
-        coopMatLoad(mAa, sXQ, kOff4, QPITCH, gl_CooperativeMatrixLayoutRowMajor);                \
-        coopMatLoad(mBa, sWQ, sg * 16u * QPITCH + kOff4, QPITCH, gl_CooperativeMatrixLayoutColumnMajor);      \
-        coopMatLoad(mAb, sXQ, kOff4 + 4u, QPITCH, gl_CooperativeMatrixLayoutRowMajor);           \
-        coopMatLoad(mBb, sWQ, sg * 16u * QPITCH + kOff4 + 4u, QPITCH, gl_CooperativeMatrixLayoutColumnMajor); \
-        c0 = coopMatMulAdd(mAa, mBa, c0);                                                        \
-        c1 = coopMatMulAdd(mAb, mBb, c1);                                                        \
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA;                             \
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB;                             \
+        coopMatLoad(mB, sWQ, sg * 16u * QPITCH + kOff4, QPITCH, gl_CooperativeMatrixLayoutColumnMajor); \
+        coopMatLoad(mA, sXQ, kOff4, QPITCH, gl_CooperativeMatrixLayoutRowMajor);                 \
+        ci0 = coopMatMulAdd(mA, mB, ci0);                                                        \
+        if (hasM1) {                                                                             \
+            coopMatLoad(mA, sXQ, 16u * QPITCH + kOff4, QPITCH, gl_CooperativeMatrixLayoutRowMajor); \
+            ci1 = coopMatMulAdd(mA, mB, ci1);                                                    \
+        }                                                                                        \
+        coopMatLoad(mB, sWQ, sg * 16u * QPITCH + kOff4 + 4u, QPITCH, gl_CooperativeMatrixLayoutColumnMajor); \
+        coopMatLoad(mA, sXQ, kOff4 + 4u, QPITCH, gl_CooperativeMatrixLayoutRowMajor);            \
+        ci0 = coopMatMulAdd(mA, mB, ci0);                                                        \
+        if (hasM1) {                                                                             \
+            coopMatLoad(mA, sXQ, 16u * QPITCH + kOff4 + 4u, QPITCH, gl_CooperativeMatrixLayoutRowMajor); \
+            ci1 = coopMatMulAdd(mA, mB, ci1);                                                    \
+        }                                                                                        \
         for (uint e = 0u; e < 8u; e++) {                                                         \
             uint tokL = rowHalf + 2u * e;                                                        \
-            float xd = sXDS[(H_IDX)][tokL].x;                                                    \
-            acc[e] = fma(float(c0[e]), xd * wd0, acc[e]);                                        \
-            acc[e] = fma(float(c1[e]), xd * wd1, acc[e]);                                        \
+            float xd0 = sXDS[(H_IDX)][tokL].x;                                                   \
+            acc0[e] = fma(float(ci0[e]), xd0 * wdm.x, acc0[e]);                                  \
+            MOE_ACC_M0((H_IDX), tokL, wdm.y)                                                     \
+            if (hasM1) {                                                                         \
+                float xd1 = sXDS[(H_IDX)][16u + tokL].x;                                         \
+                acc1[e] = fma(float(ci1[e]), xd1 * wdm.x, acc1[e]);                              \
+                MOE_ACC_M1((H_IDX), tokL, wdm.y)                                                 \
+            }                                                                                    \
         }                                                                                        \
     }
 #else
@@ -151,27 +204,29 @@ void main() {
     {                                                                                            \
         uint kOff4 = (H_IDX) * 8u;                                                               \
         vec2 wdm = sWDM[(H_IDX)][rL];                                                            \
-        coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> ci =                 \
+        coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> ci0 =                \
             coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);              \
         coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA;                             \
         coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB;                             \
+        coopMatLoad(mB, sWQ, sg * 16u * QPITCH + kOff4, QPITCH, gl_CooperativeMatrixLayoutColumnMajor); \
         coopMatLoad(mA, sXQ, kOff4, QPITCH, gl_CooperativeMatrixLayoutRowMajor);                 \
-        coopMatLoad(mB, sWQ, sg * 16u * QPITCH + kOff4, QPITCH, gl_CooperativeMatrixLayoutColumnMajor);      \
-        ci = coopMatMulAdd(mA, mB, ci);                                                          \
-        coopMatLoad(mA, sXQ, kOff4 + 4u, QPITCH, gl_CooperativeMatrixLayoutRowMajor);            \
+        ci0 = coopMatMulAdd(mA, mB, ci0);                                                        \
         coopMatLoad(mB, sWQ, sg * 16u * QPITCH + kOff4 + 4u, QPITCH, gl_CooperativeMatrixLayoutColumnMajor); \
-        ci = coopMatMulAdd(mA, mB, ci);                                                          \
+        coopMatLoad(mA, sXQ, kOff4 + 4u, QPITCH, gl_CooperativeMatrixLayoutRowMajor);            \
+        ci0 = coopMatMulAdd(mA, mB, ci0);                                                        \
         for (uint e = 0u; e < 8u; e++) {                                                         \
             uint tokL = rowHalf + 2u * e;                                                        \
-            float xd = sXDS[(H_IDX)][tokL].x;                                                    \
-            acc[e] = fma(float(ci[e]), xd * wdm.x, acc[e]);                                      \
-            MOE_ACC_M((H_IDX), tokL, wdm.y);                                                     \
+            float xd0 = sXDS[(H_IDX)][tokL].x;                                                   \
+            acc0[e] = fma(float(ci0[e]), xd0 * wdm.x, acc0[e]);                                  \
+            MOE_ACC_M0((H_IDX), tokL, wdm.y)                                                     \
         }                                                                                        \
     }
 #endif
+#endif
 
-    for (uint off = 0u; off < cnt; off += 16u) {
-        uint bCnt = min(16u, cnt - off);
+    for (uint off = 0u; off < cnt; off += uint(BMOE)) {
+        uint bCnt = min(uint(BMOE), cnt - off);
+        bool hasM1 = (bCnt > 16u);
         if (t < bCnt) {
             uint si = start + off + t;
             uint p = sortedPairs[si];
@@ -181,122 +236,370 @@ void main() {
         }
         barrier();
 
-        float acc[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        uint tok = t >> 3;
+        uint q8 = t & 7u;
+        uint halfX = q8 >> 2;
+        bool act0 = (tok < bCnt);
+        uint xTok0 = act0 ? sXTok[tok] : 0u;
+        uint fx0 = 0u, fx1 = 0u;
+        vec2 fxds0 = vec2(0.0);
+#if BMOE == 32
+        bool act1 = hasM1 && ((16u + tok) < bCnt);
+        uint xTok1 = act1 ? sXTok[16u + tok] : 0u;
+        uint fx2 = 0u, fx3 = 0u;
+        vec2 fxds1 = vec2(0.0);
+#define PREFETCH_MOE_X1(KB)                                                                      \
+    if (hasM1) {                                                                                 \
+        if (act1) {                                                                              \
+            uint src1 = xTok1 * k4 + ((KB) >> 2) + q8 * 2u;                                      \
+            fx2 = xQ[src1 + 0u]; fx3 = xQ[src1 + 1u];                                            \
+            if ((q8 & 3u) == 0u) fxds1 = xDS[xTok1 * nb32 + ((KB) >> 5) + halfX];                \
+        } else {                                                                                 \
+            fx2 = 0u; fx3 = 0u; fxds1 = vec2(0.0);                                               \
+        }                                                                                        \
+    }
+#define STORE_MOE_X1()                                                                           \
+    if (hasM1) {                                                                                 \
+        uint tok1 = 16u + tok;                                                                   \
+        uint dst1 = tok1 * QPITCH + q8 * 2u;                                                     \
+        sXQ[dst1 + 0u] = fx2; sXQ[dst1 + 1u] = fx3;                                              \
+        if ((q8 & 3u) == 0u) sXDS[halfX][tok1] = fxds1;                                          \
+    }
+#else
+#define PREFETCH_MOE_X1(KB)
+#define STORE_MOE_X1()
+#endif
+#define PREFETCH_MOE_X(KB)                                                                       \
+    {                                                                                            \
+        if (act0) {                                                                              \
+            uint src0 = xTok0 * k4 + ((KB) >> 2) + q8 * 2u;                                      \
+            fx0 = xQ[src0 + 0u]; fx1 = xQ[src0 + 1u];                                            \
+            if ((q8 & 3u) == 0u) fxds0 = xDS[xTok0 * nb32 + ((KB) >> 5) + halfX];                \
+        } else {                                                                                 \
+            fx0 = 0u; fx1 = 0u; fxds0 = vec2(0.0);                                               \
+        }                                                                                        \
+        PREFETCH_MOE_X1(KB)                                                                      \
+    }
+#define STORE_MOE_X()                                                                            \
+    {                                                                                            \
+        uint dst0 = tok * QPITCH + q8 * 2u;                                                      \
+        sXQ[dst0 + 0u] = fx0; sXQ[dst0 + 1u] = fx1;                                              \
+        if ((q8 & 3u) == 0u) sXDS[halfX][tok] = fxds0;                                           \
+        STORE_MOE_X1()                                                                           \
+    }
+
+        float acc0[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+#if BMOE == 32
+        float acc1[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+#endif
 
 #if QTYPE == 0
         uint nb = pc.K >> 8;
-        for (uint blk = 0u; blk < nb; blk++) {
-            uint wi4 = (wbase + (row * nb + blk) * 144u) >> 2;
-            vec2 dm = (row < pc.N) ? unpackHalf2x16(w[wi4]) : vec2(0.0);
-            uint s0 = (row < pc.N) ? w[wi4 + 1u] : 0u;
-            uint s1 = (row < pc.N) ? w[wi4 + 2u] : 0u;
-            uint s2 = (row < pc.N) ? w[wi4 + 3u] : 0u;
+        uint total64 = nb * 4u;
+        if (total64 > 0u) {
+            uint baseWi0 = (wbase + gRow0 * nb * 144u) >> 2;
+            uint baseWi1 = (wbase + gRow1 * nb * 144u) >> 2;
+            vec2 c_dm0 = vec2(0.0), c_dm1 = vec2(0.0);
+            uint c_s00 = 0u, c_s01 = 0u, c_s02 = 0u;
+            uint c_s10 = 0u, c_s11 = 0u, c_s12 = 0u;
+            uint fw00 = 0u, fw01 = 0u, fw10 = 0u, fw11 = 0u;
+            uint nh0 = 0u, nh1 = 0u;
 
-            for (uint g = 0u; g < 4u; g++) {
-                loadMoeXTile64(blk * 256u + g * 64u, t, bCnt, k4, nb32);
-                uint wDst0 = rLoc * QPITCH + halfK * 4u;
-                uint wDst1 = wDst0 + 8u;
-                if (row < pc.N) {
-                    uint qOff = wi4 + 4u + g * 8u + halfK * 4u;
-                    uint q0 = w[qOff + 0u], q1 = w[qOff + 1u], q2 = w[qOff + 2u], q3 = w[qOff + 3u];
-                    sWQ[wDst0 + 0u] = q0 & 0x0F0F0F0Fu;
-                    sWQ[wDst0 + 1u] = q1 & 0x0F0F0F0Fu;
-                    sWQ[wDst0 + 2u] = q2 & 0x0F0F0F0Fu;
-                    sWQ[wDst0 + 3u] = q3 & 0x0F0F0F0Fu;
-                    sWQ[wDst1 + 0u] = (q0 >> 4) & 0x0F0F0F0Fu;
-                    sWQ[wDst1 + 1u] = (q1 >> 4) & 0x0F0F0F0Fu;
-                    sWQ[wDst1 + 2u] = (q2 >> 4) & 0x0F0F0F0Fu;
-                    sWQ[wDst1 + 3u] = (q3 >> 4) & 0x0F0F0F0Fu;
-                    if (halfK == 0u) {
+            {
+                PREFETCH_MOE_X(0u);
+                uint h0 = v0 ? w[baseWi0 + qLane] : 0u;
+                uint h1 = v1 ? w[baseWi1 + qLane] : 0u;
+                c_dm0 = unpackHalf2x16(subgroupShuffle(h0, quadBase + 0u));
+                c_s00 = subgroupShuffle(h0, quadBase + 1u);
+                c_s01 = subgroupShuffle(h0, quadBase + 2u);
+                c_s02 = subgroupShuffle(h0, quadBase + 3u);
+                c_dm1 = unpackHalf2x16(subgroupShuffle(h1, quadBase + 0u));
+                c_s10 = subgroupShuffle(h1, quadBase + 1u);
+                c_s11 = subgroupShuffle(h1, quadBase + 2u);
+                c_s12 = subgroupShuffle(h1, quadBase + 3u);
+                if (v0) {
+                    uint qo = baseWi0 + 4u + qLane * 2u;
+                    fw00 = w[qo + 0u]; fw01 = w[qo + 1u];
+                }
+                if (v1) {
+                    uint qo = baseWi1 + 4u + qLane * 2u;
+                    fw10 = w[qo + 0u]; fw11 = w[qo + 1u];
+                }
+                STORE_MOE_X();
+                uint wDst0 = r0 * QPITCH + qLane * 2u;
+                uint wDst1 = r1 * QPITCH + qLane * 2u;
+                if (v0) {
+                    sWQ[wDst0 + 0u] = fw00 & 0x0F0F0F0Fu; sWQ[wDst0 + 1u] = fw01 & 0x0F0F0F0Fu;
+                    sWQ[wDst0 + 8u] = (fw00 >> 4) & 0x0F0F0F0Fu; sWQ[wDst0 + 9u] = (fw01 >> 4) & 0x0F0F0F0Fu;
+                    if (qLane == 0u) {
                         float sc0, mn0, sc1, mn1;
-                        scaleMinK(2u * g, s0, s1, s2, sc0, mn0);
-                        scaleMinK(2u * g + 1u, s0, s1, s2, sc1, mn1);
-                        sWDM[0][rLoc] = vec2(dm.x * sc0, -(dm.y * mn0));
-                        sWDM[1][rLoc] = vec2(dm.x * sc1, -(dm.y * mn1));
+                        scaleMinK(0u, c_s00, c_s01, c_s02, sc0, mn0);
+                        scaleMinK(1u, c_s00, c_s01, c_s02, sc1, mn1);
+                        sWDM[0][r0] = vec2(c_dm0.x * sc0, -(c_dm0.y * mn0));
+                        sWDM[1][r0] = vec2(c_dm0.x * sc1, -(c_dm0.y * mn1));
                     }
                 } else {
-                    for (uint z = 0u; z < 4u; z++) { sWQ[wDst0 + z] = 0u; sWQ[wDst1 + z] = 0u; }
-                    if (halfK == 0u) { sWDM[0][rLoc] = vec2(0.0); sWDM[1][rLoc] = vec2(0.0); }
+                    sWQ[wDst0 + 0u] = 0u; sWQ[wDst0 + 1u] = 0u;
+                    sWQ[wDst0 + 8u] = 0u; sWQ[wDst0 + 9u] = 0u;
+                    if (qLane == 0u) { sWDM[0][r0] = vec2(0.0); sWDM[1][r0] = vec2(0.0); }
+                }
+                if (v1) {
+                    sWQ[wDst1 + 0u] = fw10 & 0x0F0F0F0Fu; sWQ[wDst1 + 1u] = fw11 & 0x0F0F0F0Fu;
+                    sWQ[wDst1 + 8u] = (fw10 >> 4) & 0x0F0F0F0Fu; sWQ[wDst1 + 9u] = (fw11 >> 4) & 0x0F0F0F0Fu;
+                    if (qLane == 1u) {
+                        float sc0, mn0, sc1, mn1;
+                        scaleMinK(0u, c_s10, c_s11, c_s12, sc0, mn0);
+                        scaleMinK(1u, c_s10, c_s11, c_s12, sc1, mn1);
+                        sWDM[0][r1] = vec2(c_dm1.x * sc0, -(c_dm1.y * mn0));
+                        sWDM[1][r1] = vec2(c_dm1.x * sc1, -(c_dm1.y * mn1));
+                    }
+                } else {
+                    sWQ[wDst1 + 0u] = 0u; sWQ[wDst1 + 1u] = 0u;
+                    sWQ[wDst1 + 8u] = 0u; sWQ[wDst1 + 9u] = 0u;
+                    if (qLane == 1u) { sWDM[0][r1] = vec2(0.0); sWDM[1][r1] = vec2(0.0); }
                 }
                 barrier();
+            }
+
+            for (uint s = 0u; s < total64; s++) {
+                uint ns = s + 1u;
+                if (ns < total64) {
+                    PREFETCH_MOE_X(ns * 64u);
+                    uint nblk = ns >> 2;
+                    uint ng = ns & 3u;
+                    uint nbi0 = baseWi0 + nblk * 36u;
+                    uint nbi1 = baseWi1 + nblk * 36u;
+                    if (ng == 0u) {
+                        nh0 = v0 ? w[nbi0 + qLane] : 0u;
+                        nh1 = v1 ? w[nbi1 + qLane] : 0u;
+                    }
+                    if (v0) {
+                        uint qo = nbi0 + 4u + ng * 8u + qLane * 2u;
+                        fw00 = w[qo + 0u]; fw01 = w[qo + 1u];
+                    }
+                    if (v1) {
+                        uint qo = nbi1 + 4u + ng * 8u + qLane * 2u;
+                        fw10 = w[qo + 0u]; fw11 = w[qo + 1u];
+                    }
+                }
+
                 RUN_MOE_HALF(0u);
                 RUN_MOE_HALF(1u);
-                barrier();
+
+                if (ns < total64) {
+                    uint ng = ns & 3u;
+                    if (ng == 0u) {
+                        c_dm0 = unpackHalf2x16(subgroupShuffle(nh0, quadBase + 0u));
+                        c_s00 = subgroupShuffle(nh0, quadBase + 1u);
+                        c_s01 = subgroupShuffle(nh0, quadBase + 2u);
+                        c_s02 = subgroupShuffle(nh0, quadBase + 3u);
+                        c_dm1 = unpackHalf2x16(subgroupShuffle(nh1, quadBase + 0u));
+                        c_s10 = subgroupShuffle(nh1, quadBase + 1u);
+                        c_s11 = subgroupShuffle(nh1, quadBase + 2u);
+                        c_s12 = subgroupShuffle(nh1, quadBase + 3u);
+                    }
+                    barrier();
+                    STORE_MOE_X();
+                    uint wDst0 = r0 * QPITCH + qLane * 2u;
+                    uint wDst1 = r1 * QPITCH + qLane * 2u;
+                    if (v0) {
+                        sWQ[wDst0 + 0u] = fw00 & 0x0F0F0F0Fu; sWQ[wDst0 + 1u] = fw01 & 0x0F0F0F0Fu;
+                        sWQ[wDst0 + 8u] = (fw00 >> 4) & 0x0F0F0F0Fu; sWQ[wDst0 + 9u] = (fw01 >> 4) & 0x0F0F0F0Fu;
+                        if (qLane == 0u) {
+                            float sc0, mn0, sc1, mn1;
+                            scaleMinK(2u * ng, c_s00, c_s01, c_s02, sc0, mn0);
+                            scaleMinK(2u * ng + 1u, c_s00, c_s01, c_s02, sc1, mn1);
+                            sWDM[0][r0] = vec2(c_dm0.x * sc0, -(c_dm0.y * mn0));
+                            sWDM[1][r0] = vec2(c_dm0.x * sc1, -(c_dm0.y * mn1));
+                        }
+                    }
+                    if (v1) {
+                        sWQ[wDst1 + 0u] = fw10 & 0x0F0F0F0Fu; sWQ[wDst1 + 1u] = fw11 & 0x0F0F0F0Fu;
+                        sWQ[wDst1 + 8u] = (fw10 >> 4) & 0x0F0F0F0Fu; sWQ[wDst1 + 9u] = (fw11 >> 4) & 0x0F0F0F0Fu;
+                        if (qLane == 1u) {
+                            float sc0, mn0, sc1, mn1;
+                            scaleMinK(2u * ng, c_s10, c_s11, c_s12, sc0, mn0);
+                            scaleMinK(2u * ng + 1u, c_s10, c_s11, c_s12, sc1, mn1);
+                            sWDM[0][r1] = vec2(c_dm1.x * sc0, -(c_dm1.y * mn0));
+                            sWDM[1][r1] = vec2(c_dm1.x * sc1, -(c_dm1.y * mn1));
+                        }
+                    }
+                    barrier();
+                }
             }
         }
 #elif QTYPE == 2
         uint nb = pc.K >> 8;
-        for (uint blk = 0u; blk < nb; blk++) {
-            uint bo = wbase + (row * nb + blk) * 210u;
-            float d = (row < pc.N) ? halfAt(bo + 208u) : 0.0;
-            for (uint n = 0u; n < 2u; n++) {
-                uint scB = bo + 192u + n * 8u;
-                uint scW0 = (row < pc.N) ? u32at(scB) : 0u;
-                uint scW1 = (row < pc.N) ? u32at(scB + 4u) : 0u;
-                uint qhB = bo + 128u + n * 32u + halfK * 16u;
-                uint qh0 = (row < pc.N) ? u32at(qhB + 0u) : 0u;
-                uint qh1 = (row < pc.N) ? u32at(qhB + 4u) : 0u;
-                uint qh2 = (row < pc.N) ? u32at(qhB + 8u) : 0u;
-                uint qh3 = (row < pc.N) ? u32at(qhB + 12u) : 0u;
-                uint qlB0 = bo + n * 64u + halfK * 16u;
-                uint qlB1 = qlB0 + 32u;
-                uint qlA0 = (row < pc.N) ? u32at(qlB0 + 0u) : 0u;
-                uint qlA1 = (row < pc.N) ? u32at(qlB0 + 4u) : 0u;
-                uint qlA2 = (row < pc.N) ? u32at(qlB0 + 8u) : 0u;
-                uint qlA3 = (row < pc.N) ? u32at(qlB0 + 12u) : 0u;
-                uint qlC0 = (row < pc.N) ? u32at(qlB1 + 0u) : 0u;
-                uint qlC1 = (row < pc.N) ? u32at(qlB1 + 4u) : 0u;
-                uint qlC2 = (row < pc.N) ? u32at(qlB1 + 8u) : 0u;
-                uint qlC3 = (row < pc.N) ? u32at(qlB1 + 12u) : 0u;
+        uint total64 = nb * 4u;
+        if (total64 > 0u) {
+            uint rowBase0_16 = (wbase >> 1) + (gRow0 * nb) * 105u;
+            uint rowBase1_16 = (wbase >> 1) + (gRow1 * nb) * 105u;
+            float c_d = 0.0, n_d = 0.0;
+            uint n_sc = 0u;
+            uint p00a = 0u, p01a = 0u, p10a = 0u, p11a = 0u;
+            uint p00b = 0u, p01b = 0u, p10b = 0u, p11b = 0u;
 
-                for (uint hi = 0u; hi < 2u; hi++) {
-                    loadMoeXTile64(blk * 256u + n * 128u + hi * 64u, t, bCnt, k4, nb32);
-                    uint wDst0 = rLoc * QPITCH + halfK * 4u;
-                    uint wDst1 = wDst0 + 8u;
-                    if (row < pc.N) {
-                        uint nibS = hi * 4u, qhs0 = hi * 4u, qhs1 = hi * 4u + 2u;
+            {
+                PREFETCH_MOE_X(0u);
+                if (qLane == 0u) {
+                    c_d = v0 ? unpackHalf2x16(uint(w16[rowBase0_16 + 104u])).x : 0.0;
+                    n_sc = v0 ? u32w16(rowBase0_16 + 96u) : 0u;
+                } else if (qLane == 1u) {
+                    c_d = v1 ? unpackHalf2x16(uint(w16[rowBase1_16 + 104u])).x : 0.0;
+                    n_sc = v1 ? u32w16(rowBase1_16 + 96u) : 0u;
+                }
+                if (v0) {
+                    uint qhB = rowBase0_16 + 64u + qLane * 4u;
+                    uint qh0 = u32w16(qhB + 0u), qh1 = u32w16(qhB + 2u);
+                    uint qlAB = rowBase0_16 + qLane * 4u;
+                    uint qlCB = qlAB + 16u;
+                    uint qlA0 = u32w16(qlAB + 0u), qlA1 = u32w16(qlAB + 2u);
+                    uint qlC0 = u32w16(qlCB + 0u), qlC1 = u32w16(qlCB + 2u);
+                    uint v00 = (qlA0 & 0x0F0F0F0Fu) | ((qh0 & 0x03030303u) << 4);
+                    uint v01 = (qlA1 & 0x0F0F0F0Fu) | ((qh1 & 0x03030303u) << 4);
+                    p00a = ((v00 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                    p01a = ((v01 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                    uint v10 = (qlC0 & 0x0F0F0F0Fu) | (((qh0 >> 2) & 0x03030303u) << 4);
+                    uint v11 = (qlC1 & 0x0F0F0F0Fu) | (((qh1 >> 2) & 0x03030303u) << 4);
+                    p10a = ((v10 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                    p11a = ((v11 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                }
+                if (v1) {
+                    uint qhB = rowBase1_16 + 64u + qLane * 4u;
+                    uint qh0 = u32w16(qhB + 0u), qh1 = u32w16(qhB + 2u);
+                    uint qlAB = rowBase1_16 + qLane * 4u;
+                    uint qlCB = qlAB + 16u;
+                    uint qlA0 = u32w16(qlAB + 0u), qlA1 = u32w16(qlAB + 2u);
+                    uint qlC0 = u32w16(qlCB + 0u), qlC1 = u32w16(qlCB + 2u);
+                    uint v00 = (qlA0 & 0x0F0F0F0Fu) | ((qh0 & 0x03030303u) << 4);
+                    uint v01 = (qlA1 & 0x0F0F0F0Fu) | ((qh1 & 0x03030303u) << 4);
+                    p00b = ((v00 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                    p01b = ((v01 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                    uint v10 = (qlC0 & 0x0F0F0F0Fu) | (((qh0 >> 2) & 0x03030303u) << 4);
+                    uint v11 = (qlC1 & 0x0F0F0F0Fu) | (((qh1 >> 2) & 0x03030303u) << 4);
+                    p10b = ((v10 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                    p11b = ((v11 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                }
+                float d0_all = subgroupShuffle(c_d, quadBase + 0u);
+                float d1_all = subgroupShuffle(c_d, quadBase + 1u);
+                uint sc0_all = subgroupShuffle(n_sc, quadBase + 0u);
+                uint sc1_all = subgroupShuffle(n_sc, quadBase + 1u);
+
+                STORE_MOE_X();
+                uint wDst0 = r0 * QPITCH + qLane * 2u;
+                uint wDst1 = r1 * QPITCH + qLane * 2u;
+                if (v0) {
+                    sWQ[wDst0 + 0u] = p00a; sWQ[wDst0 + 1u] = p01a;
+                    sWQ[wDst0 + 8u] = p10a; sWQ[wDst0 + 9u] = p11a;
+                    sWScale[qLane][r0] = d0_all * float(bitfieldExtract(int(sc0_all), int(qLane * 8u), 8));
+                } else {
+                    sWQ[wDst0 + 0u] = 0u; sWQ[wDst0 + 1u] = 0u;
+                    sWQ[wDst0 + 8u] = 0u; sWQ[wDst0 + 9u] = 0u;
+                    sWScale[qLane][r0] = 0.0;
+                }
+                if (v1) {
+                    sWQ[wDst1 + 0u] = p00b; sWQ[wDst1 + 1u] = p01b;
+                    sWQ[wDst1 + 8u] = p10b; sWQ[wDst1 + 9u] = p11b;
+                    sWScale[qLane][r1] = d1_all * float(bitfieldExtract(int(sc1_all), int(qLane * 8u), 8));
+                } else {
+                    sWQ[wDst1 + 0u] = 0u; sWQ[wDst1 + 1u] = 0u;
+                    sWQ[wDst1 + 8u] = 0u; sWQ[wDst1 + 9u] = 0u;
+                    sWScale[qLane][r1] = 0.0;
+                }
+                barrier();
+            }
+
+            for (uint s = 0u; s < total64; s++) {
+                uint ns = s + 1u;
+                if (ns < total64) {
+                    PREFETCH_MOE_X(ns * 64u);
+                    uint nblk = ns >> 2;
+                    uint nn = (ns >> 1) & 1u;
+                    uint nhi = ns & 1u;
+                    uint nbo0 = rowBase0_16 + nblk * 105u;
+                    uint nbo1 = rowBase1_16 + nblk * 105u;
+                    if (qLane == 0u) {
+                        if ((ns & 3u) == 0u) n_d = v0 ? unpackHalf2x16(uint(w16[nbo0 + 104u])).x : 0.0;
+                        n_sc = v0 ? u32w16(nbo0 + 96u + nn * 4u + nhi * 2u) : 0u;
+                    } else if (qLane == 1u) {
+                        if ((ns & 3u) == 0u) n_d = v1 ? unpackHalf2x16(uint(w16[nbo1 + 104u])).x : 0.0;
+                        n_sc = v1 ? u32w16(nbo1 + 96u + nn * 4u + nhi * 2u) : 0u;
+                    }
+                    uint nibS = nhi * 4u, qhs0 = nhi * 4u, qhs1 = nhi * 4u + 2u;
+                    if (v0) {
+                        uint qhB = nbo0 + 64u + nn * 16u + qLane * 4u;
+                        uint qh0 = u32w16(qhB + 0u), qh1 = u32w16(qhB + 2u);
+                        uint qlAB = nbo0 + nn * 32u + qLane * 4u;
+                        uint qlCB = qlAB + 16u;
+                        uint qlA0 = u32w16(qlAB + 0u), qlA1 = u32w16(qlAB + 2u);
+                        uint qlC0 = u32w16(qlCB + 0u), qlC1 = u32w16(qlCB + 2u);
                         uint v00 = ((qlA0 >> nibS) & 0x0F0F0F0Fu) | (((qh0 >> qhs0) & 0x03030303u) << 4);
                         uint v01 = ((qlA1 >> nibS) & 0x0F0F0F0Fu) | (((qh1 >> qhs0) & 0x03030303u) << 4);
-                        uint v02 = ((qlA2 >> nibS) & 0x0F0F0F0Fu) | (((qh2 >> qhs0) & 0x03030303u) << 4);
-                        uint v03 = ((qlA3 >> nibS) & 0x0F0F0F0Fu) | (((qh3 >> qhs0) & 0x03030303u) << 4);
-                        sWQ[wDst0 + 0u] = ((v00 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
-                        sWQ[wDst0 + 1u] = ((v01 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
-                        sWQ[wDst0 + 2u] = ((v02 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
-                        sWQ[wDst0 + 3u] = ((v03 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
-
+                        p00a = ((v00 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                        p01a = ((v01 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
                         uint v10 = ((qlC0 >> nibS) & 0x0F0F0F0Fu) | (((qh0 >> qhs1) & 0x03030303u) << 4);
                         uint v11 = ((qlC1 >> nibS) & 0x0F0F0F0Fu) | (((qh1 >> qhs1) & 0x03030303u) << 4);
-                        uint v12 = ((qlC2 >> nibS) & 0x0F0F0F0Fu) | (((qh2 >> qhs1) & 0x03030303u) << 4);
-                        uint v13 = ((qlC3 >> nibS) & 0x0F0F0F0Fu) | (((qh3 >> qhs1) & 0x03030303u) << 4);
-                        sWQ[wDst1 + 0u] = ((v10 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
-                        sWQ[wDst1 + 1u] = ((v11 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
-                        sWQ[wDst1 + 2u] = ((v12 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
-                        sWQ[wDst1 + 3u] = ((v13 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
-
-                        uint scW = (hi == 0u) ? scW0 : scW1;
-                        sWScale[halfK][rLoc]      = d * float(bitfieldExtract(int(scW), int(halfK * 8u), 8));
-                        sWScale[2u + halfK][rLoc] = d * float(bitfieldExtract(int(scW), int((2u + halfK) * 8u), 8));
-                    } else {
-                        for (uint z = 0u; z < 4u; z++) { sWQ[wDst0 + z] = 0u; sWQ[wDst1 + z] = 0u; }
-                        sWScale[halfK][rLoc] = 0.0;
-                        sWScale[2u + halfK][rLoc] = 0.0;
+                        p10a = ((v10 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                        p11a = ((v11 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
                     }
+                    if (v1) {
+                        uint qhB = nbo1 + 64u + nn * 16u + qLane * 4u;
+                        uint qh0 = u32w16(qhB + 0u), qh1 = u32w16(qhB + 2u);
+                        uint qlAB = nbo1 + nn * 32u + qLane * 4u;
+                        uint qlCB = qlAB + 16u;
+                        uint qlA0 = u32w16(qlAB + 0u), qlA1 = u32w16(qlAB + 2u);
+                        uint qlC0 = u32w16(qlCB + 0u), qlC1 = u32w16(qlCB + 2u);
+                        uint v00 = ((qlA0 >> nibS) & 0x0F0F0F0Fu) | (((qh0 >> qhs0) & 0x03030303u) << 4);
+                        uint v01 = ((qlA1 >> nibS) & 0x0F0F0F0Fu) | (((qh1 >> qhs0) & 0x03030303u) << 4);
+                        p00b = ((v00 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                        p01b = ((v01 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                        uint v10 = ((qlC0 >> nibS) & 0x0F0F0F0Fu) | (((qh0 >> qhs1) & 0x03030303u) << 4);
+                        uint v11 = ((qlC1 >> nibS) & 0x0F0F0F0Fu) | (((qh1 >> qhs1) & 0x03030303u) << 4);
+                        p10b = ((v10 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                        p11b = ((v11 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                    }
+                }
+
+                RUN_MOE_HALF_Q6K(0u);
+                RUN_MOE_HALF_Q6K(1u);
+
+                if (ns < total64) {
+                    if ((ns & 3u) == 0u) c_d = n_d;
+                    float d0_all = subgroupShuffle(c_d, quadBase + 0u);
+                    float d1_all = subgroupShuffle(c_d, quadBase + 1u);
+                    uint sc0_all = subgroupShuffle(n_sc, quadBase + 0u);
+                    uint sc1_all = subgroupShuffle(n_sc, quadBase + 1u);
                     barrier();
-                    RUN_MOE_HALF_Q6K(0u);
-                    RUN_MOE_HALF_Q6K(1u);
+                    STORE_MOE_X();
+                    uint wDst0 = r0 * QPITCH + qLane * 2u;
+                    uint wDst1 = r1 * QPITCH + qLane * 2u;
+                    if (v0) {
+                        sWQ[wDst0 + 0u] = p00a; sWQ[wDst0 + 1u] = p01a;
+                        sWQ[wDst0 + 8u] = p10a; sWQ[wDst0 + 9u] = p11a;
+                        sWScale[qLane][r0] = d0_all * float(bitfieldExtract(int(sc0_all), int(qLane * 8u), 8));
+                    }
+                    if (v1) {
+                        sWQ[wDst1 + 0u] = p00b; sWQ[wDst1 + 1u] = p01b;
+                        sWQ[wDst1 + 8u] = p10b; sWQ[wDst1 + 9u] = p11b;
+                        sWScale[qLane][r1] = d1_all * float(bitfieldExtract(int(sc1_all), int(qLane * 8u), 8));
+                    }
                     barrier();
                 }
             }
         }
 #elif QTYPE == 3
         for (uint kBase = 0u; kBase < pc.K; kBase += 64u) {
-            loadMoeXTile64(kBase, t, bCnt, k4, nb32);
+            PREFETCH_MOE_X(kBase);
+            STORE_MOE_X();
+            uint rLoc = t >> 1;
+            uint halfK = t & 1u;
+            uint row = rowBase + rLoc;
             uint blk = (kBase >> 5) + halfK;
             uint wDst = rLoc * QPITCH + halfK * 8u;
             if (row < pc.N) {
-                uint bo = wbase + (row * nb32 + blk) * 34u;
-                sWDM[halfK][rLoc] = vec2(halfAt(bo), 0.0);
-                for (uint z = 0u; z < 8u; z++) sWQ[wDst + z] = u32at(bo + 2u + z * 4u);
+                uint bo16 = (wbase >> 1) + (row * nb32 + blk) * 17u;
+                sWDM[halfK][rLoc] = vec2(unpackHalf2x16(uint(w16[bo16])).x, 0.0);
+                for (uint z = 0u; z < 8u; z++) sWQ[wDst + z] = u32w16(bo16 + 1u + z * 2u);
             } else {
                 sWDM[halfK][rLoc] = vec2(0.0);
                 for (uint z = 0u; z < 8u; z++) sWQ[wDst + z] = 0u;
@@ -307,19 +610,30 @@ void main() {
             barrier();
         }
 #endif
+#undef PREFETCH_MOE_X
+#undef PREFETCH_MOE_X1
+#undef STORE_MOE_X
+#undef STORE_MOE_X1
 
         uint rOut = rowBase + rL;
         if (rOut < pc.N) {
             for (uint e = 0u; e < 8u; e++) {
                 uint tokL = rowHalf + 2u * e;
                 if (tokL < bCnt) {
-                    y[sYPair[tokL] * pc.N + rOut] = acc[e];
+                    y[sYPair[tokL] * pc.N + rOut] = acc0[e];
                 }
+#if BMOE == 32
+                if (hasM1 && (16u + tokL) < bCnt) {
+                    y[sYPair[16u + tokL] * pc.N + rOut] = acc1[e];
+                }
+#endif
             }
         }
         barrier();
     }
 #undef RUN_MOE_HALF
 #undef RUN_MOE_HALF_Q6K
-#undef MOE_ACC_M
+#undef RUN_MOE_HALF_Q6K_SUB
+#undef MOE_ACC_M0
+#undef MOE_ACC_M1
 }

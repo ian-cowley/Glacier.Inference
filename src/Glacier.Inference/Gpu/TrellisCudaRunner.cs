@@ -120,8 +120,8 @@ public sealed unsafe class TrellisCudaRunner : IDisposable
                     if (smem > 48 * 1024)
                     {
                         CuDriver.Check(CuDriver.FuncSetAttribute(fn, CuDriver.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_MEMORY_SIZE, smem), $"cuFuncSetAttribute(MAX_SMEM,{name})");
-                        CuDriver.Check(CuDriver.FuncSetAttribute(fn, CuDriver.CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVE_OUT, 100), $"cuFuncSetAttribute(CARVEOUT,{name})");
                     }
+                    CuDriver.Check(CuDriver.FuncSetAttribute(fn, CuDriver.CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVE_OUT, 100), $"cuFuncSetAttribute(CARVEOUT,{name})");
                     _fnMmaGemv[bi, gi] = fn;
                     _mmaSmemBytes[bi, gi] = smem;
                 }
@@ -136,7 +136,6 @@ public sealed unsafe class TrellisCudaRunner : IDisposable
     {
         int stageWords = 8 * 8 * (8 * bits) + rm * (8 * (single ? 8 : 64) + 16);
         int stageBytes = stageWords * 4;
-        if (single) return 2 * stageBytes;
         int ctas = rm >= 4 ? 2 : 0;
         if (ctas == 0)
         {
@@ -217,6 +216,39 @@ public sealed unsafe class TrellisCudaRunner : IDisposable
         int groups = (rows + 7) / 8;
         int cbs = (nt + 7) / 8;
         int maxSplits = cbs < _ctx.MultiprocessorCount ? Math.Max(4, 16 / groups) : Math.Max(2, 16 / groups);
+        if (rows == 1)
+        {
+            // Matrix already spans >= 8 CTAs/SM without split-K (e.g. LM head): avoid atomic reduction + Part DRAM overhead.
+            if (cbs >= 8 * _ctx.MultiprocessorCount)
+            {
+                kb = kt;
+                splits = 1;
+                return;
+            }
+            // Pack CTAs across all 4*SM concurrent slots per SM (TrlOcc<BITS, 1, true>::CTAS == 4).
+            int slots = Math.Max(1, 4 * _ctx.MultiprocessorCount);
+            int bestKb = kt;
+            int bestSplits = 1;
+            double bestCost = double.MaxValue;
+            for (int s = 1; s <= maxSplits; s++)
+            {
+                int candKb = ((kt + s - 1) / s + 7) & ~7;
+                if (candKb < 8) continue;
+                int candSplits = (kt + candKb - 1) / candKb;
+                if (candSplits > maxSplits) continue;
+                int waves = (cbs * candSplits + slots - 1) / slots;
+                double cost = (double)waves * candKb + (candSplits > 1 ? 6.0 * candSplits : 0.0);
+                if (cost < bestCost)
+                {
+                    bestCost = cost;
+                    bestKb = candKb;
+                    bestSplits = candSplits;
+                }
+            }
+            kb = bestKb;
+            splits = bestSplits;
+            return;
+        }
         int target = 2 * _ctx.MultiprocessorCount;
         kb = Math.Min(kt, 128);
         while (kb > 8)

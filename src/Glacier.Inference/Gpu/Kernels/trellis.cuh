@@ -982,7 +982,7 @@ struct TrlOcc {
         return 0;
     }
     static constexpr int CTAS = RM >= 4 ? 2 : (fit(4) ? 4 : (fit(3) ? 3 : 2));
-    static constexpr int S = SINGLE ? 2 : (fit(CTAS) ? fit(CTAS) : 2);
+    static constexpr int S = fit(CTAS) ? fit(CTAS) : 2;
     static constexpr int SMEM = S * STAGE_BYTES;
 };
 

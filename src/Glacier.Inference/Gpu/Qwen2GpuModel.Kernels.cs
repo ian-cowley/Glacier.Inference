@@ -315,6 +315,32 @@ public sealed unsafe partial class Qwen2GpuModel
         pArgs[10] = &batchSize;
         pArgs[11] = &attnScale;
 
+        if (_useFlashAttnMma && KvPrecision == KvCachePrecision.Fp16 && _headDim == 128 && batchSize >= 32)
+        {
+            uint mmaGridX = (uint)_nHeads;
+            uint mmaGridY = (uint)((batchSize + 63) / 64);
+            void** pMmaArgs = stackalloc void*[11];
+            pMmaArgs[0] = &dQ;
+            pMmaArgs[1] = &dKCache;
+            pMmaArgs[2] = &dVCache;
+            pMmaArgs[3] = &dOut;
+            pMmaArgs[4] = &nHeadsQ;
+            pMmaArgs[5] = &nHeadsKv;
+            pMmaArgs[6] = &headDim;
+            pMmaArgs[7] = &maxSeq;
+            pMmaArgs[8] = &chunkStartPos;
+            pMmaArgs[9] = &batchSize;
+            pMmaArgs[10] = &attnScale;
+            CuDriver.Check(CuDriver.LaunchKernel(
+                _fnAttentionGqaBatchF16Mma,
+                mmaGridX, mmaGridY, 1,
+                128, 1, 1,
+                0, IntPtr.Zero,
+                (IntPtr)pMmaArgs,
+                IntPtr.Zero), "LaunchKernel(attention_gqa_batch_f16_mma)");
+            return;
+        }
+
         if (_useFlashAttnPrefill && KvPrecision == KvCachePrecision.Fp16 && _headDim <= 128 && batchSize >= 8)
         {
             uint flashGridX = (uint)_nHeads;
@@ -602,7 +628,7 @@ public sealed unsafe partial class Qwen2GpuModel
                 _fnGemmQ6KMmaQ8K,
                 mmaGridX, mmaGridY, 1,
                 256, 1, 1,
-                0, hStream,
+                33280, hStream,
                 (IntPtr)pArgs6,
                 IntPtr.Zero), "LaunchKernel(gemm_q6_k_mma_q8k)");
             return;
@@ -631,12 +657,64 @@ public sealed unsafe partial class Qwen2GpuModel
             fn,
             mmaGridX, mmaGridY, 1,
             256, 1, 1,
-            0, hStream,
+            36352, hStream,
             (IntPtr)pArgs,
             IntPtr.Zero), "LaunchKernel(gemm_mma_q8k)");
     }
 
-    private void LaunchQkvFusedQ8(GpuLayerWeights lw, int qDim, int kvDim, IntPtr hStream = default)
+    private void LaunchRmsNormQ8_KBatch(IntPtr dX, IntPtr dWeight, IntPtr dDstOrZero, int kCols, float eps, int batchSize, IntPtr hStream = default)
+    {
+        IntPtr dQ = _dBatchQ8Q;
+        IntPtr dD = _dBatchQ8KD;
+        IntPtr dBsum = _dBatchQ8KBsum;
+
+        void** pArgs = stackalloc void*[9];
+        pArgs[0] = &dX;
+        pArgs[1] = &dWeight;
+        pArgs[2] = &dDstOrZero;
+        pArgs[3] = &dQ;
+        pArgs[4] = &dD;
+        pArgs[5] = &dBsum;
+        pArgs[6] = &kCols;
+        pArgs[7] = &eps;
+        pArgs[8] = &batchSize;
+
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnRmsNormQ8_KBatch,
+            (uint)batchSize, 1, 1,
+            256, 1, 1,
+            0, hStream,
+            (IntPtr)pArgs,
+            IntPtr.Zero), "LaunchKernel(rms_norm_q8_k_batch)");
+    }
+
+    private void LaunchSwigluQ8_KBatch(IntPtr dGate, IntPtr dUp, IntPtr dDstF32OrZero, int kCols, int batchSize, IntPtr hStream = default)
+    {
+        uint gridX = (uint)(kCols >> 8);
+        IntPtr dQ = _dBatchQ8Q;
+        IntPtr dD = _dBatchQ8KD;
+        IntPtr dBsum = _dBatchQ8KBsum;
+
+        void** pArgs = stackalloc void*[8];
+        pArgs[0] = &dGate;
+        pArgs[1] = &dUp;
+        pArgs[2] = &dDstF32OrZero;
+        pArgs[3] = &dQ;
+        pArgs[4] = &dD;
+        pArgs[5] = &dBsum;
+        pArgs[6] = &kCols;
+        pArgs[7] = &batchSize;
+
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnSwigluQ8_KBatch,
+            gridX, (uint)batchSize, 1,
+            256, 1, 1,
+            0, hStream,
+            (IntPtr)pArgs,
+            IntPtr.Zero), "LaunchKernel(swiglu_q8_k_batch)");
+    }
+
+    private void LaunchQkvFusedQ8(GpuLayerWeights lw, int qDim, int kvDim, IntPtr hStream = default, bool mixedV6K = false)
     {
         int totalRows = qDim + 2 * kvDim;
         uint blockSize = 128;
@@ -664,13 +742,14 @@ public sealed unsafe partial class Qwen2GpuModel
         pArgs[12] = &qDim;
         pArgs[13] = &kvDim;
 
+        IntPtr fn = mixedV6K ? _fnGemvQkvQ4KQ6KQ8 : _fnGemvQkvQ4KQ8;
         CuDriver.Check(CuDriver.LaunchKernel(
-            _fnGemvQkvQ4KQ8,
+            fn,
             gridSize, 1, 1,
             blockSize, 1, 1,
             0, hStream,
             (IntPtr)pArgs,
-            IntPtr.Zero), "LaunchKernel(gemv_qkv_q4_k_q8)");
+            IntPtr.Zero), "LaunchKernel(gemv_qkv_q8)");
     }
 
     private void LaunchQuantQ8_1(IntPtr dX, int kCols, IntPtr hStream = default)

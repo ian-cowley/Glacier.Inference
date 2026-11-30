@@ -155,14 +155,31 @@ public sealed unsafe partial class Qwen35VulkanModel
         IntPtr set = _vk.MakeSet(_kQmmMoe[qi]!, bufs);
         if (_kQmmMoeWmma[qi] != null)
             _qmmMoeWmmaSets[set] = _vk.MakeSet(_kQmmMoeWmma[qi]!, bufs);
+        if (xQ != null && xDS != null && _kQmmMoeSparseQ8[qi] != null && bufs.Length == 9)
+            _qmmMoeSparseQ8Sets[set] = _vk.MakeSet(_kQmmMoeSparseQ8[qi]!, bufs[0], xQ, xDS, bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8]);
         if (xQ != null && xDS != null && _kQmmMoeWmmaQ8[qi] != null && bufs.Length == 9)
             _qmmMoeWmmaQ8Sets[set] = _vk.MakeSet(_kQmmMoeWmmaQ8[qi]!, bufs[0], xQ, xDS, bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8]);
+        if (xQ != null && xDS != null && _kQmmMoeWmmaQ8_16[qi] != null && bufs.Length == 9)
+            _qmmMoeWmmaQ8_16Sets[set] = _vk.MakeSet(_kQmmMoeWmmaQ8_16[qi]!, bufs[0], xQ, xDS, bufs[2], bufs[3], bufs[4], bufs[5], bufs[6], bufs[7], bufs[8]);
         return set;
     }
 
     private void DispatchMoeGrouped(GgufType type, IntPtr set, int k, int n, uint sliceBytes, uint inputMode, uint maxGroups, uint pairCount = 0)
     {
         int qi = QIdx(type);
+        if (ShouldUseMoeQ8Sparse(type, k, pairCount) && _qmmMoeSparseQ8Sets.TryGetValue(set, out IntPtr spSet))
+        {
+            _vk.Dispatch(_kQmmMoeSparseQ8[qi]!, spSet, new uint[] { (uint)k, (uint)n, sliceBytes, inputMode },
+                (uint)((n + 3) / 4), maxGroups, 1u);
+            return;
+        }
+        if (pairCount >= 32u && pairCount <= 6u * (uint)Math.Max(1, _moeE) && CanUseMoeQ8Wmma(type, k) &&
+            _kQmmMoeWmmaQ8_16[qi] != null && _qmmMoeWmmaQ8_16Sets.TryGetValue(set, out IntPtr q8_16Set))
+        {
+            _vk.Dispatch(_kQmmMoeWmmaQ8_16[qi]!, q8_16Set, new uint[] { (uint)k, (uint)n, sliceBytes, inputMode },
+                (uint)((n + 63) / 64), maxGroups, 1u);
+            return;
+        }
         if (pairCount >= 32u && CanUseMoeQ8Wmma(type, k) && _qmmMoeWmmaQ8Sets.TryGetValue(set, out IntPtr q8Set))
         {
             _vk.Dispatch(_kQmmMoeWmmaQ8[qi]!, q8Set, new uint[] { (uint)k, (uint)n, sliceBytes, inputMode },
@@ -321,7 +338,8 @@ public sealed unsafe partial class Qwen35VulkanModel
                 _bMoeUpOut = _vk.AllocDeviceOnly((long)maxP * Math.Max(_moeF, 1) * 4L);
                 _bMoeAct = _vk.AllocDeviceOnly((long)maxP * Math.Max(_moeF, 1) * 4L);
                 _bMoeDownOut = _vk.AllocDeviceOnly((long)maxP * dim * 4L);
-                if (_kQuantQ8_1 != null && _enableVkQ8Gemm && _ctx.HasCooperativeMatrixInt8Rdna3)
+                if (_kQuantQ8_1 != null && ((_enableVkQ8Gemm && _ctx.HasCooperativeMatrixInt8Rdna3) ||
+                    (_enableVkQ8Gemv && _ctx.SupportsIntegerDotProduct)))
                 {
                     long paddedMoeAct = ((long)maxP * Math.Max(_moeF, 1) + 31L) & ~31L;
                     _bMoeActQ8Q = _vk.AllocDeviceOnly(paddedMoeAct);
@@ -778,11 +796,30 @@ public sealed unsafe partial class Qwen35VulkanModel
 
             uint gxBDim = (uint)((b * dim + 255) / 256);
             uint gxCh = (uint)((ch + 255) / 256);
-            uint gyB8 = (uint)((b + 7) / 8);
+            uint gyB16 = (uint)((b + 15) / 16);
+            bool profGdnDone = false, profAttnDone = false;
+            double MarkProfile(ref long t0)
+            {
+                _vk.SubmitAndWait();
+                double ms = System.Diagnostics.Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+                _vk.Begin();
+                t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                return ms;
+            }
 
             for (int l = 0; l < _batchMeta.Count; l++)
             {
                 var m = _batchMeta[l];
+                bool profLayer = _vkBatchProfile && !_vkBatchProfileDone && !captureSnaps && b >= 32 &&
+                    ((m.IsGdn && !profGdnDone) || (!m.IsGdn && !profAttnDone));
+                long pt0 = 0;
+                double pAttnPrep = 0, pQkv = 0, pAlphaBeta = 0, pGdnRec = 0, pAttnOut = 0, pRouter = 0, pTopkGrp = 0, pSh = 0, pMoeGu = 0, pMoeDn = 0, pMoeComb = 0;
+                if (profLayer)
+                {
+                    _vk.SubmitAndWait();
+                    _vk.Begin();
+                    pt0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                }
                 if (m.HasPle)
                 {
                     if (_pleGpuLayers != null)
@@ -816,8 +853,10 @@ public sealed unsafe partial class Qwen35VulkanModel
                     DispatchMatBatch(m.Qkv!, m.BQkvSet, m.BQkvTrl, b);
                     if (m.QkvBias != null) DispatchBiasBatch(m.BQkvBiasSet, ch, b);
                     DispatchMatBatch(m.Gate!, m.BGateSet, m.BGateTrl, b);
-                    _vk.Dispatch(_kF32Mm, m.BAlphaSet, new uint[] { (uint)dim, (uint)nV, (uint)b }, (uint)((nV + 3) / 4), gyB8);
-                    _vk.Dispatch(_kF32Mm, m.BBetaSet, new uint[] { (uint)dim, (uint)nV, (uint)b }, (uint)((nV + 3) / 4), gyB8);
+                    if (profLayer) pQkv = MarkProfile(ref pt0);
+                    _vk.Dispatch(_kF32Mm, m.BAlphaSet, new uint[] { (uint)dim, (uint)nV, (uint)b }, (uint)((nV + 3) / 4), gyB16);
+                    _vk.Dispatch(_kF32Mm, m.BBetaSet, new uint[] { (uint)dim, (uint)nV, (uint)b }, (uint)((nV + 3) / 4), gyB16);
+                    if (profLayer) pAlphaBeta = MarkProfile(ref pt0);
 
                     if (usePackedSnap && m.BConvChunkSnapSet != IntPtr.Zero && m.BRecChunkSnapSet != IntPtr.Zero)
                     {
@@ -855,6 +894,7 @@ public sealed unsafe partial class Qwen35VulkanModel
 
                     _vk.Dispatch(_kRms, m.BSsmNormSet, new uint[] { (uint)StateDim, (uint)(b * nV), epsBits }, (uint)(b * nV));
                     _vk.Dispatch(gdnGateKernel, m.BSwiGdnSet, new uint[] { (uint)(b * inner) }, (uint)((b * inner + 255) / 256));
+                    if (profLayer) pGdnRec = MarkProfile(ref pt0);
                     if (NeedsQ8Batch(m.OutW, b)) DispatchQuantQ8(_bGatedQ8Set, inner, b);
                     DispatchMatBatch(m.OutW!, m.BOutSet, m.BOutTrl, b);
                     if (m.UseHc)
@@ -865,6 +905,7 @@ public sealed unsafe partial class Qwen35VulkanModel
                     {
                         _vk.Dispatch(_kAdd, _bAddProjSet, new uint[] { (uint)(b * dim) }, gxBDim);
                     }
+                    if (profLayer) pAttnOut = MarkProfile(ref pt0);
                 }
                 else
                 {
@@ -946,6 +987,7 @@ public sealed unsafe partial class Qwen35VulkanModel
                     {
                         _vk.Dispatch(_kAdd, _bAddProjSet, new uint[] { (uint)(b * dim) }, gxBDim);
                     }
+                    if (profLayer) pAttnPrep = MarkProfile(ref pt0);
                 }
 
                 // FFN
@@ -964,32 +1006,49 @@ public sealed unsafe partial class Qwen35VulkanModel
 
                 if (m.IsMoe)
                 {
-                    _vk.Dispatch(_kF32Mm, m.BRouterSet, new uint[] { (uint)dim, (uint)_moeE, (uint)b }, (uint)((_moeE + 3) / 4), gyB8);
-                    if (NeedsQ8Batch(m.MoeSgW, b) || NeedsQ8Batch(m.MoeSuW, b)) DispatchQuantQ8(_bNormQ8Set, dim, b);
-                    DispatchMatBatch(m.MoeSgW!, m.BSgSet, m.BSgTrl, b);
-                    DispatchMatBatch(m.MoeSuW!, m.BSuSet, m.BSuTrl, b);
-                    _vk.Dispatch(_kSwi, m.BSwiShSet, new uint[] { (uint)(b * m.MoeSharedFfnDim) }, (uint)((b * m.MoeSharedFfnDim + 255) / 256));
-                    if (NeedsQ8Batch(m.MoeSdW, b)) DispatchQuantQ8(_bSActQ8Set, m.MoeSharedFfnDim, b);
-                    DispatchMatBatch(m.MoeSdW!, m.BSdSet, m.BSdTrl, b);
+                    _vk.Dispatch(_kF32Mm, m.BRouterSet, new uint[] { (uint)dim, (uint)_moeE, (uint)b }, (uint)((_moeE + 3) / 4), gyB16);
+                    if (profLayer) pRouter = MarkProfile(ref pt0);
+                    bool useBatchedMoe = m.CanBatchMoe && (b * _moeTopK) <= 4096;
+                    uint pCount = (uint)(b * _moeTopK);
+                    bool needNormQ8 = NeedsQ8Batch(m.MoeSgW, b) || NeedsQ8Batch(m.MoeSuW, b) ||
+                        (useBatchedMoe && (CanUseMoeQ8(m.MoeGateExps!.Type, dim, pCount) || CanUseMoeQ8(m.MoeUpExps!.Type, dim, pCount)));
+                    if (needNormQ8) DispatchQuantQ8(_bNormQ8Set, dim, b);
 
-                    if (m.CanBatchMoe && (b * _moeTopK) <= 4096)
+                    if (useBatchedMoe)
                     {
-                        uint pCount = (uint)(b * _moeTopK);
                         uint maxGroups = (uint)Math.Min((int)pCount, Math.Max(1, _moeE));
                         _vk.Dispatch(_kTopkB!, m.BMoeTopkSet, new uint[] { (uint)_moeE, (uint)_moeTopK, w.NormTopK ? 1u : 0u }, (uint)b);
                         _vk.Dispatch(_kMoeGroup!, m.BMoeGroupSet, new uint[] { pCount, (uint)_moeTopK }, 1u);
-                        if (pCount >= 32u && (CanUseMoeQ8Wmma(m.MoeGateExps!.Type, dim) || CanUseMoeQ8Wmma(m.MoeUpExps!.Type, dim)))
-                            DispatchQuantQ8(_bNormQ8Set, dim, b);
+                        if (profLayer) pTopkGrp = MarkProfile(ref pt0);
+
+                        // Consume _bNormQ8 across both shared and routed gate/up projections before _bSAct overwrites _bQ8Q/_bQ8D.
+                        DispatchMatBatch(m.MoeSgW!, m.BSgSet, m.BSgTrl, b);
+                        DispatchMatBatch(m.MoeSuW!, m.BSuSet, m.BSuTrl, b);
+                        if (profLayer) pSh = MarkProfile(ref pt0);
                         DispatchMoeGrouped(m.MoeGateExps!.Type, m.BMoeGateSet, dim, _moeF, (uint)m.MoeGateSlice, 0u, maxGroups, pCount);
                         DispatchMoeGrouped(m.MoeUpExps!.Type, m.BMoeUpSet, dim, _moeF, (uint)m.MoeUpSlice, 0u, maxGroups, pCount);
+                        if (profLayer) pMoeGu = MarkProfile(ref pt0);
+
+                        _vk.Dispatch(_kSwi, m.BSwiShSet, new uint[] { (uint)(b * m.MoeSharedFfnDim) }, (uint)((b * m.MoeSharedFfnDim + 255) / 256));
                         _vk.Dispatch(_kSwi, m.BMoeSwiSet, new uint[] { pCount * (uint)_moeF }, (pCount * (uint)_moeF + 255u) / 256u);
-                        if (pCount >= 32u && CanUseMoeQ8Wmma(m.MoeDownExps!.Type, _moeF))
-                            DispatchQuantQ8(_bMoeActQ8Set, _moeF, (int)pCount);
+
+                        if (NeedsQ8Batch(m.MoeSdW, b)) DispatchQuantQ8(_bSActQ8Set, m.MoeSharedFfnDim, b);
+                        if (CanUseMoeQ8(m.MoeDownExps!.Type, _moeF, pCount)) DispatchQuantQ8(_bMoeActQ8Set, _moeF, (int)pCount);
+
+                        DispatchMatBatch(m.MoeSdW!, m.BSdSet, m.BSdTrl, b);
+                        if (profLayer) pSh += MarkProfile(ref pt0);
                         DispatchMoeGrouped(m.MoeDownExps!.Type, m.BMoeDownSet, _moeF, dim, (uint)m.MoeDownSlice, 1u, maxGroups, pCount);
+                        if (profLayer) pMoeDn = MarkProfile(ref pt0);
                         _vk.Dispatch(_kCombB!, m.BMoeCombSet, new uint[] { (uint)dim, (uint)_moeTopK, m.MoeHasShGate ? 1u : 0u, m.UseHc ? 1u : 0u }, gxDim, (uint)b);
+                        if (profLayer) pMoeComb = MarkProfile(ref pt0);
                     }
                     else
                     {
+                        DispatchMatBatch(m.MoeSgW!, m.BSgSet, m.BSgTrl, b);
+                        DispatchMatBatch(m.MoeSuW!, m.BSuSet, m.BSuTrl, b);
+                        _vk.Dispatch(_kSwi, m.BSwiShSet, new uint[] { (uint)(b * m.MoeSharedFfnDim) }, (uint)((b * m.MoeSharedFfnDim + 255) / 256));
+                        if (NeedsQ8Batch(m.MoeSdW, b)) DispatchQuantQ8(_bSActQ8Set, m.MoeSharedFfnDim, b);
+                        DispatchMatBatch(m.MoeSdW!, m.BSdSet, m.BSdTrl, b);
                         for (int t = 0; t < b; t++)
                         {
                             _vk.Dispatch(_kCopy, _bCopyBNormToGNorm, new uint[] { (uint)dim, (uint)(t * dim), 0u }, gxDim);
@@ -1042,9 +1101,18 @@ public sealed unsafe partial class Qwen35VulkanModel
                     }
                 }
 
+                if (profLayer)
+                {
+                    if (m.IsGdn) profGdnDone = true; else profAttnDone = true;
+                    double totL = pAttnPrep + pQkv + pAlphaBeta + pGdnRec + pAttnOut + pRouter + pTopkGrp + pSh + pMoeGu + pMoeDn + pMoeComb;
+                    GlacierDiagnostics.LogInformation(
+                        $"[VK Batch Profile b={b} L{l} ({(m.IsGdn ? "GDN" : "Attn")})]: total={totL:F2}ms | QkvGate={pQkv:F2} AB={pAlphaBeta:F2} GdnRec={pGdnRec:F2} Out={pAttnOut:F2} AttnFull={pAttnPrep:F2} | Router={pRouter:F2} TopkGrp={pTopkGrp:F2} Sh={pSh:F2} MoeGU={pMoeGu:F2} MoeDn={pMoeDn:F2} Comb={pMoeComb:F2}");
+                    if (profGdnDone && profAttnDone) _vkBatchProfileDone = true;
+                }
+
                 // Flush periodically on deep / Trellis models so a single vkQueueSubmit never trips AMDGPU's ~2s CS watchdog.
                 bool needFlush = (_w.HasTrellisWeights && b >= 16 && (l & 7) == 7) ||
-                                 (!_w.HasTrellisWeights && b >= 128 && _batchMeta.Count >= 32 && (l & 15) == 15);
+                                 (!_w.HasTrellisWeights && b >= 512 && _batchMeta.Count >= 32 && (l & 15) == 15);
                 if (needFlush && l + 1 < _batchMeta.Count)
                 {
                     _vk.SubmitAndWait();

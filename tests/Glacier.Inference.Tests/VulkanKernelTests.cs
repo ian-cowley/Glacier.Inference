@@ -87,6 +87,43 @@ public unsafe class VulkanKernelTests
         Assert.True(bad == 0, $"{what}: {bad}/{expected.Length} values outside tolerance (max abs error {worst:E2}).");
     }
 
+    private static void CpuMatVecFp32(GgufType type, byte* weightData, float* x, float* y, int nCols, int nRows)
+    {
+        long rowBytes = GgufTypes.GetRowBytes(type, nCols);
+        for (int r = 0; r < nRows; r++)
+        {
+            byte* row = weightData + r * rowBytes;
+            y[r] = type switch
+            {
+                GgufType.Q4_K => QuantKernels.VecDotQ4_K((BlockQ4_K*)row, x, nCols),
+                GgufType.Q5_K => QuantKernels.VecDotQ5_K((BlockQ5_K*)row, x, nCols),
+                GgufType.Q6_K => QuantKernels.VecDotQ6_K((BlockQ6_K*)row, x, nCols),
+                GgufType.Q8_0 => QuantKernels.VecDotQ8_0((BlockQ8_0*)row, x, nCols),
+                _ => throw new NotSupportedException($"CpuMatVecFp32 unsupported type {type}"),
+            };
+        }
+    }
+
+    private static void AssertQ8Parity(float[] expected, float[] actual, double maxRelL2, float maxAbsErr, string what)
+    {
+        Assert.Equal(expected.Length, actual.Length);
+        double errSq = 0, refSq = 0;
+        float worst = 0, maxRef = 0;
+        for (int i = 0; i < expected.Length; i++)
+        {
+            Assert.False(float.IsNaN(actual[i]) || float.IsInfinity(actual[i]), $"{what}: non-finite value at {i}: {actual[i]}");
+            double d = actual[i] - expected[i];
+            errSq += d * d;
+            refSq += (double)expected[i] * expected[i];
+            worst = Math.Max(worst, (float)Math.Abs(d));
+            maxRef = Math.Max(maxRef, Math.Abs(expected[i]));
+        }
+        double relL2 = Math.Sqrt(errSq) / Math.Max(1e-6, Math.Sqrt(refSq));
+        float effMaxAbs = Math.Max(maxAbsErr, 0.025f * maxRef);
+        Assert.True(relL2 <= maxRelL2 && worst <= effMaxAbs,
+            $"{what}: relL2={relL2:E3} (limit {maxRelL2:E2}), maxAbs={worst:E3} (limit {effMaxAbs:E2}, maxRef={maxRef:E2})");
+    }
+
     // ---------- device selection ----------
     [Fact]
     public void FindVulkanDevice_NeverSelectsSoftwareRasteriser()
@@ -220,7 +257,7 @@ public unsafe class VulkanKernelTests
             byte[] w = RandQuant(rng, (long)N * (K / c.BlockElems), c.BlockBytes, c.Halves, 0.002f, 0.006f);
             var yCpu = new float[N];
             fixed (byte* pw = w) fixed (float* px = x) fixed (float* py = yCpu)
-                QuantKernels.MatVecMul(c.Type, pw, px, py, K, N);
+                CpuMatVecFp32(c.Type, pw, px, py, K, N);
 
             var kern = vk.LoadEmbedded(c.Kernel, 3, 8);
             var gW = Up(vk, w); var gX = Up(vk, x); var gY = vk.Alloc(N * 4L);
@@ -264,10 +301,10 @@ public unsafe class VulkanKernelTests
             for (int k = 0; k < TOPK; k++)
             {
                 int e = idx[k];
-                QuantKernels.MatVecMul(GgufType.Q4_K, pg + e * gateSlice, pn, pgate, DIM, F);
-                QuantKernels.MatVecMul(GgufType.Q4_K, pu + e * gateSlice, pn, pup, DIM, F);
+                CpuMatVecFp32(GgufType.Q4_K, pg + e * gateSlice, pn, pgate, DIM, F);
+                CpuMatVecFp32(GgufType.Q4_K, pu + e * gateSlice, pn, pup, DIM, F);
                 QuantKernels.SwiGLU(pgate, pup, pact, F);
-                QuantKernels.MatVecMul(GgufType.Q5_K, pd + e * downSlice, pact, pdown, F, DIM);
+                CpuMatVecFp32(GgufType.Q5_K, pd + e * downSlice, pact, pdown, F, DIM);
                 for (int d = 0; d < DIM; d++) ffnOut[d] += wts[k] * down[d];
             }
         }
@@ -275,10 +312,10 @@ public unsafe class VulkanKernelTests
         fixed (byte* a = sgW) fixed (byte* b = suW) fixed (byte* c = sdW) fixed (float* pn = normX)
         fixed (float* psg = sg) fixed (float* psu = su) fixed (float* psa = sact) fixed (float* psd = sd)
         {
-            QuantKernels.MatVecMul(GgufType.Q8_0, a, pn, psg, DIM, F);
-            QuantKernels.MatVecMul(GgufType.Q8_0, b, pn, psu, DIM, F);
+            CpuMatVecFp32(GgufType.Q8_0, a, pn, psg, DIM, F);
+            CpuMatVecFp32(GgufType.Q8_0, b, pn, psu, DIM, F);
             QuantKernels.SwiGLU(psg, psu, psa, F);
-            QuantKernels.MatVecMul(GgufType.Q8_0, c, psa, psd, F, DIM);
+            CpuMatVecFp32(GgufType.Q8_0, c, psa, psd, F, DIM);
         }
         float dot = 0; for (int i = 0; i < DIM; i++) dot += normX[i] * shexpGate[i];
         float sgate = 1f / (1f + MathF.Exp(-dot));
@@ -1018,7 +1055,7 @@ public unsafe class VulkanKernelTests
             fixed (byte* pw = w) fixed (float* px = xBatch) fixed (float* py = yCpu)
             {
                 for (int b = 0; b < B; b++)
-                    QuantKernels.MatVecMul(c.Type, pw, px + b * K, py + b * N, K, N);
+                    CpuMatVecFp32(c.Type, pw, px + b * K, py + b * N, K, N);
             }
 
             var kern = vk.LoadEmbedded(c.Kernel, 3, 12, 1u << 2);
@@ -1042,7 +1079,7 @@ public unsafe class VulkanKernelTests
                 yF32Ref[b * N + r] = s;
             }
 
-        var kF32Mm = vk.LoadEmbedded("f32_matmat", 3, 12, 1u << 2);
+        var kF32Mm = vk.LoadEmbedded("f32_matmat", 3, 12, 1u << 2, requiredSubgroupSize: 32);
         var kBias = vk.LoadEmbedded("bias_add_batch", 2, 8, 1u << 0);
         var gFW = Up(vk, fW); var gBias = Up(vk, bias);
         var gOut1 = vk.Alloc((long)B * N * 4L);
@@ -1051,9 +1088,9 @@ public unsafe class VulkanKernelTests
 
         // 3 independent projections reading shared gXBatch (0 barriers between them) + 1 bias_add on gOut1 (1 barrier) + 1 final host barrier
         vk.Begin();
-        vk.Dispatch(kF32Mm, vk.MakeSet(kF32Mm, gFW, gXBatch, gOut1), new uint[] { K, N, B }, (uint)((N + 3) / 4), (uint)((B + 7) / 8));
-        vk.Dispatch(kF32Mm, vk.MakeSet(kF32Mm, gFW, gXBatch, gOut2), new uint[] { K, N, B }, (uint)((N + 3) / 4), (uint)((B + 7) / 8));
-        vk.Dispatch(kF32Mm, vk.MakeSet(kF32Mm, gFW, gXBatch, gOut3), new uint[] { K, N, B }, (uint)((N + 3) / 4), (uint)((B + 7) / 8));
+        vk.Dispatch(kF32Mm, vk.MakeSet(kF32Mm, gFW, gXBatch, gOut1), new uint[] { K, N, B }, (uint)((N + 3) / 4), (uint)((B + 15) / 16));
+        vk.Dispatch(kF32Mm, vk.MakeSet(kF32Mm, gFW, gXBatch, gOut2), new uint[] { K, N, B }, (uint)((N + 3) / 4), (uint)((B + 15) / 16));
+        vk.Dispatch(kF32Mm, vk.MakeSet(kF32Mm, gFW, gXBatch, gOut3), new uint[] { K, N, B }, (uint)((N + 3) / 4), (uint)((B + 15) / 16));
         vk.Dispatch(kBias, vk.MakeSet(kBias, gOut1, gBias), new uint[] { N, B }, (uint)((B * N + 255) / 256));
         vk.SubmitAndWait();
         Assert.Equal(4, vk.LastDispatchCount);
@@ -1295,7 +1332,7 @@ public unsafe class VulkanKernelTests
         float[] sDownB = Rand(rng, (int)(B * DIM), 0.2f);
 
         var kRouter = vk.LoadEmbedded("f32_matvec", 3, 8, 1u << 2);
-        var kRouterMm = vk.LoadEmbedded("f32_matmat", 3, 12, 1u << 2);
+        var kRouterMm = vk.LoadEmbedded("f32_matmat", 3, 12, 1u << 2, requiredSubgroupSize: 32);
         var kTopk = vk.LoadEmbedded("moe_topk", 3, 12, (1u << 1) | (1u << 2));
         var kTopkB = vk.LoadEmbedded("moe_topk_batch", 3, 12, (1u << 1) | (1u << 2));
         var kGroup = vk.LoadEmbedded("moe_group_tokens", 7, 8, (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6));
@@ -1341,7 +1378,7 @@ public unsafe class VulkanKernelTests
         var gProjB = vk.Alloc(B * DIM * 4L);
 
         vk.Begin();
-        vk.Dispatch(kRouterMm, vk.MakeSet(kRouterMm, gRouterW, gNormB, gLogitsB), new uint[] { DIM, E, B }, (E + 3) / 4, (B + 7) / 8);
+        vk.Dispatch(kRouterMm, vk.MakeSet(kRouterMm, gRouterW, gNormB, gLogitsB), new uint[] { DIM, E, B }, (E + 3) / 4, (B + 15) / 16);
         vk.Dispatch(kTopkB, vk.MakeSet(kTopkB, gLogitsB, gIdxB, gTwB), new uint[] { E, TOPK, 1u }, B);
         vk.Dispatch(kGroup, vk.MakeSet(kGroup, gIdxB, gSp, gSt, gGe, gGs, gGc, gGm), new uint[] { P, TOPK }, 1u);
         vk.Dispatch(kQmmMoe12, vk.MakeSet(kQmmMoe12, gGateW, gNormB, gGateOutB, gSp, gSt, gGe, gGs, gGc, gGm), new uint[] { DIM, F, gateSlice, 0u }, (F + 3) / 4, P);
@@ -1447,7 +1484,7 @@ public unsafe class VulkanKernelTests
         float[] histExpect = new float[(cpuSnap.Length - prevBytes) / 4];
         Buffer.BlockCopy(cpuSnap, prevBytes, histExpect, 0, cpuSnap.Length - prevBytes);
 
-        var kMm = vk.LoadEmbedded("f32_matmat", 3, 12, 1u << 2);
+        var kMm = vk.LoadEmbedded("f32_matmat", 3, 12, 1u << 2, requiredSubgroupSize: 32);
         var kGateNorm = vk.LoadEmbedded("ple_gate_norm", 8, 16, (1u << 6) | (1u << 7));
         var kConvUpd = vk.LoadEmbedded("ple_conv_update", 5, 28, (1u << 0) | (1u << 4));
 
@@ -1459,10 +1496,10 @@ public unsafe class VulkanKernelTests
         var gHist = vk.Alloc(Math.Max(1L, cpuPle.LayerHistoryBytes));
         gHist.Zero();
 
-        uint gyB8 = (B + 7u) / 8u;
+        uint gyB16 = (B + 15u) / 16u;
         vk.Begin();
-        vk.Dispatch(kMm, vk.MakeSet(kMm, gKw, gEmb, gK), new uint[] { (uint)pleDim, (uint)hcDim, B }, (uint)((hcDim + 3) / 4), gyB8);
-        vk.Dispatch(kMm, vk.MakeSet(kMm, gVw, gEmb, gV), new uint[] { (uint)pleDim, (uint)dim, B }, (uint)((dim + 3) / 4), gyB8);
+        vk.Dispatch(kMm, vk.MakeSet(kMm, gKw, gEmb, gK), new uint[] { (uint)pleDim, (uint)hcDim, B }, (uint)((hcDim + 3) / 4), gyB16);
+        vk.Dispatch(kMm, vk.MakeSet(kMm, gVw, gEmb, gV), new uint[] { (uint)pleDim, (uint)dim, B }, (uint)((dim + 3) / 4), gyB16);
         vk.Dispatch(kGateNorm, vk.MakeSet(kGateNorm, gR, gK, gV, gNk, gNq, gNc, gGated, gNorm),
             new uint[] { dim, hcCount, VulkanCompute.F(eps), 7u }, hcCount, B);
         vk.Dispatch(kConvUpd, vk.MakeSet(kConvUpd, gR, gGated, gNorm, gCw, gHist),
@@ -1533,5 +1570,153 @@ public unsafe class VulkanKernelTests
         AssertClose(expectedR, Down(gRStep, B * hcDim), 1e-5, 1e-5, "CopyBuffer rollback+replay residual");
         AssertClose(Down(gHistBatch, histSlots * hcDim), Down(gHistStep, histSlots * hcDim), 1e-5, 1e-5, "CopyBuffer rollback+replay hist");
         Assert.NotEqual(savedSnap, Down(gHistStep, histSlots * hcDim));
+    }
+
+    [VulkanFact]
+    [Trait("Hardware", "Gpu")]
+    public void Q8WmmaAndMoeWmma_MatchFp32Reference()
+    {
+        int devOrd = -1;
+        var devs = VulkanContext.EnumerateDevices();
+        for (int i = 0; i < Math.Min(4, devs.Count); i++)
+        {
+            try
+            {
+                using var probe = new VulkanContext(i);
+                if (probe.HasCooperativeMatrixInt8Rdna3) { devOrd = i; break; }
+            }
+            catch { }
+        }
+        if (devOrd < 0) return;
+
+        using var ctx = new VulkanContext(devOrd);
+        using var vk = new VulkanCompute(ctx);
+        var rng = new Random(2031);
+        var kQuant = vk.LoadEmbedded("quantize_q8_1", 3, 8, writeBindingMask: (1u << 1) | (1u << 2));
+
+        // Dense WMMA Q8 (BM=64 and BM=128) across Q4_K and Q6_K.
+        // Windows AMDVLK LLPC crashes inside vkCreateComputePipelines on 3D-accumulator qmatmat_wmma_q8; Linux Mesa RADV runs both.
+        const int K = 512, N = 131;
+        if (OperatingSystem.IsLinux())
+        {
+            var denseCases = new (string K64, string K128, GgufType Type, int BlockElems, int BlockBytes, int[] Halves)[]
+            {
+                ("qmatmat_wmma_q8_64_q0", "qmatmat_wmma_q8_128_q0", GgufType.Q4_K, 256, 144, new[] { 0, 2 }),
+                ("qmatmat_wmma_q8_64_q2", "qmatmat_wmma_q8_128_q2", GgufType.Q6_K, 256, 210, new[] { 208 }),
+            };
+            foreach (int b in new[] { 19, 135 })
+            {
+                float[] x = Rand(rng, b * K, 0.5f);
+                var gX = Up(vk, x);
+                var gXQ = vk.Alloc((long)b * K);
+                var gXDS = vk.Alloc((long)b * (K >> 5) * 8L);
+
+                foreach (var c in denseCases)
+                {
+                    byte[] w = RandQuant(rng, (long)N * (K / c.BlockElems), c.BlockBytes, c.Halves, 0.002f, 0.006f);
+                    float[] yCpu = new float[b * N];
+                    fixed (byte* pw = w) fixed (float* px = x) fixed (float* py = yCpu)
+                        for (int t = 0; t < b; t++)
+                            CpuMatVecFp32(c.Type, pw, px + t * K, py + t * N, K, N);
+
+                    var gW = Up(vk, w);
+                    var gY = vk.Alloc((long)b * N * 4L);
+                    bool use64 = b <= 64;
+                    var kern = vk.LoadEmbedded(use64 ? c.K64 : c.K128, 4, 12, writeBindingMask: 1u << 3, requiredSubgroupSize: 32);
+
+                    vk.Begin();
+                    vk.Dispatch(kQuant, vk.MakeSet(kQuant, gX, gXQ, gXDS), new uint[] { (uint)K, (uint)b }, (uint)((b * (K >> 5) + 31) / 32));
+                    vk.Dispatch(kern, vk.MakeSet(kern, gW, gXQ, gXDS, gY), new uint[] { (uint)K, (uint)N, (uint)b },
+                        (uint)((b + (use64 ? 63 : 127)) / (use64 ? 64 : 128)), (uint)((N + 127) / 128), 1u);
+                    vk.SubmitAndWait();
+
+                    AssertQ8Parity(yCpu, Down(gY, b * N), 2e-2, 0.15f, $"wmma_q8 B={b} {c.Type}");
+                }
+            }
+        }
+
+        // Grouped MoE Q8 kernels: verify both qmatmat_moe_wmma_q8 (BM=32, covering cnt <= 16 and cnt = 24 > 16)
+        // and qmatmat_moe_sparse_q8 (zero-LDS Wave32, covering bCnt <= 8 and multi-chunk cnt = 9, 24).
+        const int E = 6;
+        int[] expCounts = [1, 3, 7, 9, 24];
+        int totalPairs = expCounts.Sum(); // 44 tokens -> 44 pairs (topK = 1)
+        var sortedPairs = new int[totalPairs];
+        var sortedToks = new int[totalPairs];
+        var groupExpert = new int[expCounts.Length];
+        var groupStart = new int[expCounts.Length];
+        var groupCount = new int[expCounts.Length];
+        var groupMeta = new[] { expCounts.Length, 0, 0, 0 };
+        int pos = 0;
+        for (int g = 0; g < expCounts.Length; g++)
+        {
+            groupExpert[g] = g;
+            groupStart[g] = pos;
+            groupCount[g] = expCounts[g];
+            for (int k = 0; k < expCounts[g]; k++)
+            {
+                sortedPairs[pos] = pos;
+                sortedToks[pos] = pos;
+                pos++;
+            }
+        }
+
+        float[] xMoe = Rand(rng, totalPairs * K, 0.5f);
+        var gXMoe = Up(vk, xMoe);
+        var gXQMoe = vk.Alloc((long)totalPairs * K);
+        var gXDSMoe = vk.Alloc((long)totalPairs * (K >> 5) * 8L);
+        static VulkanCompute.GBuf UpI32(VulkanCompute v, int[] d)
+        {
+            var g = v.Alloc(d.Length * 4L);
+            fixed (int* p = d) g.UploadFrom(p, d.Length * 4L);
+            return g;
+        }
+        var gSp = UpI32(vk, sortedPairs);
+        var gSt = UpI32(vk, sortedToks);
+        var gGe = UpI32(vk, groupExpert);
+        var gGs = UpI32(vk, groupStart);
+        var gGc = UpI32(vk, groupCount);
+        var gGm = UpI32(vk, groupMeta);
+
+        var moeCases = new (string Kernel, bool IsSparse, GgufType Type, int BlockElems, int BlockBytes, int[] Halves)[]
+        {
+            ("qmatmat_moe_wmma_q8_q0", false, GgufType.Q4_K, 256, 144, new[] { 0, 2 }),
+            ("qmatmat_moe_wmma_q8_q2", false, GgufType.Q6_K, 256, 210, new[] { 208 }),
+            ("qmatmat_moe_wmma_q8_q3", false, GgufType.Q8_0, 32, 34, new[] { 0 }),
+            ("qmatmat_moe_wmma_q8_16_q0", false, GgufType.Q4_K, 256, 144, new[] { 0, 2 }),
+            ("qmatmat_moe_wmma_q8_16_q2", false, GgufType.Q6_K, 256, 210, new[] { 208 }),
+            ("qmatmat_moe_wmma_q8_16_q3", false, GgufType.Q8_0, 32, 34, new[] { 0 }),
+            ("qmatmat_moe_sparse_q8_q0", true, GgufType.Q4_K, 256, 144, new[] { 0, 2 }),
+            ("qmatmat_moe_sparse_q8_q2", true, GgufType.Q6_K, 256, 210, new[] { 208 }),
+            ("qmatmat_moe_sparse_q8_q3", true, GgufType.Q8_0, 32, 34, new[] { 0 }),
+        };
+        foreach (var mc in moeCases)
+        {
+            long sliceBytes = (long)N * (K / mc.BlockElems) * mc.BlockBytes;
+            byte[] w = RandQuant(rng, (long)E * N * (K / mc.BlockElems), mc.BlockBytes, mc.Halves, 0.002f, 0.006f);
+            float[] yCpu = new float[totalPairs * N];
+            fixed (byte* pw = w) fixed (float* px = xMoe) fixed (float* py = yCpu)
+            {
+                for (int p = 0; p < totalPairs; p++)
+                {
+                    int ex = 0;
+                    for (int g = 0; g < expCounts.Length; g++)
+                        if (p >= groupStart[g] && p < groupStart[g] + groupCount[g]) { ex = groupExpert[g]; break; }
+                    CpuMatVecFp32(mc.Type, pw + ex * sliceBytes, px + p * K, py + p * N, K, N);
+                }
+            }
+
+            var gW = Up(vk, w);
+            var gY = vk.Alloc((long)totalPairs * N * 4L);
+            var kern = vk.LoadEmbedded(mc.Kernel, 10, 16, writeBindingMask: 1u << 3, requiredSubgroupSize: 32);
+            uint gx = (uint)(mc.IsSparse ? (N + 3) / 4 : (N + 63) / 64);
+
+            vk.Begin();
+            vk.Dispatch(kQuant, vk.MakeSet(kQuant, gXMoe, gXQMoe, gXDSMoe), new uint[] { (uint)K, (uint)totalPairs }, (uint)((totalPairs * (K >> 5) + 31) / 32));
+            vk.Dispatch(kern, vk.MakeSet(kern, gW, gXQMoe, gXDSMoe, gY, gSp, gSt, gGe, gGs, gGc, gGm),
+                new uint[] { (uint)K, (uint)N, (uint)sliceBytes, 0u }, gx, (uint)expCounts.Length, 1u);
+            vk.SubmitAndWait();
+
+            AssertQ8Parity(yCpu, Down(gY, totalPairs * N), 2e-2, 0.15f, $"{mc.Kernel} {mc.Type}");
+        }
     }
 }

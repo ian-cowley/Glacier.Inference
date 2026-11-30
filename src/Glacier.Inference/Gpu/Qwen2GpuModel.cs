@@ -36,6 +36,7 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     private readonly bool _useDequantF16Mma;
     private readonly bool _useF16MmaFast;
     private readonly bool _useFlashAttnPrefill;
+    private readonly bool _useFlashAttnMma;
     private readonly bool _useGemv2r;
     private readonly int _maxSeqLen;
 
@@ -46,6 +47,7 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     private IntPtr _fnGemvQ4KQ8;
     private IntPtr _fnGemvQ4KQ8_2r;
     private IntPtr _fnGemvQkvQ4KQ8;
+    private IntPtr _fnGemvQkvQ4KQ6KQ8;
     private IntPtr _fnGemvQ4KQ8Swiglu;
     private IntPtr _fnGemvQ5KQ8;
     private IntPtr _fnGemvQ6KQ8;
@@ -103,6 +105,8 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     private IntPtr _fnGemmQ6KMmaQ8;
     private IntPtr _fnGemmQ8_0MmaQ8;
     private IntPtr _fnQuantQ8_KBatch;
+    private IntPtr _fnRmsNormQ8_KBatch;
+    private IntPtr _fnSwigluQ8_KBatch;
     private IntPtr _fnGemmQ4KMmaQ8K;
     private IntPtr _fnGemmQ5KMmaQ8K;
     private IntPtr _fnGemmQ6KMmaQ8K;
@@ -139,6 +143,7 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     private IntPtr _fnAttentionGqaBatch;
     private IntPtr _fnAttentionGqaBatchF16;
     private IntPtr _fnAttentionGqaBatchF16Flash;
+    private IntPtr _fnAttentionGqaBatchF16Mma;
     private IntPtr _fnAttentionGqaBatchFp8;
     private IntPtr _fnAttentionGqaBatchQ4_0;
     private IntPtr _fnKvCacheStoreQ4_0;
@@ -346,6 +351,9 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
         _useF16MmaFast = _gpu.ComputeCapability.Major >= 8
             && string.Equals(Environment.GetEnvironmentVariable("GLACIER_CUDA_F16_MMA_FAST"), "1", StringComparison.Ordinal);
         _useFlashAttnPrefill = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_NO_CUDA_FLASH_ATTN"), "1", StringComparison.Ordinal);
+        _useFlashAttnMma = _gpu.ComputeCapability.Major >= 8
+            && _useFlashAttnPrefill
+            && !string.Equals(Environment.GetEnvironmentVariable("GLACIER_NO_CUDA_FLASH_ATTN_MMA"), "1", StringComparison.Ordinal);
         _useGemv2r = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_CUDA_GEMV_1R"), "1", StringComparison.Ordinal);
         _maxSeqLen = maxSeqLen;
 
@@ -409,6 +417,7 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvQ4KQ8, _module, "gemv_q4_k_q8"), "ModuleGetFunction(gemv_q4_k_q8)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvQ4KQ8_2r, _module, "gemv_q4_k_q8_2r"), "ModuleGetFunction(gemv_q4_k_q8_2r)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvQkvQ4KQ8, _module, "gemv_qkv_q4_k_q8"), "ModuleGetFunction(gemv_qkv_q4_k_q8)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvQkvQ4KQ6KQ8, _module, "gemv_qkv_q4k_q6k_q8"), "ModuleGetFunction(gemv_qkv_q4k_q6k_q8)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvQ4KQ8Swiglu, _module, "gemv_q4_k_q8_swiglu"), "ModuleGetFunction(gemv_q4_k_q8_swiglu)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvQ5KQ8, _module, "gemv_q5_k_q8"), "ModuleGetFunction(gemv_q5_k_q8)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvQ6KQ8, _module, "gemv_q6_k_q8"), "ModuleGetFunction(gemv_q6_k_q8)");
@@ -478,9 +487,20 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmQ6KMmaQ8, _module, "gemm_q6_k_mma_q8"), "ModuleGetFunction(gemm_q6_k_mma_q8)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmQ8_0MmaQ8, _module, "gemm_q8_0_mma_q8"), "ModuleGetFunction(gemm_q8_0_mma_q8)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnQuantQ8_KBatch, _module, "quantize_q8_k_batch"), "ModuleGetFunction(quantize_q8_k_batch)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnRmsNormQ8_KBatch, _module, "rms_norm_q8_k_batch"), "ModuleGetFunction(rms_norm_q8_k_batch)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnSwigluQ8_KBatch, _module, "swiglu_q8_k_batch"), "ModuleGetFunction(swiglu_q8_k_batch)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmQ4KMmaQ8K, _module, "gemm_q4_k_mma_q8k"), "ModuleGetFunction(gemm_q4_k_mma_q8k)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmQ5KMmaQ8K, _module, "gemm_q5_k_mma_q8k"), "ModuleGetFunction(gemm_q5_k_mma_q8k)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmQ6KMmaQ8K, _module, "gemm_q6_k_mma_q8k"), "ModuleGetFunction(gemm_q6_k_mma_q8k)");
+            if (_gpu.ComputeCapability.Major >= 8)
+            {
+                CuDriver.Check(CuDriver.FuncSetAttribute(_fnGemmQ4KMmaQ8K, CuDriver.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_MEMORY_SIZE, 36352), "FuncSetAttr(q4k_q8k, smem)");
+                CuDriver.Check(CuDriver.FuncSetAttribute(_fnGemmQ4KMmaQ8K, CuDriver.CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVE_OUT, 100), "FuncSetAttr(q4k_q8k, carve)");
+                CuDriver.Check(CuDriver.FuncSetAttribute(_fnGemmQ5KMmaQ8K, CuDriver.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_MEMORY_SIZE, 36352), "FuncSetAttr(q5k_q8k, smem)");
+                CuDriver.Check(CuDriver.FuncSetAttribute(_fnGemmQ5KMmaQ8K, CuDriver.CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVE_OUT, 100), "FuncSetAttr(q5k_q8k, carve)");
+                CuDriver.Check(CuDriver.FuncSetAttribute(_fnGemmQ6KMmaQ8K, CuDriver.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_MEMORY_SIZE, 33280), "FuncSetAttr(q6k_q8k, smem)");
+                CuDriver.Check(CuDriver.FuncSetAttribute(_fnGemmQ6KMmaQ8K, CuDriver.CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVE_OUT, 100), "FuncSetAttr(q6k_q8k, carve)");
+            }
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnF32ToF16Batch, _module, "f32_to_f16_batch"), "ModuleGetFunction(f32_to_f16_batch)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnDequantQ4KToF16, _module, "dequant_q4_k_to_f16"), "ModuleGetFunction(dequant_q4_k_to_f16)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnDequantQ5KToF16, _module, "dequant_q5_k_to_f16"), "ModuleGetFunction(dequant_q5_k_to_f16)");
@@ -514,6 +534,7 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnAttentionGqaBatch, _module, "attention_gqa_batch"), "ModuleGetFunction(attention_gqa_batch)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnAttentionGqaBatchF16, _module, "attention_gqa_batch_f16"), "ModuleGetFunction(attention_gqa_batch_f16)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnAttentionGqaBatchF16Flash, _module, "attention_gqa_batch_f16_flash"), "ModuleGetFunction(attention_gqa_batch_f16_flash)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnAttentionGqaBatchF16Mma, _module, "attention_gqa_batch_f16_mma"), "ModuleGetFunction(attention_gqa_batch_f16_mma)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnAttentionGqaBatchFp8, _module, "attention_gqa_batch_fp8"), "ModuleGetFunction(attention_gqa_batch_fp8)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnAttentionGqaBatchQ4_0, _module, "attention_gqa_batch_q4_0"), "ModuleGetFunction(attention_gqa_batch_q4_0)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedKvStoreF16, _module, "paged_kv_cache_store_f16_kernel"), "ModuleGetFunction(paged_kv_cache_store_f16_kernel)");
@@ -758,6 +779,10 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
 
             sw.Stop();
             GlacierDiagnostics.LogInformation($"   Weights uploaded to GPU VRAM in {sw.ElapsedMilliseconds} ms ({sw.Elapsed.TotalSeconds:F2} s)!");
+            if (Environment.GetEnvironmentVariable("GLACIER_CUDA_PROFILE") == "1")
+            {
+                RunCudaProfileBreakdown();
+            }
         }
         catch
         {

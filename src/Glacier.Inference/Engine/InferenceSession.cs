@@ -1024,7 +1024,7 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
         if (EnablePrefixCache && snapBytes > 0 && snapBytes <= _prefixCache.MaxBytes && _pipelineSession == null)
         {
             int boundary = PromptPrefixCache.FindSystemBoundary(promptTokens, _tokenizer);
-            if (boundary > reuseLen && boundary < promptTokens.Length)
+            if (boundary - reuseLen >= 64 && boundary < promptTokens.Length)
             {
                 ForwardBatchRange(promptTokens.Slice(reuseLen, boundary - reuseLen), reuseLen, computeLogits: false, ct);
                 TrySavePrefixCheckpoint();

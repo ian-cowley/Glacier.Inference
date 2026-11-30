@@ -34,12 +34,40 @@ void main() {
         uint seqLen = pc.startPos + b + 1u;
         uint qBase = (b * pc.nQ + h) * pc.headDim;
         uint d0 = lane * 4u;
+        float log2Scale = pc.scale * 1.4426950408889634;
+
+        if (pc.headDim == 128u) {
+            vec4 qv0 = vec4(qOut[qBase + d0], qOut[qBase + d0 + 1u], qOut[qBase + d0 + 2u], qOut[qBase + d0 + 3u]) * log2Scale;
+            float m = -1e30;
+            float l = 0.0;
+            vec4 acc0 = vec4(0.0);
+            for (uint t = 0u; t < seqLen; t++) {
+                uint rowBase = kBase + t * 128u + d0;
+                vec4 k0 = vec4(float(kCache[rowBase]), float(kCache[rowBase + 1u]), float(kCache[rowBase + 2u]), float(kCache[rowBase + 3u]));
+                float s = subgroupAdd(dot(qv0, k0));
+
+                float mNew = max(m, s);
+                float alpha = exp2(m - mNew);
+                float p = exp2(s - mNew);
+                l = l * alpha + p;
+                vec4 v0 = vec4(float(vCache[rowBase]), float(vCache[rowBase + 1u]), float(vCache[rowBase + 2u]), float(vCache[rowBase + 3u]));
+                acc0 = acc0 * alpha + p * v0;
+                m = mNew;
+            }
+            vec4 o0 = acc0 * (1.0 / l);
+            outBuf[qBase + d0 + 0u] = o0.x;
+            outBuf[qBase + d0 + 1u] = o0.y;
+            outBuf[qBase + d0 + 2u] = o0.z;
+            outBuf[qBase + d0 + 3u] = o0.w;
+            return;
+        }
+
         uint d1 = d0 + 128u;
         bool has0 = d0 < pc.headDim;
         bool has1 = d1 < pc.headDim;
 
-        vec4 qv0 = has0 ? vec4(qOut[qBase + d0], qOut[qBase + d0 + 1u], qOut[qBase + d0 + 2u], qOut[qBase + d0 + 3u]) * pc.scale : vec4(0.0);
-        vec4 qv1 = has1 ? vec4(qOut[qBase + d1], qOut[qBase + d1 + 1u], qOut[qBase + d1 + 2u], qOut[qBase + d1 + 3u]) * pc.scale : vec4(0.0);
+        vec4 qv0 = has0 ? vec4(qOut[qBase + d0], qOut[qBase + d0 + 1u], qOut[qBase + d0 + 2u], qOut[qBase + d0 + 3u]) * log2Scale : vec4(0.0);
+        vec4 qv1 = has1 ? vec4(qOut[qBase + d1], qOut[qBase + d1 + 1u], qOut[qBase + d1 + 2u], qOut[qBase + d1 + 3u]) * log2Scale : vec4(0.0);
 
         float m = -1e30;
         float l = 0.0;
@@ -59,8 +87,8 @@ void main() {
             float s = subgroupAdd(part);
 
             float mNew = max(m, s);
-            float alpha = exp(m - mNew);
-            float p = exp(s - mNew);
+            float alpha = exp2(m - mNew);
+            float p = exp2(s - mNew);
             l = l * alpha + p;
             if (has0) {
                 vec4 v0 = vec4(float(vCache[rowBase + d0]), float(vCache[rowBase + d0 + 1u]), float(vCache[rowBase + d0 + 2u]), float(vCache[rowBase + d0 + 3u]));

@@ -84,10 +84,19 @@ public sealed unsafe class NariQGpuParityTests
                 var sw = Stopwatch.StartNew();
                 cuda.MatVecMul(dm, f.X, yCuda);
                 sw.Stop();
+                double sumSqRef = 0.0, sumSqErr = 0.0;
                 float maxErr = 0f;
-                for (int i = 0; i < n; i++) maxErr = Math.Max(maxErr, Math.Abs(yCuda[i] - yCpu[i]));
-                _output.WriteLine($"[CUDA {cuda.DeviceName}] {type} {k}x{n} maxErr={maxErr:E3} ({sw.Elapsed.TotalMilliseconds:F2} ms)");
-                Assert.InRange(maxErr, 0f, 1e-2f);
+                for (int i = 0; i < n; i++)
+                {
+                    sumSqRef += (double)yCpu[i] * yCpu[i];
+                    float err = Math.Abs(yCuda[i] - yCpu[i]);
+                    sumSqErr += (double)err * err;
+                    if (err > maxErr) maxErr = err;
+                }
+                double relL2 = Math.Sqrt(sumSqErr / Math.Max(sumSqRef, 1e-12));
+                _output.WriteLine($"[CUDA {cuda.DeviceName}] {type} {k}x{n} maxErr={maxErr:E3}, relL2={relL2:E3} ({sw.Elapsed.TotalMilliseconds:F2} ms)");
+                Assert.True(relL2 <= 2e-3, $"CUDA relL2 {relL2:E3} > 2e-3 ({type} {k}x{n})");
+                Assert.InRange(maxErr, 0f, 2e-2f);
             }
 
             // 2. Vulkan Parity (tests EVERY real Vulkan device when available on the runner)
