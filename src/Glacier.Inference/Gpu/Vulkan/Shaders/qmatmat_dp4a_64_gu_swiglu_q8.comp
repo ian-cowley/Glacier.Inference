@@ -1,0 +1,699 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Fused Dense Gate + Up + SwiGLU + Q8_1 Quantization Wave32 dp4a GEMM (BM=64, BN=32, 2-stage ping-pong LDS):
+//   y_q8 = quantize_q8_1(silu(WG * x) * (WU * x))
+// Loads X Q8_1 once from global memory/LDS across both Gate and Up weights, computes SwiGLU in registers,
+// and reduces 32-element Q8_1 blocks via 8-lane butterfly subgroupShuffleXor (zero epilogue LDS/barriers).
+// Compile with -DQTYPE=0 (Q4_K), 1 (Q5_K), 2 (Q6_K) via vulkan1.3 (requiredSubgroupSize: 32).
+// Dispatch: gx = (B + 63) / 64, gy = N / 32 (requires (N & 31) == 0), gz = 1, local_size_x = 256.
+#define BM_U 64u
+#define BN_U 32u
+#define X_VEC4_STRIDE 17u
+#define W_VEC4_STRIDE 9u
+#define STAGES 2u
+#define NEXT_STAGE(s) ((s) ^ 1u)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#if QTYPE == 0 || QTYPE == 1
+layout(std430, binding = 0) readonly buffer WG { uvec2 wg2[]; };
+layout(std430, binding = 1) readonly buffer WU { uvec2 wu2[]; };
+#else
+layout(std430, binding = 0) readonly buffer WG { uint wg[]; };
+layout(std430, binding = 1) readonly buffer WU { uint wu[]; };
+#endif
+layout(std430, binding = 2) readonly buffer XQ    { uvec4 xQ4[]; };
+layout(std430, binding = 3) readonly buffer XDS   { vec2 xDS[]; };
+layout(std430, binding = 4) writeonly buffer OXQ  { uint outXQ[]; };
+layout(std430, binding = 5) writeonly buffer OXDS { vec2 outXDS[]; };
+layout(push_constant) uniform PC { uint K; uint N; uint B; } pc;
+
+shared uvec4 sXQ[STAGES][16][X_VEC4_STRIDE];
+shared uvec4 sWG[STAGES][16][W_VEC4_STRIDE];
+shared uvec4 sWU[STAGES][16][W_VEC4_STRIDE];
+shared vec2 sXDS[STAGES][2][BM_U];
+#if QTYPE == 2
+shared float sWScaleG[STAGES][4][BN_U];
+shared float sWScaleU[STAGES][4][BN_U];
+#else
+shared vec2 sWDMG[STAGES][2][BN_U];
+shared vec2 sWDMU[STAGES][2][BN_U];
+#endif
+
+#if QTYPE == 0 || QTYPE == 1
+void scaleMinK(uint j, uint s0, uint s1, uint s2, out float sc, out float mn) {
+    uint sh = (j & 3u) * 8u;
+    if (j < 4u) {
+        sc = float((s0 >> sh) & 63u);
+        mn = float((s1 >> sh) & 63u);
+    } else {
+        uint b2 = s2 >> sh;
+        sc = float((b2 & 15u) | ((s0 >> (sh + 2u)) & 48u));
+        mn = float(((b2 >> 4) & 15u) | ((s1 >> (sh + 2u)) & 48u));
+    }
+}
+#else
+uint wAt(uint rMat, uint o4) {
+    return (rMat == 0u) ? wg[o4] : wu[o4];
+}
+uint u32atM(uint rMat, uint o) {
+    uint i = o >> 2, s = (o & 3u) * 8u;
+    uint a = wAt(rMat, i);
+    return s == 0u ? a : ((a >> s) | (wAt(rMat, i + 1u) << (32u - s)));
+}
+float halfAtM(uint rMat, uint o) {
+    uint i = o >> 2, rem = o & 3u;
+    uint a = wAt(rMat, i);
+    uint v = rem <= 2u ? (a >> (rem * 8u)) : ((a >> 24) | (wAt(rMat, i + 1u) << 8));
+    return unpackHalf2x16(v & 0xFFFFu).x;
+}
+#endif
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint blocksB = (pc.B + BM_U - 1u) / BM_U;
+    uint blocksN = pc.N >> 5;
+
+    uint groupB = clamp(4u, 1u, blocksB);
+    uint tilesPerGroup = groupB * blocksN;
+    uint lin = gl_WorkGroupID.y * blocksB + gl_WorkGroupID.x;
+    uint groupId = lin / tilesPerGroup;
+    uint firstB = groupId * groupB;
+    uint gSize = min(blocksB - firstB, groupB);
+    uint inGroup = lin - groupId * tilesPerGroup;
+    uint ib = firstB + (inGroup % gSize);
+    uint ir = inGroup / gSize;
+
+    uint bBase = ib * BM_U;
+    uint rowBase = ir * BN_U;
+    if (bBase >= pc.B || rowBase >= pc.N) return;
+
+    uint k16 = pc.K >> 4;
+    uint nb32 = pc.K >> 5;
+
+    // Weight loader: threads 0..127 -> WG rows 0..31; threads 128..255 -> WU rows 0..31 (subgroup-uniform rMat)
+    uint rMat = t >> 7;
+    uint rLoc = (t & 127u) >> 2;
+    uint rLocVec = rLoc >> 2;
+    uint rLocComp = rLoc & 3u;
+    uint lane4 = t & 3u;
+    uint row = rowBase + rLoc;
+
+    // X loader coordinates: 64 tokens x 4 uvec4 along K (single uvec4 load per thread)
+    uint xTok = t >> 2;
+    uint xVec4 = t & 3u;
+    uint xQVec = xTok >> 2;
+    uint xQComp = xTok & 3u;
+
+    // Compute grid: tx = 0..7 (32 N-rows -> 4 per thread), ty = 0..31 (64 M-tokens -> 2 per thread)
+    uint tx = t & 7u;
+    uint ty = t >> 3;
+    uint nOff = tx * 4u;
+    uint mOff = ty * 2u;
+    uint xVec = ty >> 1;
+    uint xHalf = ty & 1u;
+
+    float accG[2][4];
+    float accU[2][4];
+    for (uint i = 0u; i < 2u; i++) {
+        for (uint j = 0u; j < 4u; j++) {
+            accG[i][j] = 0.0;
+            accU[i][j] = 0.0;
+        }
+    }
+
+#if QTYPE == 0 || QTYPE == 1
+#define ACC_M_DP4A(ACC, I_IDX, XD, WD, J_IDX) \
+    (ACC)[(I_IDX)][(J_IDX)] = fma((XD).y, (WD).y, (ACC)[(I_IDX)][(J_IDX)])
+#else
+#define ACC_M_DP4A(ACC, I_IDX, XD, WD, J_IDX)
+#endif
+
+#define PREFETCH_X(K_BASE, PXQ, PXDS)                                                          \
+    {                                                                                          \
+        uint blk0_ = (K_BASE) >> 5;                                                            \
+        uint k16Off_ = (K_BASE) >> 4;                                                          \
+        bool valid_ = (bBase + xTok) < pc.B;                                                   \
+        (PXQ) = valid_ ? xQ4[(bBase + xTok) * k16 + k16Off_ + xVec4] : uvec4(0u);              \
+        (PXDS) = (valid_ && xVec4 < 2u) ? xDS[(bBase + xTok) * nb32 + blk0_ + xVec4] : vec2(0.0); \
+    }
+
+#define STORE_X(STAGE, PXQ, PXDS)                                                              \
+    {                                                                                          \
+        uint kBase4_ = xVec4 * 4u;                                                             \
+        sXQ[(STAGE)][kBase4_ + 0u][xQVec][xQComp] = (PXQ).x;                                   \
+        sXQ[(STAGE)][kBase4_ + 1u][xQVec][xQComp] = (PXQ).y;                                   \
+        sXQ[(STAGE)][kBase4_ + 2u][xQVec][xQComp] = (PXQ).z;                                   \
+        sXQ[(STAGE)][kBase4_ + 3u][xQVec][xQComp] = (PXQ).w;                                   \
+        if (xVec4 < 2u) {                                                                      \
+            sXDS[(STAGE)][xVec4][xTok] = (PXDS);                                               \
+        }                                                                                      \
+    }
+
+#if QTYPE == 2
+#define RUN_Q6K_SUB(STAGE, H_IDX, KSUB, SB)                                                    \
+    {                                                                                          \
+        int ciG0 = 0, ciG1 = 0, ciG2 = 0, ciG3 = 0, ciG4 = 0, ciG5 = 0, ciG6 = 0, ciG7 = 0;    \
+        int ciU0 = 0, ciU1 = 0, ciU2 = 0, ciU3 = 0, ciU4 = 0, ciU5 = 0, ciU6 = 0, ciU7 = 0;    \
+        uint kOffS = (H_IDX) * 8u + (KSUB);                                                    \
+        for (uint kk = 0u; kk < 4u; kk++) {                                                    \
+            uint kw = kOffS + kk;                                                              \
+            uvec4 av4 = sXQ[(STAGE)][kw][xVec];                                                \
+            uvec2 av = (xHalf == 0u) ? av4.xy : av4.zw;                                        \
+            uvec4 bvG = sWG[(STAGE)][kw][tx];                                                  \
+            uvec4 bvU = sWU[(STAGE)][kw][tx];                                                  \
+            int a0 = int(av.x), a1 = int(av.y);                                                \
+            ciG0 += dotPacked4x8EXT(a0, int(bvG.x)); ciG1 += dotPacked4x8EXT(a0, int(bvG.y));   \
+            ciG2 += dotPacked4x8EXT(a0, int(bvG.z)); ciG3 += dotPacked4x8EXT(a0, int(bvG.w));   \
+            ciG4 += dotPacked4x8EXT(a1, int(bvG.x)); ciG5 += dotPacked4x8EXT(a1, int(bvG.y));   \
+            ciG6 += dotPacked4x8EXT(a1, int(bvG.z)); ciG7 += dotPacked4x8EXT(a1, int(bvG.w));   \
+            ciU0 += dotPacked4x8EXT(a0, int(bvU.x)); ciU1 += dotPacked4x8EXT(a0, int(bvU.y));   \
+            ciU2 += dotPacked4x8EXT(a0, int(bvU.z)); ciU3 += dotPacked4x8EXT(a0, int(bvU.w));   \
+            ciU4 += dotPacked4x8EXT(a1, int(bvU.x)); ciU5 += dotPacked4x8EXT(a1, int(bvU.y));   \
+            ciU6 += dotPacked4x8EXT(a1, int(bvU.z)); ciU7 += dotPacked4x8EXT(a1, int(bvU.w));   \
+        }                                                                                      \
+        float xd0 = sXDS[(STAGE)][(H_IDX)][mOff + 0u].x;                                       \
+        float xd1 = sXDS[(STAGE)][(H_IDX)][mOff + 1u].x;                                       \
+        float g0 = sWScaleG[(STAGE)][(SB)][nOff + 0u], g1 = sWScaleG[(STAGE)][(SB)][nOff + 1u]; \
+        float g2 = sWScaleG[(STAGE)][(SB)][nOff + 2u], g3 = sWScaleG[(STAGE)][(SB)][nOff + 3u]; \
+        accG[0][0] = fma(float(ciG0), xd0 * g0, accG[0][0]);                                   \
+        accG[0][1] = fma(float(ciG1), xd0 * g1, accG[0][1]);                                   \
+        accG[0][2] = fma(float(ciG2), xd0 * g2, accG[0][2]);                                   \
+        accG[0][3] = fma(float(ciG3), xd0 * g3, accG[0][3]);                                   \
+        accG[1][0] = fma(float(ciG4), xd1 * g0, accG[1][0]);                                   \
+        accG[1][1] = fma(float(ciG5), xd1 * g1, accG[1][1]);                                   \
+        accG[1][2] = fma(float(ciG6), xd1 * g2, accG[1][2]);                                   \
+        accG[1][3] = fma(float(ciG7), xd1 * g3, accG[1][3]);                                   \
+        float u0 = sWScaleU[(STAGE)][(SB)][nOff + 0u], u1 = sWScaleU[(STAGE)][(SB)][nOff + 1u]; \
+        float u2 = sWScaleU[(STAGE)][(SB)][nOff + 2u], u3 = sWScaleU[(STAGE)][(SB)][nOff + 3u]; \
+        accU[0][0] = fma(float(ciU0), xd0 * u0, accU[0][0]);                                   \
+        accU[0][1] = fma(float(ciU1), xd0 * u1, accU[0][1]);                                   \
+        accU[0][2] = fma(float(ciU2), xd0 * u2, accU[0][2]);                                   \
+        accU[0][3] = fma(float(ciU3), xd0 * u3, accU[0][3]);                                   \
+        accU[1][0] = fma(float(ciU4), xd1 * u0, accU[1][0]);                                   \
+        accU[1][1] = fma(float(ciU5), xd1 * u1, accU[1][1]);                                   \
+        accU[1][2] = fma(float(ciU6), xd1 * u2, accU[1][2]);                                   \
+        accU[1][3] = fma(float(ciU7), xd1 * u3, accU[1][3]);                                   \
+    }
+#define RUN_HALF_DP4A_Q6K(STAGE, H_IDX)                                                        \
+    {                                                                                          \
+        uint sb0 = (H_IDX) * 2u;                                                               \
+        uint sb1 = sb0 + 1u;                                                                   \
+        RUN_Q6K_SUB((STAGE), (H_IDX), 0u, sb0)                                                 \
+        RUN_Q6K_SUB((STAGE), (H_IDX), 4u, sb1)                                                 \
+    }
+#else
+#define RUN_HALF_DP4A(STAGE, H_IDX)                                                            \
+    {                                                                                          \
+        uint kOff = (H_IDX) * 8u;                                                              \
+        int ciG0 = 0, ciG1 = 0, ciG2 = 0, ciG3 = 0, ciG4 = 0, ciG5 = 0, ciG6 = 0, ciG7 = 0;    \
+        int ciU0 = 0, ciU1 = 0, ciU2 = 0, ciU3 = 0, ciU4 = 0, ciU5 = 0, ciU6 = 0, ciU7 = 0;    \
+        for (uint kk = 0u; kk < 8u; kk++) {                                                    \
+            uint kw = kOff + kk;                                                               \
+            uvec4 av4 = sXQ[(STAGE)][kw][xVec];                                                \
+            uvec2 av = (xHalf == 0u) ? av4.xy : av4.zw;                                        \
+            uvec4 bvG = sWG[(STAGE)][kw][tx];                                                  \
+            uvec4 bvU = sWU[(STAGE)][kw][tx];                                                  \
+            int a0 = int(av.x), a1 = int(av.y);                                                \
+            ciG0 += dotPacked4x8EXT(a0, int(bvG.x)); ciG1 += dotPacked4x8EXT(a0, int(bvG.y));   \
+            ciG2 += dotPacked4x8EXT(a0, int(bvG.z)); ciG3 += dotPacked4x8EXT(a0, int(bvG.w));   \
+            ciG4 += dotPacked4x8EXT(a1, int(bvG.x)); ciG5 += dotPacked4x8EXT(a1, int(bvG.y));   \
+            ciG6 += dotPacked4x8EXT(a1, int(bvG.z)); ciG7 += dotPacked4x8EXT(a1, int(bvG.w));   \
+            ciU0 += dotPacked4x8EXT(a0, int(bvU.x)); ciU1 += dotPacked4x8EXT(a0, int(bvU.y));   \
+            ciU2 += dotPacked4x8EXT(a0, int(bvU.z)); ciU3 += dotPacked4x8EXT(a0, int(bvU.w));   \
+            ciU4 += dotPacked4x8EXT(a1, int(bvU.x)); ciU5 += dotPacked4x8EXT(a1, int(bvU.y));   \
+            ciU6 += dotPacked4x8EXT(a1, int(bvU.z)); ciU7 += dotPacked4x8EXT(a1, int(bvU.w));   \
+        }                                                                                      \
+        vec2 xds0 = sXDS[(STAGE)][(H_IDX)][mOff + 0u];                                         \
+        vec2 xds1 = sXDS[(STAGE)][(H_IDX)][mOff + 1u];                                         \
+        vec2 wg0 = sWDMG[(STAGE)][(H_IDX)][nOff + 0u], wg1 = sWDMG[(STAGE)][(H_IDX)][nOff + 1u]; \
+        vec2 wg2 = sWDMG[(STAGE)][(H_IDX)][nOff + 2u], wg3 = sWDMG[(STAGE)][(H_IDX)][nOff + 3u]; \
+        accG[0][0] = fma(float(ciG0), xds0.x * wg0.x, accG[0][0]); ACC_M_DP4A(accG, 0, xds0, wg0, 0u); \
+        accG[0][1] = fma(float(ciG1), xds0.x * wg1.x, accG[0][1]); ACC_M_DP4A(accG, 0, xds0, wg1, 1u); \
+        accG[0][2] = fma(float(ciG2), xds0.x * wg2.x, accG[0][2]); ACC_M_DP4A(accG, 0, xds0, wg2, 2u); \
+        accG[0][3] = fma(float(ciG3), xds0.x * wg3.x, accG[0][3]); ACC_M_DP4A(accG, 0, xds0, wg3, 3u); \
+        accG[1][0] = fma(float(ciG4), xds1.x * wg0.x, accG[1][0]); ACC_M_DP4A(accG, 1, xds1, wg0, 0u); \
+        accG[1][1] = fma(float(ciG5), xds1.x * wg1.x, accG[1][1]); ACC_M_DP4A(accG, 1, xds1, wg1, 1u); \
+        accG[1][2] = fma(float(ciG6), xds1.x * wg2.x, accG[1][2]); ACC_M_DP4A(accG, 1, xds1, wg2, 2u); \
+        accG[1][3] = fma(float(ciG7), xds1.x * wg3.x, accG[1][3]); ACC_M_DP4A(accG, 1, xds1, wg3, 3u); \
+        vec2 wu0 = sWDMU[(STAGE)][(H_IDX)][nOff + 0u], wu1 = sWDMU[(STAGE)][(H_IDX)][nOff + 1u]; \
+        vec2 wu2 = sWDMU[(STAGE)][(H_IDX)][nOff + 2u], wu3 = sWDMU[(STAGE)][(H_IDX)][nOff + 3u]; \
+        accU[0][0] = fma(float(ciU0), xds0.x * wu0.x, accU[0][0]); ACC_M_DP4A(accU, 0, xds0, wu0, 0u); \
+        accU[0][1] = fma(float(ciU1), xds0.x * wu1.x, accU[0][1]); ACC_M_DP4A(accU, 0, xds0, wu1, 1u); \
+        accU[0][2] = fma(float(ciU2), xds0.x * wu2.x, accU[0][2]); ACC_M_DP4A(accU, 0, xds0, wu2, 2u); \
+        accU[0][3] = fma(float(ciU3), xds0.x * wu3.x, accU[0][3]); ACC_M_DP4A(accU, 0, xds0, wu3, 3u); \
+        accU[1][0] = fma(float(ciU4), xds1.x * wu0.x, accU[1][0]); ACC_M_DP4A(accU, 1, xds1, wu0, 0u); \
+        accU[1][1] = fma(float(ciU5), xds1.x * wu1.x, accU[1][1]); ACC_M_DP4A(accU, 1, xds1, wu1, 1u); \
+        accU[1][2] = fma(float(ciU6), xds1.x * wu2.x, accU[1][2]); ACC_M_DP4A(accU, 1, xds1, wu2, 2u); \
+        accU[1][3] = fma(float(ciU7), xds1.x * wu3.x, accU[1][3]); ACC_M_DP4A(accU, 1, xds1, wu3, 3u); \
+    }
+#endif
+
+    uvec4 pxq, nxq;
+    vec2 pxds, nxds;
+    uint stage = 0u;
+
+#if QTYPE == 0
+    uint nb = pc.K >> 8;
+    uint totalTiles = nb * 4u;
+    uint sgRowBase = gl_SubgroupInvocationID & ~3u;
+    uint curWi2 = (row * nb) * 18u;
+    uint curHdr = 0u;
+    uvec2 pq = uvec2(0u);
+    if (row < pc.N) {
+        uvec2 hw = (rMat == 0u) ? wg2[curWi2 + (lane4 >> 1)] : wu2[curWi2 + (lane4 >> 1)];
+        curHdr = ((lane4 & 1u) == 0u) ? hw.x : hw.y;
+        pq = (rMat == 0u) ? wg2[curWi2 + 2u + lane4] : wu2[curWi2 + 2u + lane4];
+    }
+    PREFETCH_X(0u, pxq, pxds);
+    STORE_X(0u, pxq, pxds);
+    uint q0 = (row < pc.N) ? (pq.x & 0x0F0F0F0Fu) : 0u;
+    uint q1 = (row < pc.N) ? (pq.y & 0x0F0F0F0Fu) : 0u;
+    uint q2 = (row < pc.N) ? ((pq.x >> 4) & 0x0F0F0F0Fu) : 0u;
+    uint q3 = (row < pc.N) ? ((pq.y >> 4) & 0x0F0F0F0Fu) : 0u;
+    if (rMat == 0u) {
+        sWG[0u][lane4 * 2u + 0u][rLocVec][rLocComp] = q0;
+        sWG[0u][lane4 * 2u + 1u][rLocVec][rLocComp] = q1;
+        sWG[0u][8u + lane4 * 2u + 0u][rLocVec][rLocComp] = q2;
+        sWG[0u][8u + lane4 * 2u + 1u][rLocVec][rLocComp] = q3;
+    } else {
+        sWU[0u][lane4 * 2u + 0u][rLocVec][rLocComp] = q0;
+        sWU[0u][lane4 * 2u + 1u][rLocVec][rLocComp] = q1;
+        sWU[0u][8u + lane4 * 2u + 0u][rLocVec][rLocComp] = q2;
+        sWU[0u][8u + lane4 * 2u + 1u][rLocVec][rLocComp] = q3;
+    }
+    vec2 dm0 = unpackHalf2x16(subgroupShuffle(curHdr, sgRowBase + 0u));
+    uint s0_0 = subgroupShuffle(curHdr, sgRowBase + 1u);
+    uint s1_0 = subgroupShuffle(curHdr, sgRowBase + 2u);
+    uint s2_0 = subgroupShuffle(curHdr, sgRowBase + 3u);
+    if (lane4 < 2u) {
+        vec2 vdm = vec2(0.0);
+        if (row < pc.N) {
+            float sc, mn;
+            scaleMinK(lane4, s0_0, s1_0, s2_0, sc, mn);
+            vdm = vec2(dm0.x * sc, -(dm0.y * mn));
+        }
+        if (rMat == 0u) sWDMG[0u][lane4][rLoc] = vdm;
+        else sWDMU[0u][lane4][rLoc] = vdm;
+    }
+    barrier();
+
+    for (uint tile = 0u; tile < totalTiles; tile++) {
+        bool hasNext = (tile + 1u) < totalTiles;
+        uint nextHdr = curHdr;
+        uvec2 nq = uvec2(0u);
+        uint nextG = 0u;
+        if (hasNext) {
+            uint nt = tile + 1u;
+            uint nBlk = nt >> 2;
+            nextG = nt & 3u;
+            uint nWi2 = (row * nb + nBlk) * 18u;
+            if (nextG == 0u && row < pc.N) {
+                uvec2 hw = (rMat == 0u) ? wg2[nWi2 + (lane4 >> 1)] : wu2[nWi2 + (lane4 >> 1)];
+                nextHdr = ((lane4 & 1u) == 0u) ? hw.x : hw.y;
+            }
+            if (row < pc.N) {
+                nq = (rMat == 0u) ? wg2[nWi2 + 2u + nextG * 4u + lane4] : wu2[nWi2 + 2u + nextG * 4u + lane4];
+            }
+            PREFETCH_X(nt * 64u, nxq, nxds);
+        }
+
+        RUN_HALF_DP4A(stage, 0u);
+        RUN_HALF_DP4A(stage, 1u);
+
+        if (hasNext) {
+            uint nextStage = NEXT_STAGE(stage);
+            STORE_X(nextStage, nxq, nxds);
+            uint nq0 = (row < pc.N) ? (nq.x & 0x0F0F0F0Fu) : 0u;
+            uint nq1 = (row < pc.N) ? (nq.y & 0x0F0F0F0Fu) : 0u;
+            uint nq2 = (row < pc.N) ? ((nq.x >> 4) & 0x0F0F0F0Fu) : 0u;
+            uint nq3 = (row < pc.N) ? ((nq.y >> 4) & 0x0F0F0F0Fu) : 0u;
+            if (rMat == 0u) {
+                sWG[nextStage][lane4 * 2u + 0u][rLocVec][rLocComp] = nq0;
+                sWG[nextStage][lane4 * 2u + 1u][rLocVec][rLocComp] = nq1;
+                sWG[nextStage][8u + lane4 * 2u + 0u][rLocVec][rLocComp] = nq2;
+                sWG[nextStage][8u + lane4 * 2u + 1u][rLocVec][rLocComp] = nq3;
+            } else {
+                sWU[nextStage][lane4 * 2u + 0u][rLocVec][rLocComp] = nq0;
+                sWU[nextStage][lane4 * 2u + 1u][rLocVec][rLocComp] = nq1;
+                sWU[nextStage][8u + lane4 * 2u + 0u][rLocVec][rLocComp] = nq2;
+                sWU[nextStage][8u + lane4 * 2u + 1u][rLocVec][rLocComp] = nq3;
+            }
+            curHdr = nextHdr;
+            vec2 dm = unpackHalf2x16(subgroupShuffle(curHdr, sgRowBase + 0u));
+            uint s0 = subgroupShuffle(curHdr, sgRowBase + 1u);
+            uint s1 = subgroupShuffle(curHdr, sgRowBase + 2u);
+            uint s2 = subgroupShuffle(curHdr, sgRowBase + 3u);
+            if (lane4 < 2u) {
+                vec2 vdm = vec2(0.0);
+                if (row < pc.N) {
+                    float sc, mn;
+                    scaleMinK(2u * nextG + lane4, s0, s1, s2, sc, mn);
+                    vdm = vec2(dm.x * sc, -(dm.y * mn));
+                }
+                if (rMat == 0u) sWDMG[nextStage][lane4][rLoc] = vdm;
+                else sWDMU[nextStage][lane4][rLoc] = vdm;
+            }
+            barrier();
+            stage = nextStage;
+        }
+    }
+
+#elif QTYPE == 1
+    uint nb = pc.K >> 8;
+    uint totalTiles = nb * 4u;
+    uint sgRowBase = gl_SubgroupInvocationID & ~3u;
+    uint curWi2 = (row * nb) * 22u;
+    uint curHdr = 0u;
+    uvec2 curHb = uvec2(0u);
+    uvec2 pq = uvec2(0u);
+    if (row < pc.N) {
+        uvec2 hw = (rMat == 0u) ? wg2[curWi2 + (lane4 >> 1)] : wu2[curWi2 + (lane4 >> 1)];
+        curHdr = ((lane4 & 1u) == 0u) ? hw.x : hw.y;
+        curHb = (rMat == 0u) ? wg2[curWi2 + 2u + lane4] : wu2[curWi2 + 2u + lane4];
+        pq = (rMat == 0u) ? wg2[curWi2 + 6u + lane4] : wu2[curWi2 + 6u + lane4];
+    }
+    PREFETCH_X(0u, pxq, pxds);
+    STORE_X(0u, pxq, pxds);
+    uint q0 = (row < pc.N) ? ((pq.x & 0x0F0F0F0Fu) | ((curHb.x & 0x01010101u) << 4)) : 0u;
+    uint q1 = (row < pc.N) ? ((pq.y & 0x0F0F0F0Fu) | ((curHb.y & 0x01010101u) << 4)) : 0u;
+    uint q2 = (row < pc.N) ? (((pq.x >> 4) & 0x0F0F0F0Fu) | (((curHb.x >> 1) & 0x01010101u) << 4)) : 0u;
+    uint q3 = (row < pc.N) ? (((pq.y >> 4) & 0x0F0F0F0Fu) | (((curHb.y >> 1) & 0x01010101u) << 4)) : 0u;
+    if (rMat == 0u) {
+        sWG[0u][lane4 * 2u + 0u][rLocVec][rLocComp] = q0;
+        sWG[0u][lane4 * 2u + 1u][rLocVec][rLocComp] = q1;
+        sWG[0u][8u + lane4 * 2u + 0u][rLocVec][rLocComp] = q2;
+        sWG[0u][8u + lane4 * 2u + 1u][rLocVec][rLocComp] = q3;
+    } else {
+        sWU[0u][lane4 * 2u + 0u][rLocVec][rLocComp] = q0;
+        sWU[0u][lane4 * 2u + 1u][rLocVec][rLocComp] = q1;
+        sWU[0u][8u + lane4 * 2u + 0u][rLocVec][rLocComp] = q2;
+        sWU[0u][8u + lane4 * 2u + 1u][rLocVec][rLocComp] = q3;
+    }
+    vec2 dm0 = unpackHalf2x16(subgroupShuffle(curHdr, sgRowBase + 0u));
+    uint s0_0 = subgroupShuffle(curHdr, sgRowBase + 1u);
+    uint s1_0 = subgroupShuffle(curHdr, sgRowBase + 2u);
+    uint s2_0 = subgroupShuffle(curHdr, sgRowBase + 3u);
+    if (lane4 < 2u) {
+        vec2 vdm = vec2(0.0);
+        if (row < pc.N) {
+            float sc, mn;
+            scaleMinK(lane4, s0_0, s1_0, s2_0, sc, mn);
+            vdm = vec2(dm0.x * sc, -(dm0.y * mn));
+        }
+        if (rMat == 0u) sWDMG[0u][lane4][rLoc] = vdm;
+        else sWDMU[0u][lane4][rLoc] = vdm;
+    }
+    barrier();
+
+    for (uint tile = 0u; tile < totalTiles; tile++) {
+        bool hasNext = (tile + 1u) < totalTiles;
+        uint nextHdr = curHdr;
+        uvec2 nextHb = curHb;
+        uvec2 nq = uvec2(0u);
+        uint nextG = 0u;
+        if (hasNext) {
+            uint nt = tile + 1u;
+            uint nBlk = nt >> 2;
+            nextG = nt & 3u;
+            uint nWi2 = (row * nb + nBlk) * 22u;
+            if (nextG == 0u && row < pc.N) {
+                uvec2 hw = (rMat == 0u) ? wg2[nWi2 + (lane4 >> 1)] : wu2[nWi2 + (lane4 >> 1)];
+                nextHdr = ((lane4 & 1u) == 0u) ? hw.x : hw.y;
+                nextHb = (rMat == 0u) ? wg2[nWi2 + 2u + lane4] : wu2[nWi2 + 2u + lane4];
+            }
+            if (row < pc.N) {
+                nq = (rMat == 0u) ? wg2[nWi2 + 6u + nextG * 4u + lane4] : wu2[nWi2 + 6u + nextG * 4u + lane4];
+            }
+            PREFETCH_X(nt * 64u, nxq, nxds);
+        }
+
+        RUN_HALF_DP4A(stage, 0u);
+        RUN_HALF_DP4A(stage, 1u);
+
+        if (hasNext) {
+            uint nextStage = NEXT_STAGE(stage);
+            STORE_X(nextStage, nxq, nxds);
+            curHdr = nextHdr;
+            curHb = nextHb;
+            uint sl = 2u * nextG, sh = 2u * nextG + 1u;
+            uint nq0 = (row < pc.N) ? ((nq.x & 0x0F0F0F0Fu) | (((curHb.x >> sl) & 0x01010101u) << 4)) : 0u;
+            uint nq1 = (row < pc.N) ? ((nq.y & 0x0F0F0F0Fu) | (((curHb.y >> sl) & 0x01010101u) << 4)) : 0u;
+            uint nq2 = (row < pc.N) ? (((nq.x >> 4) & 0x0F0F0F0Fu) | (((curHb.x >> sh) & 0x01010101u) << 4)) : 0u;
+            uint nq3 = (row < pc.N) ? (((nq.y >> 4) & 0x0F0F0F0Fu) | (((curHb.y >> sh) & 0x01010101u) << 4)) : 0u;
+            if (rMat == 0u) {
+                sWG[nextStage][lane4 * 2u + 0u][rLocVec][rLocComp] = nq0;
+                sWG[nextStage][lane4 * 2u + 1u][rLocVec][rLocComp] = nq1;
+                sWG[nextStage][8u + lane4 * 2u + 0u][rLocVec][rLocComp] = nq2;
+                sWG[nextStage][8u + lane4 * 2u + 1u][rLocVec][rLocComp] = nq3;
+            } else {
+                sWU[nextStage][lane4 * 2u + 0u][rLocVec][rLocComp] = nq0;
+                sWU[nextStage][lane4 * 2u + 1u][rLocVec][rLocComp] = nq1;
+                sWU[nextStage][8u + lane4 * 2u + 0u][rLocVec][rLocComp] = nq2;
+                sWU[nextStage][8u + lane4 * 2u + 1u][rLocVec][rLocComp] = nq3;
+            }
+            vec2 dm = unpackHalf2x16(subgroupShuffle(curHdr, sgRowBase + 0u));
+            uint s0 = subgroupShuffle(curHdr, sgRowBase + 1u);
+            uint s1 = subgroupShuffle(curHdr, sgRowBase + 2u);
+            uint s2 = subgroupShuffle(curHdr, sgRowBase + 3u);
+            if (lane4 < 2u) {
+                vec2 vdm = vec2(0.0);
+                if (row < pc.N) {
+                    float sc, mn;
+                    scaleMinK(2u * nextG + lane4, s0, s1, s2, sc, mn);
+                    vdm = vec2(dm.x * sc, -(dm.y * mn));
+                }
+                if (rMat == 0u) sWDMG[nextStage][lane4][rLoc] = vdm;
+                else sWDMU[nextStage][lane4][rLoc] = vdm;
+            }
+            barrier();
+            stage = nextStage;
+        }
+    }
+
+#elif QTYPE == 2
+    uint nb = pc.K >> 8;
+    uint totalTiles = nb * 4u;
+    bool evenNb = (nb & 1u) == 0u;
+    uint halfK = lane4 >> 1;
+    uint sub2 = lane4 & 1u;
+    uint wOff = halfK * 4u + sub2 * 2u;
+    uint curBo = (row * nb) * 210u;
+    float curD = 0.0;
+    uint curScW0 = 0u, curScW1 = 0u, curQh0 = 0u, curQh1 = 0u, curQlA0 = 0u, curQlA1 = 0u, curQlC0 = 0u, curQlC1 = 0u;
+    if (row < pc.N) {
+        if (evenNb) curD = unpackHalf2x16(wAt(rMat, (curBo >> 2) + 52u)).x;
+        else curD = halfAtM(rMat, curBo + 208u);
+        uint laneOff = halfK * 4u + sub2 * 2u;
+        if (evenNb) {
+            uint b4 = curBo >> 2;
+            curScW0 = wAt(rMat, b4 + 48u); curScW1 = wAt(rMat, b4 + 49u);
+            curQh0 = wAt(rMat, b4 + 32u + laneOff); curQh1 = wAt(rMat, b4 + 33u + laneOff);
+            curQlA0 = wAt(rMat, b4 + laneOff); curQlA1 = wAt(rMat, b4 + 1u + laneOff);
+            curQlC0 = wAt(rMat, b4 + 8u + laneOff); curQlC1 = wAt(rMat, b4 + 9u + laneOff);
+        } else {
+            curScW0 = u32atM(rMat, curBo + 192u); curScW1 = u32atM(rMat, curBo + 196u);
+            curQh0 = u32atM(rMat, curBo + 128u + laneOff * 4u); curQh1 = u32atM(rMat, curBo + 132u + laneOff * 4u);
+            curQlA0 = u32atM(rMat, curBo + laneOff * 4u); curQlA1 = u32atM(rMat, curBo + 4u + laneOff * 4u);
+            curQlC0 = u32atM(rMat, curBo + 32u + laneOff * 4u); curQlC1 = u32atM(rMat, curBo + 36u + laneOff * 4u);
+        }
+    }
+    PREFETCH_X(0u, pxq, pxds);
+    STORE_X(0u, pxq, pxds);
+    uint q00 = 0u, q01 = 0u, q10 = 0u, q11 = 0u;
+    float scA = 0.0, scB = 0.0;
+    if (row < pc.N) {
+        uint v00 = (curQlA0 & 0x0F0F0F0Fu) | ((curQh0 & 0x03030303u) << 4);
+        uint v01 = (curQlA1 & 0x0F0F0F0Fu) | ((curQh1 & 0x03030303u) << 4);
+        q00 = ((v00 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+        q01 = ((v01 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+        uint v10 = (curQlC0 & 0x0F0F0F0Fu) | (((curQh0 >> 2) & 0x03030303u) << 4);
+        uint v11 = (curQlC1 & 0x0F0F0F0Fu) | (((curQh1 >> 2) & 0x03030303u) << 4);
+        q10 = ((v10 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+        q11 = ((v11 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+        if (sub2 == 0u) {
+            scA = curD * float(bitfieldExtract(int(curScW0), int(halfK * 8u), 8));
+            scB = curD * float(bitfieldExtract(int(curScW0), int((2u + halfK) * 8u), 8));
+        }
+    }
+    if (rMat == 0u) {
+        sWG[0u][wOff + 0u][rLocVec][rLocComp] = q00;
+        sWG[0u][wOff + 1u][rLocVec][rLocComp] = q01;
+        sWG[0u][8u + wOff + 0u][rLocVec][rLocComp] = q10;
+        sWG[0u][8u + wOff + 1u][rLocVec][rLocComp] = q11;
+        if (sub2 == 0u) {
+            sWScaleG[0u][halfK][rLoc] = scA;
+            sWScaleG[0u][2u + halfK][rLoc] = scB;
+        }
+    } else {
+        sWU[0u][wOff + 0u][rLocVec][rLocComp] = q00;
+        sWU[0u][wOff + 1u][rLocVec][rLocComp] = q01;
+        sWU[0u][8u + wOff + 0u][rLocVec][rLocComp] = q10;
+        sWU[0u][8u + wOff + 1u][rLocVec][rLocComp] = q11;
+        if (sub2 == 0u) {
+            sWScaleU[0u][halfK][rLoc] = scA;
+            sWScaleU[0u][2u + halfK][rLoc] = scB;
+        }
+    }
+    barrier();
+
+    for (uint tile = 0u; tile < totalTiles; tile++) {
+        bool hasNext = (tile + 1u) < totalTiles;
+        float nD = curD;
+        uint nScW0 = curScW0, nScW1 = curScW1, nQh0 = curQh0, nQh1 = curQh1, nQlA0 = curQlA0, nQlA1 = curQlA1, nQlC0 = curQlC0, nQlC1 = curQlC1;
+        uint nHi = 0u;
+        if (hasNext) {
+            uint nt = tile + 1u;
+            uint nBlk = nt >> 2;
+            uint nHalf = (nt >> 1) & 1u;
+            nHi = nt & 1u;
+            if (nHi == 0u && row < pc.N) {
+                uint bo = (row * nb + nBlk) * 210u;
+                bool blkEven = evenNb && ((nBlk & 1u) == 0u);
+                bool blkOdd  = evenNb && ((nBlk & 1u) == 1u);
+                if (nHalf == 0u) {
+                    if (blkEven) nD = unpackHalf2x16(wAt(rMat, (bo >> 2) + 52u)).x;
+                    else if (blkOdd) nD = unpackHalf2x16(wAt(rMat, ((bo - 2u) >> 2) + 52u)).y;
+                    else nD = halfAtM(rMat, bo + 208u);
+                }
+                uint laneOff = halfK * 4u + sub2 * 2u;
+                if (blkEven) {
+                    uint b4 = bo >> 2;
+                    uint scB4 = b4 + 48u + nHalf * 2u;
+                    nScW0 = wAt(rMat, scB4); nScW1 = wAt(rMat, scB4 + 1u);
+                    uint qhB4 = b4 + 32u + nHalf * 8u + laneOff;
+                    nQh0 = wAt(rMat, qhB4); nQh1 = wAt(rMat, qhB4 + 1u);
+                    uint qlB4 = b4 + nHalf * 16u + laneOff;
+                    nQlA0 = wAt(rMat, qlB4); nQlA1 = wAt(rMat, qlB4 + 1u);
+                    uint qlC4 = qlB4 + 8u;
+                    nQlC0 = wAt(rMat, qlC4); nQlC1 = wAt(rMat, qlC4 + 1u);
+                } else if (blkOdd) {
+                    uint b2 = (bo - 2u) >> 2;
+                    uint scB4 = b2 + 48u + nHalf * 2u;
+                    uint sw0 = wAt(rMat, scB4), sw1 = wAt(rMat, scB4 + 1u), sw2 = wAt(rMat, scB4 + 2u);
+                    nScW0 = (sw0 >> 16) | (sw1 << 16);
+                    nScW1 = (sw1 >> 16) | (sw2 << 16);
+                    uint qhB4 = b2 + 32u + nHalf * 8u + laneOff;
+                    uint h0 = wAt(rMat, qhB4), h1 = wAt(rMat, qhB4 + 1u), h2 = wAt(rMat, qhB4 + 2u);
+                    nQh0 = (h0 >> 16) | (h1 << 16); nQh1 = (h1 >> 16) | (h2 << 16);
+                    uint qlB4 = b2 + nHalf * 16u + laneOff;
+                    uint a0 = wAt(rMat, qlB4), a1 = wAt(rMat, qlB4 + 1u), a2 = wAt(rMat, qlB4 + 2u);
+                    nQlA0 = (a0 >> 16) | (a1 << 16); nQlA1 = (a1 >> 16) | (a2 << 16);
+                    uint qlC4 = qlB4 + 8u;
+                    uint c0 = wAt(rMat, qlC4), c1 = wAt(rMat, qlC4 + 1u), c2 = wAt(rMat, qlC4 + 2u);
+                    nQlC0 = (c0 >> 16) | (c1 << 16); nQlC1 = (c1 >> 16) | (c2 << 16);
+                } else {
+                    uint scB = bo + 192u + nHalf * 8u;
+                    nScW0 = u32atM(rMat, scB); nScW1 = u32atM(rMat, scB + 4u);
+                    uint qhB = bo + 128u + nHalf * 32u + laneOff * 4u;
+                    nQh0 = u32atM(rMat, qhB); nQh1 = u32atM(rMat, qhB + 4u);
+                    uint qlB0 = bo + nHalf * 64u + laneOff * 4u;
+                    uint qlB1 = qlB0 + 32u;
+                    nQlA0 = u32atM(rMat, qlB0); nQlA1 = u32atM(rMat, qlB0 + 4u);
+                    nQlC0 = u32atM(rMat, qlB1); nQlC1 = u32atM(rMat, qlB1 + 4u);
+                }
+            }
+            PREFETCH_X(nt * 64u, nxq, nxds);
+        }
+
+        RUN_HALF_DP4A_Q6K(stage, 0u);
+        RUN_HALF_DP4A_Q6K(stage, 1u);
+
+        if (hasNext) {
+            uint nextStage = NEXT_STAGE(stage);
+            STORE_X(nextStage, nxq, nxds);
+            curD = nD;
+            curScW0 = nScW0; curScW1 = nScW1;
+            curQh0 = nQh0; curQh1 = nQh1;
+            curQlA0 = nQlA0; curQlA1 = nQlA1;
+            curQlC0 = nQlC0; curQlC1 = nQlC1;
+            uint n00 = 0u, n01 = 0u, n10 = 0u, n11 = 0u;
+            float nScA = 0.0, nScB = 0.0;
+            if (row < pc.N) {
+                uint nibS = nHi * 4u;
+                uint qhs0 = nHi * 4u;
+                uint qhs1 = nHi * 4u + 2u;
+                uint v00 = ((curQlA0 >> nibS) & 0x0F0F0F0Fu) | (((curQh0 >> qhs0) & 0x03030303u) << 4);
+                uint v01 = ((curQlA1 >> nibS) & 0x0F0F0F0Fu) | (((curQh1 >> qhs0) & 0x03030303u) << 4);
+                n00 = ((v00 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                n01 = ((v01 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                uint v10 = ((curQlC0 >> nibS) & 0x0F0F0F0Fu) | (((curQh0 >> qhs1) & 0x03030303u) << 4);
+                uint v11 = ((curQlC1 >> nibS) & 0x0F0F0F0Fu) | (((curQh1 >> qhs1) & 0x03030303u) << 4);
+                n10 = ((v10 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                n11 = ((v11 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+                if (sub2 == 0u) {
+                    uint scW = (nHi == 0u) ? curScW0 : curScW1;
+                    nScA = curD * float(bitfieldExtract(int(scW), int(halfK * 8u), 8));
+                    nScB = curD * float(bitfieldExtract(int(scW), int((2u + halfK) * 8u), 8));
+                }
+            }
+            if (rMat == 0u) {
+                sWG[nextStage][wOff + 0u][rLocVec][rLocComp] = n00;
+                sWG[nextStage][wOff + 1u][rLocVec][rLocComp] = n01;
+                sWG[nextStage][8u + wOff + 0u][rLocVec][rLocComp] = n10;
+                sWG[nextStage][8u + wOff + 1u][rLocVec][rLocComp] = n11;
+                if (sub2 == 0u) {
+                    sWScaleG[nextStage][halfK][rLoc] = nScA;
+                    sWScaleG[nextStage][2u + halfK][rLoc] = nScB;
+                }
+            } else {
+                sWU[nextStage][wOff + 0u][rLocVec][rLocComp] = n00;
+                sWU[nextStage][wOff + 1u][rLocVec][rLocComp] = n01;
+                sWU[nextStage][8u + wOff + 0u][rLocVec][rLocComp] = n10;
+                sWU[nextStage][8u + wOff + 1u][rLocVec][rLocComp] = n11;
+                if (sub2 == 0u) {
+                    sWScaleU[nextStage][halfK][rLoc] = nScA;
+                    sWScaleU[nextStage][2u + halfK][rLoc] = nScB;
+                }
+            }
+            barrier();
+            stage = nextStage;
+        }
+    }
+#endif
+
+#undef PREFETCH_X
+#undef STORE_X
+#undef RUN_HALF_DP4A
+#undef RUN_HALF_DP4A_Q6K
+#undef RUN_Q6K_SUB
+#undef ACC_M_DP4A
+
+    uint nStride4 = pc.N >> 2;
+    uint nbStride = pc.N >> 5;
+    uint outBlkOff = rowBase >> 5;
+    uint outQOff = rowBase >> 2;
+    for (uint i = 0u; i < 2u; i++) {
+        uint tok = bBase + mOff + i;
+        if (tok < pc.B) {
+            float v0 = (accG[i][0] / (1.0 + exp(-accG[i][0]))) * accU[i][0];
+            float v1 = (accG[i][1] / (1.0 + exp(-accG[i][1]))) * accU[i][1];
+            float v2 = (accG[i][2] / (1.0 + exp(-accG[i][2]))) * accU[i][2];
+            float v3 = (accG[i][3] / (1.0 + exp(-accG[i][3]))) * accU[i][3];
+
+            float m = max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3)));
+            float s = (v0 + v1) + (v2 + v3);
+            m = max(m, subgroupShuffleXor(m, 1u));
+            m = max(m, subgroupShuffleXor(m, 2u));
+            m = max(m, subgroupShuffleXor(m, 4u));
+            s += subgroupShuffleXor(s, 1u);
+            s += subgroupShuffleXor(s, 2u);
+            s += subgroupShuffleXor(s, 4u);
+
+            float dScale = m * (1.0 / 127.0);
+            float invD = (m > 0.0) ? (127.0 / m) : 0.0;
+            uint q0 = uint(clamp(int(roundEven(v0 * invD)), -127, 127)) & 0xFFu;
+            uint q1 = uint(clamp(int(roundEven(v1 * invD)), -127, 127)) & 0xFFu;
+            uint q2 = uint(clamp(int(roundEven(v2 * invD)), -127, 127)) & 0xFFu;
+            uint q3 = uint(clamp(int(roundEven(v3 * invD)), -127, 127)) & 0xFFu;
+            outXQ[tok * nStride4 + outQOff + tx] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+            if (tx == 0u) {
+                outXDS[tok * nbStride + outBlkOff] = vec2(dScale, s);
+            }
+        }
+    }
+}

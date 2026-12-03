@@ -2,8 +2,8 @@
 #ifdef USE_DP4A
 #extension GL_EXT_integer_dot_product : require
 #endif
-// NariQ Trellis 16x16 Tile GEMM: y_rot[b, :] = W_rotated * x_rot[b, :] for up to 8 tokens per workgroup (Gy = (B + 7) / 8).
-// Amortizes Trellis code-word fetches and PRNG + dotPacked4x8EXT weight decoding across up to 8 tokens.
+// NariQ Trellis 16x16 Tile GEMM: y_rot[b, :] = W_rotated * x_rot[b, :] for up to 16 tokens per workgroup (Gy = (B + 15) / 16).
+// Amortizes Trellis code-word fetches and PRNG + dotPacked4x8EXT weight decoding across up to 16 tokens.
 layout(local_size_x = 128) in;
 
 layout(set = 0, binding = 0) readonly buffer BufCode { uint code_words[]; };
@@ -36,13 +36,13 @@ void main() {
     int warp_id = tid >> 5;                // 0..3
     int lane = tid & 31;                   // 0..31
     int J = int(gl_WorkGroupID.x) * 4 + warp_id;
-    int bBase = int(gl_WorkGroupID.y) * 8;
-    int bCnt = min(8, B - bBase);
+    int bBase = int(gl_WorkGroupID.y) * 16;
+    int bCnt = min(16, B - bBase);
     int k2 = K >> 1;
 
-    float acc0[8];
-    float acc1[8];
-    for (int bt = 0; bt < 8; bt++) {
+    float acc0[16];
+    float acc1[16];
+    for (int bt = 0; bt < 16; bt++) {
         acc0[bt] = 0.0;
         acc1[bt] = 0.0;
     }

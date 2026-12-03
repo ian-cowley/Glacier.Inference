@@ -131,10 +131,40 @@ public sealed class SpeculativeEngine : IDisposable
         var utf8Decoder = Encoding.UTF8.GetDecoder();
         char[] charBuf = new char[128];
 
+        int maxReasoningTokens = ReasoningBudgetPolicy.ResolveBudget(sampling.MaxReasoningTokens, options.MaxTokens);
+        int thinkId = sampling.ThinkTokenId >= 0
+            ? sampling.ThinkTokenId
+            : (_targetSession.Tokenizer.TryGetTokenId("<think>", out int resolvedThinkId) ? resolvedThinkId : -1);
+        int endThinkId = sampling.EndThinkTokenId >= 0
+            ? sampling.EndThinkTokenId
+            : (_targetSession.Tokenizer.TryGetTokenId("</think>", out int resolvedEndThinkId) ? resolvedEndThinkId : -1);
+        bool useSingleTokenThinkDelimiters = thinkId >= 0 && endThinkId >= 0;
+        bool isGemmaChannel = !useSingleTokenThinkDelimiters && _targetSession.Tokenizer.HasGemma4Turns;
+        var thinkTracker = new ReasoningBudgetTracker(thinkId, endThinkId, maxReasoningTokens, promptTokens, formattedPrompt, isGemmaChannel);
+
+        bool ObserveReasoningOrLoop(int tok)
+        {
+            bool shouldClose = useSingleTokenThinkDelimiters
+                ? thinkTracker.ObserveTokenAndShouldForceClose(tok)
+                : thinkTracker.ObserveDecodedTextAndShouldForceClose(responseSb);
+            if (!shouldClose &&
+                sampling.EnableReasoningLoopGuard &&
+                thinkTracker.InThink &&
+                !thinkTracker.ForcedThinkClose &&
+                thinkTracker.ReasoningTokens >= 24 &&
+                Sampler.DetectPeriodicReasoningLoop(CollectionsMarshal.AsSpan(generatedTokens), minPeriod: 2, maxPeriod: 64, minRepeats: 4) > 0)
+            {
+                thinkTracker.MarkForcedClose();
+                shouldClose = true;
+            }
+            return shouldClose;
+        }
+
         // Accept first token
         allTokens.Add(firstToken);
         generatedTokens.Add(firstToken);
         EmitTokenUtf8(_targetSession.Tokenizer, utf8Decoder, ref charBuf, firstToken, responseSb, onToken);
+        ObserveReasoningOrLoop(firstToken);
 
         int maxSeq = _targetSession.MaxSeqLen;
         int currentPos = promptTokens.Length;
@@ -177,6 +207,47 @@ public sealed class SpeculativeEngine : IDisposable
             {
                 stepSnapshots[s] = new byte[ssmStateBytes];
             }
+        }
+
+        void InjectCloseThinkSequence(ref int curPos, ref int nextPendingTok, ref int remainingBudget)
+        {
+            int[] closeTokens = ReasoningBudgetPolicy.BuildEndThinkTokens(_targetSession.Tokenizer, endThinkId, isGemmaChannel);
+            if (closeTokens.Length == 0) return;
+
+            _targetSession.ForwardToken(nextPendingTok, curPos, computeLogits: false);
+            curPos++;
+
+            for (int c = 0; c < closeTokens.Length && generatedTokens.Count < remainingBudget && curPos < maxSeq; c++)
+            {
+                int closeTok = closeTokens[c];
+                allTokens.Add(closeTok);
+                generatedTokens.Add(closeTok);
+                EmitTokenUtf8(_targetSession.Tokenizer, utf8Decoder, ref charBuf, closeTok, responseSb, onToken);
+                if (c < closeTokens.Length - 1)
+                {
+                    _targetSession.ForwardToken(closeTok, curPos, computeLogits: false);
+                    curPos++;
+                }
+                else
+                {
+                    nextPendingTok = closeTok;
+                }
+            }
+        }
+
+        void ForceCloseAfterAcceptedDraft(int draftIdx, int acceptedTok, ref int curPos, ref int nextPendingTok)
+        {
+            if (useDeviceSnapshots)
+                _targetSession.RestoreVerificationSnapshot(draftIdx);
+            else if (stepSnapshots != null)
+                _targetSession.RestoreRecurrentState(stepSnapshots[draftIdx]);
+            else if (ssmSnapshot != null)
+                RollbackAndReplayRecurrentState(ssmSnapshot.AsSpan(0, ssmLen), verifyBatch, curPos, draftIdx);
+
+            nextPendingTok = acceptedTok;
+            curPos += (draftIdx + 1);
+            int remMax = options.MaxTokens;
+            InjectCloseThinkSequence(ref curPos, ref nextPendingTok, ref remMax);
         }
 
         try
@@ -238,6 +309,11 @@ public sealed class SpeculativeEngine : IDisposable
                 }
 
                 EmitTokenUtf8(_targetSession.Tokenizer, utf8Decoder, ref charBuf, nextToken, responseSb, onToken);
+                if (ObserveReasoningOrLoop(nextToken) && generatedTokens.Count < options.MaxTokens)
+                {
+                    int remMax = options.MaxTokens;
+                    InjectCloseThinkSequence(ref currentPos, ref pendingToken, ref remMax);
+                }
             }
             else
             {
@@ -310,6 +386,12 @@ public sealed class SpeculativeEngine : IDisposable
                             }
 
                             EmitTokenUtf8(_targetSession.Tokenizer, utf8Decoder, ref charBuf, candidate, responseSb, onToken);
+                            if (ObserveReasoningOrLoop(candidate) && generatedTokens.Count < options.MaxTokens)
+                            {
+                                ForceCloseAfterAcceptedDraft(i, candidate, ref currentPos, ref pendingToken);
+                                stopped = true;
+                                break;
+                            }
 
                             if (generatedTokens.Count >= options.MaxTokens)
                             {
@@ -346,6 +428,11 @@ public sealed class SpeculativeEngine : IDisposable
                             else
                             {
                                 EmitTokenUtf8(_targetSession.Tokenizer, utf8Decoder, ref charBuf, correctionToken, responseSb, onToken);
+                                if (ObserveReasoningOrLoop(correctionToken) && generatedTokens.Count < options.MaxTokens)
+                                {
+                                    int remMax = options.MaxTokens;
+                                    InjectCloseThinkSequence(ref currentPos, ref pendingToken, ref remMax);
+                                }
                             }
 
                             stopped = true;
@@ -377,6 +464,11 @@ public sealed class SpeculativeEngine : IDisposable
                         else
                         {
                             EmitTokenUtf8(_targetSession.Tokenizer, utf8Decoder, ref charBuf, bonusToken, responseSb, onToken);
+                            if (ObserveReasoningOrLoop(bonusToken) && generatedTokens.Count < options.MaxTokens)
+                            {
+                                int remMax = options.MaxTokens;
+                                InjectCloseThinkSequence(ref currentPos, ref pendingToken, ref remMax);
+                            }
                         }
                     }
                 }
@@ -407,6 +499,12 @@ public sealed class SpeculativeEngine : IDisposable
                             }
 
                             EmitTokenUtf8(_targetSession.Tokenizer, utf8Decoder, ref charBuf, candidate, responseSb, onToken);
+                            if (ObserveReasoningOrLoop(candidate) && generatedTokens.Count < options.MaxTokens)
+                            {
+                                ForceCloseAfterAcceptedDraft(i, candidate, ref currentPos, ref pendingToken);
+                                stopped = true;
+                                break;
+                            }
 
                             if (generatedTokens.Count >= options.MaxTokens)
                             {
@@ -442,6 +540,11 @@ public sealed class SpeculativeEngine : IDisposable
                             else
                             {
                                 EmitTokenUtf8(_targetSession.Tokenizer, utf8Decoder, ref charBuf, targetPrediction, responseSb, onToken);
+                                if (ObserveReasoningOrLoop(targetPrediction) && generatedTokens.Count < options.MaxTokens)
+                                {
+                                    int remMax = options.MaxTokens;
+                                    InjectCloseThinkSequence(ref currentPos, ref pendingToken, ref remMax);
+                                }
                             }
 
                             stopped = true;
@@ -466,6 +569,11 @@ public sealed class SpeculativeEngine : IDisposable
                         else
                         {
                             EmitTokenUtf8(_targetSession.Tokenizer, utf8Decoder, ref charBuf, bonusToken, responseSb, onToken);
+                            if (ObserveReasoningOrLoop(bonusToken) && generatedTokens.Count < options.MaxTokens)
+                            {
+                                int remMax = options.MaxTokens;
+                                InjectCloseThinkSequence(ref currentPos, ref pendingToken, ref remMax);
+                            }
                         }
                     }
                 }

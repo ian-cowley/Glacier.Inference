@@ -42,9 +42,9 @@ public sealed unsafe class Mamba2VulkanModel : VulkanRunnerBase
         try
         {
             LoadBaseKernels(_w.IsMoe);
-            var pSwiGlu = _vk.LoadEmbedded("elementwise_swiglu", 3, 4);
-            var pGqaPrep = _vk.LoadEmbedded("gqa_prep", 8, 40);
-            var pGqaDecode = _vk.LoadEmbedded("gqa_decode", 4, 24);
+            var pSwiGlu = _vk.LoadEmbedded("elementwise_swiglu", 3, 4, writeBindingMask: 1u << 2);
+            var pGqaPrep = _vk.LoadEmbedded("gqa_prep", 8, 40, writeBindingMask: (1u << 5) | (1u << 6) | (1u << 7));
+            var pGqaDecode = _vk.LoadEmbedded("gqa_decode", 4, 24, writeBindingMask: 1u << 3, requiredSubgroupSize: 32);
             var pM2Conv = _vk.LoadEmbedded("mamba2_conv", 5, 12);
             var pM2Rec = _vk.LoadEmbedded("mamba2_rec", 8, 28);
             VulkanCompute.Kernel? pF32 = null, pTopk = null, pComb = null;

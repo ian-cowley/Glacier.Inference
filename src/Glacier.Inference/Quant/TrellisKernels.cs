@@ -1402,34 +1402,67 @@ public static unsafe class TrellisKernels
         int tileRow0 = (codedRow / 16) * 16;
         int localRow = codedRow - tileRow0;
 
-        float[] tile16Arr = ArrayPool<float>.Shared.Rent(16 * k);
+        float[] rowArr = ArrayPool<float>.Shared.Rent(k);
         float[] tmpArr = ArrayPool<float>.Shared.Rent(2 * k);
         try
         {
-            fixed (float* tile16 = tile16Arr)
+            fixed (float* w = rowArr)
             fixed (float* tmp = tmpArr)
             {
-                DecodeRows(b.Type, b.CodeData, k, tileRow0, 16, b.S16, tile16);
-                float* w = tile16 + localRow * k;
+                int bits = GgufTypes.GetTrellisBits(b.Type);
+                int nw = 8 * bits;
+                int total = 256 * bits;
+                int kt = k / 16;
+                uint* words = (uint*)b.CodeData;
+                int j = tileRow0 / 16;
+                int rowLow = localRow & 7;
+                int rowHi = (localRow >> 3) & 1;
+
+                for (int i = 0; i < kt; i++)
+                {
+                    uint* t = words + ((long)j * kt + i) * nw;
+                    float s = b.S16 != null ? (float)BitConverter.UInt16BitsToHalf(b.S16[i]) : 1.0f;
+                    int baseCol = 16 * i;
+
+                    for (int q = 0; q < 4; q++)
+                    {
+                        int a = (rowLow << 2) | q;
+                        for (int r = 0; r < 4; r++)
+                        {
+                            int jj = (rowHi << 2) | r;
+                            int p = (a << 3) | jj;
+                            int start = ((p + 1) * bits - 16 + total) % total;
+                            int wIdx = start >> 5;
+                            int o = start & 31;
+                            ulong pair = ((ulong)t[wIdx] << 32) | t[(wIdx + 1) % nw];
+                            uint state = (uint)(pair >> (48 - o)) & 0xFFFFu;
+                            uint x = unchecked(state * 0x83DCD12Du);
+                            int v = (int)(((x >> 2) & 63u) + ((x >> 10) & 63u) + ((x >> 18) & 63u) + ((x >> 26) & 63u)) - 126;
+                            int col = (q << 1) + (r & 1) + ((r & 2) << 2);
+                            w[baseCol + col] = v * s;
+                        }
+                    }
+                }
+
                 ApplySide(w, k, desc[3], desc[4], desc[5], ReadOnlySpan<int>.Empty, inverse: true, tmp);
                 float postScale = b.Post[codedRow];
 
                 if (b.Pin != null)
                 {
                     new Span<float>(dest, k).Clear();
-                    for (int j = 0; j < k; j++)
-                        dest[b.Pin[j]] += w[j] * b.Pre[j] * postScale;
+                    for (int i = 0; i < k; i++)
+                        dest[b.Pin[i]] += w[i] * b.Pre[i] * postScale;
                 }
                 else
                 {
-                    for (int j = 0; j < k; j++)
-                        dest[j] = w[j] * b.Pre[j] * postScale;
+                    for (int i = 0; i < k; i++)
+                        dest[i] = w[i] * b.Pre[i] * postScale;
                 }
             }
         }
         finally
         {
-            ArrayPool<float>.Shared.Return(tile16Arr);
+            ArrayPool<float>.Shared.Return(rowArr);
             ArrayPool<float>.Shared.Return(tmpArr);
         }
     }

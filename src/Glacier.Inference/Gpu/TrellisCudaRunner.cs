@@ -250,16 +250,23 @@ public sealed unsafe class TrellisCudaRunner : IDisposable
             return;
         }
         int target = 2 * _ctx.MultiprocessorCount;
-        kb = Math.Min(kt, 128);
-        while (kb > 8)
+        if (cbs >= target || kt <= 8)
         {
-            int next = kb - 8;
-            int splitsNext = (kt + next - 1) / next;
-            if (cbs * ((kt + kb - 1) / kb) >= target || splitsNext > maxSplits)
-                break;
-            kb = next;
+            splits = 1;
+            kb = kt;
+            return;
         }
+        int targetSplits = Math.Min(maxSplits, (target + cbs - 1) / cbs);
+        kb = Math.Clamp((kt + targetSplits - 1) / targetSplits, 8, Math.Min(kt, 128));
+        kb = (kb + 7) & ~7;
+        if (kb > kt) kb = kt;
         splits = (kt + kb - 1) / kb;
+        if (splits > maxSplits)
+        {
+            kb = ((kt + maxSplits - 1) / maxSplits + 7) & ~7;
+            if (kb > kt) kb = kt;
+            splits = (kt + kb - 1) / kb;
+        }
     }
 
     public DeviceMatrix Upload(TrellisWeightBinding b)
@@ -395,7 +402,30 @@ public sealed unsafe class TrellisCudaRunner : IDisposable
         DeviceMatrix m, IntPtr dX, IntPtr dXRot, IntPtr dYRot, IntPtr dYScaled, IntPtr dYFinal,
         int outOffset = 0, IntPtr stream = default, int rows = 1, MmaWorkspace? mmaWs = null)
     {
-        if (CanUseMma(m, rows, mmaWs))
+        if (mmaWs != null && outOffset == 0)
+        {
+            int maxChunk = Math.Min(64, mmaWs.MaxRows);
+            if (rows >= 1 && rows <= maxChunk && CanUseMma(m, rows, mmaWs))
+            {
+                DispatchMmaCore(m, isSwiglu: false, dX, IntPtr.Zero, dXRot, dYRot, dYScaled, dYFinal, 0, stream, rows, mmaWs);
+                return;
+            }
+            if (rows > maxChunk && CanUseMma(m, maxChunk, mmaWs))
+            {
+                for (int r0 = 0; r0 < rows; r0 += maxChunk)
+                {
+                    int chunk = Math.Min(maxChunk, rows - r0);
+                    DispatchMmaCore(
+                        m, isSwiglu: false,
+                        dX + (nint)r0 * m.K * sizeof(float), IntPtr.Zero,
+                        dXRot, dYRot, dYScaled,
+                        dYFinal + (nint)r0 * m.N * sizeof(float),
+                        0, stream, chunk, mmaWs);
+                }
+                return;
+            }
+        }
+        else if (CanUseMma(m, rows, mmaWs))
         {
             DispatchMmaCore(m, isSwiglu: false, dX, IntPtr.Zero, dXRot, dYRot, dYScaled, dYFinal, outOffset, stream, rows, mmaWs!);
             return;
@@ -436,7 +466,31 @@ public sealed unsafe class TrellisCudaRunner : IDisposable
         DeviceMatrix m, IntPtr dGate, IntPtr dUp, IntPtr dXRot, IntPtr dYRot, IntPtr dYScaled, IntPtr dYFinal,
         int outOffset = 0, IntPtr stream = default, int rows = 1, MmaWorkspace? mmaWs = null)
     {
-        if (CanUseMma(m, rows, mmaWs))
+        if (mmaWs != null && outOffset == 0)
+        {
+            int maxChunk = Math.Min(64, mmaWs.MaxRows);
+            if (rows >= 1 && rows <= maxChunk && CanUseMma(m, rows, mmaWs))
+            {
+                DispatchMmaCore(m, isSwiglu: true, dGate, dUp, dXRot, dYRot, dYScaled, dYFinal, 0, stream, rows, mmaWs);
+                return;
+            }
+            if (rows > maxChunk && CanUseMma(m, maxChunk, mmaWs))
+            {
+                for (int r0 = 0; r0 < rows; r0 += maxChunk)
+                {
+                    int chunk = Math.Min(maxChunk, rows - r0);
+                    nint inOff = (nint)r0 * m.K * sizeof(float);
+                    DispatchMmaCore(
+                        m, isSwiglu: true,
+                        dGate + inOff, dUp + inOff,
+                        dXRot, dYRot, dYScaled,
+                        dYFinal + (nint)r0 * m.N * sizeof(float),
+                        0, stream, chunk, mmaWs);
+                }
+                return;
+            }
+        }
+        else if (CanUseMma(m, rows, mmaWs))
         {
             DispatchMmaCore(m, isSwiglu: true, dGate, dUp, dXRot, dYRot, dYScaled, dYFinal, outOffset, stream, rows, mmaWs!);
             return;
@@ -550,10 +604,13 @@ public sealed unsafe class TrellisCudaRunner : IDisposable
         IntPtr dX, IntPtr dXRot, IntPtr dYRot, IntPtr dYScaled, IntPtr dYFinalA, IntPtr dYFinalB,
         IntPtr stream = default, int rows = 1, MmaWorkspace? mmaWs = null)
     {
+        int maxChunk = mmaWs != null ? Math.Min(64, mmaWs.MaxRows) : 0;
+        int probeRows = maxChunk > 0 ? Math.Min(rows, maxChunk) : rows;
         if (_fnMmaPrepDual != IntPtr.Zero &&
             mA.K == mB.K &&
-            CanUseMma(mA, rows, mmaWs) &&
-            CanUseMma(mB, rows, mmaWs) &&
+            probeRows >= 1 &&
+            CanUseMma(mA, probeRows, mmaWs) &&
+            CanUseMma(mB, probeRows, mmaWs) &&
             mmaWs!.Xf2 != IntPtr.Zero &&
             !(mA.ColsKind == 1 && mA.ColsBlock != 128) &&
             !(mB.ColsKind == 1 && mB.ColsBlock != 128))
@@ -561,27 +618,35 @@ public sealed unsafe class TrellisCudaRunner : IDisposable
             int k = mA.K, nb = k >> 7;
             int cbsA = ((mA.N >> 4) + 7) / 8;
             int cbsB = ((mB.N >> 4) + 7) / 8;
-            uint prepWarps = (uint)(rows * nb);
-            uint prepGrid = Math.Max(1u, (prepWarps + 7u) / 8u);
 
             IntPtr pPinA = mA.Pin, pPreA = mA.Pre, pS16A = mA.S16, pXfA = mmaWs.Xf, pXsA = mmaWs.Xs, pCntA = mmaWs.Counters;
             IntPtr pPinB = mB.Pin, pPreB = mB.Pre, pS16B = mB.S16, pXfB = mmaWs.Xf2, pXsB = mmaWs.Xs2, pCntB = mmaWs.Counters2;
             int had128A = (mA.ColsKind == 1 && mA.ColsBlock == 128) ? 1 : 0, hasPinA = mA.HasPin ? 1 : 0;
             int had128B = (mB.ColsKind == 1 && mB.ColsBlock == 128) ? 1 : 0, hasPinB = mB.HasPin ? 1 : 0;
-
             IntPtr* pArgs = stackalloc IntPtr[21];
-            pArgs[0] = (IntPtr)(&dX);
-            pArgs[1] = (IntPtr)(&pPinA); pArgs[2] = (IntPtr)(&pPreA); pArgs[3] = (IntPtr)(&pS16A);
-            pArgs[4] = (IntPtr)(&pXfA); pArgs[5] = (IntPtr)(&pXsA); pArgs[6] = (IntPtr)(&pCntA);
-            pArgs[7] = (IntPtr)(&cbsA); pArgs[8] = (IntPtr)(&had128A); pArgs[9] = (IntPtr)(&hasPinA);
-            pArgs[10] = (IntPtr)(&pPinB); pArgs[11] = (IntPtr)(&pPreB); pArgs[12] = (IntPtr)(&pS16B);
-            pArgs[13] = (IntPtr)(&pXfB); pArgs[14] = (IntPtr)(&pXsB); pArgs[15] = (IntPtr)(&pCntB);
-            pArgs[16] = (IntPtr)(&cbsB); pArgs[17] = (IntPtr)(&had128B); pArgs[18] = (IntPtr)(&hasPinB);
-            pArgs[19] = (IntPtr)(&rows); pArgs[20] = (IntPtr)(&k);
-            CuDriver.Check(CuDriver.LaunchKernel(_fnMmaPrepDual, prepGrid, 1, 1, 256, 1, 1, 0, stream, (IntPtr)pArgs, IntPtr.Zero), "launch(trellis_mma_prepare_dual)");
 
-            LaunchMmaGemvAndEpilogue(mA, pXfA, pXsA, pCntA, cbsA, dYRot, dYScaled, dYFinalA, outOffset: 0, stream, rows, mmaWs);
-            LaunchMmaGemvAndEpilogue(mB, pXfB, pXsB, pCntB, cbsB, dYRot, dYScaled, dYFinalB, outOffset: 0, stream, rows, mmaWs);
+            for (int r0 = 0; r0 < rows; r0 += maxChunk)
+            {
+                int chunk = Math.Min(maxChunk, rows - r0);
+                uint prepWarps = (uint)(chunk * nb);
+                uint prepGrid = Math.Max(1u, (prepWarps + 7u) / 8u);
+                IntPtr dXChunk = dX + (nint)r0 * k * sizeof(float);
+                IntPtr dYFinalAChunk = dYFinalA + (nint)r0 * mA.N * sizeof(float);
+                IntPtr dYFinalBChunk = dYFinalB + (nint)r0 * mB.N * sizeof(float);
+
+                pArgs[0] = (IntPtr)(&dXChunk);
+                pArgs[1] = (IntPtr)(&pPinA); pArgs[2] = (IntPtr)(&pPreA); pArgs[3] = (IntPtr)(&pS16A);
+                pArgs[4] = (IntPtr)(&pXfA); pArgs[5] = (IntPtr)(&pXsA); pArgs[6] = (IntPtr)(&pCntA);
+                pArgs[7] = (IntPtr)(&cbsA); pArgs[8] = (IntPtr)(&had128A); pArgs[9] = (IntPtr)(&hasPinA);
+                pArgs[10] = (IntPtr)(&pPinB); pArgs[11] = (IntPtr)(&pPreB); pArgs[12] = (IntPtr)(&pS16B);
+                pArgs[13] = (IntPtr)(&pXfB); pArgs[14] = (IntPtr)(&pXsB); pArgs[15] = (IntPtr)(&pCntB);
+                pArgs[16] = (IntPtr)(&cbsB); pArgs[17] = (IntPtr)(&had128B); pArgs[18] = (IntPtr)(&hasPinB);
+                pArgs[19] = (IntPtr)(&chunk); pArgs[20] = (IntPtr)(&k);
+                CuDriver.Check(CuDriver.LaunchKernel(_fnMmaPrepDual, prepGrid, 1, 1, 256, 1, 1, 0, stream, (IntPtr)pArgs, IntPtr.Zero), "launch(trellis_mma_prepare_dual)");
+
+                LaunchMmaGemvAndEpilogue(mA, pXfA, pXsA, pCntA, cbsA, dYRot, dYScaled, dYFinalAChunk, outOffset: 0, stream, chunk, mmaWs);
+                LaunchMmaGemvAndEpilogue(mB, pXfB, pXsB, pCntB, cbsB, dYRot, dYScaled, dYFinalBChunk, outOffset: 0, stream, chunk, mmaWs);
+            }
             return;
         }
 
@@ -673,7 +738,7 @@ public sealed unsafe class TrellisCudaRunner : IDisposable
         }
 
         // 3. Post-RHT with dynamic SMEM + warp-shuffle FWHT
-        IntPtr pPost = m.Post, pYScaled = dYScaled;
+        IntPtr pPost = m.Post, pYScaled = m.HasPout ? dYScaled : dYFinal;
         int rKind = m.RowsKind, rBlock = m.RowsBlock;
         int off = m.HasPout ? 0 : outOffset;
         uint postGrid = rKind == 1 ? (uint)(n / rBlock) : (uint)((n + 255) / 256);

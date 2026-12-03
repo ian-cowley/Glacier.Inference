@@ -1,0 +1,65 @@
+#version 450
+// Prism ML online blockwise normalized Sylvester Walsh-Hadamard forward activation rotation.
+// Pure shared-memory FWHT (portable across RDNA2 Sg=64, RDNA3 Sg=32, NVIDIA, Intel).
+// Grid: Gx = k_cols / block_size, Gy = rows, Gz = 1. Block: 256 threads. Supports block_size <= 2048.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer S { float signs[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC {
+    uint k_cols;
+    uint block_size;
+    uint has_signs;
+    uint perm_hd;
+    uint perm_nk;
+    uint perm_rep;
+    uint rows;
+} pc;
+
+shared float smem[2048];
+
+void main() {
+    uint row = gl_WorkGroupID.y;
+    if (row >= pc.rows) return;
+    uint blkBase = gl_WorkGroupID.x * pc.block_size;
+    uint tid = gl_LocalInvocationID.x;
+    uint rowOff = row * pc.k_cols;
+
+    for (uint i = tid; i < pc.block_size; i += 256u) {
+        uint outCol = blkBase + i;
+        uint srcCol = outCol;
+        if (pc.perm_rep > 1u) {
+            uint ho = outCol / pc.perm_hd;
+            uint d = outCol - ho * pc.perm_hd;
+            uint k = ho / pc.perm_rep;
+            uint r = ho - k * pc.perm_rep;
+            uint hi = r * pc.perm_nk + k;
+            srcCol = hi * pc.perm_hd + d;
+        }
+        float val = x[rowOff + srcCol];
+        if (pc.has_signs != 0u) {
+            val *= signs[outCol];
+        }
+        smem[i] = val;
+    }
+    barrier();
+
+    uint numPairs = pc.block_size >> 1u;
+    for (uint len = 1u; len < pc.block_size; len <<= 1u) {
+        uint mask = len - 1u;
+        for (uint p = tid; p < numPairs; p += 256u) {
+            uint i0 = ((p & ~mask) << 1u) + (p & mask);
+            uint i1 = i0 + len;
+            float u = smem[i0];
+            float v = smem[i1];
+            smem[i0] = u + v;
+            smem[i1] = u - v;
+        }
+        barrier();
+    }
+
+    float scale = inversesqrt(float(pc.block_size));
+    for (uint i = tid; i < pc.block_size; i += 256u) {
+        y[rowOff + blkBase + i] = smem[i] * scale;
+    }
+}

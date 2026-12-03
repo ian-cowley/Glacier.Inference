@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using Glacier.Inference.Engine;
 using Glacier.Inference.Gguf;
+using Glacier.Inference.Model;
 using Glacier.Inference.Quant;
 using Glacier.Inference.Sampling;
 
@@ -36,10 +37,14 @@ public sealed unsafe partial class Qwen35VulkanModel
         public byte* SidecarEmbdPtr { get; init; }
         public GgufType SidecarEmbdType { get; init; }
         public float[]? HostEmbScratch { get; init; }
+        public VulkanCompute.GBuf? SyncEmbChunk { get; init; }
+        public float[]? HostSyncEmbChunk { get; init; }
+        public IntPtr CopySyncChunkToEmbSet { get; init; }
         public IntPtr CopyHistToPrevSet { get; init; }
         public uint Dim { get; init; }
     }
 
+    private const int MtpSyncChunk = 32;
     private VulkanMtpState? _mtpState;
 
     internal bool IsGpuMtpEnabled => _mtpState != null;
@@ -178,7 +183,7 @@ public sealed unsafe partial class Qwen35VulkanModel
             sideEmbdPtr = gguf.GetTensorPointer(sideEmbdT);
             sideEmbdType = sideEmbdT.Type;
         }
-        bool useHostEmbedUpload = sideEmbdPtr != null || _embdBuf == null || _kEmbed[QIdx(_w.EmbdType)] == null;
+        bool useHostEmbedUpload = sideEmbdPtr != null || _useInversePrismEmb || _embdBuf == null || _kEmbed[QIdx(_w.EmbdType)] == null;
 
         var isSidecarAlloc = !ReferenceEquals(gguf, _w.Gguf);
         _ = isSidecarAlloc;
@@ -202,11 +207,21 @@ public sealed unsafe partial class Qwen35VulkanModel
                     return _vk.AllocDeviceFrom(dst, count * 4L);
                 }
             }
-            Mat TrackUploadMat(byte* p, GgufType t, int k, int n) => UploadMat(p, t, k, n);
+            Mat TrackUploadMat(byte* p, GgufType t, int k, int n, string? tensorName = null) =>
+                UploadMat(p, t, k, n, primaryName: ReferenceEquals(gguf, _w.Gguf) ? tensorName : null);
 
             var hiddenHistory = TrackAlloc((long)_maxSeq * _dim * 4L);
             var historyValid = new bool[_maxSeq];
             var embBuf = useHostEmbedUpload ? _vk.Alloc(_dim * 4L) : TrackAlloc(_dim * 4L);
+            VulkanCompute.GBuf? syncEmbChunk = null;
+            float[]? hostSyncEmbChunk = null;
+            IntPtr copySyncChunkToEmbSet = IntPtr.Zero;
+            if (useHostEmbedUpload)
+            {
+                syncEmbChunk = _vk.Alloc((long)MtpSyncChunk * _dim * 4L);
+                hostSyncEmbChunk = new float[MtpSyncChunk * _dim];
+                copySyncChunkToEmbSet = _vk.MakeSet(_kCopy, syncEmbChunk, embBuf);
+            }
             var prevHid = TrackAlloc(_dim * 4L);
             var embNorm = TrackAlloc(_dim * 4L);
             var hidNorm = TrackAlloc(_dim * 4L);
@@ -265,7 +280,7 @@ public sealed unsafe partial class Qwen35VulkanModel
 
             if (ehProjT != null)
             {
-                var ehProj = TrackUploadMat(gguf.GetTensorPointer(ehProjT), ehProjT.Type, 2 * _dim, _dim);
+                var ehProj = TrackUploadMat(gguf.GetTensorPointer(ehProjT), ehProjT.Type, 2 * _dim, _dim, ehProjT.Name);
                 AddBoth(new Op
                 {
                     Name = "mtp_concat_emb", K = _kCopy, Set = _vk.MakeSet(_kCopy, embNorm, ehConcat),
@@ -277,18 +292,18 @@ public sealed unsafe partial class Qwen35VulkanModel
                     Push = new uint[] { (uint)_dim, 0u, (uint)_dim }, Gx = (uint)((_dim + 255) / 256)
                 });
                 int ehStart = layerOps.Count;
-                if (CanUseQ8Mv(ehProj)) AddQuantQ8(layerOps, ehConcat, 2 * _dim);
+                if (!ehProj.PrismHadamard && CanUseQ8Mv(ehProj)) AddQuantQ8(layerOps, ehConcat, 2 * _dim);
                 AddMv(layerOps, ehProj, ehConcat, hidden, useQ8: true);
                 for (int oi = ehStart; oi < layerOps.Count; oi++) kvSyncOps.Add(layerOps[oi]);
             }
             else
             {
-                var fcEmb = TrackUploadMat(gguf.GetTensorPointer(fcEmbT!), fcEmbT!.Type, _dim, _dim);
-                var fcHid = TrackUploadMat(gguf.GetTensorPointer(fcHidT!), fcHidT!.Type, _dim, _dim);
+                var fcEmb = TrackUploadMat(gguf.GetTensorPointer(fcEmbT!), fcEmbT!.Type, _dim, _dim, fcEmbT.Name);
+                var fcHid = TrackUploadMat(gguf.GetTensorPointer(fcHidT!), fcHidT!.Type, _dim, _dim, fcHidT.Name);
                 int fcStart = layerOps.Count;
-                if (CanUseQ8Mv(fcEmb)) AddQuantQ8(layerOps, embNorm, _dim);
+                if (!fcEmb.PrismHadamard && CanUseQ8Mv(fcEmb)) AddQuantQ8(layerOps, embNorm, _dim);
                 AddMv(layerOps, fcEmb, embNorm, hidden, useQ8: true);
-                if (CanUseQ8Mv(fcHid)) AddQuantQ8(layerOps, hidNorm, _dim);
+                if (!fcHid.PrismHadamard && CanUseQ8Mv(fcHid)) AddQuantQ8(layerOps, hidNorm, _dim);
                 AddMv(layerOps, fcHid, hidNorm, _gProj!, useQ8: true);
                 layerOps.Add(Add(hidden, _gProj!, _dim));
                 for (int oi = fcStart; oi < layerOps.Count; oi++) kvSyncOps.Add(layerOps[oi]);
@@ -298,14 +313,14 @@ public sealed unsafe partial class Qwen35VulkanModel
             var attnNorm = LoadFloat32PtrFromGguf(attnNormT, _dim);
             AddBoth(attnNorm != null ? RmsEps(hidden, attnNorm, _gNorm, _dim, 1) : Copy(hidden, _gNorm, _dim));
 
-            var qW = TrackUploadMat(gguf.GetTensorPointer(qT), qT.Type, _dim, 2 * qDim);
-            var kW = TrackUploadMat(gguf.GetTensorPointer(kT), kT.Type, _dim, kvDim);
-            var vW = TrackUploadMat(gguf.GetTensorPointer(vT), vT.Type, _dim, kvDim);
-            var oW = TrackUploadMat(gguf.GetTensorPointer(outT), outT.Type, qDim, _dim);
+            var qW = TrackUploadMat(gguf.GetTensorPointer(qT), qT.Type, _dim, 2 * qDim, qT.Name);
+            var kW = TrackUploadMat(gguf.GetTensorPointer(kT), kT.Type, _dim, kvDim, kT.Name);
+            var vW = TrackUploadMat(gguf.GetTensorPointer(vT), vT.Type, _dim, kvDim, vT.Name);
+            var oW = TrackUploadMat(gguf.GetTensorPointer(outT), outT.Type, qDim, _dim, outT.Name);
             var qNormW = LoadFloat32PtrFromGguf(qNormT, HeadDim)!;
             var kNormW = LoadFloat32PtrFromGguf(kNormT, HeadDim)!;
 
-            if (CanUseQ8Mv(qW) || CanUseQ8Mv(kW) || CanUseQ8Mv(vW))
+            if ((!qW.PrismHadamard && CanUseQ8Mv(qW)) || (!kW.PrismHadamard && CanUseQ8Mv(kW)) || (!vW.PrismHadamard && CanUseQ8Mv(vW)))
             {
                 int q8Start = layerOps.Count;
                 AddQuantQ8(layerOps, _gNorm, _dim);
@@ -335,7 +350,7 @@ public sealed unsafe partial class Qwen35VulkanModel
                 Push = new uint[] { 0, (uint)nH, (uint)nKv, (uint)_maxSeq, VulkanCompute.F(attnScale) },
                 Gx = (uint)nH, Patch = Patch.KvLen
             });
-            if (CanUseQ8Mv(oW)) AddQuantQ8(layerOps, _gAttnOut, qDim);
+            if (!oW.PrismHadamard && CanUseQ8Mv(oW)) AddQuantQ8(layerOps, _gAttnOut, qDim);
             AddMv(layerOps, oW, _gAttnOut, _gProj, useQ8: true);
             if (outBiasT != null) layerOps.Add(Add(_gProj, LoadFloat32PtrFromGguf(outBiasT, _dim)!, _dim));
             layerOps.Add(Add(hidden, _gProj, _dim));
@@ -417,17 +432,17 @@ public sealed unsafe partial class Qwen35VulkanModel
                 {
                     long rowBytes = GgufTypes.GetRowBytes(ffnUpT!.Type, _dim);
                     byte* basePtr = gguf.GetTensorPointer(ffnUpT);
-                    gW = TrackUploadMat(basePtr, ffnUpT.Type, _dim, mtpFfnDim);
-                    uW = TrackUploadMat(basePtr + (long)mtpFfnDim * rowBytes, ffnUpT.Type, _dim, mtpFfnDim);
+                    gW = TrackUploadMat(basePtr, ffnUpT.Type, _dim, mtpFfnDim, ffnUpT.Name);
+                    uW = TrackUploadMat(basePtr + (long)mtpFfnDim * rowBytes, ffnUpT.Type, _dim, mtpFfnDim, ffnUpT.Name);
                 }
                 else
                 {
-                    gW = TrackUploadMat(gguf.GetTensorPointer(ffnGateT), ffnGateT.Type, _dim, mtpFfnDim);
-                    uW = TrackUploadMat(gguf.GetTensorPointer(ffnUpT!), ffnUpT!.Type, _dim, mtpFfnDim);
+                    gW = TrackUploadMat(gguf.GetTensorPointer(ffnGateT), ffnGateT.Type, _dim, mtpFfnDim, ffnGateT.Name);
+                    uW = TrackUploadMat(gguf.GetTensorPointer(ffnUpT!), ffnUpT!.Type, _dim, mtpFfnDim, ffnUpT.Name);
                 }
-                var dW = TrackUploadMat(gguf.GetTensorPointer(ffnDownT), ffnDownT.Type, mtpFfnDim, _dim);
+                var dW = TrackUploadMat(gguf.GetTensorPointer(ffnDownT), ffnDownT.Type, mtpFfnDim, _dim, ffnDownT.Name);
 
-                if (CanUseQ8Mv(gW) || CanUseQ8Mv(uW)) AddQuantQ8(layerOps, _gNorm, _dim);
+                if ((!gW.PrismHadamard && CanUseQ8Mv(gW)) || (!uW.PrismHadamard && CanUseQ8Mv(uW))) AddQuantQ8(layerOps, _gNorm, _dim);
                 AddMv(layerOps, gW, _gNorm, _gGateOut, useQ8: true);
                 AddMv(layerOps, uW, _gNorm, _gUpOut, useQ8: true);
                 if (ffnUpBiasT != null && ReferenceEquals(gguf, _w.Gguf))
@@ -437,7 +452,7 @@ public sealed unsafe partial class Qwen35VulkanModel
                     layerOps.Add(Add(_gUpOut, TrackUploadF32(pBias + mtpFfnDim, mtpFfnDim), mtpFfnDim));
                 }
                 layerOps.Add(Swiglu(_gGateOut, _gUpOut, _gAct, mtpFfnDim));
-                if (CanUseQ8Mv(dW)) AddQuantQ8(layerOps, _gAct, mtpFfnDim);
+                if (!dW.PrismHadamard && CanUseQ8Mv(dW)) AddQuantQ8(layerOps, _gAct, mtpFfnDim);
                 AddMv(layerOps, dW, _gAct, _gProj, useQ8: true);
                 layerOps.Add(Add(hidden, _gProj, _dim));
             }
@@ -448,8 +463,8 @@ public sealed unsafe partial class Qwen35VulkanModel
             logitOps.Add(shNorm != null ? RmsEps(hidden, shNorm, _gNorm, _dim, 1) : Copy(hidden, _gNorm, _dim));
             Mat shHeadMat = reuseTrunkHead
                 ? _outMat!
-                : TrackUploadMat(gguf.GetTensorPointer(shHeadT!), shHeadT!.Type, _dim, _vocab);
-            if (CanUseQ8Mv(shHeadMat)) AddQuantQ8(logitOps, _gNorm, _dim);
+                : TrackUploadMat(gguf.GetTensorPointer(shHeadT!), shHeadT!.Type, _dim, _vocab, shHeadT.Name);
+            if (!shHeadMat.PrismHadamard && CanUseQ8Mv(shHeadMat)) AddQuantQ8(logitOps, _gNorm, _dim);
             AddMv(logitOps, shHeadMat, _gNorm, _gLogits, useQ8: true);
 
             _mtpState = new VulkanMtpState
@@ -475,6 +490,9 @@ public sealed unsafe partial class Qwen35VulkanModel
                 SidecarEmbdPtr = sideEmbdPtr,
                 SidecarEmbdType = sideEmbdType,
                 HostEmbScratch = useHostEmbedUpload ? new float[_dim] : null,
+                SyncEmbChunk = syncEmbChunk,
+                HostSyncEmbChunk = hostSyncEmbChunk,
+                CopySyncChunkToEmbSet = copySyncChunkToEmbSet,
                 CopyHistToPrevSet = copyHistToPrevSet,
                 Dim = (uint)_dim
             };
@@ -536,18 +554,55 @@ public sealed unsafe partial class Qwen35VulkanModel
 
         if (st.UseHostEmbedUpload)
         {
-            for (int p = startPairPos; p < endPairPos; p++)
+            if (st.SyncEmbChunk == null || st.HostSyncEmbChunk == null || st.CopySyncChunkToEmbSet == IntPtr.Zero)
             {
-                DraftMtpStep(p, tokens[p + 1], usePrevDraftHidden: false, computeLogits: false);
+                for (int p = startPairPos; p < endPairPos; p++)
+                {
+                    DraftMtpStep(p, tokens[p + 1], usePrevDraftHidden: false, computeLogits: false);
+                }
+                return;
+            }
+
+            uint gxDim = (uint)((_dim + 255) / 256);
+            for (int cStart = startPairPos; cStart < endPairPos; cStart += MtpSyncChunk)
+            {
+                int cEnd = Math.Min(endPairPos, cStart + MtpSyncChunk);
+                int chunkLen = cEnd - cStart;
+                fixed (float* dst = st.HostSyncEmbChunk)
+                {
+                    for (int i = 0; i < chunkLen; i++)
+                    {
+                        float* rowDst = dst + (long)i * _dim;
+                        int nextTok = tokens[cStart + i + 1];
+                        if (st.SidecarEmbdPtr != null)
+                        {
+                            QuantKernels.ExtractEmbedding(st.SidecarEmbdType, st.SidecarEmbdPtr, nextTok, rowDst, _dim);
+                        }
+                        else
+                        {
+                            QuantKernels.ExtractEmbedding(_w.EmbdType, _w.EmbdWeight, nextTok, rowDst, _dim);
+                            if (_useInversePrismEmb && _w.PrismHadamard != null)
+                                PrismHadamardConfig.ApplyInverseEmbedding(new Span<float>(rowDst, _dim), _w.PrismHadamard);
+                        }
+                    }
+                    st.SyncEmbChunk.UploadFrom(dst, (long)chunkLen * _dim * 4L);
+                }
+
+                _vk.Begin();
+                for (int i = 0; i < chunkLen; i++)
+                {
+                    _vk.Dispatch(_kCopy, st.CopySyncChunkToEmbSet, new uint[] { (uint)_dim, (uint)(i * _dim), 0u }, gxDim);
+                    EncodeMtpStepOps(st, cStart + i, tokens[cStart + i + 1], usePrevDraftHidden: false, computeLogits: false);
+                }
+                _vk.SubmitAndWait();
             }
             return;
         }
 
         // Batch multiple non-Trellis prefix sync steps per Vulkan submission to minimize fence overhead.
-        const int SyncChunk = 32;
-        for (int cStart = startPairPos; cStart < endPairPos; cStart += SyncChunk)
+        for (int cStart = startPairPos; cStart < endPairPos; cStart += MtpSyncChunk)
         {
-            int cEnd = Math.Min(endPairPos, cStart + SyncChunk);
+            int cEnd = Math.Min(endPairPos, cStart + MtpSyncChunk);
             _vk.Begin();
             for (int p = cStart; p < cEnd; p++)
             {
@@ -565,9 +620,15 @@ public sealed unsafe partial class Qwen35VulkanModel
             fixed (float* dst = st.HostEmbScratch)
             {
                 if (st.SidecarEmbdPtr != null)
+                {
                     QuantKernels.ExtractEmbedding(st.SidecarEmbdType, st.SidecarEmbdPtr, nextTokenId, dst, _dim);
+                }
                 else
+                {
                     QuantKernels.ExtractEmbedding(_w.EmbdType, _w.EmbdWeight, nextTokenId, dst, _dim);
+                    if (_useInversePrismEmb && _w.PrismHadamard != null)
+                        PrismHadamardConfig.ApplyInverseEmbedding(new Span<float>(dst, _dim), _w.PrismHadamard);
+                }
             }
             st.Emb.Upload(st.HostEmbScratch);
         }

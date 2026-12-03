@@ -5,95 +5,214 @@
 #extension GL_EXT_shader_16bit_storage : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #define KV_TYPE float16_t
+#elif defined(Q8_KV)
+#define KV_TYPE uint
 #else
 #define KV_TYPE float
 #endif
 // Standard GQA decode for one token, one workgroup per Q head (supports headDim <= 256).
-// Zero-barrier Wave32 fast path via subgroupAdd + vec4 loads.
-layout(local_size_x = 256) in;
+// Zero-barrier Wave32 (4-subgroup split-KV) and Wave64 (2-subgroup split-KV) online FlashAttention fast paths.
+layout(local_size_x = 128) in;
 layout(std430, binding = 0) readonly buffer QO { float qOut[]; };      // [nQ][headDim]
+#ifdef F16_KV
+layout(std430, binding = 1) readonly buffer KC { f16vec4 kCache4[]; }; // [nKv][maxSeq][headDim/4]
+layout(std430, binding = 2) readonly buffer VC { f16vec4 vCache4[]; }; // [nKv][maxSeq][headDim/4]
+#else
 layout(std430, binding = 1) readonly buffer KC { KV_TYPE kCache[]; };  // [nKv][maxSeq][headDim]
 layout(std430, binding = 2) readonly buffer VC { KV_TYPE vCache[]; };  // [nKv][maxSeq][headDim]
+#endif
 layout(std430, binding = 3) writeonly buffer AO { float outBuf[]; };   // [nQ][headDim]
 layout(push_constant) uniform PC { uint seqLen; uint nQ; uint nKv; uint maxSeq; uint headDim; float scale; } pc;
-shared float red[256];
+shared float red[128];
+shared float sM[4];
+shared float sL[4];
+shared float sOut[4][256];
+
+#ifdef Q8_KV
+#define KV_STRIDE ((pc.headDim >> 5) * 9u)
+float loadQ8Elem(bool isK, uint rowBase, uint dIdx) {
+    uint blk = dIdx >> 5;
+    uint in32 = dIdx & 31u;
+    uint wOff = rowBase + blk * 9u;
+    float sc = uintBitsToFloat(isK ? kCache[wOff] : vCache[wOff]);
+    uint w = isK ? kCache[wOff + 1u + (in32 >> 2)] : vCache[wOff + 1u + (in32 >> 2)];
+    return float(bitfieldExtract(int(w), int((in32 & 3u) * 8u), 8)) * sc;
+}
+vec4 loadQ8Vec4(bool isK, uint rowBase, uint d0) {
+    uint blk = d0 >> 5;
+    uint in32 = d0 & 31u;
+    uint wOff = rowBase + blk * 9u;
+    float sc = uintBitsToFloat(isK ? kCache[wOff] : vCache[wOff]);
+    uint w = isK ? kCache[wOff + 1u + (in32 >> 2)] : vCache[wOff + 1u + (in32 >> 2)];
+    int iw = int(w);
+    return vec4(float(bitfieldExtract(iw, 0, 8)), float(bitfieldExtract(iw, 8, 8)), float(bitfieldExtract(iw, 16, 8)), float(bitfieldExtract(iw, 24, 8))) * sc;
+}
+#define LOAD_K4(rb, d0) loadQ8Vec4(true, (rb), (d0))
+#define LOAD_V4(rb, d0) loadQ8Vec4(false, (rb), (d0))
+#define LOAD_K1(rb, d) loadQ8Elem(true, (rb), (d))
+#define LOAD_V1(rb, d) loadQ8Elem(false, (rb), (d))
+#elif defined(F16_KV)
+#define KV_STRIDE pc.headDim
+#define LOAD_K4(rb, d0) vec4(kCache4[((rb) + (d0)) >> 2])
+#define LOAD_V4(rb, d0) vec4(vCache4[((rb) + (d0)) >> 2])
+#define LOAD_K1(rb, d) float(kCache4[((rb) + (d)) >> 2][(d) & 3u])
+#define LOAD_V1(rb, d) float(vCache4[((rb) + (d)) >> 2][(d) & 3u])
+#else
+#define KV_STRIDE pc.headDim
+#define LOAD_K4(rb, d0) vec4(float(kCache[(rb) + (d0)]), float(kCache[(rb) + (d0) + 1u]), float(kCache[(rb) + (d0) + 2u]), float(kCache[(rb) + (d0) + 3u]))
+#define LOAD_V4(rb, d0) vec4(float(vCache[(rb) + (d0)]), float(vCache[(rb) + (d0) + 1u]), float(vCache[(rb) + (d0) + 2u]), float(vCache[(rb) + (d0) + 3u]))
+#define LOAD_K1(rb, d) float(kCache[(rb) + (d)])
+#define LOAD_V1(rb, d) float(vCache[(rb) + (d)])
+#endif
 
 void main() {
     uint h = gl_WorkGroupID.x;
     uint d = gl_LocalInvocationID.x;
     uint kh = h / (pc.nQ / pc.nKv);
-    uint kBase = kh * pc.maxSeq * pc.headDim;
+    uint kBase = kh * pc.maxSeq * KV_STRIDE;
 
     if (gl_SubgroupSize == 32u && (pc.headDim & 3u) == 0u && pc.headDim <= 256u) {
-        if (gl_SubgroupID != 0u) return;
+        uint sg = gl_SubgroupID;
         uint lane = gl_SubgroupInvocationID;
         uint d0 = lane * 4u;
         uint d1 = d0 + 128u;
         bool has0 = d0 < pc.headDim;
         bool has1 = d1 < pc.headDim;
         uint qOff = h * pc.headDim;
-        vec4 qv0 = has0 ? vec4(qOut[qOff + d0], qOut[qOff + d0 + 1u], qOut[qOff + d0 + 2u], qOut[qOff + d0 + 3u]) * pc.scale : vec4(0.0);
-        vec4 qv1 = has1 ? vec4(qOut[qOff + d1], qOut[qOff + d1 + 1u], qOut[qOff + d1 + 2u], qOut[qOff + d1 + 3u]) * pc.scale : vec4(0.0);
+        float log2Scale = pc.scale * 1.4426950408889634;
+        vec4 qv0 = has0 ? vec4(qOut[qOff + d0], qOut[qOff + d0 + 1u], qOut[qOff + d0 + 2u], qOut[qOff + d0 + 3u]) * log2Scale : vec4(0.0);
+        vec4 qv1 = has1 ? vec4(qOut[qOff + d1], qOut[qOff + d1 + 1u], qOut[qOff + d1 + 2u], qOut[qOff + d1 + 3u]) * log2Scale : vec4(0.0);
 
-        float m = -1e30;
+        float m = -3.4e38;
         float l = 0.0;
         vec4 acc0 = vec4(0.0);
         vec4 acc1 = vec4(0.0);
-        for (uint t = 0u; t < pc.seqLen; t++) {
-            uint rowBase = kBase + t * pc.headDim;
+        for (uint t = sg; t < pc.seqLen; t += 4u) {
+            uint rowBase = kBase + t * KV_STRIDE;
             float part = 0.0;
             if (has0) {
-                vec4 k0 = vec4(float(kCache[rowBase + d0]), float(kCache[rowBase + d0 + 1u]), float(kCache[rowBase + d0 + 2u]), float(kCache[rowBase + d0 + 3u]));
+                vec4 k0 = LOAD_K4(rowBase, d0);
                 part += dot(qv0, k0);
             }
             if (has1) {
-                vec4 k1 = vec4(float(kCache[rowBase + d1]), float(kCache[rowBase + d1 + 1u]), float(kCache[rowBase + d1 + 2u]), float(kCache[rowBase + d1 + 3u]));
+                vec4 k1 = LOAD_K4(rowBase, d1);
                 part += dot(qv1, k1);
             }
             float s = subgroupAdd(part);
 
             float mNew = max(m, s);
-            float alpha = exp(m - mNew);
-            float p = exp(s - mNew);
+            float alpha = exp2(m - mNew);
+            float p = exp2(s - mNew);
             l = l * alpha + p;
             if (has0) {
-                vec4 v0 = vec4(float(vCache[rowBase + d0]), float(vCache[rowBase + d0 + 1u]), float(vCache[rowBase + d0 + 2u]), float(vCache[rowBase + d0 + 3u]));
+                vec4 v0 = LOAD_V4(rowBase, d0);
                 acc0 = acc0 * alpha + p * v0;
             }
             if (has1) {
-                vec4 v1 = vec4(float(vCache[rowBase + d1]), float(vCache[rowBase + d1 + 1u]), float(vCache[rowBase + d1 + 2u]), float(vCache[rowBase + d1 + 3u]));
+                vec4 v1 = LOAD_V4(rowBase, d1);
                 acc1 = acc1 * alpha + p * v1;
             }
             m = mNew;
         }
-        float invL = 1.0 / l;
+        if (lane == 0u) {
+            sM[sg] = m;
+            sL[sg] = l;
+        }
         if (has0) {
-            vec4 o0 = acc0 * invL;
-            outBuf[qOff + d0 + 0u] = o0.x;
-            outBuf[qOff + d0 + 1u] = o0.y;
-            outBuf[qOff + d0 + 2u] = o0.z;
-            outBuf[qOff + d0 + 3u] = o0.w;
+            sOut[sg][d0 + 0u] = acc0.x;
+            sOut[sg][d0 + 1u] = acc0.y;
+            sOut[sg][d0 + 2u] = acc0.z;
+            sOut[sg][d0 + 3u] = acc0.w;
         }
         if (has1) {
-            vec4 o1 = acc1 * invL;
-            outBuf[qOff + d1 + 0u] = o1.x;
-            outBuf[qOff + d1 + 1u] = o1.y;
-            outBuf[qOff + d1 + 2u] = o1.z;
-            outBuf[qOff + d1 + 3u] = o1.w;
+            sOut[sg][d1 + 0u] = acc1.x;
+            sOut[sg][d1 + 1u] = acc1.y;
+            sOut[sg][d1 + 2u] = acc1.z;
+            sOut[sg][d1 + 3u] = acc1.w;
+        }
+        barrier();
+
+        float mMax = max(max(sM[0], sM[1]), max(sM[2], sM[3]));
+        float sc0 = sL[0] > 0.0 ? exp2(sM[0] - mMax) : 0.0;
+        float sc1 = sL[1] > 0.0 ? exp2(sM[1] - mMax) : 0.0;
+        float sc2 = sL[2] > 0.0 ? exp2(sM[2] - mMax) : 0.0;
+        float sc3 = sL[3] > 0.0 ? exp2(sM[3] - mMax) : 0.0;
+        float invL = 1.0 / (sL[0] * sc0 + sL[1] * sc1 + sL[2] * sc2 + sL[3] * sc3);
+        for (uint idx = d; idx < pc.headDim; idx += 128u) {
+            outBuf[qOff + idx] = (sc0 * sOut[0][idx] + sc1 * sOut[1][idx] + sc2 * sOut[2][idx] + sc3 * sOut[3][idx]) * invL;
         }
         return;
     }
 
-    float qv = (d < pc.headDim) ? (qOut[h * pc.headDim + d] * pc.scale) : 0.0;
+    if (gl_SubgroupSize == 64u && (pc.headDim & 3u) == 0u && pc.headDim <= 256u) {
+        uint sg = gl_SubgroupID;
+        uint lane = gl_SubgroupInvocationID;
+        uint d0 = lane * 4u;
+        bool has0 = d0 < pc.headDim;
+        uint qOff = h * pc.headDim;
+        float log2Scale = pc.scale * 1.4426950408889634;
+        vec4 qv0 = has0 ? vec4(qOut[qOff + d0], qOut[qOff + d0 + 1u], qOut[qOff + d0 + 2u], qOut[qOff + d0 + 3u]) * log2Scale : vec4(0.0);
+
+        float m = -3.4e38;
+        float l = 0.0;
+        vec4 acc0 = vec4(0.0);
+        for (uint t = sg; t < pc.seqLen; t += 2u) {
+            uint rowBase = kBase + t * KV_STRIDE;
+            float part = 0.0;
+            if (has0) {
+                vec4 k0 = LOAD_K4(rowBase, d0);
+                part = dot(qv0, k0);
+            }
+            float s = subgroupAdd(part);
+
+            float mNew = max(m, s);
+            float alpha = exp2(m - mNew);
+            float p = exp2(s - mNew);
+            l = l * alpha + p;
+            if (has0) {
+                vec4 v0 = LOAD_V4(rowBase, d0);
+                acc0 = acc0 * alpha + p * v0;
+            }
+            m = mNew;
+        }
+        if (lane == 0u) {
+            sM[sg] = m;
+            sL[sg] = l;
+        }
+        if (has0) {
+            sOut[sg][d0 + 0u] = acc0.x;
+            sOut[sg][d0 + 1u] = acc0.y;
+            sOut[sg][d0 + 2u] = acc0.z;
+            sOut[sg][d0 + 3u] = acc0.w;
+        }
+        barrier();
+
+        float mMax = max(sM[0], sM[1]);
+        float sc0 = sL[0] > 0.0 ? exp2(sM[0] - mMax) : 0.0;
+        float sc1 = sL[1] > 0.0 ? exp2(sM[1] - mMax) : 0.0;
+        float invL = 1.0 / (sL[0] * sc0 + sL[1] * sc1);
+        for (uint idx = d; idx < pc.headDim; idx += 128u) {
+            outBuf[qOff + idx] = (sc0 * sOut[0][idx] + sc1 * sOut[1][idx]) * invL;
+        }
+        return;
+    }
+
+    uint d0 = d;
+    uint d1 = d + 128u;
+    bool has0 = d0 < pc.headDim;
+    bool has1 = d1 < pc.headDim;
+    float qv0 = has0 ? (qOut[h * pc.headDim + d0] * pc.scale) : 0.0;
+    float qv1 = has1 ? (qOut[h * pc.headDim + d1] * pc.scale) : 0.0;
 
     float m = -1e30;
     float l = 0.0;
-    float acc = 0.0;
+    float acc0 = 0.0;
+    float acc1 = 0.0;
     for (uint t = 0u; t < pc.seqLen; t++) {
-        uint off = kBase + t * pc.headDim + d;
-        red[d] = (d < pc.headDim) ? (qv * float(kCache[off])) : 0.0;
+        uint rowBase = kBase + t * KV_STRIDE;
+        red[d] = (has0 ? (qv0 * LOAD_K1(rowBase, d0)) : 0.0) + (has1 ? (qv1 * LOAD_K1(rowBase, d1)) : 0.0);
         barrier();
-        for (uint o = 128u; o > 0u; o >>= 1) { if (d < o) red[d] += red[d + o]; barrier(); }
+        for (uint o = 64u; o > 0u; o >>= 1) { if (d < o) red[d] += red[d + o]; barrier(); }
         float s = red[0];
         barrier();
 
@@ -101,9 +220,10 @@ void main() {
         float alpha = exp(m - mNew);
         float p = exp(s - mNew);
         l = l * alpha + p;
-        acc = acc * alpha + ((d < pc.headDim) ? (p * float(vCache[off])) : 0.0);
+        acc0 = acc0 * alpha + (has0 ? (p * LOAD_V1(rowBase, d0)) : 0.0);
+        acc1 = acc1 * alpha + (has1 ? (p * LOAD_V1(rowBase, d1)) : 0.0);
         m = mNew;
     }
-    if (d < pc.headDim)
-        outBuf[h * pc.headDim + d] = acc / l;
+    if (has0) outBuf[h * pc.headDim + d0] = acc0 / l;
+    if (has1) outBuf[h * pc.headDim + d1] = acc1 / l;
 }

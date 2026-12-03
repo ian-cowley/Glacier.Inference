@@ -1,6 +1,8 @@
 #version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
 // MoE combine + residual: x[d] += sum_k topW[k]*down[k][d] + sigmoid(dot(normX, shexpGateW)) * shexpDown[d]
-// One workgroup of 256 threads.
+// Multi-WG (gx = (dim + 255) / 256) when hasShexpGate == 0; single-WG (gx = 1) when hasShexpGate != 0.
 layout(local_size_x = 256) in;
 layout(std430, binding = 0) buffer X { float x[]; };
 layout(std430, binding = 1) readonly buffer NX { float nx[]; };
@@ -12,16 +14,37 @@ layout(push_constant) uniform PC { uint dim; uint topK; uint hasShexpGate; } pc;
 shared float red[256];
 void main() {
     uint t = gl_LocalInvocationID.x;
+    if (pc.hasShexpGate == 0u) {
+        uint d = gl_WorkGroupID.x * 256u + t;
+        if (d < pc.dim) {
+            float acc = sdown[d];
+            for (uint k = 0u; k < pc.topK; k++) acc += tw[k] * down[k * pc.dim + d];
+            x[d] += acc;
+        }
+        return;
+    }
+
     float s = 0.0;
     for (uint i = t; i < pc.dim; i += 256u) s += nx[i] * gw[i];
-    red[t] = s;
-    barrier();
-    for (uint o = 128u; o > 0u; o >>= 1) { if (t < o) red[t] += red[t + o]; barrier(); }
-    float gate = pc.hasShexpGate != 0u ? 1.0 / (1.0 + exp(-red[0])) : 1.0;
+    float totalDot;
+    if (gl_SubgroupSize == 32u || gl_SubgroupSize == 64u) {
+        uint numSg = 256u / gl_SubgroupSize;
+        float sgSum = subgroupAdd(s);
+        if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = sgSum;
+        barrier();
+        float sd = red[0];
+        for (uint u = 1u; u < numSg; u++) sd += red[u];
+        totalDot = sd;
+    } else {
+        red[t] = s;
+        barrier();
+        for (uint o = 128u; o > 0u; o >>= 1) { if (t < o) red[t] += red[t + o]; barrier(); }
+        totalDot = red[0];
+    }
+    float gate = 1.0 / (1.0 + exp(-totalDot));
     for (uint d = t; d < pc.dim; d += 256u) {
-        float acc = 0.0;
+        float acc = gate * sdown[d];
         for (uint k = 0u; k < pc.topK; k++) acc += tw[k] * down[k * pc.dim + d];
-        acc += gate * sdown[d];
         x[d] += acc;
     }
 }

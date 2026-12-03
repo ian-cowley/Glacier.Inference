@@ -501,4 +501,73 @@ public sealed unsafe class NariQTrellisTests
             }
         }
     }
+
+    [Theory]
+    [InlineData(GgufType.TRL2, 64, 32, false)]
+    [InlineData(GgufType.TRL3, 64, 32, true)]
+    public void DecodeEmbeddingRow_MatchesDequantizeMatrix_AllLocalRows(GgufType type, int k, int n, bool usePermutations)
+    {
+        int bits = GgufTypes.GetTrellisBits(type);
+        var code = new byte[k * n * bits / 8];
+        var s16 = new ushort[k / 16];
+        var pre = new float[k];
+        var post = new float[n];
+        var pin = usePermutations ? new int[k] : null;
+        var pout = usePermutations ? new int[n] : null;
+
+        var rng = new Random(700 + bits + k + n);
+        rng.NextBytes(code);
+        for (int i = 0; i < s16.Length; i++) s16[i] = BitConverter.HalfToUInt16Bits((Half)(0.05f + 0.03f * rng.NextSingle()));
+        for (int i = 0; i < k; i++) pre[i] = (rng.Next(2) == 0 ? 1f : -1f) * (0.4f + rng.NextSingle());
+        for (int i = 0; i < n; i++) post[i] = (rng.Next(2) == 0 ? 1f : -1f) * (0.4f + rng.NextSingle());
+        if (pin != null)
+        {
+            for (int i = 0; i < k; i++) pin[i] = i;
+            for (int i = k - 1; i > 0; i--) { int j = rng.Next(i + 1); (pin[i], pin[j]) = (pin[j], pin[i]); }
+        }
+        if (pout != null)
+        {
+            for (int i = 0; i < n; i++) pout[i] = i;
+            for (int i = n - 1; i > 0; i--) { int j = rng.Next(i + 1); (pout[i], pout[j]) = (pout[j], pout[i]); }
+        }
+
+        int[] desc = [0, 0, 1, 1, 16, 1, 0];
+        var denseW = new float[n * k];
+        var singleRow = new float[k];
+
+        fixed (byte* pCode = code)
+        fixed (ushort* pS16 = s16)
+        fixed (float* pPre = pre)
+        fixed (float* pPost = post)
+        fixed (int* pPin = pin)
+        fixed (int* pPout = pout)
+        fixed (float* pW = denseW)
+        fixed (float* pSingle = singleRow)
+        {
+            var binding = new TrellisWeightBinding
+            {
+                Type = type,
+                CodeData = pCode,
+                K = k,
+                N = n,
+                S16 = pS16,
+                Pre = pPre,
+                Post = pPost,
+                Pin = pPin,
+                Pout = pPout,
+                Descriptor = desc,
+            };
+
+            Assert.True(TrellisKernels.DequantizeMatrix(binding, pW));
+            for (int r = 0; r < n; r++)
+            {
+                TrellisKernels.DecodeEmbeddingRow(binding, r, pSingle);
+                for (int c = 0; c < k; c++)
+                {
+                    float err = MathF.Abs(denseW[r * k + c] - singleRow[c]);
+                    Assert.True(err < 1e-5f, $"Mismatch at row={r}, col={c}: dense={denseW[r * k + c]} vs single={singleRow[c]}");
+                }
+            }
+        }
+    }
 }

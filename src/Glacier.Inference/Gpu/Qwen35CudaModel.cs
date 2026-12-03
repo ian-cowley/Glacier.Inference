@@ -124,6 +124,7 @@ public sealed unsafe partial class Qwen35CudaModel : ID3D12Model, IHiddenStateSo
 
     private bool _verifyAlloc;
     private bool _verifySnapshotsInVram;
+    private int _verifyDeviceSlotCount;
     private IntPtr[][]? _verifyConvDeviceSlots;
     private IntPtr[][]? _verifyRecDeviceSlots;
     private IntPtr[]? _verifyPinnedSlots;
@@ -154,7 +155,7 @@ public sealed unsafe partial class Qwen35CudaModel : ID3D12Model, IHiddenStateSo
     public long StateSnapshotBytes { get; }
     public bool SupportsPerStepVerificationSnapshots => StateSnapshotBytes > 0;
     public bool SupportsDeviceVerificationSnapshots => true;
-    public int MaxDeviceVerificationBatch => MaxVerifySlots;
+    public int MaxDeviceVerificationBatch => _verifyDeviceSlotCount > 0 ? _verifyDeviceSlotCount : MaxVerifySlots;
     public bool SupportsDeviceSampling => Environment.GetEnvironmentVariable("GLACIER_NO_DEVICE_SAMPLING") != "1";
 
     internal static bool IsSupportedMatType(GgufType t) =>

@@ -16,8 +16,9 @@ $G -DOP=2 elementwise.comp -o elementwise_sigmul.spv
 $G -DBATCH gdn_conv.comp -o gdn_conv_b.spv
 $G -DBATCH gdn_l2.comp -o gdn_l2_b.spv
 $G -DBATCH gdn_rec.comp -o gdn_rec_b.spv
-for s in rmsnorm gdn_conv gdn_conv_chunk gdn_conv_chunk_snap gdn_l2 gdn_rec gdn_rec_chunk gdn_rec_chunk_snap f32_matvec f32_matmat bias_add_batch copy_f32 moe_topk moe_group_tokens moe_combine attn_prep attn_decode gqa_prep gqa_prep_batch gqa_decode gqa_decode_batch hc_broadcast hc_stream_rmsnorm hc_scale_silu hc_gate_mean hc_write qsa_sparse_decode sample_rep_penalty sample_argmax_p1 sample_argmax_p2 sample_shortlist trellis_pre_rht trellis_gemv trellis_gemv_splitk trellis_gemm trellis_post_rht trellis_gather_f32; do $G $s.comp -o $s.spv; done
-for s in gqa_prep gqa_prep_batch gqa_decode gqa_decode_batch; do $G -DF16_KV $s.comp -o ${s}_f16.spv; done
+for s in rmsnorm rmsnorm_q8 residual_rmsnorm_q8 swiglu_q8 gdn_conv gdn_conv_chunk gdn_conv_chunk_snap gdn_l2 gdn_rec gdn_rec_chunk gdn_rec_chunk_snap gdn_rec_chunk_snap_f16 gdn_rec_restore_f16 f32_matvec f32_matmat bias_add_batch copy_f32 moe_topk moe_group_tokens moe_combine attn_prep attn_decode attn_flash_qgate gqa_prep gqa_prep_batch gqa_decode gqa_decode_batch gqa_flash_prefill hc_broadcast hc_stream_rmsnorm hc_scale_silu hc_gate_mean hc_write prism_hadamard_fwd prism_hadamard_q8 qsa_sparse_decode sample_rep_penalty sample_argmax_p1 sample_argmax_p2 sample_shortlist trellis_pre_rht trellis_gemv trellis_gemv_splitk trellis_gemm trellis_post_rht trellis_gather_f32; do $G $s.comp -o $s.spv; done
+for s in attn_flash_qgate gqa_prep gqa_prep_batch gqa_decode gqa_decode_batch gqa_flash_prefill; do $G -DF16_KV $s.comp -o ${s}_f16.spv; done
+for s in gqa_prep gqa_prep_batch gqa_decode gqa_decode_batch gqa_flash_prefill; do $G -DQ8_KV $s.comp -o ${s}_q8.spv; done
 $G -DPRE_RHT_128 trellis_pre_rht.comp -o trellis_pre_rht_128.spv
 $G -DPOST_RHT_128 trellis_post_rht.comp -o trellis_post_rht_128.spv
 G13="glslc --target-env=vulkan1.3 -O -I."
@@ -28,6 +29,8 @@ done
 for t in 0 1 2 3 9 12; do
   $G13 -DBM=128 -DQTYPE=$t qmatmat_wmma_q8.comp -o qmatmat_wmma_q8_128_q$t.spv
   $G13 -DBM=64 -DQTYPE=$t qmatmat_wmma_q8.comp -o qmatmat_wmma_q8_64_q$t.spv
+  $G13 -DBM=128 -DQTYPE=$t qmatmat_dp4a.comp -o qmatmat_dp4a_128_q$t.spv
+  $G13 -DBM=64 -DQTYPE=$t qmatmat_dp4a.comp -o qmatmat_dp4a_64_q$t.spv
 done
 for t in 0 3; do
   $G13 -DQTYPE=$t qmatmat_wmma_i8.comp -o qmatmat_wmma_i8_q$t.spv
@@ -35,14 +38,28 @@ done
 for t in 0 1 2 3 14; do
   $G13 -DQTYPE=$t qmatmat_moe_wmma.comp -o qmatmat_moe_wmma_q$t.spv
 done
-for t in 0 2 3; do
+for t in 0 2 3 12; do
   $G13 -DBMOE=32 -DQTYPE=$t qmatmat_moe_wmma_q8.comp -o qmatmat_moe_wmma_q8_q$t.spv
   $G13 -DBMOE=16 -DQTYPE=$t qmatmat_moe_wmma_q8.comp -o qmatmat_moe_wmma_q8_16_q$t.spv
   $G13 -DQTYPE=$t qmatmat_moe_sparse_q8.comp -o qmatmat_moe_sparse_q8_q$t.spv
-  $G13 -DQTYPE=$t qmatmat_b5_q8.comp -o qmatmat_b5_q8_q$t.spv
+  $G13 -DMOE -DQTYPE=$t qmatvec_q8.comp -o qmatvec_moe_q8_q$t.spv
+  $G13 -DQTYPE=$t qmatvec_moe_q8_gate_up_swiglu.comp -o qmatvec_moe_q8_gate_up_swiglu_q$t.spv
 done
-for t in 0 1 2 3 9; do
+for t in 0 2 3; do
+  $G13 -DBMOE=32 -DQTYPE=$t qmatmat_moe_dp4a.comp -o qmatmat_moe_dp4a_q$t.spv
+  $G13 -DBMOE=16 -DQTYPE=$t qmatmat_moe_dp4a.comp -o qmatmat_moe_dp4a_16_q$t.spv
+  $G13 -DBMOE=16 -DQTYPE=$t qmatmat_moe_dp4a_gu_swiglu.comp -o qmatmat_moe_dp4a_gu_swiglu_q$t.spv
+  $G13 -DBMOE=32 -DQTYPE=$t qmatmat_moe_dp4a_gu_swiglu.comp -o qmatmat_moe_dp4a_gu_swiglu_32_q$t.spv
+  $G13 -DMOE -DQTYPE=$t qmatvec_q8_r2.comp -o qmatvec_moe_q8_r2_q$t.spv
+  $G13 -DMOE -DQTYPE=$t qmatvec_q8_gu_swiglu_q8.comp -o qmatvec_moe_q8_gu_swiglu_q8_q$t.spv
+done
+for t in 0 1 2 3; do
+  $G13 -DQTYPE=$t qmatvec_q8_gu_swiglu_q8.comp -o qmatvec_q8_gu_swiglu_q8_q$t.spv
+done
+for t in 0 1 2 3 9 12; do
   $G13 -DQTYPE=$t qmatvec_q8.comp -o qmatvec_q8_q$t.spv
+  $G13 -DQTYPE=$t qmatvec_q8_r2.comp -o qmatvec_q8_r2_q$t.spv
+  $G13 -DQTYPE=$t qmatmat_b5_q8.comp -o qmatmat_b5_q8_q$t.spv
 done
 for t in 0 2 3 11; do
   $G -DQTYPE=$t qmatmat_b4.comp -o qmatmat_b4_q$t.spv

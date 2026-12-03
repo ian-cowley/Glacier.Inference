@@ -1,0 +1,210 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_KHR_shader_subgroup_vote : enable
+// FlashAttention-2 causal prefill kernel for Qwen3.5 full-attention QGate (headDim == 256) on Wave32:
+// Tiles Br=8 consecutive query tokens (2 per subgroup across 4 subgroups) x Bc=16 K/V sequence positions in ~17 KB LDS,
+// computing scores -> online softmax -> O = sum(P * V) * sigmoid(gate).
+// Supports both FP32 KV (default) and packed FP16 KV (-DF16_KV).
+// Dispatch: gx = nHeads, gy = (B + 7) / 8, gz = 1, local_size_x = 128 (requiredSubgroupSize: 32).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Q { float q[]; };       // [B][nHeads][256]
+layout(std430, binding = 1) readonly buffer G { float gate[]; };    // [B][nHeads][256]
+#ifdef F16_KV
+layout(std430, binding = 2) readonly buffer KC { uint kCache[]; };  // [nKv][maxSeq][128]
+layout(std430, binding = 3) readonly buffer VC { uint vCache[]; };  // [nKv][maxSeq][128]
+shared uint sKV[16][132];
+#else
+layout(std430, binding = 2) readonly buffer KC { float kCache[]; }; // [nKv][maxSeq][256]
+layout(std430, binding = 3) readonly buffer VC { float vCache[]; }; // [nKv][maxSeq][256]
+shared float sKV[16][264];
+#endif
+layout(std430, binding = 4) writeonly buffer O { float o[]; };      // [B][nHeads][256]
+
+layout(push_constant) uniform PC { uint kvLen; uint B; uint nHeads; uint nKv; uint maxSeq; float scale; } pc;
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint wgB = gl_WorkGroupID.y * 8u;
+    if (h >= pc.nHeads || wgB >= pc.B) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;             // 0..3
+    uint lane = gl_SubgroupInvocationID; // 0..31
+    uint kvh = h / (pc.nHeads / pc.nKv);
+    uint startPos = pc.kvLen - 1u;
+
+    uint b0 = wgB + sg * 2u;
+    uint b1 = b0 + 1u;
+    uint qBase0 = (b0 * pc.nHeads + h) * 256u;
+    uint qBase1 = (b1 * pc.nHeads + h) * 256u;
+    float log2Scale = pc.scale * 1.4426950408889634;
+
+    uint dOff = lane * 8u;
+    vec4 q0a = (b0 < pc.B) ? vec4(q[qBase0 + dOff + 0u], q[qBase0 + dOff + 1u], q[qBase0 + dOff + 2u], q[qBase0 + dOff + 3u]) * log2Scale : vec4(0.0);
+    vec4 q0b = (b0 < pc.B) ? vec4(q[qBase0 + dOff + 4u], q[qBase0 + dOff + 5u], q[qBase0 + dOff + 6u], q[qBase0 + dOff + 7u]) * log2Scale : vec4(0.0);
+    vec4 q1a = (b1 < pc.B) ? vec4(q[qBase1 + dOff + 0u], q[qBase1 + dOff + 1u], q[qBase1 + dOff + 2u], q[qBase1 + dOff + 3u]) * log2Scale : vec4(0.0);
+    vec4 q1b = (b1 < pc.B) ? vec4(q[qBase1 + dOff + 4u], q[qBase1 + dOff + 5u], q[qBase1 + dOff + 6u], q[qBase1 + dOff + 7u]) * log2Scale : vec4(0.0);
+
+    float m0 = -1e30, m1 = -1e30;
+    float l0 = 0.0, l1 = 0.0;
+    vec4 acc0a = vec4(0.0), acc0b = vec4(0.0);
+    vec4 acc1a = vec4(0.0), acc1b = vec4(0.0);
+
+    uint wgMaxB = min(wgB + 8u, pc.B);
+    uint wgMaxSeq = startPos + wgMaxB;
+
+#ifdef F16_KV
+    uint kb = kvh * pc.maxSeq * 128u;
+    uint loadRow = tid >> 5;
+    uint loadW = (tid & 31u) * 4u;
+    uint sOff = lane * 4u;
+#else
+    uint kb = kvh * pc.maxSeq * 256u;
+    uint loadRow = tid >> 5;
+    uint loadD = (tid & 31u) * 8u;
+    uint sOff = lane * 8u;
+#endif
+
+    for (uint tBase = 0u; tBase < wgMaxSeq; tBase += 16u) {
+        uint tileLen = min(16u, wgMaxSeq - tBase);
+
+        // Load K tile into sKV
+        for (uint r = 0u; r < 16u; r += 4u) {
+            uint kt = r + loadRow;
+            if (kt < tileLen) {
+                uint pos = tBase + kt;
+#ifdef F16_KV
+                uint src = kb + pos * 128u + loadW;
+                sKV[kt][loadW + 0u] = kCache[src + 0u];
+                sKV[kt][loadW + 1u] = kCache[src + 1u];
+                sKV[kt][loadW + 2u] = kCache[src + 2u];
+                sKV[kt][loadW + 3u] = kCache[src + 3u];
+#else
+                uint src = kb + pos * 256u + loadD;
+                for (uint j = 0u; j < 8u; j++) {
+                    sKV[kt][loadD + j] = kCache[src + j];
+                }
+#endif
+            }
+        }
+        barrier();
+
+        float myScore0 = 0.0;
+        float myScore1 = 0.0;
+        for (uint kt = 0u; kt < tileLen; kt++) {
+#ifdef F16_KV
+            vec4 ka = vec4(unpackHalf2x16(sKV[kt][sOff + 0u]), unpackHalf2x16(sKV[kt][sOff + 1u]));
+            vec4 kbv = vec4(unpackHalf2x16(sKV[kt][sOff + 2u]), unpackHalf2x16(sKV[kt][sOff + 3u]));
+#else
+            vec4 ka = vec4(sKV[kt][sOff + 0u], sKV[kt][sOff + 1u], sKV[kt][sOff + 2u], sKV[kt][sOff + 3u]);
+            vec4 kbv = vec4(sKV[kt][sOff + 4u], sKV[kt][sOff + 5u], sKV[kt][sOff + 6u], sKV[kt][sOff + 7u]);
+#endif
+            float s0 = subgroupAdd(dot(q0a, ka) + dot(q0b, kbv));
+            float s1 = subgroupAdd(dot(q1a, ka) + dot(q1b, kbv));
+            if (lane == kt) {
+                myScore0 = s0;
+                myScore1 = s1;
+            }
+        }
+        barrier();
+
+        // Load V tile into sKV
+        for (uint r = 0u; r < 16u; r += 4u) {
+            uint kt = r + loadRow;
+            if (kt < tileLen) {
+                uint pos = tBase + kt;
+#ifdef F16_KV
+                uint src = kb + pos * 128u + loadW;
+                sKV[kt][loadW + 0u] = vCache[src + 0u];
+                sKV[kt][loadW + 1u] = vCache[src + 1u];
+                sKV[kt][loadW + 2u] = vCache[src + 2u];
+                sKV[kt][loadW + 3u] = vCache[src + 3u];
+#else
+                uint src = kb + pos * 256u + loadD;
+                for (uint j = 0u; j < 8u; j++) {
+                    sKV[kt][loadD + j] = vCache[src + j];
+                }
+#endif
+            }
+        }
+
+        uint myPos = tBase + lane;
+        bool valid0 = (lane < tileLen) && (b0 < pc.B) && (myPos <= startPos + b0);
+        bool valid1 = (lane < tileLen) && (b1 < pc.B) && (myPos <= startPos + b1);
+
+        bool anyV0 = subgroupAny(valid0);
+        float myP0 = 0.0;
+        if (anyV0) {
+            float mTile0 = subgroupMax(valid0 ? myScore0 : -3.4e38);
+            float mNew0 = max(m0, mTile0);
+            float alpha0 = (l0 > 0.0) ? exp2(m0 - mNew0) : 0.0;
+            myP0 = valid0 ? exp2(myScore0 - mNew0) : 0.0;
+            l0 = l0 * alpha0 + subgroupAdd(myP0);
+            m0 = mNew0;
+            acc0a *= alpha0;
+            acc0b *= alpha0;
+        }
+
+        bool anyV1 = subgroupAny(valid1);
+        float myP1 = 0.0;
+        if (anyV1) {
+            float mTile1 = subgroupMax(valid1 ? myScore1 : -3.4e38);
+            float mNew1 = max(m1, mTile1);
+            float alpha1 = (l1 > 0.0) ? exp2(m1 - mNew1) : 0.0;
+            myP1 = valid1 ? exp2(myScore1 - mNew1) : 0.0;
+            l1 = l1 * alpha1 + subgroupAdd(myP1);
+            m1 = mNew1;
+            acc1a *= alpha1;
+            acc1b *= alpha1;
+        }
+
+        barrier();
+
+        for (uint kt = 0u; kt < tileLen; kt++) {
+            float w0 = subgroupShuffle(myP0, kt);
+            float w1 = subgroupShuffle(myP1, kt);
+#ifdef F16_KV
+            vec4 va = vec4(unpackHalf2x16(sKV[kt][sOff + 0u]), unpackHalf2x16(sKV[kt][sOff + 1u]));
+            vec4 vb = vec4(unpackHalf2x16(sKV[kt][sOff + 2u]), unpackHalf2x16(sKV[kt][sOff + 3u]));
+#else
+            vec4 va = vec4(sKV[kt][sOff + 0u], sKV[kt][sOff + 1u], sKV[kt][sOff + 2u], sKV[kt][sOff + 3u]);
+            vec4 vb = vec4(sKV[kt][sOff + 4u], sKV[kt][sOff + 5u], sKV[kt][sOff + 6u], sKV[kt][sOff + 7u]);
+#endif
+            if (anyV0) {
+                acc0a += w0 * va;
+                acc0b += w0 * vb;
+            }
+            if (anyV1) {
+                acc1a += w1 * va;
+                acc1b += w1 * vb;
+            }
+        }
+        barrier();
+    }
+
+    if (b0 < pc.B) {
+        float inv0 = l0 > 0.0 ? (1.0 / l0) : 0.0;
+        vec4 r0a = acc0a * inv0;
+        vec4 r0b = acc0b * inv0;
+        vec4 g0a = vec4(gate[qBase0 + dOff + 0u], gate[qBase0 + dOff + 1u], gate[qBase0 + dOff + 2u], gate[qBase0 + dOff + 3u]);
+        vec4 g0b = vec4(gate[qBase0 + dOff + 4u], gate[qBase0 + dOff + 5u], gate[qBase0 + dOff + 6u], gate[qBase0 + dOff + 7u]);
+        r0a *= (1.0 / (1.0 + exp(-g0a)));
+        r0b *= (1.0 / (1.0 + exp(-g0b)));
+        o[qBase0 + dOff + 0u] = r0a.x; o[qBase0 + dOff + 1u] = r0a.y; o[qBase0 + dOff + 2u] = r0a.z; o[qBase0 + dOff + 3u] = r0a.w;
+        o[qBase0 + dOff + 4u] = r0b.x; o[qBase0 + dOff + 5u] = r0b.y; o[qBase0 + dOff + 6u] = r0b.z; o[qBase0 + dOff + 7u] = r0b.w;
+    }
+    if (b1 < pc.B) {
+        float inv1 = l1 > 0.0 ? (1.0 / l1) : 0.0;
+        vec4 r1a = acc1a * inv1;
+        vec4 r1b = acc1b * inv1;
+        vec4 g1a = vec4(gate[qBase1 + dOff + 0u], gate[qBase1 + dOff + 1u], gate[qBase1 + dOff + 2u], gate[qBase1 + dOff + 3u]);
+        vec4 g1b = vec4(gate[qBase1 + dOff + 4u], gate[qBase1 + dOff + 5u], gate[qBase1 + dOff + 6u], gate[qBase1 + dOff + 7u]);
+        r1a *= (1.0 / (1.0 + exp(-g1a)));
+        r1b *= (1.0 / (1.0 + exp(-g1b)));
+        o[qBase1 + dOff + 0u] = r1a.x; o[qBase1 + dOff + 1u] = r1a.y; o[qBase1 + dOff + 2u] = r1a.z; o[qBase1 + dOff + 3u] = r1a.w;
+        o[qBase1 + dOff + 4u] = r1b.x; o[qBase1 + dOff + 5u] = r1b.y; o[qBase1 + dOff + 6u] = r1b.z; o[qBase1 + dOff + 7u] = r1b.w;
+    }
+}

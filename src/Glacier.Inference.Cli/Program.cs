@@ -71,6 +71,7 @@ public static partial class Program
                 "vision" => RunVision(cmdArgs),
                 "video" => RunVideo(cmdArgs),
                 "image" => RunImage(cmdArgs),
+                "kronos" => await RunKronosAsync(cmdArgs),
                 _ => HandleUnknownCommand(command)
             };
         }

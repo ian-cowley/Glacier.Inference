@@ -76,12 +76,36 @@ public sealed unsafe partial class Qwen35VulkanModel
         var gDummy = _vk.AllocDeviceOnly(dim * 4L); _gDummy = gDummy;
         var gRouterLogits = _vk.AllocDeviceOnly(Math.Max(E, 1) * 4L); _gRouterLogits = gRouterLogits;
         AllocateQwen4ExpBuffers();
+        if (w.PrismHadamard != null)
+        {
+            long maxPrismCols = Math.Max(Math.Max(Math.Max(2 * dim, qDim), Math.Max(inner, maxF)), Math.Max(sFmax, Math.Max(_hcDim, _hcLowRank)));
+            _gPrismRot = _vk.AllocDeviceOnly(maxPrismCols * 4L);
+            if (_kQuantQ8_1 != null && _enableVkQ8Gemv && _ctx.SupportsIntegerDotProduct)
+            {
+                long paddedPrismSingle = (maxPrismCols + 31L) & ~31L;
+                _gPrismQ8Q = _vk.AllocDeviceOnly(paddedPrismSingle);
+                _gPrismQ8D = _vk.AllocDeviceOnly((paddedPrismSingle >> 5) * 8L);
+            }
+        }
         if (_kQuantQ8_1 != null && _enableVkQ8Gemv && _ctx.SupportsIntegerDotProduct)
         {
             long maxQ8Single = Math.Max(Math.Max(Math.Max(dim, qDim), Math.Max(inner, maxF)), Math.Max(2 * dim, Math.Max(sFmax, Math.Max(_hcDim, _hcLowRank))));
             long paddedSingle = (maxQ8Single + 31L) & ~31L;
             _gQ8Q = _vk.AllocDeviceOnly(paddedSingle);
             _gQ8D = _vk.AllocDeviceOnly((paddedSingle >> 5) * 8L);
+            long actQ8Max = Math.Max(ffn, sFmax);
+            if (actQ8Max > 0)
+            {
+                long paddedAct = Math.Max(32L, (actQ8Max + 31L) & ~31L);
+                _gActQ8Q = _vk.AllocDeviceOnly(paddedAct);
+                _gActQ8D = _vk.AllocDeviceOnly((paddedAct >> 5) * 8L);
+            }
+            if (E > 0 && F > 0)
+            {
+                long paddedMoe = Math.Max(32L, ((long)topK * F + 31L) & ~31L);
+                _gMoeQ8Q = _vk.AllocDeviceOnly(paddedMoe);
+                _gMoeQ8D = _vk.AllocDeviceOnly((paddedMoe >> 5) * 8L);
+            }
         }
         if (w.HasTrellisWeights)
         {
@@ -100,10 +124,14 @@ public sealed unsafe partial class Qwen35VulkanModel
         // The output head is read in full on every token, so it is allocated first; the embedding table (a one-row gather)
         // is allocated last. See docs/VULKAN_BACKEND.md.
         var outNorm = w.OutNormWeight != null ? UploadF32(w.OutNormWeight, dim) : null;
-        var outMat = UploadMat(w.OutWeight, w.OutType, dim, _vocab);
+        var outMat = UploadMat(w.OutWeight, w.OutType, dim, _vocab, "output.weight");
 
         // ---- layers ----
         float scale = 1f / MathF.Sqrt(HeadDim);
+        uint epsBits = VulkanCompute.F(w.RmsNormEps);
+        bool canFuseNormQ8 = (dim & 31) == 0 && _gQ8Q != null && _gQ8D != null && _kRmsQ8 != null && _qsaIndexers == null;
+        bool canFuseResNormQ8 = canFuseNormQ8 && _kResRmsQ8 != null;
+        bool pendingProjResidual = false;
         for (int l = 0; l < nL; l++)
         {
             var L = w.Layers[l];
@@ -114,6 +142,10 @@ public sealed unsafe partial class Qwen35VulkanModel
             var hcMats = UploadHcLayerMats(L);
             var attnNorm = (!useHc && L.AttnNormWeight != null) ? UploadF32(L.AttnNormWeight, dim) : null;
             var ffnNorm = (!useHc && L.FfnNormWeight != null) ? UploadF32(L.FfnNormWeight, dim) : null;
+            bool nextCanResNormQ8 = (l + 1 < nL) &&
+                !(_hasHc && w.Layers[l + 1].HasHyperConnections) &&
+                w.Layers[l + 1].AttnNormWeight != null &&
+                !(w.Layers[l + 1].HasPle && _pleProcessor != null);
             var meta = new BatchLayerMeta
             {
                 AttnNorm = attnNorm,
@@ -128,14 +160,49 @@ public sealed unsafe partial class Qwen35VulkanModel
                 QsaSlot = _qsaLayerSlots != null ? _qsaLayerSlots[l] : -1,
                 HcMats = hcMats,
             };
-            if (L.HasPle && _pleProcessor != null)
-                AddPleLayerOps(l, _layerOps);
-            if (useHc)
-                AddHcReadOps(_layerOps, hcMats.AttnNorm, hcMats.AttnDown!, hcMats.AttnUp!, hcMats.AttnInject, gNorm);
-            else if (attnNorm != null)
-                _layerOps.Add(Rms(gX, attnNorm, gNorm, dim, 1));
+            bool attnNormQuantized = false;
+            if (pendingProjResidual)
+            {
+                if (!useHc && attnNorm != null && !(L.HasPle && _pleProcessor != null) && canFuseResNormQ8)
+                {
+                    _layerOps.Add(new Op { Name = "res_rmsnorm_q8", K = _kResRmsQ8!, Set = _vk.MakeSet(_kResRmsQ8!, gX, gProj, attnNorm, gNorm, _gQ8Q!, _gQ8D!), Push = new uint[] { (uint)dim, epsBits }, Gx = 1 });
+                    attnNormQuantized = true;
+                }
+                else
+                {
+                    _layerOps.Add(Add(gX, gProj, dim));
+                    if (L.HasPle && _pleProcessor != null)
+                        AddPleLayerOps(l, _layerOps);
+                    if (useHc)
+                        AddHcReadOps(_layerOps, hcMats.AttnNorm, hcMats.AttnDown!, hcMats.AttnUp!, hcMats.AttnInject, gNorm);
+                    else if (attnNorm != null && canFuseNormQ8)
+                    {
+                        _layerOps.Add(new Op { Name = "rmsnorm_q8", K = _kRmsQ8!, Set = _vk.MakeSet(_kRmsQ8!, gX, attnNorm, gNorm, _gQ8Q!, _gQ8D!), Push = new uint[] { (uint)dim, epsBits }, Gx = 1 });
+                        attnNormQuantized = true;
+                    }
+                    else if (attnNorm != null)
+                        _layerOps.Add(Rms(gX, attnNorm, gNorm, dim, 1));
+                    else
+                        _layerOps.Add(Copy(gX, gNorm, dim));
+                }
+                pendingProjResidual = false;
+            }
             else
-                _layerOps.Add(Copy(gX, gNorm, dim));
+            {
+                if (L.HasPle && _pleProcessor != null)
+                    AddPleLayerOps(l, _layerOps);
+                if (useHc)
+                    AddHcReadOps(_layerOps, hcMats.AttnNorm, hcMats.AttnDown!, hcMats.AttnUp!, hcMats.AttnInject, gNorm);
+                else if (attnNorm != null && canFuseNormQ8)
+                {
+                    _layerOps.Add(new Op { Name = "rmsnorm_q8", K = _kRmsQ8!, Set = _vk.MakeSet(_kRmsQ8!, gX, attnNorm, gNorm, _gQ8Q!, _gQ8D!), Push = new uint[] { (uint)dim, epsBits }, Gx = 1 });
+                    attnNormQuantized = true;
+                }
+                else if (attnNorm != null)
+                    _layerOps.Add(Rms(gX, attnNorm, gNorm, dim, 1));
+                else
+                    _layerOps.Add(Copy(gX, gNorm, dim));
+            }
 
             if (L.IsGdn)
             {
@@ -144,15 +211,15 @@ public sealed unsafe partial class Qwen35VulkanModel
                     throw new InvalidDataException($"Missing SsmConv1dWeight for GDN layer {l}.");
                 }
 
-                var qkv = UploadMat(L.QkvWeight, L.QkvType, dim, ch);
-                var gate = UploadMat(L.AttnGateWeight, L.AttnGateType, dim, inner);
+                var qkv = UploadMat(L.QkvWeight, L.QkvType, dim, ch, $"blk.{l}.attn_qkv.weight");
+                var gate = UploadMat(L.AttnGateWeight, L.AttnGateType, dim, inner, $"blk.{l}.attn_gate.weight");
                 var alphaW = UploadSmallMatrixAsF32(L.SsmAlphaWeight, L.SsmAlphaType, dim, nV);
                 var betaW = UploadSmallMatrixAsF32(L.SsmBetaWeight, L.SsmBetaType, dim, nV);
                 var convW = UploadF32(L.SsmConv1dWeight, (long)ch * ConvKernel);
                 var aW = UploadF32(L.SsmAWeight, nV);
                 var dtBias = UploadF32(L.SsmDtBias, nV);
                 var ssmNorm = UploadF32(L.SsmNormWeight, StateDim);
-                var outW = UploadMat(L.SsmOutWeight, L.SsmOutType, inner, dim);
+                var outW = UploadMat(L.SsmOutWeight, L.SsmOutType, inner, dim, $"blk.{l}.ssm_out.weight");
 
                 var convState = _vk.Alloc(ch * 3L * 4); convState.Zero();
                 var recState = _vk.Alloc((long)nV * StateDim * StateDim * 4); recState.Zero();
@@ -162,7 +229,7 @@ public sealed unsafe partial class Qwen35VulkanModel
                 meta.ConvW = convW; meta.ConvState = convState; meta.AW = aW; meta.DtBias = dtBias;
                 meta.SsmNorm = ssmNorm; meta.RecState = recState; meta.OutW = outW;
 
-                if (CanUseQ8Mv(qkv) || CanUseQ8Mv(gate))
+                if (!attnNormQuantized && (NeedsNonPrismQ8Mv(qkv) || NeedsNonPrismQ8Mv(gate)))
                     AddQuantQ8(_layerOps, gNorm, dim);
                 AddMv(_layerOps, qkv, gNorm, gQkv, useQ8: true);
                 if (L.QkvBias != null)
@@ -171,25 +238,34 @@ public sealed unsafe partial class Qwen35VulkanModel
                     meta.QkvBias = qkvBias;
                     _layerOps.Add(Add(gQkv, qkvBias, ch));
                 }
-                AddMv(_layerOps, gate, gNorm, gZ, useQ8: true);
+                AddMv(_layerOps, gate, gNorm, gZ, useQ8: true, reusePrism: CanReusePrismSingle(qkv, gate));
                 _layerOps.Add(MvF32(alphaW, dim, nV, gNorm, gAlpha));
                 _layerOps.Add(MvF32(betaW, dim, nV, gNorm, gBeta));
                 _layerOps.Add(new Op { Name = "gdn_conv", K = _kConv, Set = _vk.MakeSet(_kConv, gQkv, convW, convState, gConvOut), Push = new uint[] { (uint)ch }, Gx = (uint)((ch + 255) / 256) });
                 _layerOps.Add(new Op { Name = "gdn_l2", K = _kL2, Set = _vk.MakeSet(_kL2, gConvOut), Push = new uint[] { (uint)nK }, Gx = (uint)nK });
                 _layerOps.Add(new Op { Name = "gdn_rec", K = _kRec, Set = _vk.MakeSet(_kRec, gConvOut, gAlpha, gBeta, dtBias, aW, recState, gY), Push = new uint[] { (uint)nK, (uint)nV }, Gx = (uint)nV });
                 _layerOps.Add(Rms(gY, ssmNorm, gY, StateDim, nV));
-                _layerOps.Add(_useSigmoidGdnGate ? Sigmul(gZ, gY, gGated, inner) : Swiglu(gZ, gY, gGated, inner));
-                if (CanUseQ8Mv(outW))
-                    AddQuantQ8(_layerOps, gGated, inner);
+                if (!_useSigmoidGdnGate && _kSwiQ8 != null && (inner & 31) == 0 && _gQ8Q != null && _gQ8D != null && NeedsNonPrismQ8Mv(outW))
+                {
+                    _layerOps.Add(new Op { Name = "swiglu_q8", K = _kSwiQ8, Set = _vk.MakeSet(_kSwiQ8, gZ, gY, _gQ8Q, _gQ8D), Push = new uint[] { (uint)inner }, Gx = (uint)(((inner >> 5) + 31) / 32) });
+                }
+                else
+                {
+                    _layerOps.Add(_useSigmoidGdnGate ? Sigmul(gZ, gY, gGated, inner) : Swiglu(gZ, gY, gGated, inner));
+                    if (NeedsNonPrismQ8Mv(outW))
+                        AddQuantQ8(_layerOps, gGated, inner);
+                }
                 AddMv(_layerOps, outW, gGated, gProj, useQ8: true);
-                _layerOps.Add(useHc ? HcWrite(gProj) : Add(gX, gProj, dim));
+                if (useHc) _layerOps.Add(HcWrite(gProj));
+                else if (ffnNorm != null && canFuseResNormQ8) pendingProjResidual = true;
+                else _layerOps.Add(Add(gX, gProj, dim));
             }
             else
             {
-                var qW = UploadMat(L.QWeight, L.QType, dim, 2 * qDim);
-                var kW = UploadMat(L.KWeight, L.KType, dim, kvDim);
-                var vW = UploadMat(L.VWeight, L.VType, dim, kvDim);
-                var oW = UploadMat(L.AttnOutWeight, L.AttnOutType, qDim, dim);
+                var qW = UploadMat(L.QWeight, L.QType, dim, 2 * qDim, $"blk.{l}.attn_q.weight", $"blk.{l}.attn_qkv.weight");
+                var kW = UploadMat(L.KWeight, L.KType, dim, kvDim, $"blk.{l}.attn_k.weight", $"blk.{l}.attn_qkv.weight");
+                var vW = UploadMat(L.VWeight, L.VType, dim, kvDim, $"blk.{l}.attn_v.weight", $"blk.{l}.attn_qkv.weight");
+                var oW = UploadMat(L.AttnOutWeight, L.AttnOutType, qDim, dim, $"blk.{l}.attn_output.weight");
                 var qNorm = UploadF32(L.AttnQNormWeight, HeadDim);
                 var kNorm = UploadF32(L.AttnKNormWeight, HeadDim);
                 long kvElemBytes = _useFp16Kv ? 2L : 4L;
@@ -199,11 +275,12 @@ public sealed unsafe partial class Qwen35VulkanModel
                 meta.QW = qW; meta.KW = kW; meta.VW = vW; meta.OW = oW;
                 meta.QNorm = qNorm; meta.KNorm = kNorm; meta.KCache = kCache; meta.VCache = vCache;
 
-                if (CanUseQ8Mv(qW) || CanUseQ8Mv(kW) || CanUseQ8Mv(vW))
+                if (!attnNormQuantized && (NeedsNonPrismQ8Mv(qW) || NeedsNonPrismQ8Mv(kW) || NeedsNonPrismQ8Mv(vW)))
                     AddQuantQ8(_layerOps, gNorm, dim);
                 AddMv(_layerOps, qW, gNorm, gQFull, useQ8: true);
-                AddMv(_layerOps, kW, gNorm, gK, useQ8: true);
-                AddMv(_layerOps, vW, gNorm, gV, useQ8: true);
+                AddMv(_layerOps, kW, gNorm, gK, useQ8: true, reusePrism: CanReusePrismSingle(qW, kW));
+                Mat? prismPrevV = kW.PrismHadamard ? kW : qW;
+                AddMv(_layerOps, vW, gNorm, gV, useQ8: true, reusePrism: CanReusePrismSingle(prismPrevV, vW));
                 if (L.QBias != null)
                 {
                     var qBias = UploadF32(L.QBias, 2 * qDim);
@@ -250,7 +327,7 @@ public sealed unsafe partial class Qwen35VulkanModel
                 {
                     _layerOps.Add(attnDecOp);
                 }
-                if (CanUseQ8Mv(oW))
+                if (NeedsNonPrismQ8Mv(oW))
                     AddQuantQ8(_layerOps, gAttnOut, qDim);
                 AddMv(_layerOps, oW, gAttnOut, gProj, useQ8: true);
                 if (L.AttnOutBias != null)
@@ -259,12 +336,26 @@ public sealed unsafe partial class Qwen35VulkanModel
                     meta.OBias = oBias;
                     _layerOps.Add(Add(gProj, oBias, dim));
                 }
-                _layerOps.Add(useHc ? HcWrite(gProj) : Add(gX, gProj, dim));
+                if (useHc) _layerOps.Add(HcWrite(gProj));
+                else if (ffnNorm != null && canFuseResNormQ8) pendingProjResidual = true;
+                else _layerOps.Add(Add(gX, gProj, dim));
             }
 
             // ---- FFN ----
-            if (useHc)
+            bool ffnNormQuantized = false;
+            if (pendingProjResidual)
+            {
+                _layerOps.Add(new Op { Name = "res_rmsnorm_q8", K = _kResRmsQ8!, Set = _vk.MakeSet(_kResRmsQ8!, gX, gProj, ffnNorm!, gNorm, _gQ8Q!, _gQ8D!), Push = new uint[] { (uint)dim, epsBits }, Gx = 1 });
+                pendingProjResidual = false;
+                ffnNormQuantized = true;
+            }
+            else if (useHc)
                 AddHcReadOps(_layerOps, hcMats.FfnNorm, hcMats.FfnDown!, hcMats.FfnUp!, hcMats.FfnInject, gNorm);
+            else if (ffnNorm != null && canFuseNormQ8)
+            {
+                _layerOps.Add(new Op { Name = "rmsnorm_q8", K = _kRmsQ8!, Set = _vk.MakeSet(_kRmsQ8!, gX, ffnNorm, gNorm, _gQ8Q!, _gQ8D!), Push = new uint[] { (uint)dim, epsBits }, Gx = 1 });
+                ffnNormQuantized = true;
+            }
             else if (ffnNorm != null)
                 _layerOps.Add(Rms(gX, ffnNorm, gNorm, dim, 1));
             else
@@ -298,6 +389,7 @@ public sealed unsafe partial class Qwen35VulkanModel
                     Name = "moe_topk", K = _kTopk, Set = _vk.MakeSet(_kTopk, gRouterLogits, gIdx, gTw),
                     Push = new uint[] { (uint)E, (uint)topK, w.NormTopK ? 1u : 0u }, Gx = 1
                 });
+                bool ffnNormQ8Ready = ffnNormQuantized;
                 if (_tieredMoe)
                 {
                     _layerOps.Add(new Op { Name = "moe_host_cpu", TieredMoeLayer = l });
@@ -316,8 +408,51 @@ public sealed unsafe partial class Qwen35VulkanModel
                     meta.MoeGateSlice = gateSlice;
                     meta.MoeUpSlice = upSlice;
                     meta.MoeDownSlice = downSlice;
+                    bool useMoeQ8In = CanUseMoeQ8GuSwigluQ8Single(L.FfnGateExpsType, L.FfnUpExpsType, dim, F) ||
+                                      CanUseMoeQ8GateUpSwigluSingle(L.FfnGateExpsType, L.FfnUpExpsType, dim) ||
+                                      CanUseMoeQ8Single(L.FfnGateExpsType, dim) ||
+                                      CanUseMoeQ8Single(L.FfnUpExpsType, dim);
+                    if (!ffnNormQ8Ready && useMoeQ8In)
+                    {
+                        AddQuantQ8(_layerOps, gNorm, dim);
+                        ffnNormQ8Ready = true;
+                    }
+
+                    bool moeActQuantized = false;
+                    var fusedGuQ8K = CanUseMoeQ8GuSwigluQ8Single(L.FfnGateExpsType, L.FfnUpExpsType, dim, F) && CanUseMoeQ8Single(downE.Type, F)
+                        ? _kMoeQ8GuSwigluQ8[QIdx(L.FfnGateExpsType)]
+                        : null;
+                    var fusedQ8GuK = CanUseMoeQ8GateUpSwigluSingle(L.FfnGateExpsType, L.FfnUpExpsType, dim)
+                        ? _kMoeQ8GateUpSwiglu[QIdx(L.FfnGateExpsType)]
+                        : null;
                     var fusedGuK = (L.FfnGateExpsType == L.FfnUpExpsType) ? _kMoeGateUpSwiglu[QIdx(L.FfnGateExpsType)] : null;
-                    if (fusedGuK != null && gateE.Buf != null && upE.Buf != null)
+                    if (fusedGuQ8K != null && gateE.Buf != null && upE.Buf != null && _gMoeQ8Q != null && _gMoeQ8D != null)
+                    {
+                        _layerOps.Add(new Op
+                        {
+                            Name = $"moe_q8_gu_swiglu_q8_{L.FfnGateExpsType} K{dim} N{F}",
+                            K = fusedGuQ8K,
+                            Set = _vk.MakeSet(fusedGuQ8K, gateE.Buf, upE.Buf, _gQ8Q!, _gQ8D!, _gMoeQ8Q, _gMoeQ8D, gIdx),
+                            Push = new uint[] { (uint)dim, (uint)F, (uint)gateSlice },
+                            Gx = (uint)(F >> 5),
+                            Gy = (uint)topK
+                        });
+                        moeActQuantized = true;
+                    }
+                    else if (fusedQ8GuK != null && gateE.Buf != null && upE.Buf != null)
+                    {
+                        int rowGroups = (F + 3) / 4;
+                        _layerOps.Add(new Op
+                        {
+                            Name = $"moe_q8_gate_up_swiglu_{L.FfnGateExpsType} K{dim} N{F}",
+                            K = fusedQ8GuK,
+                            Set = _vk.MakeSet(fusedQ8GuK, gateE.Buf, upE.Buf, _gQ8Q!, _gQ8D!, gAct, gIdx),
+                            Push = new uint[] { (uint)dim, (uint)F, (uint)gateSlice },
+                            Gx = (uint)rowGroups,
+                            Gy = (uint)topK
+                        });
+                    }
+                    else if (fusedGuK != null && gateE.Buf != null && upE.Buf != null)
                     {
                         int rowGroups = (F + 3) / 4;
                         _layerOps.Add(new Op
@@ -332,28 +467,74 @@ public sealed unsafe partial class Qwen35VulkanModel
                     }
                     else
                     {
-                        _layerOps.Add(MvMoe(gateE, dim, F, gateSlice, 0, gNorm, gGateOut, gIdx, topK));
-                        _layerOps.Add(MvMoe(upE, dim, F, upSlice, 0, gNorm, gUpOut, gIdx, topK));
+                        _layerOps.Add(MvMoe(gateE, dim, F, gateSlice, 0, gNorm, gGateOut, gIdx, topK, useQ8: true));
+                        _layerOps.Add(MvMoe(upE, dim, F, upSlice, 0, gNorm, gUpOut, gIdx, topK, useQ8: true));
                         _layerOps.Add(Swiglu(gGateOut, gUpOut, gAct, topK * F));
                     }
-                    _layerOps.Add(MvMoe(downE, F, dim, downSlice, F, gAct, gDownOut, gIdx, topK));
+                    if (CanUseMoeQ8Single(downE.Type, F))
+                    {
+                        var moeActQ8Q = _gMoeQ8Q ?? _gQ8Q!;
+                        var moeActQ8D = _gMoeQ8D ?? _gQ8D!;
+                        if (!moeActQuantized)
+                        {
+                            _layerOps.Add(new Op
+                            {
+                                Name = $"quant_q8_1_moe K{F} T{topK}",
+                                K = _kQuantQ8_1!,
+                                Set = _vk.MakeSet(_kQuantQ8_1!, gAct, moeActQ8Q, moeActQ8D),
+                                Push = new uint[] { (uint)F, (uint)topK },
+                                Gx = (uint)(((topK * (F >> 5)) + 31) / 32)
+                            });
+                        }
+                        _layerOps.Add(MvMoe(downE, F, dim, downSlice, F, gAct, gDownOut, gIdx, topK, useQ8: true, q8Q: moeActQ8Q, q8D: moeActQ8D));
+                    }
+                    else
+                    {
+                        _layerOps.Add(MvMoe(downE, F, dim, downSlice, F, gAct, gDownOut, gIdx, topK));
+                    }
                 }
                 meta.MoeRoutedCount = _layerOps.Count - meta.MoeRoutedStart;
-                if (CanUseQ8Mv(sgW) || CanUseQ8Mv(suW))
+                bool useSharedGuQ8 = CanUseQ8GuSwigluQ8(sgW, suW) && NeedsNonPrismQ8Mv(sdW);
+                if (!ffnNormQ8Ready && (useSharedGuQ8 || CanUseQ8Mv(sgW) || CanUseQ8Mv(suW)))
                     AddQuantQ8(_layerOps, gNorm, dim);
-                _layerOps.Add(Mv(sgW, gNorm, gSg, useQ8: true));
-                _layerOps.Add(Mv(suW, gNorm, gSu, useQ8: true));
-                _layerOps.Add(Swiglu(gSg, gSu, gSAct, sF));
-                if (CanUseQ8Mv(sdW))
-                    AddQuantQ8(_layerOps, gSAct, sF);
-                _layerOps.Add(Mv(sdW, gSAct, gSd, useQ8: true));
+                if (useSharedGuQ8)
+                {
+                    var kShGuQ8 = _kMvQ8GuSwigluQ8[QIdx(sgW.Type)]!;
+                    _layerOps.Add(new Op
+                    {
+                        Name = $"mv_q8_gu_swiglu_q8_{sgW.Type} K{dim} N{sF}",
+                        K = kShGuQ8,
+                        Set = _vk.MakeSet(kShGuQ8, RequireBuf(sgW, nameof(sgW)), RequireBuf(suW, nameof(suW)), _gQ8Q!, _gQ8D!, _gActQ8Q!, _gActQ8D!),
+                        Push = new uint[] { (uint)dim, (uint)sF },
+                        Gx = (uint)(sF >> 5)
+                    });
+                    _layerOps.Add(Mv(sdW, gSAct, gSd, useQ8: true, q8Q: _gActQ8Q, q8D: _gActQ8D));
+                }
+                else
+                {
+                    _layerOps.Add(Mv(sgW, gNorm, gSg, useQ8: true));
+                    _layerOps.Add(Mv(suW, gNorm, gSu, useQ8: true));
+                    if (_kSwiQ8 != null && (sF & 31) == 0 && _gActQ8Q != null && _gActQ8D != null && NeedsNonPrismQ8Mv(sdW))
+                    {
+                        _layerOps.Add(new Op { Name = "swiglu_q8", K = _kSwiQ8, Set = _vk.MakeSet(_kSwiQ8, gSg, gSu, _gActQ8Q, _gActQ8D), Push = new uint[] { (uint)sF }, Gx = (uint)(((sF >> 5) + 31) / 32) });
+                        _layerOps.Add(Mv(sdW, gSAct, gSd, useQ8: true, q8Q: _gActQ8Q, q8D: _gActQ8D));
+                    }
+                    else
+                    {
+                        _layerOps.Add(Swiglu(gSg, gSu, gSAct, sF));
+                        if (NeedsNonPrismQ8Mv(sdW))
+                            AddQuantQ8(_layerOps, gSAct, sF);
+                        _layerOps.Add(Mv(sdW, gSAct, gSd, useQ8: true));
+                    }
+                }
+                uint combGx = hasShGate ? 1u : (uint)((dim + 255) / 256);
                 if (useHc)
                 {
                     _layerOps.Add(Copy(_gZeroDim!, gProj, dim));
                     var combProj = new Op
                     {
                         Name = "moe_combine", K = _kComb, Set = _vk.MakeSet(_kComb, gProj, gNorm, shGate, gDownOut, gTw, gSd),
-                        Push = new uint[] { (uint)dim, (uint)topK, hasShGate ? 1u : 0u }, Gx = 1
+                        Push = new uint[] { (uint)dim, (uint)topK, hasShGate ? 1u : 0u }, Gx = combGx
                     };
                     meta.MoeCombineProjOp = combProj;
                     _layerOps.Add(combProj);
@@ -364,7 +545,7 @@ public sealed unsafe partial class Qwen35VulkanModel
                     var combX = new Op
                     {
                         Name = "moe_combine", K = _kComb, Set = _vk.MakeSet(_kComb, gX, gNorm, shGate, gDownOut, gTw, gSd),
-                        Push = new uint[] { (uint)dim, (uint)topK, hasShGate ? 1u : 0u }, Gx = 1
+                        Push = new uint[] { (uint)dim, (uint)topK, hasShGate ? 1u : 0u }, Gx = combGx
                     };
                     meta.MoeCombineXOp = combX;
                     _layerOps.Add(combX);
@@ -375,51 +556,107 @@ public sealed unsafe partial class Qwen35VulkanModel
                 if (L.HasFusedGateUp)
                 {
                     long rowBytes = GgufTypes.GetRowBytes(L.FfnUpType, dim);
-                    var gW = UploadMat(L.FfnUpWeight, L.FfnUpType, dim, ffn);
-                    var uW = UploadMat(L.FfnUpWeight + (long)ffn * rowBytes, L.FfnUpType, dim, ffn);
-                    var dW = UploadMat(L.FfnDownWeight, L.FfnDownType, ffn, dim);
+                    var gW = UploadMat(L.FfnUpWeight, L.FfnUpType, dim, ffn, $"blk.{l}.ffn_up.weight");
+                    var uW = UploadMat(L.FfnUpWeight + (long)ffn * rowBytes, L.FfnUpType, dim, ffn, $"blk.{l}.ffn_up.weight");
+                    var dW = UploadMat(L.FfnDownWeight, L.FfnDownType, ffn, dim, $"blk.{l}.ffn_down.weight");
                     meta.GW = gW; meta.UW = uW; meta.DW = dW;
-                    if (CanUseQ8Mv(gW) || CanUseQ8Mv(uW))
-                        AddQuantQ8(_layerOps, gNorm, dim);
-                    AddMv(_layerOps, gW, gNorm, gGateOut, useQ8: true);
-                    AddMv(_layerOps, uW, gNorm, gUpOut, useQ8: true);
-                    if (L.FfnUpBias != null)
+                    if (L.FfnUpBias == null && CanUseQ8GuSwigluQ8(gW, uW) && NeedsNonPrismQ8Mv(dW))
                     {
-                        var gBias = UploadF32(L.FfnUpBias, ffn);
-                        _layerOps.Add(Add(gGateOut, gBias, ffn));
-                        var uBias = UploadF32(L.FfnUpBias + ffn, ffn);
-                        _layerOps.Add(Add(gUpOut, uBias, ffn));
-                        meta.GBias = gBias; meta.UBias = uBias;
+                        if (!ffnNormQuantized)
+                            AddQuantQ8(_layerOps, gNorm, dim);
+                        var kGuQ8 = _kMvQ8GuSwigluQ8[QIdx(gW.Type)]!;
+                        _layerOps.Add(new Op
+                        {
+                            Name = $"mv_q8_gu_swiglu_q8_{gW.Type} K{dim} N{ffn}",
+                            K = kGuQ8,
+                            Set = _vk.MakeSet(kGuQ8, RequireBuf(gW, nameof(gW)), RequireBuf(uW, nameof(uW)), _gQ8Q!, _gQ8D!, _gActQ8Q!, _gActQ8D!),
+                            Push = new uint[] { (uint)dim, (uint)ffn },
+                            Gx = (uint)(ffn >> 5)
+                        });
+                        AddMv(_layerOps, dW, gAct, gProj, useQ8: true, q8Q: _gActQ8Q, q8D: _gActQ8D);
                     }
-                    _layerOps.Add(Swiglu(gGateOut, gUpOut, gAct, ffn));
-                    if (CanUseQ8Mv(dW))
-                        AddQuantQ8(_layerOps, gAct, ffn);
-                    AddMv(_layerOps, dW, gAct, gProj, useQ8: true);
-                    _layerOps.Add(useHc ? HcWrite(gProj) : Add(gX, gProj, dim));
+                    else
+                    {
+                        if (!ffnNormQuantized && (NeedsNonPrismQ8Mv(gW) || NeedsNonPrismQ8Mv(uW)))
+                            AddQuantQ8(_layerOps, gNorm, dim);
+                        AddMv(_layerOps, gW, gNorm, gGateOut, useQ8: true);
+                        AddMv(_layerOps, uW, gNorm, gUpOut, useQ8: true, reusePrism: CanReusePrismSingle(gW, uW));
+                        if (L.FfnUpBias != null)
+                        {
+                            var gBias = UploadF32(L.FfnUpBias, ffn);
+                            _layerOps.Add(Add(gGateOut, gBias, ffn));
+                            var uBias = UploadF32(L.FfnUpBias + ffn, ffn);
+                            _layerOps.Add(Add(gUpOut, uBias, ffn));
+                            meta.GBias = gBias; meta.UBias = uBias;
+                        }
+                        if (L.FfnUpBias == null && _kSwiQ8 != null && (ffn & 31) == 0 && _gActQ8Q != null && _gActQ8D != null && NeedsNonPrismQ8Mv(dW))
+                        {
+                            _layerOps.Add(new Op { Name = "swiglu_q8", K = _kSwiQ8, Set = _vk.MakeSet(_kSwiQ8, gGateOut, gUpOut, _gActQ8Q, _gActQ8D), Push = new uint[] { (uint)ffn }, Gx = (uint)(((ffn >> 5) + 31) / 32) });
+                            AddMv(_layerOps, dW, gAct, gProj, useQ8: true, q8Q: _gActQ8Q, q8D: _gActQ8D);
+                        }
+                        else
+                        {
+                            _layerOps.Add(Swiglu(gGateOut, gUpOut, gAct, ffn));
+                            if (NeedsNonPrismQ8Mv(dW))
+                                AddQuantQ8(_layerOps, gAct, ffn);
+                            AddMv(_layerOps, dW, gAct, gProj, useQ8: true);
+                        }
+                    }
+                    if (useHc) _layerOps.Add(HcWrite(gProj));
+                    else if (canFuseResNormQ8 && nextCanResNormQ8) pendingProjResidual = true;
+                    else _layerOps.Add(Add(gX, gProj, dim));
                 }
                 else
                 {
-                    var gW = UploadMat(L.FfnGateWeight, L.FfnGateType, dim, ffn);
-                    var uW = UploadMat(L.FfnUpWeight, L.FfnUpType, dim, ffn);
-                    var dW = UploadMat(L.FfnDownWeight, L.FfnDownType, ffn, dim);
+                    var gW = UploadMat(L.FfnGateWeight, L.FfnGateType, dim, ffn, $"blk.{l}.ffn_gate.weight");
+                    var uW = UploadMat(L.FfnUpWeight, L.FfnUpType, dim, ffn, $"blk.{l}.ffn_up.weight");
+                    var dW = UploadMat(L.FfnDownWeight, L.FfnDownType, ffn, dim, $"blk.{l}.ffn_down.weight");
                     meta.GW = gW; meta.UW = uW; meta.DW = dW;
-                    if (CanUseQ8Mv(gW) || CanUseQ8Mv(uW))
-                        AddQuantQ8(_layerOps, gNorm, dim);
-                    AddMv(_layerOps, gW, gNorm, gGateOut, useQ8: true);
-                    AddMv(_layerOps, uW, gNorm, gUpOut, useQ8: true);
-                    if (L.FfnUpBias != null)
+                    if (L.FfnUpBias == null && CanUseQ8GuSwigluQ8(gW, uW) && NeedsNonPrismQ8Mv(dW))
                     {
-                        var gBias = UploadF32(L.FfnUpBias, ffn);
-                        _layerOps.Add(Add(gGateOut, gBias, ffn));
-                        var uBias = UploadF32(L.FfnUpBias + ffn, ffn);
-                        _layerOps.Add(Add(gUpOut, uBias, ffn));
-                        meta.GBias = gBias; meta.UBias = uBias;
+                        if (!ffnNormQuantized)
+                            AddQuantQ8(_layerOps, gNorm, dim);
+                        var kGuQ8 = _kMvQ8GuSwigluQ8[QIdx(gW.Type)]!;
+                        _layerOps.Add(new Op
+                        {
+                            Name = $"mv_q8_gu_swiglu_q8_{gW.Type} K{dim} N{ffn}",
+                            K = kGuQ8,
+                            Set = _vk.MakeSet(kGuQ8, RequireBuf(gW, nameof(gW)), RequireBuf(uW, nameof(uW)), _gQ8Q!, _gQ8D!, _gActQ8Q!, _gActQ8D!),
+                            Push = new uint[] { (uint)dim, (uint)ffn },
+                            Gx = (uint)(ffn >> 5)
+                        });
+                        AddMv(_layerOps, dW, gAct, gProj, useQ8: true, q8Q: _gActQ8Q, q8D: _gActQ8D);
                     }
-                    _layerOps.Add(Swiglu(gGateOut, gUpOut, gAct, ffn));
-                    if (CanUseQ8Mv(dW))
-                        AddQuantQ8(_layerOps, gAct, ffn);
-                    AddMv(_layerOps, dW, gAct, gProj, useQ8: true);
-                    _layerOps.Add(useHc ? HcWrite(gProj) : Add(gX, gProj, dim));
+                    else
+                    {
+                        if (!ffnNormQuantized && (NeedsNonPrismQ8Mv(gW) || NeedsNonPrismQ8Mv(uW)))
+                            AddQuantQ8(_layerOps, gNorm, dim);
+                        AddMv(_layerOps, gW, gNorm, gGateOut, useQ8: true);
+                        AddMv(_layerOps, uW, gNorm, gUpOut, useQ8: true, reusePrism: CanReusePrismSingle(gW, uW));
+                        if (L.FfnUpBias != null)
+                        {
+                            var gBias = UploadF32(L.FfnUpBias, ffn);
+                            _layerOps.Add(Add(gGateOut, gBias, ffn));
+                            var uBias = UploadF32(L.FfnUpBias + ffn, ffn);
+                            _layerOps.Add(Add(gUpOut, uBias, ffn));
+                            meta.GBias = gBias; meta.UBias = uBias;
+                        }
+                        if (L.FfnUpBias == null && _kSwiQ8 != null && (ffn & 31) == 0 && _gActQ8Q != null && _gActQ8D != null && NeedsNonPrismQ8Mv(dW))
+                        {
+                            _layerOps.Add(new Op { Name = "swiglu_q8", K = _kSwiQ8, Set = _vk.MakeSet(_kSwiQ8, gGateOut, gUpOut, _gActQ8Q, _gActQ8D), Push = new uint[] { (uint)ffn }, Gx = (uint)(((ffn >> 5) + 31) / 32) });
+                            AddMv(_layerOps, dW, gAct, gProj, useQ8: true, q8Q: _gActQ8Q, q8D: _gActQ8D);
+                        }
+                        else
+                        {
+                            _layerOps.Add(Swiglu(gGateOut, gUpOut, gAct, ffn));
+                            if (NeedsNonPrismQ8Mv(dW))
+                                AddQuantQ8(_layerOps, gAct, ffn);
+                            AddMv(_layerOps, dW, gAct, gProj, useQ8: true);
+                        }
+                    }
+                    if (useHc) _layerOps.Add(HcWrite(gProj));
+                    else if (canFuseResNormQ8 && nextCanResNormQ8) pendingProjResidual = true;
+                    else _layerOps.Add(Add(gX, gProj, dim));
                 }
             }
             _batchMeta.Add(meta);
@@ -445,7 +682,18 @@ public sealed unsafe partial class Qwen35VulkanModel
         }
         _outNorm = outNorm;
         _outMat = outMat;
-        if (outNorm != null)
+        bool outNormQuantized = false;
+        if (pendingProjResidual)
+        {
+            _finalOps.Add(new Op { Name = "res_rmsnorm_q8", K = _kResRmsQ8!, Set = _vk.MakeSet(_kResRmsQ8!, gX, gProj, outNorm!, gNorm, _gQ8Q!, _gQ8D!), Push = new uint[] { (uint)dim, epsBits }, Gx = 1 });
+            outNormQuantized = true;
+        }
+        else if (outNorm != null && canFuseNormQ8)
+        {
+            _finalOps.Add(new Op { Name = "rmsnorm_q8", K = _kRmsQ8!, Set = _vk.MakeSet(_kRmsQ8!, gX, outNorm, gNorm, _gQ8Q!, _gQ8D!), Push = new uint[] { (uint)dim, epsBits }, Gx = 1 });
+            outNormQuantized = true;
+        }
+        else if (outNorm != null)
         {
             _finalOps.Add(Rms(gX, outNorm, gNorm, dim, 1));
         }
@@ -453,12 +701,12 @@ public sealed unsafe partial class Qwen35VulkanModel
         {
             _finalOps.Add(Copy(gX, gNorm, dim));
         }
-        if (CanUseQ8Mv(outMat))
+        if (!outNormQuantized && NeedsNonPrismQ8Mv(outMat))
             AddQuantQ8(_finalOps, gNorm, dim);
         AddMv(_finalOps, outMat, gNorm, _gLogits, useQ8: true);
 
         // ---- embedding (allocated last: only one row is read per token; see the allocation-order note above) ----
-        if (GgufTypes.IsTrellis(w.EmbdType))
+        if (GgufTypes.IsTrellis(w.EmbdType) || _useInversePrismEmb)
         {
             // Decode 1 embedding row on CPU (<0.05 ms) and upload 20 KB to _gX per token (saves ~0.8 GB VRAM!)
             _hostTrellisEmb = new float[dim];
@@ -701,6 +949,8 @@ public sealed unsafe partial class Qwen35VulkanModel
             fixed (float* dst = _hostTrellisEmb)
             {
                 QuantKernels.ExtractEmbedding(_w.EmbdType, _w.EmbdWeight, token, dst, _dim);
+                if (_useInversePrismEmb)
+                    PrismHadamardConfig.ApplyInverseEmbedding(new Span<float>(dst, _dim), _w.PrismHadamard!);
                 _gX.UploadFrom(dst, (long)_dim * 4);
             }
         }
@@ -742,6 +992,57 @@ public sealed unsafe partial class Qwen35VulkanModel
         ObjectDisposedException.ThrowIf(_disposed, this);
         _deviceSampler ??= new VulkanDeviceSampler(_vk);
         return _deviceSampler.SampleToken(_gLogits, _vocab, options, recentTokens, fallbackSampler);
+    }
+
+    public int ForwardAndSampleDevice(int token, int pos, SamplingOptions options, ReadOnlySpan<int> recentTokens, Sampler fallbackSampler)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if ((uint)pos >= (uint)_maxSeq) throw new ArgumentOutOfRangeException(nameof(pos), pos, $"Position exceeds MaxSeqLen ({_maxSeq}).");
+        if ((uint)token >= (uint)_vocab) throw new ArgumentOutOfRangeException(nameof(token), token, "Token id outside vocabulary.");
+        _mtpFusedGreedyReady = false;
+        _deviceSampler ??= new VulkanDeviceSampler(_vk);
+        _deviceSampler.PrepareSampleHostBuffers(_vocab, options, recentTokens, out bool isGreedy);
+
+        if (_hostTrellisEmb != null)
+        {
+            fixed (float* dst = _hostTrellisEmb)
+            {
+                QuantKernels.ExtractEmbedding(_w.EmbdType, _w.EmbdWeight, token, dst, _dim);
+                if (_useInversePrismEmb)
+                    PrismHadamardConfig.ApplyInverseEmbedding(new Span<float>(dst, _dim), _w.PrismHadamard!);
+                _gX.UploadFrom(dst, (long)_dim * 4);
+            }
+        }
+
+        BeginPleForToken(token);
+        PreparePleGpuEmbeddingForToken();
+        _pendingQsaDecodeSlots.Clear();
+        _vk.Begin();
+        if (_embedOps.Count > 0) Run(_embedOps, token, pos);
+        Run(_layerOps, token, pos);
+        RecordGpuHiddenHistorySingle(pos);
+        Run(_finalOps, token, pos);
+        _deviceSampler.EnqueueSampleDispatches(_gLogits, _vocab, options, isGreedy);
+        _vk.SubmitAndWait();
+        FlushDeferredQsaKeys();
+        EndPleForToken(token);
+
+        if (_historyEnabled)
+        {
+            fixed (float* pHid = _lastHidden) _vk.DownloadDeviceBuffer(_gX, pHid, (long)_dim * 4);
+            _lastHiddenDirty = false;
+            if (_hiddenHistory != null && _historyValid != null)
+            {
+                _lastHidden.AsSpan().CopyTo(_hiddenHistory.AsSpan(pos * _dim, _dim));
+                _historyValid[pos] = true;
+            }
+        }
+        else
+        {
+            _lastHiddenDirty = true;
+        }
+
+        return _deviceSampler.ReadSampleResult(_gLogits, _vocab, options, fallbackSampler, isGreedy);
     }
 
     public void CopyDeviceLogitsToHost(Span<float> destination)

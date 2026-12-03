@@ -104,7 +104,15 @@ public sealed unsafe partial class Qwen35VulkanModel
                 if (_lastVerifyUsedPacked && _verifyConvPacked != null && _verifyRecPacked != null)
                 {
                     _vk.CopyBuffer(_verifyConvPacked[l]!, m.ConvState!, (ulong)stepIndex * m.ConvState!.Size, 0, m.ConvState!.Size);
-                    _vk.CopyBuffer(_verifyRecPacked[l]!, m.RecState!, (ulong)stepIndex * m.RecState!.Size, 0, m.RecState!.Size);
+                    if (_verifyRecSnapIsF16 && _kRecRestoreF16 != null && m.BRecRestoreF16Set != IntPtr.Zero)
+                    {
+                        uint nV = (uint)_w.SsmTimeStepRank;
+                        _vk.Dispatch(_kRecRestoreF16, m.BRecRestoreF16Set, new uint[] { nV, (uint)stepIndex }, (nV * 64u * 128u + 255u) / 256u);
+                    }
+                    else
+                    {
+                        _vk.CopyBuffer(_verifyRecPacked[l]!, m.RecState!, (ulong)stepIndex * m.RecState!.Size, 0, m.RecState!.Size);
+                    }
                 }
                 else
                 {

@@ -82,9 +82,14 @@ public static class ReasoningBudgetPolicy
     /// Builds the token sequence for <c>\n&lt;/think&gt;\n\n</c>, guaranteeing the closing special token
     /// ID is included verbatim when present in the model vocabulary.
     /// </summary>
-    public static int[] BuildEndThinkTokens(BpeTokenizer tokenizer, int endThinkId)
+    public static int[] BuildEndThinkTokens(BpeTokenizer tokenizer, int endThinkId, bool isGemmaChannel = false)
     {
         ArgumentNullException.ThrowIfNull(tokenizer);
+
+        if (isGemmaChannel)
+        {
+            return tokenizer.Encode("\n<channel|>");
+        }
 
         if (endThinkId >= 0)
         {
@@ -109,12 +114,15 @@ public struct ReasoningBudgetTracker
 {
     private const string OpenTag = "<think>";
     private const string CloseTag = "</think>";
+    private const string GemmaOpenTag = "<|channel>thought";
+    private const string GemmaCloseTag = "<channel|>";
 
     private int _scannedTextLen;
     private int _minTagSearchPos;
 
     public int ThinkId { get; }
     public int EndThinkId { get; }
+    public bool IsGemmaChannel { get; }
     public int MaxReasoningTokens { get; }
     public bool InThink { get; private set; }
     public int ReasoningTokens { get; private set; }
@@ -125,10 +133,12 @@ public struct ReasoningBudgetTracker
         int endThinkId,
         int maxReasoningTokens,
         ReadOnlySpan<int> promptTokens,
-        string? promptText = null)
+        string? promptText = null,
+        bool isGemmaChannel = false)
     {
         ThinkId = thinkId;
         EndThinkId = endThinkId;
+        IsGemmaChannel = isGemmaChannel;
         MaxReasoningTokens = maxReasoningTokens;
         InThink = false;
         ReasoningTokens = 0;
@@ -136,7 +146,7 @@ public struct ReasoningBudgetTracker
         _scannedTextLen = 0;
         _minTagSearchPos = 0;
 
-        if (thinkId >= 0 && endThinkId >= 0)
+        if (!isGemmaChannel && thinkId >= 0 && endThinkId >= 0)
         {
             for (int i = 0; i < promptTokens.Length; i++)
             {
@@ -153,8 +163,10 @@ public struct ReasoningBudgetTracker
         }
         else if (!string.IsNullOrEmpty(promptText))
         {
-            int lastOpen = promptText.LastIndexOf(OpenTag, StringComparison.Ordinal);
-            int lastClose = promptText.LastIndexOf(CloseTag, StringComparison.Ordinal);
+            string open = isGemmaChannel ? GemmaOpenTag : OpenTag;
+            string close = isGemmaChannel ? GemmaCloseTag : CloseTag;
+            int lastOpen = promptText.LastIndexOf(open, StringComparison.Ordinal);
+            int lastClose = promptText.LastIndexOf(close, StringComparison.Ordinal);
             if (lastOpen >= 0 && lastOpen > lastClose)
             {
                 InThink = true;
@@ -210,11 +222,13 @@ public struct ReasoningBudgetTracker
             return false;
         }
 
-        int scanStart = Math.Max(_minTagSearchPos, _scannedTextLen - (CloseTag.Length - 1));
+        string openTag = IsGemmaChannel ? GemmaOpenTag : OpenTag;
+        string closeTag = IsGemmaChannel ? GemmaCloseTag : CloseTag;
+        int scanStart = Math.Max(_minTagSearchPos, _scannedTextLen - (closeTag.Length - 1));
         int windowLen = curLen - scanStart;
         bool sawTag = false;
 
-        if (windowLen >= OpenTag.Length)
+        if (windowLen >= closeTag.Length)
         {
             Span<char> stackBuf = windowLen <= 256 ? stackalloc char[windowLen] : default;
             char[]? rented = windowLen > 256 ? new char[windowLen] : null;
@@ -222,11 +236,11 @@ public struct ReasoningBudgetTracker
             responseSb.CopyTo(scanStart, window, windowLen);
 
             int cursor = 0;
-            while (cursor <= window.Length - OpenTag.Length)
+            while (cursor <= window.Length - closeTag.Length)
             {
                 ReadOnlySpan<char> rem = window.Slice(cursor);
-                int openRel = rem.IndexOf(OpenTag.AsSpan(), StringComparison.Ordinal);
-                int closeRel = rem.IndexOf(CloseTag.AsSpan(), StringComparison.Ordinal);
+                int openRel = rem.IndexOf(openTag.AsSpan(), StringComparison.Ordinal);
+                int closeRel = rem.IndexOf(closeTag.AsSpan(), StringComparison.Ordinal);
 
                 if (openRel < 0 && closeRel < 0)
                 {
@@ -238,12 +252,12 @@ public struct ReasoningBudgetTracker
                 {
                     InThink = true;
                     ReasoningTokens = 0;
-                    cursor += openRel + OpenTag.Length;
+                    cursor += openRel + openTag.Length;
                 }
                 else
                 {
                     InThink = false;
-                    cursor += closeRel + CloseTag.Length;
+                    cursor += closeRel + closeTag.Length;
                 }
 
                 _minTagSearchPos = scanStart + cursor;

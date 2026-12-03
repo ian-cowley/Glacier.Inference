@@ -156,12 +156,7 @@ internal sealed class PromptPrefixCache
 
         while (_cachedBytes + stateSnapshot.LongLength > _maxBytes && _checkpoints.Count > 0)
         {
-            int victim = 0;
-            for (int i = 1; i < _checkpoints.Count; i++)
-            {
-                if (_checkpoints[i].LastUsedTick < _checkpoints[victim].LastUsedTick)
-                    victim = i;
-            }
+            int victim = FindLruVictimIndex();
             _cachedBytes -= _checkpoints[victim].RecurrentState.LongLength;
             _checkpoints.RemoveAt(victim);
         }
@@ -176,6 +171,47 @@ internal sealed class PromptPrefixCache
         return true;
     }
 
+    public byte[] AcquireSnapshotBuffer(long stateSnapshotBytes)
+    {
+        int len = checked((int)stateSnapshotBytes);
+        int n = _liveKvTokens.Count;
+        for (int i = 0; i < _checkpoints.Count; i++)
+        {
+            var existing = _checkpoints[i];
+            if (existing.Tokens.Length == n && existing.RecurrentState.Length == len)
+            {
+                bool eq = true;
+                for (int k = 0; k < n; k++)
+                {
+                    if (existing.Tokens[k] != _liveKvTokens[k]) { eq = false; break; }
+                }
+                if (eq) return existing.RecurrentState;
+            }
+        }
+
+        if (_cachedBytes + len > _maxBytes && _checkpoints.Count > 0)
+        {
+            int victim = FindLruVictimIndex();
+            byte[] reused = _checkpoints[victim].RecurrentState;
+            _cachedBytes -= reused.LongLength;
+            _checkpoints.RemoveAt(victim);
+            if (reused.Length == len) return reused;
+        }
+
+        return new byte[len];
+    }
+
+    private int FindLruVictimIndex()
+    {
+        int victim = 0;
+        for (int i = 1; i < _checkpoints.Count; i++)
+        {
+            if (_checkpoints[i].LastUsedTick < _checkpoints[victim].LastUsedTick)
+                victim = i;
+        }
+        return victim;
+    }
+
     /// <summary>
     /// Finds the end of the first ChatML/Llama turn delimiter (<c>&lt;|im_end|&gt;</c> or <c>&lt;|eot_id|&gt;</c>,
     /// including a single trailing newline token if present) so Hybrid SSM sessions can checkpoint the
@@ -185,7 +221,9 @@ internal sealed class PromptPrefixCache
     {
         int imEndId = tokenizer.TryGetTokenId("<|im_end|>", out int id1) ? id1 : -1;
         int eotId = tokenizer.TryGetTokenId("<|eot_id|>", out int id2) ? id2 : -1;
-        if (imEndId < 0 && eotId < 0)
+        int gemma4TurnId = tokenizer.TryGetTokenId("<turn|>", out int id3) ? id3 : -1;
+        int gemma2TurnId = tokenizer.TryGetTokenId("<end_of_turn>", out int id4) ? id4 : -1;
+        if (imEndId < 0 && eotId < 0 && gemma4TurnId < 0 && gemma2TurnId < 0)
             return -1;
 
         int nlToken = -1;
@@ -202,7 +240,7 @@ internal sealed class PromptPrefixCache
         for (int i = 0; i < promptTokens.Length; i++)
         {
             int tok = promptTokens[i];
-            if (i >= 8 && (tok == imEndId || tok == eotId))
+            if (i >= 8 && (tok == imEndId || tok == eotId || tok == gemma4TurnId || tok == gemma2TurnId))
             {
                 int boundary = i + 1;
                 if (nlToken >= 0 && boundary < promptTokens.Length && promptTokens[boundary] == nlToken)

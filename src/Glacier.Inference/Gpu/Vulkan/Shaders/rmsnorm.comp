@@ -1,4 +1,6 @@
 #version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
 // RMSNorm over `rows` independent segments of length `size`: y = x * rsqrt(mean(x^2)+eps) * w[i]
 // One workgroup per row. x and y may alias (in-place safe: all reads precede writes via barrier).
 layout(local_size_x = 128) in;
@@ -14,10 +16,22 @@ void main() {
     uint base = row * pc.size;
     float s = 0.0;
     for (uint i = tid; i < pc.size; i += 128u) { float v = x[base + i]; s += v * v; }
-    red[tid] = s;
-    barrier();
-    for (uint o = 64u; o > 0u; o >>= 1) { if (tid < o) red[tid] += red[tid + o]; barrier(); }
-    float r = inversesqrt(red[0] / float(pc.size) + pc.eps);
-    barrier();
+    float total;
+    if (gl_SubgroupSize == 64u || gl_SubgroupSize == 32u) {
+        float sgSum = subgroupAdd(s);
+        if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = sgSum;
+        barrier();
+        total = red[0] + red[1];
+        if (gl_SubgroupSize == 32u) {
+            total += red[2] + red[3];
+        }
+    } else {
+        red[tid] = s;
+        barrier();
+        for (uint o = 64u; o > 0u; o >>= 1) { if (tid < o) red[tid] += red[tid + o]; barrier(); }
+        total = red[0];
+        barrier();
+    }
+    float r = inversesqrt(total / float(pc.size) + pc.eps);
     for (uint i = tid; i < pc.size; i += 128u) { y[base + i] = x[base + i] * r * wt[i]; }
 }

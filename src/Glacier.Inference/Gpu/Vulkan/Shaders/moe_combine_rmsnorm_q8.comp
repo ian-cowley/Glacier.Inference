@@ -1,0 +1,104 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Fused MoE Combine + Residual Add + RMSNorm + Q8_1 Quantization for single-token decode
+// (hasShexpGate == 0, dim must be a multiple of 32):
+//   x[i]   += sdown[i] + sum_k tw[k] * down[k, i]
+//   y[i]    = x[i] * rsqrt(mean(x^2) + eps) * wt[i]
+//   xQ, xDS = quantize_q8_1(y)
+// Collapses moe_combine + next-layer rmsnorm_q8 (or final rmsnorm_q8) into 1 dispatch + 1 LDS barrier.
+// Dispatch: gx = 1, gy = 1, gz = 1, local_size_x = 128.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer X            { vec4 x4[]; };
+layout(std430, binding = 1) readonly buffer D   { vec4 down4[]; };
+layout(std430, binding = 2) readonly buffer TW  { float tw[]; };
+layout(std430, binding = 3) readonly buffer SD  { vec4 sdown4[]; };
+layout(std430, binding = 4) readonly buffer Wt  { vec4 wt4[]; };
+layout(std430, binding = 5) writeonly buffer Y  { vec4 y4[]; };
+layout(std430, binding = 6) writeonly buffer XQ { uint xQ[]; };
+layout(std430, binding = 7) writeonly buffer XDS { vec2 xDS[]; };
+layout(push_constant) uniform PC { uint dim; uint topK; float eps; } pc;
+
+shared float red[128];
+shared float sMax[128];
+shared float sSum[128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane8 = tid & 7u;
+    uint grp = tid >> 3;
+    uint nb32 = pc.dim >> 5;
+    uint nbVec4 = pc.dim >> 2;
+
+    float s = 0.0;
+    for (uint blk = grp; blk < nb32; blk += 16u) {
+        uint off = blk * 8u + lane8;
+        vec4 acc = sdown4[off];
+        for (uint k = 0u; k < pc.topK; k++) {
+            acc = fma(vec4(tw[k]), down4[k * nbVec4 + off], acc);
+        }
+        vec4 xv = x4[off] + acc;
+        x4[off] = xv;
+        s += dot(xv, xv);
+    }
+
+    float total;
+    if (gl_SubgroupSize == 64u || gl_SubgroupSize == 32u) {
+        float sgSum = subgroupAdd(s);
+        if (gl_SubgroupInvocationID == 0u) red[gl_SubgroupID] = sgSum;
+        barrier();
+        total = red[0] + red[1];
+        if (gl_SubgroupSize == 32u) {
+            total += red[2] + red[3];
+        }
+    } else {
+        red[tid] = s;
+        barrier();
+        for (uint o = 64u; o > 0u; o >>= 1) { if (tid < o) red[tid] += red[tid + o]; barrier(); }
+        total = red[0];
+        barrier();
+    }
+
+    float r = inversesqrt(total / float(pc.dim) + pc.eps);
+    uint loopEnd = (nb32 + 15u) & ~15u;
+    for (uint blk = grp; blk < loopEnd; blk += 16u) {
+        bool valid = blk < nb32;
+        uint off = blk * 8u + lane8;
+        vec4 v = valid ? (x4[off] * (r * wt4[off])) : vec4(0.0);
+        if (valid) y4[off] = v;
+
+        float m = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+        float sum = (v.x + v.y) + (v.z + v.w);
+        if (gl_SubgroupSize >= 8u) {
+            m = max(m, subgroupShuffleXor(m, 1u));
+            m = max(m, subgroupShuffleXor(m, 2u));
+            m = max(m, subgroupShuffleXor(m, 4u));
+            sum += subgroupShuffleXor(sum, 1u);
+            sum += subgroupShuffleXor(sum, 2u);
+            sum += subgroupShuffleXor(sum, 4u);
+        } else {
+            sMax[tid] = m;
+            sSum[tid] = sum;
+            barrier();
+            uint base = tid & ~7u;
+            m = max(max(max(sMax[base], sMax[base + 1u]), max(sMax[base + 2u], sMax[base + 3u])),
+                    max(max(sMax[base + 4u], sMax[base + 5u]), max(sMax[base + 6u], sMax[base + 7u])));
+            sum = (sSum[base] + sSum[base + 1u]) + (sSum[base + 2u] + sSum[base + 3u]) +
+                  (sSum[base + 4u] + sSum[base + 5u]) + (sSum[base + 6u] + sSum[base + 7u]);
+            barrier();
+        }
+        if (valid) {
+            float d = m * (1.0 / 127.0);
+            float invD = (m > 0.0) ? (127.0 / m) : 0.0;
+            int q0 = clamp(int(roundEven(v.x * invD)), -127, 127);
+            int q1 = clamp(int(roundEven(v.y * invD)), -127, 127);
+            int q2 = clamp(int(roundEven(v.z * invD)), -127, 127);
+            int q3 = clamp(int(roundEven(v.w * invD)), -127, 127);
+            xQ[off] = (uint(q0) & 0xFFu) | ((uint(q1) & 0xFFu) << 8) | ((uint(q2) & 0xFFu) << 16) | ((uint(q3) & 0xFFu) << 24);
+            if (lane8 == 0u) xDS[blk] = vec2(d, sum);
+        }
+    }
+}

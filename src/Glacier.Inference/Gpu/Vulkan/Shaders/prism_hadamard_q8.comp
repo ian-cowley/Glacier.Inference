@@ -1,0 +1,112 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+// Fused Prism ML online blockwise normalized Sylvester Walsh-Hadamard forward rotation + Q8_1 quantization.
+// Grid: Gx = k_cols / block_size, Gy = rows, Gz = 1. Block: 256 threads. Supports block_size <= 2048 ((block_size & 31) == 0).
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer S { float signs[]; };
+layout(std430, binding = 2) writeonly buffer XQ { uint xQ[]; };
+layout(std430, binding = 3) writeonly buffer XDS { vec2 xDS[]; };
+layout(push_constant) uniform PC {
+    uint k_cols;
+    uint block_size;
+    uint has_signs;
+    uint perm_hd;
+    uint perm_nk;
+    uint perm_rep;
+    uint rows;
+} pc;
+
+shared float smem[2048];
+
+void main() {
+    uint row = gl_WorkGroupID.y;
+    if (row >= pc.rows) return;
+    uint blkBase = gl_WorkGroupID.x * pc.block_size;
+    uint tid = gl_LocalInvocationID.x;
+    uint rowOff = row * pc.k_cols;
+
+    for (uint i = tid; i < pc.block_size; i += 256u) {
+        uint outCol = blkBase + i;
+        uint srcCol = outCol;
+        if (pc.perm_rep > 1u) {
+            uint ho = outCol / pc.perm_hd;
+            uint d = outCol - ho * pc.perm_hd;
+            uint k = ho / pc.perm_rep;
+            uint r = ho - k * pc.perm_rep;
+            uint hi = r * pc.perm_nk + k;
+            srcCol = hi * pc.perm_hd + d;
+        }
+        float val = x[rowOff + srcCol];
+        if (pc.has_signs != 0u) {
+            val *= signs[outCol];
+        }
+        smem[i] = val;
+    }
+    barrier();
+
+    uint numPairs = pc.block_size >> 1u;
+    for (uint len = 1u; len < pc.block_size; len <<= 1u) {
+        uint mask = len - 1u;
+        for (uint p = tid; p < numPairs; p += 256u) {
+            uint i0 = ((p & ~mask) << 1u) + (p & mask);
+            uint i1 = i0 + len;
+            float u = smem[i0];
+            float v = smem[i1];
+            smem[i0] = u + v;
+            smem[i1] = u - v;
+        }
+        barrier();
+    }
+
+    float scale = inversesqrt(float(pc.block_size));
+    uint nBlocks32 = pc.block_size >> 5u;
+    uint localBlk = tid >> 3u;
+    uint lane8 = tid & 7u;
+    uint blk4 = localBlk * 32u + lane8 * 4u;
+    bool valid = localBlk < nBlocks32;
+
+    vec4 v = valid
+        ? vec4(smem[blk4 + 0u], smem[blk4 + 1u], smem[blk4 + 2u], smem[blk4 + 3u]) * scale
+        : vec4(0.0);
+    float m = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+    float s = (v.x + v.y) + (v.z + v.w);
+
+    if (gl_SubgroupSize >= 8u) {
+        m = max(m, subgroupShuffleXor(m, 1u));
+        m = max(m, subgroupShuffleXor(m, 2u));
+        m = max(m, subgroupShuffleXor(m, 4u));
+        s += subgroupShuffleXor(s, 1u);
+        s += subgroupShuffleXor(s, 2u);
+        s += subgroupShuffleXor(s, 4u);
+    } else {
+        barrier();
+        smem[tid] = m;
+        smem[tid + 256u] = s;
+        barrier();
+        uint b8 = tid & ~7u;
+        m = max(max(max(smem[b8], smem[b8 + 1u]), max(smem[b8 + 2u], smem[b8 + 3u])),
+                max(max(smem[b8 + 4u], smem[b8 + 5u]), max(smem[b8 + 6u], smem[b8 + 7u])));
+        s = (smem[b8 + 256u] + smem[b8 + 257u]) + (smem[b8 + 258u] + smem[b8 + 259u]) +
+            (smem[b8 + 260u] + smem[b8 + 261u]) + (smem[b8 + 262u] + smem[b8 + 263u]);
+    }
+
+    if (valid) {
+        float d = m * (1.0 / 127.0);
+        float invD = (m > 0.0) ? (127.0 / m) : 0.0;
+        int q0 = clamp(int(roundEven(v.x * invD)), -127, 127);
+        int q1 = clamp(int(roundEven(v.y * invD)), -127, 127);
+        int q2 = clamp(int(roundEven(v.z * invD)), -127, 127);
+        int q3 = clamp(int(roundEven(v.w * invD)), -127, 127);
+        uint packed = (uint(q0) & 0xFFu)
+                    | ((uint(q1) & 0xFFu) << 8)
+                    | ((uint(q2) & 0xFFu) << 16)
+                    | ((uint(q3) & 0xFFu) << 24);
+        uint outBlk = ((rowOff + blkBase) >> 5u) + localBlk;
+        xQ[outBlk * 8u + lane8] = packed;
+        if (lane8 == 0u) {
+            xDS[outBlk] = vec2(d, s);
+        }
+    }
+}

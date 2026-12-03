@@ -3,6 +3,20 @@
 All notable changes to Glacier.Inference are recorded here. Versions follow the package version in
 `src/Glacier.Inference/Glacier.Inference.csproj`.
 
+## [1.10.3] - 2026-12-03
+
+### Added
+- **Native Multi-Dialect Tool Calling & Reasoning Controls (`OpenAiToolCallHelper`, `BpeTokenizer`, `Program.Serve.cs`):**
+  - Added `--reasoning off|on|auto` (`glacier-ai serve`), `reasoning_content` extraction (`<think>` and Gemma-4 `<|channel>thought`), native Qwen 3.5/3.6/3.8 XML (`<tool_call><function=...>`) and Gemma-4 (`<|tool_call>call:...`) dialects, schema-aware JSON parameter typing (parsing JSON numbers and case-insensitive `true`/`false`/`null` while preserving explicit schema `"type": "string"` values, leading-zero codes, dates, semver, and suffixed strings — lifting all tested Wave 15c models to `20/20` on V2 `tool_calling`), speculative reasoning budget/loop guard (`SpeculativeEngine`), and batched KV resets.
+- **CUDA & ROCm Throughput & Correctness (`TrellisCudaRunner`, `Qwen35CudaModel`, `TrellisKernels`):**
+  - Fixed `NariQ-2.5bpw` `HasPout` output pointer selection (`5/200 -> 156/200` V2), added 64-row MMA chunking (`DispatchDevice*`) and multi-row `ComputeSplitKb`, optimized `DecodeEmbeddingRow` to decode only the target local row (`16x` less CPU work) with pinned async batch embeddings, fixed MTP Q8-KV scale allocation, added adaptive VRAM verify snapshot slots (`_verifyDeviceSlotCount`), and wired `EnsureVerifyGraph` reuse into `VerifyBatchLogits` (`Bonsai-2.5 MTP-4` RTX 3060 V2 jumps `27.03 -> 59.44 tok/s`, `690.2s -> 322.5s`, `157/200` vs `llama.cpp` MTP-4 `145/200`).
+- **Vulkan Stability & Speed (`VulkanCompute`, `Gemma4VulkanModel`, `Qwen35VulkanModel`, SPIR-V Shaders):**
+  - Added `_deviceLost` fail-fast on Vulkan `-4`, Gemma-4 dense `_batchMax = 128` + mid-batch flushes + Wave32 DP4A MoE decode (`Gemma-4-26B` Strix Halo `182/200` V2 & `135/180` V3 beating `llama.cpp` `120/180` at `360.0 tok/s` V2 prefill; `Gemma-4-31B` `0/200 -> 179/200` V2 & `135/180` V3 tying `llama.cpp`), tighter WDDM Trellis flush cadence (`NariQ-3.0bpw` RDNA2 V3 `15/180` TDR -> `75/180`), `HasCooperativeMatrixInt8Rdna3` capability guard on `trellis_gemm_cm`, Prism Q8 WMMA/DP4A, and `ShouldUseMoeQ8Dp4a` (`pCount >= 64u`, `Qwen3.5-35B` RDNA2 `143/200` V2 / `90/180` V3 at `24.40 tok/s`; `Qwen3.6-35B MTP-3` Strix Halo `171/200` V2 at `43.22 tok/s`).
+  - Added newly compiled SPIR-V compute shaders (`gqa_flash_prefill`, `attn_flash_qgate`, `qmatmat_moe_dp4a`, `qmatvec_q8_r2`, `prism_hadamard_*`, `gdn_rec_chunk_snap_f16`, and variants) plus `glacier-ai kronos` CLI/engine support (`Kronos/`).
+
+### Fixed
+- **Gemma-4 Tool-Call Stop Tokens (`BpeTokenizer`):** Restored `<|tool_response>` and `<|response>` as stop tokens (while keeping `<|tool_call>` active) so Gemma-4 stops cleanly immediately after emitting tool calls.
+
 ## [1.10.2] - 2026-11-30
 
 ### Added

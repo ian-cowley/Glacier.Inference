@@ -64,6 +64,22 @@ internal sealed unsafe class VulkanDeviceSampler : IDisposable
         Sampler fallbackSampler)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        PrepareSampleHostBuffers(vocabSize, options, recentTokens, out bool isGreedy);
+
+        _vk.Begin();
+        EnqueueSampleDispatches(logitsBuf, vocabSize, options, isGreedy);
+        _vk.SubmitAndWait();
+
+        return ReadSampleResult(logitsBuf, vocabSize, options, fallbackSampler, isGreedy);
+    }
+
+    public void PrepareSampleHostBuffers(
+        int vocabSize,
+        SamplingOptions options,
+        ReadOnlySpan<int> recentTokens,
+        out bool isGreedy)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         Sampler.ValidateOptions(options);
         if (vocabSize <= 0) throw new ArgumentOutOfRangeException(nameof(vocabSize));
 
@@ -75,8 +91,10 @@ internal sealed unsafe class VulkanDeviceSampler : IDisposable
             _uniqueBuf,
             out int repCount);
 
-        bool applyRep = effectivePenalty != 1.0f && repCount > 0;
-        if (applyRep)
+        _pendingApplyRep = effectivePenalty != 1.0f && repCount > 0;
+        _pendingRepCount = repCount;
+        _pendingRepPenalty = effectivePenalty;
+        if (_pendingApplyRep)
         {
             fixed (int* pUnique = _uniqueBuf)
             {
@@ -84,24 +102,34 @@ internal sealed unsafe class VulkanDeviceSampler : IDisposable
             }
         }
 
-        bool isGreedy = options.Temperature <= Sampler.GreedyTemperatureThreshold || options.TopK == 1;
+        isGreedy = options.Temperature <= Sampler.GreedyTemperatureThreshold || options.TopK == 1;
         if (!isGreedy)
         {
             ulong zeroHdr = 0UL;
             _hdrBuf.UploadFrom(&zeroHdr, sizeof(ulong));
         }
+    }
 
+    private bool _pendingApplyRep;
+    private int _pendingRepCount;
+    private float _pendingRepPenalty;
+
+    public void EnqueueSampleDispatches(
+        VulkanCompute.GBuf logitsBuf,
+        int vocabSize,
+        SamplingOptions options,
+        bool isGreedy)
+    {
         var sets = GetSets(logitsBuf);
         uint groups = (uint)Math.Clamp((vocabSize + 255) / 256, 1, MaxParts);
 
-        _vk.Begin();
-        if (applyRep)
+        if (_pendingApplyRep)
         {
             _vk.Dispatch(
                 _kRep,
                 sets.RepSet,
-                [(uint)repCount, (uint)vocabSize, VulkanCompute.F(effectivePenalty)],
-                (uint)((repCount + 63) / 64));
+                [(uint)_pendingRepCount, (uint)vocabSize, VulkanCompute.F(_pendingRepPenalty)],
+                (uint)((_pendingRepCount + 63) / 64));
         }
         _vk.Dispatch(_kP1, sets.P1Set, [(uint)vocabSize, 0u], groups);
         _vk.Dispatch(_kP2, _p2Set, [groups, 0u], 1u);
@@ -110,8 +138,15 @@ internal sealed unsafe class VulkanDeviceSampler : IDisposable
             float margin = MathF.Max(options.Temperature, 1e-4f) * 23.0f;
             _vk.Dispatch(_kShortlist, sets.ShortlistSet, [(uint)vocabSize, (uint)MaxCand, VulkanCompute.F(margin)], groups);
         }
-        _vk.SubmitAndWait();
+    }
 
+    public int ReadSampleResult(
+        VulkanCompute.GBuf logitsBuf,
+        int vocabSize,
+        SamplingOptions options,
+        Sampler fallbackSampler,
+        bool isGreedy)
+    {
         if (isGreedy)
         {
             uint* res = stackalloc uint[2];

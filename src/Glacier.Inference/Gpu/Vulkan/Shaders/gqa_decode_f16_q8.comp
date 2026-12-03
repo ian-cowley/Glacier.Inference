@@ -1,0 +1,230 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+
+// Fused Q-head GQA decode + Q8_1 quantization for F16 KV cache (headDim == 128, Wave32):
+// Parameterized Q_GROUP=2 (128 threads, Gx = nQ/2) or Q_GROUP=4 (256 threads, Gx = nQ/4).
+// Compile with -DQ_GROUP=2 (default) or -DQ_GROUP=4 via vulkan1.3 (requiredSubgroupSize: 32).
+#ifndef Q_GROUP
+#define Q_GROUP 2
+#endif
+
+#if Q_GROUP == 4
+layout(local_size_x = 256) in;
+#else
+layout(local_size_x = 128) in;
+#endif
+
+layout(std430, binding = 0) readonly buffer QO    { vec4 qOut4[]; };     // [nQ][32 vec4]
+layout(std430, binding = 1) readonly buffer KC    { f16vec4 kCache4[]; }; // [nKv][maxSeq][32 f16vec4]
+layout(std430, binding = 2) readonly buffer VC    { f16vec4 vCache4[]; }; // [nKv][maxSeq][32 f16vec4]
+layout(std430, binding = 3) writeonly buffer OXQ  { uint outQ8Q[]; };     // [nQ * 32]
+layout(std430, binding = 4) writeonly buffer OXDS { vec2 outQ8D[]; };     // [nQ * 4]
+layout(push_constant) uniform PC { uint seqLen; uint nQ; uint nKv; uint maxSeq; uint headDim; float scale; } pc;
+
+#if Q_GROUP == 4
+shared float sM[4][8];
+shared float sL[4][8];
+shared float sOut[4][8][128];
+#else
+shared float sM[2][4];
+shared float sL[2][4];
+shared float sOut[2][4][128];
+#endif
+
+void main() {
+#if Q_GROUP == 4
+    uint h0 = gl_WorkGroupID.x * 4u;
+    if (h0 >= pc.nQ) return;
+
+    uint sg = gl_SubgroupID;             // 0..7
+    uint lane = gl_SubgroupInvocationID; // 0..31
+    uint tid = gl_LocalInvocationID.x;   // 0..255
+
+    uint kh = h0 / (pc.nQ / pc.nKv);
+    uint kBase4 = kh * pc.maxSeq * 32u;
+    float log2Scale = pc.scale * 1.4426950408889634;
+
+    vec4 q0 = qOut4[(h0 + 0u) * 32u + lane] * log2Scale;
+    vec4 q1 = qOut4[(h0 + 1u) * 32u + lane] * log2Scale;
+    vec4 q2 = qOut4[(h0 + 2u) * 32u + lane] * log2Scale;
+    vec4 q3 = qOut4[(h0 + 3u) * 32u + lane] * log2Scale;
+
+    float m0 = -3.4e38, m1 = -3.4e38, m2 = -3.4e38, m3 = -3.4e38;
+    float l0 = 0.0, l1 = 0.0, l2 = 0.0, l3 = 0.0;
+    vec4 acc0 = vec4(0.0), acc1 = vec4(0.0), acc2 = vec4(0.0), acc3 = vec4(0.0);
+
+    for (uint t = sg; t < pc.seqLen; t += 8u) {
+        uint rowBase4 = kBase4 + t * 32u + lane;
+        vec4 k0 = vec4(kCache4[rowBase4]);
+        vec4 v0 = vec4(vCache4[rowBase4]);
+        float s0 = subgroupAdd(dot(q0, k0));
+        float s1 = subgroupAdd(dot(q1, k0));
+        float s2 = subgroupAdd(dot(q2, k0));
+        float s3 = subgroupAdd(dot(q3, k0));
+
+        float mn0 = max(m0, s0); float al0 = exp2(m0 - mn0); float p0 = exp2(s0 - mn0); l0 = l0 * al0 + p0; m0 = mn0;
+        float mn1 = max(m1, s1); float al1 = exp2(m1 - mn1); float p1 = exp2(s1 - mn1); l1 = l1 * al1 + p1; m1 = mn1;
+        float mn2 = max(m2, s2); float al2 = exp2(m2 - mn2); float p2 = exp2(s2 - mn2); l2 = l2 * al2 + p2; m2 = mn2;
+        float mn3 = max(m3, s3); float al3 = exp2(m3 - mn3); float p3 = exp2(s3 - mn3); l3 = l3 * al3 + p3; m3 = mn3;
+
+        acc0 = fma(acc0, vec4(al0), p0 * v0);
+        acc1 = fma(acc1, vec4(al1), p1 * v0);
+        acc2 = fma(acc2, vec4(al2), p2 * v0);
+        acc3 = fma(acc3, vec4(al3), p3 * v0);
+    }
+
+    if (lane == 0u) {
+        sM[0][sg] = m0; sL[0][sg] = l0;
+        sM[1][sg] = m1; sL[1][sg] = l1;
+        sM[2][sg] = m2; sL[2][sg] = l2;
+        sM[3][sg] = m3; sL[3][sg] = l3;
+    }
+    uint d0 = lane * 4u;
+    sOut[0][sg][d0 + 0u] = acc0.x; sOut[0][sg][d0 + 1u] = acc0.y; sOut[0][sg][d0 + 2u] = acc0.z; sOut[0][sg][d0 + 3u] = acc0.w;
+    sOut[1][sg][d0 + 0u] = acc1.x; sOut[1][sg][d0 + 1u] = acc1.y; sOut[1][sg][d0 + 2u] = acc1.z; sOut[1][sg][d0 + 3u] = acc1.w;
+    sOut[2][sg][d0 + 0u] = acc2.x; sOut[2][sg][d0 + 1u] = acc2.y; sOut[2][sg][d0 + 2u] = acc2.z; sOut[2][sg][d0 + 3u] = acc2.w;
+    sOut[3][sg][d0 + 0u] = acc3.x; sOut[3][sg][d0 + 1u] = acc3.y; sOut[3][sg][d0 + 2u] = acc3.z; sOut[3][sg][d0 + 3u] = acc3.w;
+    barrier();
+
+    uint halfW = tid >> 7;
+    uint d = tid & 127u;
+    uint dSg = d >> 5;
+    uint grp4 = lane & ~3u;
+    for (uint qi = 0u; qi < 2u; qi++) {
+        uint q = halfW * 2u + qi;
+        float mMax = max(max(max(sM[q][0], sM[q][1]), max(sM[q][2], sM[q][3])),
+                         max(max(sM[q][4], sM[q][5]), max(sM[q][6], sM[q][7])));
+        float sc0 = sL[q][0] > 0.0 ? exp2(sM[q][0] - mMax) : 0.0;
+        float sc1 = sL[q][1] > 0.0 ? exp2(sM[q][1] - mMax) : 0.0;
+        float sc2 = sL[q][2] > 0.0 ? exp2(sM[q][2] - mMax) : 0.0;
+        float sc3 = sL[q][3] > 0.0 ? exp2(sM[q][3] - mMax) : 0.0;
+        float sc4 = sL[q][4] > 0.0 ? exp2(sM[q][4] - mMax) : 0.0;
+        float sc5 = sL[q][5] > 0.0 ? exp2(sM[q][5] - mMax) : 0.0;
+        float sc6 = sL[q][6] > 0.0 ? exp2(sM[q][6] - mMax) : 0.0;
+        float sc7 = sL[q][7] > 0.0 ? exp2(sM[q][7] - mMax) : 0.0;
+        float denom = sL[q][0] * sc0 + sL[q][1] * sc1 + sL[q][2] * sc2 + sL[q][3] * sc3
+                    + sL[q][4] * sc4 + sL[q][5] * sc5 + sL[q][6] * sc6 + sL[q][7] * sc7;
+        float invL = denom > 0.0 ? (1.0 / denom) : 0.0;
+
+        float val = (sc0 * sOut[q][0][d] + sc1 * sOut[q][1][d] + sc2 * sOut[q][2][d] + sc3 * sOut[q][3][d]
+                   + sc4 * sOut[q][4][d] + sc5 * sOut[q][5][d] + sc6 * sOut[q][6][d] + sc7 * sOut[q][7][d]) * invL;
+        float m = subgroupMax(abs(val));
+        float sum = subgroupAdd(val);
+        float dScale = m * (1.0 / 127.0);
+        float invD = (m > 0.0) ? (127.0 / m) : 0.0;
+        int qv = clamp(int(roundEven(val * invD)), -127, 127);
+        uint qb = uint(qv) & 0xFFu;
+        uint qb1 = subgroupShuffle(qb, grp4 + 1u);
+        uint qb2 = subgroupShuffle(qb, grp4 + 2u);
+        uint qb3 = subgroupShuffle(qb, grp4 + 3u);
+        uint outBlk = (h0 + q) * 4u + dSg;
+        if ((lane & 3u) == 0u) {
+            outQ8Q[outBlk * 8u + (lane >> 2)] = qb | (qb1 << 8) | (qb2 << 16) | (qb3 << 24);
+        }
+        if (lane == 0u) {
+            outQ8D[outBlk] = vec2(dScale, sum);
+        }
+    }
+#else
+    uint h0 = gl_WorkGroupID.x * 2u;
+    if (h0 >= pc.nQ) return;
+    uint h1 = h0 + 1u;
+    bool hasH1 = h1 < pc.nQ;
+
+    uint sg = gl_SubgroupID;             // 0..3
+    uint lane = gl_SubgroupInvocationID; // 0..31
+    uint d = gl_LocalInvocationID.x;     // 0..127
+
+    uint kh = h0 / (pc.nQ / pc.nKv);
+    uint kBase4 = kh * pc.maxSeq * 32u;
+    float log2Scale = pc.scale * 1.4426950408889634;
+
+    vec4 qA = qOut4[h0 * 32u + lane] * log2Scale;
+    vec4 qB = hasH1 ? (qOut4[h1 * 32u + lane] * log2Scale) : vec4(0.0);
+
+    float mA = -3.4e38, mB = -3.4e38;
+    float lA = 0.0, lB = 0.0;
+    vec4 accA = vec4(0.0), accB = vec4(0.0);
+
+    for (uint t = sg; t < pc.seqLen; t += 4u) {
+        uint rowBase4 = kBase4 + t * 32u + lane;
+        vec4 k0 = vec4(kCache4[rowBase4]);
+        vec4 v0 = vec4(vCache4[rowBase4]);
+        float sA = subgroupAdd(dot(qA, k0));
+        float sB = hasH1 ? subgroupAdd(dot(qB, k0)) : 0.0;
+
+        float mNewA = max(mA, sA);
+        float alphaA = exp2(mA - mNewA);
+        float pA = exp2(sA - mNewA);
+        lA = lA * alphaA + pA;
+        mA = mNewA;
+
+        float pB = 0.0, alphaB = 1.0;
+        if (hasH1) {
+            float mNewB = max(mB, sB);
+            alphaB = exp2(mB - mNewB);
+            pB = exp2(sB - mNewB);
+            lB = lB * alphaB + pB;
+            mB = mNewB;
+        }
+
+        accA = accA * alphaA + pA * v0;
+        if (hasH1) accB = accB * alphaB + pB * v0;
+    }
+
+    if (lane == 0u) {
+        sM[0][sg] = mA;
+        sL[0][sg] = lA;
+        if (hasH1) {
+            sM[1][sg] = mB;
+            sL[1][sg] = lB;
+        }
+    }
+    uint d0 = lane * 4u;
+    sOut[0][sg][d0 + 0u] = accA.x;
+    sOut[0][sg][d0 + 1u] = accA.y;
+    sOut[0][sg][d0 + 2u] = accA.z;
+    sOut[0][sg][d0 + 3u] = accA.w;
+    if (hasH1) {
+        sOut[1][sg][d0 + 0u] = accB.x;
+        sOut[1][sg][d0 + 1u] = accB.y;
+        sOut[1][sg][d0 + 2u] = accB.z;
+        sOut[1][sg][d0 + 3u] = accB.w;
+    }
+    barrier();
+
+    uint grp4 = lane & ~3u;
+    for (uint q = 0u; q < 2u; q++) {
+        if (q == 1u && !hasH1) break;
+        float mMax = max(max(sM[q][0], sM[q][1]), max(sM[q][2], sM[q][3]));
+        float sc0 = sL[q][0] > 0.0 ? exp2(sM[q][0] - mMax) : 0.0;
+        float sc1 = sL[q][1] > 0.0 ? exp2(sM[q][1] - mMax) : 0.0;
+        float sc2 = sL[q][2] > 0.0 ? exp2(sM[q][2] - mMax) : 0.0;
+        float sc3 = sL[q][3] > 0.0 ? exp2(sM[q][3] - mMax) : 0.0;
+        float denom = sL[q][0] * sc0 + sL[q][1] * sc1 + sL[q][2] * sc2 + sL[q][3] * sc3;
+        float invL = denom > 0.0 ? (1.0 / denom) : 0.0;
+
+        float val = (sc0 * sOut[q][0][d] + sc1 * sOut[q][1][d] + sc2 * sOut[q][2][d] + sc3 * sOut[q][3][d]) * invL;
+        float m = subgroupMax(abs(val));
+        float sum = subgroupAdd(val);
+        float dScale = m * (1.0 / 127.0);
+        float invD = (m > 0.0) ? (127.0 / m) : 0.0;
+        int qv = clamp(int(roundEven(val * invD)), -127, 127);
+        uint qb = uint(qv) & 0xFFu;
+        uint qb1 = subgroupShuffle(qb, grp4 + 1u);
+        uint qb2 = subgroupShuffle(qb, grp4 + 2u);
+        uint qb3 = subgroupShuffle(qb, grp4 + 3u);
+        uint outBlk = (h0 + q) * 4u + sg;
+        if ((lane & 3u) == 0u) {
+            outQ8Q[outBlk * 8u + (lane >> 2)] = qb | (qb1 << 8) | (qb2 << 16) | (qb3 << 24);
+        }
+        if (lane == 0u) {
+            outQ8D[outBlk] = vec2(dScale, sum);
+        }
+    }
+#endif
+}

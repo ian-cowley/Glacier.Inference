@@ -59,6 +59,7 @@ public static partial class Program
         bool userSpecifiedKv = false;
         bool mmprojCpu = false;
         int defaultMaxThinkTokens = ReasoningBudgetPolicy.AutoBudgetSentinel;
+        bool? defaultEnableThinking = null;
         bool enableSleepMemory = false;
         int sleepBudget = 400;
         string? sleepCheckpointPath = null;
@@ -233,6 +234,31 @@ public static partial class Program
                     return 1;
                 }
                 defaultMaxThinkTokens = parsedThink;
+            }
+            else if (flag == "--reasoning" || flag.StartsWith("--reasoning=", StringComparison.Ordinal))
+            {
+                string val;
+                if (flag == "--reasoning")
+                {
+                    if (!TryRequireFlagValue(args, ref i, flag, out val)) return 1;
+                }
+                else
+                {
+                    val = flag["--reasoning=".Length..];
+                }
+                if (val.Equals("off", StringComparison.OrdinalIgnoreCase) || val.Equals("false", StringComparison.OrdinalIgnoreCase))
+                    defaultEnableThinking = false;
+                else if (val.Equals("on", StringComparison.OrdinalIgnoreCase) || val.Equals("true", StringComparison.OrdinalIgnoreCase))
+                    defaultEnableThinking = true;
+                else if (val.Equals("auto", StringComparison.OrdinalIgnoreCase))
+                    defaultEnableThinking = null;
+                else
+                {
+                    Console.ForegroundColor = ConsoleColor.Red;
+                    Console.Error.WriteLine($"Error: --reasoning must be 'off', 'on', or 'auto' (got '{val}').");
+                    Console.ResetColor();
+                    return 1;
+                }
             }
             else if (flag == "--sleep-memory")
                 enableSleepMemory = true;
@@ -451,7 +477,8 @@ public static partial class Program
             Console.WriteLine("Vision Proj:  CPU (forced via --mmproj-cpu to preserve VRAM for MoE/KV)");
         if (!string.IsNullOrEmpty(split))
             Console.WriteLine($"Pipeline Split: {split}");
-        Console.WriteLine($"Think Budget: {(defaultMaxThinkTokens < 0 ? "auto" : defaultMaxThinkTokens == 0 ? "off" : $"{defaultMaxThinkTokens} tokens")}");
+        Console.WriteLine($"Reasoning:    {(defaultEnableThinking.HasValue ? (defaultEnableThinking.Value ? "on" : "off") : "auto")}");
+        Console.WriteLine($"Think Budget: {(defaultMaxThinkTokens < 0 ? "auto" : defaultMaxThinkTokens == 0 ? "unlimited/off" : $"{defaultMaxThinkTokens} tokens")}");
         if (enableSleepMemory)
             Console.WriteLine($"Sleep Memory: Enabled (budget={sleepBudget} tokens{(string.IsNullOrWhiteSpace(sleepCheckpointPath) ? "" : $", checkpoint={sleepCheckpointPath}")})");
         if (loraSpecs.Count > 0)
@@ -575,7 +602,8 @@ public static partial class Program
 
         var hwSnapshot = HardwareRuntimeProfiler.CaptureSnapshot();
         var hwPolicy = HardwareRuntimeProfiler.RecommendPolicy(hwSnapshot, session.Weights);
-        bool allowAutoMtp = !session.Weights.IsMoe && session.Weights.PrismHadamard == null;
+        bool allowAutoMtp = !session.Weights.IsMoe &&
+            (session.Weights.PrismHadamard == null || session.D3D12Model is Glacier.Inference.Gpu.Qwen35VulkanModel);
         string effectiveSpecMode = ResolveEffectiveSpeculativeMode(speculativeStr, draftModelPath, session.Weights.EmbeddedMtpBlockIndex, noMtp, allowAutoMtp);
         int resolvedDraftTokens = ResolveEffectiveDraftTokens(draftTokens, session, hwPolicy, effectiveSpecMode);
         using var draftBundle = CreateDraftBundle(session, effectiveSpecMode, draftModelPath, draftVocabStr, resolvedDraftTokens, dflashSteps, draftUrl);
@@ -588,7 +616,7 @@ public static partial class Program
         if (moeTailSkip > 0)
             Console.WriteLine($"MoE TailSkip: minRank={moeTailSkip}");
 
-        await using var app = CreateServeApp(session, modelPath, apiKey, host, port, defaultMaxThinkTokens, sleepMemory, attachedLoraName, draftBundle.Provider, resolvedDraftTokens, dflashSteps);
+        await using var app = CreateServeApp(session, modelPath, apiKey, host, port, defaultMaxThinkTokens, sleepMemory, attachedLoraName, draftBundle.Provider, resolvedDraftTokens, dflashSteps, defaultEnableThinking);
 
         Console.ForegroundColor = ConsoleColor.Green;
         Console.WriteLine($"\n>>> Glacier.Inference server running on http://{host}:{port}");
@@ -687,7 +715,8 @@ public static partial class Program
         string? attachedLoraName = null,
         IDraftProvider? draftProvider = null,
         int maxDraftTokens = 4,
-        int dflashSteps = 3)
+        int dflashSteps = 3,
+        bool? defaultEnableThinking = null)
     {
         var appBuilder = WebApplication.CreateBuilder();
         appBuilder.Services.Configure<Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerOptions>(options =>
@@ -700,7 +729,7 @@ public static partial class Program
             app.Urls.Add($"http://{host}:{port}");
         }
 
-        ConfigureServeEndpoints(app, session, modelPath, apiKey, defaultMaxThinkTokens, sleepMemory, attachedLoraName, draftProvider, maxDraftTokens, dflashSteps);
+        ConfigureServeEndpoints(app, session, modelPath, apiKey, defaultMaxThinkTokens, sleepMemory, attachedLoraName, draftProvider, maxDraftTokens, dflashSteps, defaultEnableThinking);
         return app;
     }
 
@@ -714,10 +743,13 @@ public static partial class Program
         string? attachedLoraName = null,
         IDraftProvider? draftProvider = null,
         int maxDraftTokens = 4,
-        int dflashSteps = 3)
+        int dflashSteps = 3,
+        bool? defaultEnableThinking = null)
     {
         var inferenceLock = s_sessionLocks.GetValue(session, static _ => new SemaphoreSlim(1, 1));
         string modelName = Path.GetFileNameWithoutExtension(modelPath);
+        ToolDialect toolDialect = OpenAiToolCallHelper.DetectDialect(session.Tokenizer);
+        bool modelHasThinkTag = session.Tokenizer.TryGetTokenId("<think>", out _) || session.Tokenizer.TryGetTokenId("<|think|>", out _);
 
         async Task<GenerationResult> GenerateServeAsync(
             string promptText,
@@ -1063,7 +1095,7 @@ public static partial class Program
                 return;
             }
 
-            var messages = ParseMessages(req);
+            var messages = ParseMessages(req, toolDialect, session.Tokenizer);
             if (messages.Count == 0)
             {
                 ctx.Response.StatusCode = 400;
@@ -1107,17 +1139,18 @@ public static partial class Program
             }
             string? toolChoiceSummary = OpenAiToolCallHelper.ExtractToolChoiceSummary(
                 req.TryGetProperty("tool_choice", out var tcProp) ? tcProp : (JsonElement?)null);
-            string? toolSystemPrompt = req.TryGetProperty("tools", out var toolsProp)
-                ? OpenAiToolCallHelper.BuildToolSystemPrompt(toolsProp, toolChoiceSummary)
+            bool hasToolsProp = req.TryGetProperty("tools", out var toolsProp);
+            string? toolSystemPrompt = hasToolsProp
+                ? OpenAiToolCallHelper.BuildToolSystemPrompt(toolsProp, toolChoiceSummary, toolDialect, session.Tokenizer)
                 : null;
             bool hasTools = !string.IsNullOrEmpty(toolSystemPrompt);
+            JsonElement? toolsSchema = hasTools && hasToolsProp ? toolsProp : null;
             if (hasTools)
             {
                 messages = OpenAiToolCallHelper.InjectToolsIntoMessages(messages, toolSystemPrompt);
             }
-            bool hasThinkToken = session.Tokenizer.TryGetTokenId("<think>", out _);
-            bool thinkingMode = explicitEnableThinking ?? hasThinkToken;
-            string formattedPrompt = session.Tokenizer.FormatConversation(messages, thinkingMode: thinkingMode);
+            bool thinkingMode = explicitEnableThinking ?? defaultEnableThinking ?? modelHasThinkTag;
+            string formattedPrompt = session.Tokenizer.FormatConversation(messages, thinkingMode: thinkingMode, sanitizeSystemAndTools: !hasTools);
             string completionId = $"chatcmpl-{Guid.NewGuid():N}";
             long createdTimestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
@@ -1134,27 +1167,24 @@ public static partial class Program
                 {
                     var result = await GenerateServeAsync(formattedPrompt, options, formatChat: false, streamWriter: null, ct: ctx.RequestAborted);
                     sleepMemory?.RecordTurnCompletion(rawLastUser, result.Text);
-                    string? outContent = result.Text;
+                    var (cleanText, reasoningContent, parsedCalls) = OpenAiToolCallHelper.ExtractToolCallsAndReasoning(result.Text, toolsSchema);
+                    string? outContent = !thinkingMode || !string.IsNullOrEmpty(reasoningContent) ? cleanText : result.Text;
                     string finishReason = result.FinishReason;
                     List<OpenAiToolCallDto>? outToolCalls = null;
-                    if (hasTools)
+                    if (hasTools && parsedCalls.Count > 0)
                     {
-                        var (cleanText, parsedCalls) = OpenAiToolCallHelper.ExtractToolCalls(result.Text);
-                        if (parsedCalls.Count > 0)
+                        outContent = string.IsNullOrEmpty(cleanText) ? null : cleanText;
+                        finishReason = "tool_calls";
+                        outToolCalls = new List<OpenAiToolCallDto>(parsedCalls.Count);
+                        for (int i = 0; i < parsedCalls.Count; i++)
                         {
-                            outContent = string.IsNullOrEmpty(cleanText) ? null : cleanText;
-                            finishReason = "tool_calls";
-                            outToolCalls = new List<OpenAiToolCallDto>(parsedCalls.Count);
-                            for (int i = 0; i < parsedCalls.Count; i++)
+                            var pc = parsedCalls[i];
+                            outToolCalls.Add(new OpenAiToolCallDto
                             {
-                                var pc = parsedCalls[i];
-                                outToolCalls.Add(new OpenAiToolCallDto
-                                {
-                                    Id = pc.Id,
-                                    Type = "function",
-                                    Function = new OpenAiToolCallFunctionDto { Name = pc.Name, Arguments = pc.ArgumentsJson }
-                                });
-                            }
+                                Id = pc.Id,
+                                Type = "function",
+                                Function = new OpenAiToolCallFunctionDto { Name = pc.Name, Arguments = pc.ArgumentsJson }
+                            });
                         }
                     }
                     var resp = new OpenAiChatCompletionResponse
@@ -1167,7 +1197,13 @@ public static partial class Program
                             new OpenAiChatChoice
                             {
                                 Index = 0,
-                                Message = new OllamaChatMessageDto { Role = "assistant", Content = outContent, ToolCalls = outToolCalls },
+                                Message = new OllamaChatMessageDto
+                                {
+                                    Role = "assistant",
+                                    Content = outContent,
+                                    ReasoningContent = reasoningContent,
+                                    ToolCalls = outToolCalls
+                                },
                                 FinishReason = finishReason
                             }
                         ],
@@ -1266,7 +1302,18 @@ public static partial class Program
                 string finalReason = genResult.FinishReason;
                 if (hasTools)
                 {
-                    var (cleanText, parsedCalls) = OpenAiToolCallHelper.ExtractToolCalls(genResult.Text);
+                    var (cleanText, reasoningText, parsedCalls) = OpenAiToolCallHelper.ExtractToolCallsAndReasoning(genResult.Text, toolsSchema);
+                    if (!string.IsNullOrEmpty(reasoningText))
+                    {
+                        var rChunk = new OpenAiChatChunkResponse
+                        {
+                            Id = completionId,
+                            Created = createdTimestamp,
+                            Model = responseModel,
+                            Choices = [new OpenAiChatChunkChoice { Index = 0, Delta = new OpenAiChatDelta { ReasoningContent = reasoningText }, FinishReason = null }]
+                        };
+                        await ctx.Response.WriteAsync($"data: {JsonSerializer.Serialize(rChunk, InferenceCliJsonContext.Default.OpenAiChatChunkResponse)}\n\n", genToken);
+                    }
                     if (!string.IsNullOrEmpty(cleanText))
                     {
                         var textChunk = new OpenAiChatChunkResponse
@@ -1505,7 +1552,7 @@ public static partial class Program
                 return;
             }
 
-            var messages = ParseMessages(req);
+            var messages = ParseMessages(req, toolDialect, session.Tokenizer);
             if (messages.Count == 0)
             {
                 ctx.Response.StatusCode = 400;
@@ -1540,17 +1587,18 @@ public static partial class Program
             }
             string? toolChoiceSummary = OpenAiToolCallHelper.ExtractToolChoiceSummary(
                 req.TryGetProperty("tool_choice", out var tcProp) ? tcProp : (JsonElement?)null);
-            string? toolSystemPrompt = req.TryGetProperty("tools", out var toolsProp)
-                ? OpenAiToolCallHelper.BuildToolSystemPrompt(toolsProp, toolChoiceSummary)
+            bool hasToolsProp = req.TryGetProperty("tools", out var toolsProp);
+            string? toolSystemPrompt = hasToolsProp
+                ? OpenAiToolCallHelper.BuildToolSystemPrompt(toolsProp, toolChoiceSummary, toolDialect, session.Tokenizer)
                 : null;
             bool hasTools = !string.IsNullOrEmpty(toolSystemPrompt);
+            JsonElement? toolsSchema = hasTools && hasToolsProp ? toolsProp : null;
             if (hasTools)
             {
                 messages = OpenAiToolCallHelper.InjectToolsIntoMessages(messages, toolSystemPrompt);
             }
-            bool hasThinkToken = session.Tokenizer.TryGetTokenId("<think>", out _);
-            bool thinkingMode = explicitEnableThinking ?? hasThinkToken;
-            string formattedPrompt = session.Tokenizer.FormatConversation(messages, thinkingMode: thinkingMode);
+            bool thinkingMode = explicitEnableThinking ?? defaultEnableThinking ?? modelHasThinkTag;
+            string formattedPrompt = session.Tokenizer.FormatConversation(messages, thinkingMode: thinkingMode, sanitizeSystemAndTools: !hasTools);
 
             await inferenceLock.WaitAsync(ctx.RequestAborted);
             CancellationTokenSource? genCts = null;
@@ -1946,10 +1994,25 @@ public static partial class Program
     }
 
     private static List<(string Role, string Content)> ParseMessages(JsonElement req)
+        => ParseMessages(req, ToolDialect.GenericJson, tokenizer: null);
+
+    private static List<(string Role, string Content)> ParseMessages(
+        JsonElement req,
+        ToolDialect toolDialect,
+        Glacier.Inference.Tokenizer.BpeTokenizer? tokenizer)
     {
         var list = new List<(string Role, string Content)>();
         if (!req.TryGetProperty("messages", out var messages) || messages.ValueKind != JsonValueKind.Array)
             return list;
+
+        var pendingToolResponses = new List<(string Name, string CallId, string Content)>();
+
+        void FlushPendingTools()
+        {
+            if (pendingToolResponses.Count == 0) return;
+            list.Add(("tool_user", OpenAiToolCallHelper.FormatToolResponseGroup(pendingToolResponses, toolDialect, tokenizer)));
+            pendingToolResponses.Clear();
+        }
 
         foreach (var m in messages.EnumerateArray())
         {
@@ -1976,12 +2039,26 @@ public static partial class Program
                     content = sb.ToString();
                 }
             }
-            if (string.IsNullOrEmpty(content) &&
-                m.TryGetProperty("tool_calls", out var tcArray) &&
+
+            if (string.Equals(role, "tool", StringComparison.OrdinalIgnoreCase))
+            {
+                string callId = m.TryGetProperty("tool_call_id", out var tcid) && tcid.ValueKind == JsonValueKind.String
+                    ? tcid.GetString() ?? ""
+                    : "";
+                string toolName = m.TryGetProperty("name", out var tn) && tn.ValueKind == JsonValueKind.String
+                    ? tn.GetString() ?? ""
+                    : "";
+                pendingToolResponses.Add((toolName, callId, content));
+                continue;
+            }
+
+            FlushPendingTools();
+
+            if (m.TryGetProperty("tool_calls", out var tcArray) &&
                 tcArray.ValueKind == JsonValueKind.Array &&
                 tcArray.GetArrayLength() > 0)
             {
-                var sbTc = new StringBuilder();
+                var calls = new List<(string Name, string ArgumentsJson)>();
                 foreach (var tc in tcArray.EnumerateArray())
                 {
                     if (tc.TryGetProperty("function", out var fn) && fn.ValueKind == JsonValueKind.Object)
@@ -1991,23 +2068,22 @@ public static partial class Program
                             ? (ap.ValueKind == JsonValueKind.String ? ap.GetString() ?? "{}" : ap.GetRawText())
                             : "{}";
                         if (!string.IsNullOrEmpty(fnName))
-                            sbTc.AppendLine($"<tool_call>\n{{\"name\": \"{fnName}\", \"arguments\": {fnArgs}}}\n</tool_call>");
+                            calls.Add((fnName, fnArgs));
                     }
                 }
-                content = sbTc.ToString().TrimEnd();
+                if (calls.Count > 0)
+                {
+                    string formattedCalls = OpenAiToolCallHelper.FormatAssistantToolCalls(calls, toolDialect, tokenizer);
+                    content = string.IsNullOrWhiteSpace(content)
+                        ? formattedCalls
+                        : $"{content.TrimEnd()}\n{formattedCalls}";
+                }
             }
-            if (string.Equals(role, "tool", StringComparison.OrdinalIgnoreCase))
-            {
-                role = "user";
-                string callId = m.TryGetProperty("tool_call_id", out var tcid) && tcid.ValueKind == JsonValueKind.String
-                    ? tcid.GetString() ?? ""
-                    : "";
-                content = string.IsNullOrEmpty(callId)
-                    ? $"[Tool Result]\n{content}"
-                    : $"[Tool Result ({callId})]\n{content}";
-            }
+
             list.Add((role, content));
         }
+
+        FlushPendingTools();
         return list;
     }
 }

@@ -461,7 +461,8 @@ public static partial class Program
         using var session = new InferenceSession(modelPath, maxSeqLen: maxSeqLen, device: device, engine: engine, kvPrecision: kvPrecision, split: split, pleIoMode: pleIoMode, hostArenaBudgetBytes: hostArenaBudgetBytes, tieredMoe: tieredMoeOverride);
         loadSw.Stop();
         var hwPolicy = HardwareRuntimeProfiler.RecommendPolicy(hwSnapshot, session.Weights);
-        bool allowAutoMtp = !session.Weights.IsMoe && session.Weights.PrismHadamard == null;
+        bool allowAutoMtp = !session.Weights.IsMoe &&
+            (session.Weights.PrismHadamard == null || session.D3D12Model is Glacier.Inference.Gpu.Qwen35VulkanModel);
         string? effectiveSpecMode = ResolveEffectiveSpeculativeMode(speculativeStr, draftModelPath, session.Weights.EmbeddedMtpBlockIndex, noMtp, allowAutoMtp);
         int resolvedDraftTokens = ResolveEffectiveDraftTokens(draftTokens, session, hwPolicy, effectiveSpecMode);
         session.MoeTailSkipMinRank = moeTailSkip;
@@ -909,7 +910,8 @@ public static partial class Program
         }
 
         var hwPolicy = HardwareRuntimeProfiler.RecommendPolicy(hwSnapshot, session.Weights);
-        bool allowAutoMtp = !session.Weights.IsMoe && session.Weights.PrismHadamard == null;
+        bool allowAutoMtp = !session.Weights.IsMoe &&
+            (session.Weights.PrismHadamard == null || session.D3D12Model is Glacier.Inference.Gpu.Qwen35VulkanModel);
         string? effectiveSpecMode = ResolveEffectiveSpeculativeMode(speculativeStr, draftModelPath, session.Weights.EmbeddedMtpBlockIndex, noMtp, allowAutoMtp);
         int resolvedDraftTokens = ResolveEffectiveDraftTokens(draftTokens, session, hwPolicy, effectiveSpecMode);
         session.MoeTailSkipMinRank = moeTailSkip;
@@ -1321,7 +1323,7 @@ public static partial class Program
             if (session.D3D12Model is Glacier.Inference.Gpu.Qwen35CudaModel)
                 return 4;
             if (session.D3D12Model is Glacier.Inference.Gpu.Qwen35VulkanModel)
-                return 3;
+                return session.Weights.PrismHadamard != null ? 2 : 3;
         }
         return hwPolicy.RecommendedMtpDraftTokens;
     }

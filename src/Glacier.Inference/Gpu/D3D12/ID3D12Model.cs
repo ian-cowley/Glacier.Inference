@@ -43,6 +43,17 @@ public interface ID3D12Model : IDisposable
         Glacier.Inference.Sampling.Sampler fallbackSampler)
         => throw new NotSupportedException("Backend does not support device-resident sampling.");
 
+    int ForwardAndSampleDevice(
+        int token,
+        int pos,
+        Glacier.Inference.Sampling.SamplingOptions options,
+        ReadOnlySpan<int> recentTokens,
+        Glacier.Inference.Sampling.Sampler fallbackSampler)
+    {
+        ForwardDeviceOnly(token, pos, computeLogits: true);
+        return SampleDeviceToken(options, recentTokens, fallbackSampler);
+    }
+
     void CopyDeviceLogitsToHost(Span<float> destination)
         => throw new NotSupportedException("Backend does not support device-resident logits copy.");
 }

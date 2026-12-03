@@ -131,77 +131,75 @@ public sealed unsafe partial class Qwen35CudaModel
         if (tokens.Length <= MaxVerifySlots)
         {
             EnsureVerifyBuffers();
-            if (SupportsDeviceSampling && perStepSnapshots == null && tokens.Length >= 2 && CanUseVerifyGraph(tokens.Length))
+            int maxDevSlots = _verifySnapshotsInVram ? _verifyDeviceSlotCount : MaxVerifySlots;
+            if (tokens.Length <= maxDevSlots)
             {
-                _ctx.MakeCurrent();
-                int b = tokens.Length;
-                for (int t = 0; t < b; t++)
+                if (SupportsDeviceSampling && perStepSnapshots == null && tokens.Length >= 2 && CanUseVerifyGraph(tokens.Length))
                 {
-                    int tok = tokens[t];
-                    if ((uint)tok >= (uint)_vocab)
-                        throw new ArgumentOutOfRangeException(nameof(tokens), "Token id outside vocabulary.");
-                    ExtractAndRotateEmbedding(_w.EmbdType, _w.EmbdWeight, tok, _hostEmbBatch!.AsSpan(t * _dim, _dim), checkInverse: true);
-                }
-                fixed (float* pEmbAll = _hostEmbBatch)
-                    _ctx.Check(_ctx.MemcpyHtoDAsync(_bX, (IntPtr)pEmbAll, (nuint)((long)b * _dim * 4), _stream), "HtoD(verify_emb)");
-                int posLocal = startPos;
-                _ctx.Check(_ctx.MemcpyHtoDAsync(_dPos, (IntPtr)(&posLocal), 4, _stream), "HtoD(verify_pos)");
+                    _ctx.MakeCurrent();
+                    int b = tokens.Length;
+                    PrepareBatchEmbeddings(tokens);
+                    fixed (float* pEmbAll = _hostEmbBatch)
+                        _ctx.Check(_ctx.MemcpyHtoDAsync(_bX, (IntPtr)pEmbAll, (nuint)((long)b * _dim * 4), _stream), "HtoD(verify_emb)");
+                    int posLocal = startPos;
+                    _ctx.Check(_ctx.MemcpyHtoDAsync(_dPos, (IntPtr)(&posLocal), 4, _stream), "HtoD(verify_pos)");
 
-                IntPtr vGraph = EnsureVerifyGraph(b);
-                if (vGraph != IntPtr.Zero)
-                {
-                    _ctx.Check(_ctx.GraphLaunch(vGraph, _stream), "cuGraphLaunch(verify)");
-                    if (_mtpState != null)
+                    IntPtr vGraph = EnsureVerifyGraph(b);
+                    if (vGraph != IntPtr.Zero)
                     {
-                        if (_fnCopyRowsDpos == IntPtr.Zero)
-                            RecordCudaHiddenHistoryBatch(startPos, b);
-                        else
-                            _mtpState.HistoryValid.AsSpan(startPos, b).Fill(true);
+                        _ctx.Check(_ctx.GraphLaunch(vGraph, _stream), "cuGraphLaunch(verify)");
+                        if (_mtpState != null)
+                        {
+                            if (_fnCopyRowsDpos == IntPtr.Zero)
+                                RecordCudaHiddenHistoryBatch(startPos, b);
+                            else
+                                _mtpState.HistoryValid.AsSpan(startPos, b).Fill(true);
+                        }
+                        _verifyCapturedSteps = b;
+                        _deviceSampler ??= new CudaDeviceSampler(_ctx, _module, _stream);
+                        _deviceSampler.ReadArgMaxBatchResult(b, predictedTokens);
+                        return;
                     }
+
+                    EnqueueVerifyPass(b);
+                    RecordCudaHiddenHistoryBatch(startPos, b);
                     _verifyCapturedSteps = b;
                     _deviceSampler ??= new CudaDeviceSampler(_ctx, _module, _stream);
-                    _deviceSampler.ReadArgMaxBatchResult(b, predictedTokens);
+                    _deviceSampler.ArgMaxBatch(_bVerifyLogits, b, _vocab, predictedTokens);
+                    return;
+                }
+                if (SupportsDeviceSampling)
+                {
+                    ExecuteBatchCore(
+                        tokens,
+                        startPos,
+                        Span<float>.Empty,
+                        vocabStride: _vocab,
+                        computeLastLogitOnly: false,
+                        computeAllTokenLogits: false,
+                        captureDeviceSnapshots: perStepSnapshots == null,
+                        perStepSnapshots: perStepSnapshots,
+                        downloadLogits: false,
+                        verifyArgmaxOut: predictedTokens);
                     return;
                 }
 
-                EnqueueVerifyPass(b);
-                RecordCudaHiddenHistoryBatch(startPos, b);
-                _verifyCapturedSteps = b;
-                _deviceSampler ??= new CudaDeviceSampler(_ctx, _module, _stream);
-                _deviceSampler.ArgMaxBatch(_bVerifyLogits, b, _vocab, predictedTokens);
-                return;
-            }
-            if (SupportsDeviceSampling)
-            {
+                Span<float> flat = _hostVerifyLogits.AsSpan(0, tokens.Length * _vocab);
                 ExecuteBatchCore(
                     tokens,
                     startPos,
-                    Span<float>.Empty,
+                    flat,
                     vocabStride: _vocab,
                     computeLastLogitOnly: false,
-                    computeAllTokenLogits: false,
+                    computeAllTokenLogits: true,
                     captureDeviceSnapshots: perStepSnapshots == null,
-                    perStepSnapshots: perStepSnapshots,
-                    downloadLogits: false,
-                    verifyArgmaxOut: predictedTokens);
+                    perStepSnapshots: perStepSnapshots);
+                for (int t = 0; t < tokens.Length; t++)
+                {
+                    predictedTokens[t] = ArgMax(flat.Slice(t * _vocab, _vocab));
+                }
                 return;
             }
-
-            Span<float> flat = _hostVerifyLogits.AsSpan(0, tokens.Length * _vocab);
-            ExecuteBatchCore(
-                tokens,
-                startPos,
-                flat,
-                vocabStride: _vocab,
-                computeLastLogitOnly: false,
-                computeAllTokenLogits: true,
-                captureDeviceSnapshots: perStepSnapshots == null,
-                perStepSnapshots: perStepSnapshots);
-            for (int t = 0; t < tokens.Length; t++)
-            {
-                predictedTokens[t] = ArgMax(flat.Slice(t * _vocab, _vocab));
-            }
-            return;
         }
 
         float[] row = new float[_vocab];
@@ -246,16 +244,51 @@ public sealed unsafe partial class Qwen35CudaModel
 
         if (tokens.Length <= MaxVerifySlots)
         {
-            ExecuteBatchCore(
-                tokens,
-                startPos,
-                flatLogits,
-                vocabStride: vocabStride,
-                computeLastLogitOnly: false,
-                computeAllTokenLogits: true,
-                captureDeviceSnapshots: perStepSnapshots == null,
-                perStepSnapshots: perStepSnapshots);
-            return;
+            EnsureVerifyBuffers();
+            int maxDevSlots = _verifySnapshotsInVram ? _verifyDeviceSlotCount : MaxVerifySlots;
+            if (tokens.Length <= maxDevSlots)
+            {
+                if (perStepSnapshots == null && vocabStride == _vocab && CanUseVerifyGraph(tokens.Length))
+                {
+                    _ctx.MakeCurrent();
+                    int b = tokens.Length;
+                    PrepareBatchEmbeddings(tokens);
+                    fixed (float* pEmbAll = _hostEmbBatch)
+                        _ctx.Check(_ctx.MemcpyHtoDAsync(_bX, (IntPtr)pEmbAll, (nuint)((long)b * _dim * 4), _stream), "HtoD(verify_emb)");
+                    int posLocal = startPos;
+                    _ctx.Check(_ctx.MemcpyHtoDAsync(_dPos, (IntPtr)(&posLocal), 4, _stream), "HtoD(verify_pos)");
+
+                    IntPtr vGraph = EnsureVerifyGraph(b);
+                    if (vGraph != IntPtr.Zero)
+                    {
+                        _ctx.Check(_ctx.GraphLaunch(vGraph, _stream), "cuGraphLaunch(verify)");
+                        if (_mtpState != null)
+                        {
+                            if (_fnCopyRowsDpos == IntPtr.Zero)
+                                RecordCudaHiddenHistoryBatch(startPos, b);
+                            else
+                                _mtpState.HistoryValid.AsSpan(startPos, b).Fill(true);
+                        }
+                        _verifyCapturedSteps = b;
+                        _ctx.Check(_ctx.StreamSynchronize(_stream), "sync(verify_logits)");
+                        fixed (float* pHost = _hostVerifyLogits)
+                            _ctx.Check(_ctx.MemcpyDtoH((IntPtr)pHost, _bVerifyLogits, (nuint)((long)b * _vocab * 4)), "DtoH(verify_logits)");
+                        _hostVerifyLogits.AsSpan(0, b * _vocab).CopyTo(flatLogits);
+                        return;
+                    }
+                }
+
+                ExecuteBatchCore(
+                    tokens,
+                    startPos,
+                    flatLogits,
+                    vocabStride: vocabStride,
+                    computeLastLogitOnly: false,
+                    computeAllTokenLogits: true,
+                    captureDeviceSnapshots: perStepSnapshots == null,
+                    perStepSnapshots: perStepSnapshots);
+                return;
+            }
         }
 
         long snapBytes = perStepSnapshots != null ? StateSnapshotBytes : 0L;

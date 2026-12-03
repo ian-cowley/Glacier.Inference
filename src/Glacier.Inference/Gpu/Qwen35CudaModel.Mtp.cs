@@ -300,8 +300,8 @@ public sealed unsafe partial class Qwen35CudaModel
 
             IntPtr kCache = AllocMtp((long)nKv * _maxSeq * HeadDim * (_useQ8Kv ? 1L : 2L));
             IntPtr vCache = AllocMtp((long)nKv * _maxSeq * HeadDim * (_useQ8Kv ? 1L : 2L));
-            IntPtr kScale = _useQ8Kv ? AllocMtp((long)nKv * _maxSeq * 4L) : IntPtr.Zero;
-            IntPtr vScale = _useQ8Kv ? AllocMtp((long)nKv * _maxSeq * 4L) : IntPtr.Zero;
+            IntPtr kScale = _useQ8Kv ? AllocMtp((long)nKv * _maxSeq * 8L * 2L) : IntPtr.Zero;
+            IntPtr vScale = _useQ8Kv ? AllocMtp((long)nKv * _maxSeq * 8L * 2L) : IntPtr.Zero;
 
             IntPtr ffnGateBias = IntPtr.Zero;
             IntPtr ffnUpBias = IntPtr.Zero;

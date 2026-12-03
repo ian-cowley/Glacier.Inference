@@ -22,7 +22,7 @@ It is the primary GPU path on **Linux**, where Direct3D 12 does not exist, and a
   * Standard GGUF quants: `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0` across matrix projections, token embedding, and output head.
   * **NariQ Trellis (`TRL1..TRL6`)**: `Qwen3.8-27B-NariQ` (`2.5bpw` / `3.0bpw`) with `trellis_s16` folded into weight scaling, pre/post Sylvester (`H * H = I`) and Paley/Kronecker (`m in {1, 12, 20, 68}`) Hadamard rotations, `trellis_pin` / `trellis_pout` permutations, and 16-band mixed-bitrate LM heads (`output.band00..15` + `vocab_gather`). Token embeddings decode row-by-row on the CPU to save ~0.8 GB of VRAM.
   * Unsupported tensors (`IQ4_XS`, `Q2_K`, `Q3_K`, `F16`) are rejected **before GPU allocation**; the reason is logged and execution falls back to CPU.
-* **Implemented & tuned:** batched WMMA cooperative-matrix prefill (`Q8Wmma=6`, `MoeQ8Wmma=3` Wave32 Q8 MoE on RADV `STRIX1`), `Q8_1` activation quantized `qmatvec_q8` / `qmatmat_wmma_q8` / `qmatmat_moe_wmma_q8`, FP16 KV caching (with `GLACIER_FP32_KV=1` fallback override), GPU-side argmax/shortlist sampling (`VulkanDeviceSampler`), and multi-token GPU speculative verification (`VerifyBatch` + `Mtp`).
+* **Implemented & tuned:** batched WMMA cooperative-matrix prefill (`Q8Wmma=6`, `MoeQ8Wmma=3` Wave32 Q8 MoE on RADV `STRIX1`), Prism Q8 WMMA/DP4A (`Q8_1` activation quantized `qmatvec_q8` / `qmatmat_wmma_q8` / `qmatmat_moe_wmma_q8`), `ShouldUseMoeQ8Dp4a` (`pCount >= 64u`), `HasCooperativeMatrixInt8Rdna3` RDNA2 guard on `trellis_gemm_cm`, WDDM flush cadence hardening and `_deviceLost` fail-fast on Vulkan `-4`, FP16 KV caching (with `GLACIER_FP32_KV=1` fallback override), GPU-side argmax/shortlist sampling (`VulkanDeviceSampler`), and multi-token GPU speculative verification (`VerifyBatch` + `Mtp`).
 * **Still unimplemented in `Qwen35VulkanModel`:** multi-GPU pipeline splitting across separate Vulkan devices.
 
 ## 2. How it works
@@ -85,6 +85,10 @@ Latest workstation runs come from **Machine C**: Ryzen AI 9 HX 370, Radeon 890M 
 | `llama.cpp` Vulkan plain reference (`Debug256` / `Code256` / `QA200`) | `0.91 s` (`455.3 tok/s`) | `14.6–14.7 tok/s` | — | `16.39–20.78 s` |
 
 *(Original single-token FP32-KV baseline before batched WMMA, `Q8_1`, and MTP was `9.4 tok/s` vs CPU `2.7 tok/s`.)*
+
+Across the full Dec 2026 **V2 (`200-pt`, 30 tasks)** and **V3 (`180-pt`, 12 tasks)** suites (`--ctx 8192 --reasoning off --tool-mode native`):
+* **Machine C (`200`, Radeon 890M RADV `STRIX1`):** `Qwen3.6-35B-A3B` MTP-3 scored **`171/200`** V2 at `43.22 tg` / `305.46 pp` (`403.3 s` vs `llama.cpp` `158/200` / `464.6 s`); `Gemma-4-26B` hit **`182/200`** V2 (`360.02 pp`) and **`135/180`** V3 (beating `llama.cpp` `120/180`); `Gemma-4-31B` tied `llama.cpp` (`179/200` V2, `135/180` V3) with zero `-4` crashes.
+* **Machine D (`101`, Radeon 680M RDNA2 Windows):** `Qwen3.5-35B-A3B` swept `llama.cpp` across V2 (**`143/200`** vs `134/200`), V3 (**`90/180`** vs `75/180`), decode (`24.40` vs `22.32 tg`), and V3 wall time (`441.9 s` vs `572.5 s`), while `NariQ-3.0bpw` ran V3 cleanly (`75/180` vs prior `15/180` TDR crash).
 
 Dense model, single CLI run each (Qwen3.5-4B `Q4_K_M`, 2.7 GB): CPU engine 1.9 tok/s, Vulkan runner 21.8 tok/s.
 

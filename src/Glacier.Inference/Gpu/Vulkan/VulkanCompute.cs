@@ -29,7 +29,11 @@ internal sealed unsafe class VulkanCompute : IDisposable
     private bool _anyWrittenSinceBarrier;
     private bool _recording;
     private IntPtr _boundPipeline;
+    private IntPtr _submitFence;
+    private volatile bool _deviceLost;
     private bool _disposed;
+
+    public bool IsDeviceLost => _deviceLost;
 
     internal int PoolCount => _pools.Count;
     internal int KernelCount => _kernels.Count;
@@ -47,11 +51,20 @@ internal sealed unsafe class VulkanCompute : IDisposable
         public IntPtr Buf, Mem;
         public ulong Size;
         internal int Id;
+        internal bool IsDeviceOnly;
         internal VulkanCompute Owner = null!;
 
-        public void UploadFrom(void* src, long bytes) => Owner.Ctx.CopyToBuffer(Mem, (IntPtr)src, (ulong)bytes);
+        public void UploadFrom(void* src, long bytes)
+        {
+            if (IsDeviceOnly) Owner.UploadDeviceBuffer(this, src, bytes);
+            else Owner.Ctx.CopyToBuffer(Mem, (IntPtr)src, (ulong)bytes);
+        }
         public void Upload(float[] d) { fixed (float* p = d) UploadFrom(p, d.Length * 4L); }
-        public void DownloadTo(void* dst, long bytes) => Owner.Ctx.CopyFromBuffer((IntPtr)dst, Mem, (ulong)bytes);
+        public void DownloadTo(void* dst, long bytes)
+        {
+            if (IsDeviceOnly) Owner.DownloadDeviceBuffer(this, dst, bytes);
+            else Owner.Ctx.CopyFromBuffer((IntPtr)dst, Mem, (ulong)bytes);
+        }
         public void Zero() => Owner.ZeroBuffer(this);
     }
 
@@ -60,6 +73,7 @@ internal sealed unsafe class VulkanCompute : IDisposable
         public IntPtr Pipe, Layout, Dsl;
         public int NBuf;
         public uint PushBytes;
+        public string Name = "";
         public uint WriteBindingMask = ~0u;
     }
 
@@ -67,6 +81,30 @@ internal sealed unsafe class VulkanCompute : IDisposable
     {
         Ctx = ctx;
         CreateDescriptorPool();
+        var fenceInfo = new VulkanDriver.VkFenceCreateInfo { sType = VulkanDriver.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+        Check(VulkanDriver.CreateFence(Ctx.DeviceHandle, ref fenceInfo, IntPtr.Zero, out _submitFence), "vkCreateFence");
+    }
+
+    private void SubmitCbAndWaitFence(IntPtr cb)
+    {
+        if (_deviceLost)
+            throw new InvalidOperationException("Vulkan device lost (-4); runner must be recreated.");
+        IntPtr fence = _submitFence;
+        int rReset = VulkanDriver.ResetFences(Ctx.DeviceHandle, 1, &fence);
+        if (rReset == -4) _deviceLost = true;
+        Check(rReset, "vkResetFences");
+        var submit = new VulkanDriver.VkSubmitInfo
+        {
+            sType = VulkanDriver.VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            commandBufferCount = 1,
+            pCommandBuffers = (IntPtr)(&cb)
+        };
+        int rSub = VulkanDriver.QueueSubmit(Ctx.ComputeQueueHandle, 1, ref submit, fence);
+        if (rSub == -4) _deviceLost = true;
+        Check(rSub, "vkQueueSubmit");
+        int rWait = VulkanDriver.WaitForFences(Ctx.DeviceHandle, 1, &fence, 1u, ulong.MaxValue);
+        if (rWait == -4) _deviceLost = true;
+        Check(rWait, "vkWaitForFences");
     }
 
     private IntPtr CreateDescriptorPool()
@@ -157,7 +195,7 @@ internal sealed unsafe class VulkanCompute : IDisposable
         }
 
         _bufs.Add((b, m));
-        return new GBuf { Buf = b, Mem = m, Size = allocBytes, Id = id, Owner = this };
+        return new GBuf { Buf = b, Mem = m, Size = allocBytes, Id = id, IsDeviceOnly = true, Owner = this };
     }
 
     /// <summary>
@@ -172,7 +210,20 @@ internal sealed unsafe class VulkanCompute : IDisposable
         }
 
         var dst = AllocDeviceOnly(bytes);
-        if (bytes <= 0) return dst;
+        UploadDeviceBuffer(dst, src, bytes);
+        return dst;
+    }
+
+    /// <summary>Copies host memory into a storage buffer (including pure DEVICE_LOCAL buffers via staging).</summary>
+    public void UploadDeviceBuffer(GBuf dst, void* src, long bytes)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (bytes <= 0) return;
+        if (!Ctx.PreferDeviceLocalStaging)
+        {
+            Ctx.CopyToBuffer(dst.Mem, (IntPtr)src, (ulong)bytes);
+            return;
+        }
 
         const ulong maxChunk = 32UL * 1024UL * 1024UL;
         ulong wantStaging = Math.Min((ulong)bytes, maxChunk);
@@ -213,21 +264,11 @@ internal sealed unsafe class VulkanCompute : IDisposable
             var copy = new VulkanDriver.VkBufferCopy { srcOffset = 0, dstOffset = offset, size = chunk };
             VulkanDriver.CmdCopyBuffer(cb, _stagingBuf, dst.Buf, 1, &copy);
             Check(VulkanDriver.EndCommandBuffer(cb), "vkEndCommandBuffer(staging)");
-
-            var submit = new VulkanDriver.VkSubmitInfo
-            {
-                sType = VulkanDriver.VK_STRUCTURE_TYPE_SUBMIT_INFO,
-                commandBufferCount = 1,
-                pCommandBuffers = (IntPtr)(&cb)
-            };
-            Check(VulkanDriver.QueueSubmit(Ctx.ComputeQueueHandle, 1, ref submit, IntPtr.Zero), "vkQueueSubmit(staging)");
-            Ctx.Synchronize();
+            SubmitCbAndWaitFence(cb);
 
             offset += chunk;
             remaining -= chunk;
         }
-
-        return dst;
     }
 
     /// <summary>Loads a kernel from the SPIR-V embedded in this assembly (Gpu/Vulkan/Shaders/&lt;name&gt;.spv).</summary>
@@ -237,7 +278,7 @@ internal sealed unsafe class VulkanCompute : IDisposable
         if (s == null) throw new FileNotFoundException($"Embedded Vulkan shader '{name}' was not found.");
         byte[] spirv = new byte[s.Length];
         s.ReadExactly(spirv);
-        var k = new Kernel { NBuf = nBuf, PushBytes = pushBytes, WriteBindingMask = writeBindingMask };
+        var k = new Kernel { NBuf = nBuf, PushBytes = pushBytes, WriteBindingMask = writeBindingMask, Name = name };
         uint effReqSg = (requiredSubgroupSize > 0 && Ctx.SupportsRequiredSubgroupSize32) ? requiredSubgroupSize : 0u;
         VulkanComputePipeline.CreatePipeline(Ctx.DeviceHandle, spirv, (uint)nBuf, pushBytes, out k.Pipe, out k.Layout, out k.Dsl, effReqSg);
         _kernels.Add(k);
@@ -408,20 +449,14 @@ internal sealed unsafe class VulkanCompute : IDisposable
             0,
             IntPtr.Zero);
         Check(VulkanDriver.EndCommandBuffer(cb), "vkEndCommandBuffer(zero)");
-
-        var submit = new VulkanDriver.VkSubmitInfo
-        {
-            sType = VulkanDriver.VK_STRUCTURE_TYPE_SUBMIT_INFO,
-            commandBufferCount = 1,
-            pCommandBuffers = (IntPtr)(&cb)
-        };
-        Check(VulkanDriver.QueueSubmit(Ctx.ComputeQueueHandle, 1, ref submit, IntPtr.Zero), "vkQueueSubmit(zero)");
-        Ctx.Synchronize();
+        SubmitCbAndWaitFence(cb);
     }
 
     public void Begin()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_deviceLost)
+            throw new InvalidOperationException("Vulkan device lost (-4); runner must be recreated.");
         VulkanDriver.ResetCommandBuffer(Cmd, 0);
         var begin = new VulkanDriver.VkCommandBufferBeginInfo { sType = VulkanDriver.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
         Check(VulkanDriver.BeginCommandBuffer(Cmd, ref begin), "vkBeginCommandBuffer");
@@ -506,15 +541,7 @@ internal sealed unsafe class VulkanCompute : IDisposable
             VulkanDriver.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VulkanDriver.VK_PIPELINE_STAGE_HOST_BIT,
             0, 1, &hostBarrier, 0, IntPtr.Zero, 0, IntPtr.Zero);
         Check(VulkanDriver.EndCommandBuffer(cb), "vkEndCommandBuffer(copy)");
-
-        var submit = new VulkanDriver.VkSubmitInfo
-        {
-            sType = VulkanDriver.VK_STRUCTURE_TYPE_SUBMIT_INFO,
-            commandBufferCount = 1,
-            pCommandBuffers = (IntPtr)(&cb)
-        };
-        Check(VulkanDriver.QueueSubmit(Ctx.ComputeQueueHandle, 1, ref submit, IntPtr.Zero), "vkQueueSubmit(copy)");
-        Ctx.Synchronize();
+        SubmitCbAndWaitFence(cb);
     }
 
     public void Dispatch(Kernel k, IntPtr set, ReadOnlySpan<uint> push, uint gx, uint gy = 1, uint gz = 1)
@@ -596,6 +623,11 @@ internal sealed unsafe class VulkanCompute : IDisposable
     public double SubmitAndWait()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_deviceLost)
+        {
+            _recording = false;
+            throw new InvalidOperationException("Vulkan device lost (-4); runner must be recreated.");
+        }
         if (!_recording)
             throw new InvalidOperationException("SubmitAndWait called without an active Begin().");
 
@@ -627,15 +659,8 @@ internal sealed unsafe class VulkanCompute : IDisposable
 
             IntPtr cb = Cmd;
             Check(VulkanDriver.EndCommandBuffer(cb), "vkEndCommandBuffer");
-            var submit = new VulkanDriver.VkSubmitInfo
-            {
-                sType = VulkanDriver.VK_STRUCTURE_TYPE_SUBMIT_INFO,
-                commandBufferCount = 1,
-                pCommandBuffers = (IntPtr)(&cb)
-            };
             long t0 = Stopwatch.GetTimestamp();
-            Check(VulkanDriver.QueueSubmit(Ctx.ComputeQueueHandle, 1, ref submit, IntPtr.Zero), "vkQueueSubmit");
-            Ctx.Synchronize();
+            SubmitCbAndWaitFence(cb);
             return Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
         }
         finally
@@ -705,15 +730,7 @@ internal sealed unsafe class VulkanCompute : IDisposable
                 VulkanDriver.VK_PIPELINE_STAGE_HOST_BIT,
                 0, 1, &hostBarrier, 0, IntPtr.Zero, 0, IntPtr.Zero);
             Check(VulkanDriver.EndCommandBuffer(cb), "vkEndCommandBuffer(download)");
-
-            var submit = new VulkanDriver.VkSubmitInfo
-            {
-                sType = VulkanDriver.VK_STRUCTURE_TYPE_SUBMIT_INFO,
-                commandBufferCount = 1,
-                pCommandBuffers = (IntPtr)(&cb)
-            };
-            Check(VulkanDriver.QueueSubmit(Ctx.ComputeQueueHandle, 1, ref submit, IntPtr.Zero), "vkQueueSubmit(download)");
-            Ctx.Synchronize();
+            SubmitCbAndWaitFence(cb);
 
             Ctx.CopyFromBuffer((IntPtr)(dstPtr + offset), _downloadMem, chunk);
             offset += chunk;
@@ -727,7 +744,8 @@ internal sealed unsafe class VulkanCompute : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        Ctx.Synchronize();
+        if (!_deviceLost)
+            Ctx.Synchronize();
         if (_stagingBuf != IntPtr.Zero)
         {
             Ctx.DestroyBuffer(_stagingBuf, _stagingMem);
@@ -748,6 +766,11 @@ internal sealed unsafe class VulkanCompute : IDisposable
         IntPtr device = Ctx.DeviceHandle;
         if (device != IntPtr.Zero)
         {
+            if (_submitFence != IntPtr.Zero)
+            {
+                VulkanDriver.DestroyFence(device, _submitFence, IntPtr.Zero);
+                _submitFence = IntPtr.Zero;
+            }
             foreach (var k in _kernels)
             {
                 if (k.Pipe != IntPtr.Zero) { VulkanDriver.DestroyPipeline(device, k.Pipe, IntPtr.Zero); k.Pipe = IntPtr.Zero; }

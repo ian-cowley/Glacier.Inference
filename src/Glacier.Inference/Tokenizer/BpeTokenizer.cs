@@ -17,11 +17,16 @@ public sealed partial class BpeTokenizer
     private readonly Dictionary<string, int> _bpeRanks = new(160000, StringComparer.Ordinal);
     private readonly Dictionary<(string Left, string Right), int> _bpePairRanks = new(160000);
     private readonly Dictionary<string, int> _specialTokens = new(StringComparer.Ordinal);
+    private KeyValuePair<string, int>[] _orderedSpecialTokens = Array.Empty<KeyValuePair<string, int>>();
     private readonly HashSet<int> _stopTokens = new();
     private readonly string _architecture = "";
     private readonly string _chatTemplate = "";
     private readonly bool _isSentencePiece;
     private readonly bool _addSpacePrefix;
+
+    public string ChatTemplate => _chatTemplate;
+    public bool HasGemma4Turns => _specialTokens.ContainsKey("<|turn>");
+    public bool UsesQwen35XmlTools => _chatTemplate.Contains("<function=", StringComparison.Ordinal);
 
     // Byte-level BPE character mappings
     private static readonly char[] ByteToChar = new char[256];
@@ -116,6 +121,29 @@ public sealed partial class BpeTokenizer
 
         RegisterKnownSpecialTokens();
 
+        // Register GGUF control (3) and user-defined (4) tokens as special tokens so
+        // native tool delimiters (<tool_call>, <|call>, <|tool_response>, etc.) never BPE-split.
+        if (gguf.Metadata.TryGetValue("tokenizer.ggml.token_type", out var tokenTypesObj) && tokenTypesObj is List<object> tokenTypeList)
+        {
+            int limit = Math.Min(tokenTypeList.Count, _idToToken.Length);
+            for (int i = 0; i < limit; i++)
+            {
+                int ttype = tokenTypeList[i] switch
+                {
+                    int iv => iv,
+                    uint uv => (int)uv,
+                    sbyte sb => sb,
+                    byte bv => bv,
+                    long lv => (int)lv,
+                    _ => 0
+                };
+                if ((ttype == 3 || ttype == 4) && !string.IsNullOrEmpty(_idToToken[i]))
+                {
+                    _specialTokens.TryAdd(_idToToken[i], i);
+                }
+            }
+        }
+
         // Dynamically register model's configured BOS/EOS/EOT tokens (supports scalar and array GGUF metadata)
         if (BosTokenId >= 0 && BosTokenId < _idToToken.Length)
         {
@@ -179,6 +207,7 @@ public sealed partial class BpeTokenizer
         bool hasGpt2Space = _tokenToId.ContainsKey("\u0120the") || _tokenToId.ContainsKey("\u0120a");
         _isSentencePiece = string.Equals(tokModel, "llama", StringComparison.OrdinalIgnoreCase) ||
                            (hasSpSpace && !hasGpt2Space && !string.Equals(tokModel, "gpt2", StringComparison.OrdinalIgnoreCase));
+        BuildOrderedSpecialTokens();
     }
 
     public BpeTokenizer(IEnumerable<string> vocab, int eosTokenId = 151643, int bosTokenId = 151644)
@@ -222,6 +251,23 @@ public sealed partial class BpeTokenizer
 
         if (EosTokenId >= 0) _stopTokens.Add(EosTokenId);
         RegisterKnownStopTokens();
+        BuildOrderedSpecialTokens();
+    }
+
+    private void BuildOrderedSpecialTokens()
+    {
+        var arr = new KeyValuePair<string, int>[_specialTokens.Count];
+        int idx = 0;
+        foreach (var kvp in _specialTokens)
+        {
+            arr[idx++] = kvp;
+        }
+        Array.Sort(arr, static (a, b) =>
+        {
+            int cmp = b.Key.Length.CompareTo(a.Key.Length);
+            return cmp != 0 ? cmp : string.Compare(a.Key, b.Key, StringComparison.Ordinal);
+        });
+        _orderedSpecialTokens = arr;
     }
 
     private void AddMergeRule(string merge, int rank)
@@ -257,6 +303,13 @@ public sealed partial class BpeTokenizer
         RegisterSpecialToken("[TOOL_CALLS]");
         RegisterSpecialToken("[TOOL_RESULTS]");
         RegisterSpecialToken("[/TOOL_RESULTS]");
+        RegisterSpecialToken("<tool_call>");
+        RegisterSpecialToken("</tool_call>");
+        RegisterSpecialToken("<tool_response>");
+        RegisterSpecialToken("</tool_response>");
+        RegisterSpecialToken("<|tool_call|>");
+        RegisterSpecialToken("<|/tool_call|>");
+        RegisterSpecialToken("<|python_tag|>");
         RegisterSpecialToken("<think>");
         RegisterSpecialToken("</think>");
         RegisterSpecialToken("<｜begin of sentence｜>");
@@ -296,6 +349,14 @@ public sealed partial class BpeTokenizer
         RegisterSpecialToken("<tool_call|>");
         RegisterSpecialToken("<|tool_response>");
         RegisterSpecialToken("<tool_response|>");
+        RegisterSpecialToken("<|call>");
+        RegisterSpecialToken("<call|>");
+        RegisterSpecialToken("<|response>");
+        RegisterSpecialToken("<response|>");
+        RegisterSpecialToken("<|declaration>");
+        RegisterSpecialToken("<declaration|>");
+        RegisterSpecialToken("<|\"|>");
+        RegisterSpecialToken("<|thought>");
         RegisterSpecialToken("<|think|>");
 
         // Thinking Machines Inkling-2 special control tokens (IDs 200000..200057)
@@ -329,8 +390,8 @@ public sealed partial class BpeTokenizer
         RegisterStopToken("<｜System｜>");
         RegisterStopToken("<turn|>");
         RegisterStopToken("<eos>");
-        RegisterStopToken("<|tool_call>");
         RegisterStopToken("<|tool_response>");
+        RegisterStopToken("<|response>");
     }
 
     private void RegisterSpecialToken(string token)
@@ -444,7 +505,23 @@ public sealed partial class BpeTokenizer
     /// supporting DeepSeek (deepseek-recipe), ChatML, LLaMA-3, and Gemma.
     /// </summary>
     public string FormatConversation(IEnumerable<(string Role, string Content)> messages, bool thinkingMode = false)
+        => FormatConversation(messages, thinkingMode, sanitizeSystemAndTools: true);
+
+    /// <summary>
+    /// Formats a multi-turn conversation into the model's native chat template
+    /// supporting DeepSeek (deepseek-recipe), ChatML, LLaMA-3, and Gemma, with optional control
+    /// over whether server-assembled system/tool turns bypass control-token escaping.
+    /// </summary>
+    public string FormatConversation(IEnumerable<(string Role, string Content)> messages, bool thinkingMode, bool sanitizeSystemAndTools)
     {
+        bool ShouldKeepRaw(string role) =>
+            role.Equals("assistant", StringComparison.OrdinalIgnoreCase) ||
+            (!sanitizeSystemAndTools &&
+             (role.Equals("system", StringComparison.OrdinalIgnoreCase) ||
+              role.Equals("tool", StringComparison.OrdinalIgnoreCase) ||
+              role.Equals("tool_user", StringComparison.OrdinalIgnoreCase)));
+        string NormalizePublicRole(string role) =>
+            role.Equals("tool_user", StringComparison.OrdinalIgnoreCase) ? "user" : role;
         // 0. Thinking Machines Inkling-2 format (<|message_user|><|content_text|>...<|end_message|>)
         if (_specialTokens.ContainsKey("<|message_user|>") && _specialTokens.ContainsKey("<|end_message|>"))
         {
@@ -558,13 +635,39 @@ public sealed partial class BpeTokenizer
         {
             var sb = new StringBuilder();
             if (BosTokenId >= 0 && BosTokenId < _idToToken.Length) sb.Append(_idToToken[BosTokenId]);
-            foreach (var (role, content) in messages)
+            bool hasThinkTag = _specialTokens.ContainsKey("<|think|>");
+            bool emittedSystem = false;
+            foreach (var (rawRole, content) in messages)
             {
-                string safeContent = role.Equals("assistant", StringComparison.OrdinalIgnoreCase) ? content : SanitizePrompt(content);
-                string r = role.Equals("assistant", StringComparison.OrdinalIgnoreCase) ? "model" : role;
+                string role = NormalizePublicRole(rawRole);
+                string safeContent = ShouldKeepRaw(rawRole) ? content : SanitizePrompt(content);
+                string r = role.Equals("assistant", StringComparison.OrdinalIgnoreCase) ? "model" :
+                           (role.Equals("tool", StringComparison.OrdinalIgnoreCase) ? "user" : role.ToLowerInvariant());
+                if (r == "system" && !emittedSystem)
+                {
+                    emittedSystem = true;
+                    string prefix = (thinkingMode && hasThinkTag && !safeContent.StartsWith("<|think|>", StringComparison.Ordinal))
+                        ? "<|think|>\n"
+                        : "";
+                    sb.Append($"<|turn>system\n{prefix}{safeContent}<turn|>\n");
+                    continue;
+                }
+                if (thinkingMode && hasThinkTag && !emittedSystem)
+                {
+                    emittedSystem = true;
+                    sb.Append("<|turn>system\n<|think|>\n<turn|>\n");
+                }
                 sb.Append($"<|turn>{r}\n{safeContent}<turn|>\n");
             }
+            if (thinkingMode && hasThinkTag && !emittedSystem)
+            {
+                sb.Append("<|turn>system\n<|think|>\n<turn|>\n");
+            }
             sb.Append("<|turn>model\n");
+            if (!thinkingMode && _specialTokens.ContainsKey("<|channel>") && _specialTokens.ContainsKey("<channel|>"))
+            {
+                sb.Append("<|channel>thought\n<channel|>");
+            }
             return sb.ToString();
         }
 
@@ -635,13 +738,16 @@ public sealed partial class BpeTokenizer
         // 7. Standard ChatML format (Qwen2, Qwen3, etc.)
         {
             var sb = new StringBuilder();
-            foreach (var (role, content) in messages)
+            foreach (var (rawRole, content) in messages)
             {
-                string safeContent = role.Equals("assistant", StringComparison.OrdinalIgnoreCase) ? content : SanitizePrompt(content);
-                sb.Append($"<|im_start|>{role.ToLowerInvariant()}\n{safeContent}<|im_end|>\n");
+                string role = NormalizePublicRole(rawRole);
+                string safeContent = ShouldKeepRaw(rawRole) ? content : SanitizePrompt(content);
+                string r = role.Equals("tool", StringComparison.OrdinalIgnoreCase) ? "user" : role.ToLowerInvariant();
+                sb.Append($"<|im_start|>{r}\n{safeContent}<|im_end|>\n");
             }
             sb.Append("<|im_start|>assistant\n");
-            if (!thinkingMode && _specialTokens.ContainsKey("<think>") && _specialTokens.ContainsKey("</think>"))
+            bool templateUsesThink = string.IsNullOrEmpty(_chatTemplate) || _chatTemplate.Contains("<think>", StringComparison.Ordinal);
+            if (!thinkingMode && templateUsesThink && _specialTokens.ContainsKey("<think>") && _specialTokens.ContainsKey("</think>"))
             {
                 sb.Append("<think>\n\n</think>\n\n");
             }
@@ -694,10 +800,12 @@ public sealed partial class BpeTokenizer
 
         while (index < text.Length)
         {
-            // Check for special tokens at current position
+            // Check for special tokens at current position (longest match first)
             bool matchedSpecial = false;
-            foreach (var kvp in _specialTokens)
+            var orderedSpecials = _orderedSpecialTokens;
+            for (int si = 0; si < orderedSpecials.Length; si++)
             {
+                var kvp = orderedSpecials[si];
                 string spec = kvp.Key;
                 if (text.Length - index >= spec.Length &&
                     text.AsSpan(index, spec.Length).SequenceEqual(spec.AsSpan()))
@@ -713,9 +821,9 @@ public sealed partial class BpeTokenizer
 
             // Find next special token index
             int nextSpecialIndex = text.Length;
-            foreach (var kvp in _specialTokens)
+            for (int si = 0; si < orderedSpecials.Length; si++)
             {
-                int nextIdx = text.IndexOf(kvp.Key, index, StringComparison.Ordinal);
+                int nextIdx = text.IndexOf(orderedSpecials[si].Key, index, StringComparison.Ordinal);
                 if (nextIdx >= 0 && nextIdx < nextSpecialIndex)
                 {
                     nextSpecialIndex = nextIdx;
@@ -942,6 +1050,7 @@ public sealed partial class BpeTokenizer
         }
 
         workSymbols.Clear();
+        Span<byte> utf8Bytes = stackalloc byte[8];
         for (int i = 0; i < normalized.Length;)
         {
             int charStep = (i + 1 < normalized.Length &&
@@ -949,7 +1058,28 @@ public sealed partial class BpeTokenizer
                             char.IsLowSurrogate(normalized[i + 1]))
                 ? 2
                 : 1;
-            workSymbols.Add(normalized.Substring(i, charStep));
+            string sym = normalized.Substring(i, charStep);
+            if (_tokenToId.ContainsKey(sym))
+            {
+                workSymbols.Add(sym);
+            }
+            else
+            {
+                int byteCount = Encoding.UTF8.GetBytes(sym.AsSpan(), utf8Bytes);
+                for (int bi = 0; bi < byteCount; bi++)
+                {
+                    string hexUpper = $"<0x{utf8Bytes[bi]:X2}>";
+                    if (_tokenToId.ContainsKey(hexUpper))
+                    {
+                        workSymbols.Add(hexUpper);
+                    }
+                    else
+                    {
+                        string hexLower = $"<0x{utf8Bytes[bi]:x2}>";
+                        workSymbols.Add(_tokenToId.ContainsKey(hexLower) ? hexLower : hexUpper);
+                    }
+                }
+            }
             i += charStep;
         }
 

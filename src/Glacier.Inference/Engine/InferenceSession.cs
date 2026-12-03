@@ -81,6 +81,7 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
     private readonly PromptPrefixCache _prefixCache = new();
     private LoraAdapterWeights? _lastPrefixLora;
     private bool _deviceLogitsValid;
+    private bool _stateDirty;
     private bool _disposed;
 
     public bool EnablePrefixCache { get; set; } = true;
@@ -571,7 +572,7 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
                             ? new Qwen35VulkanModel(_weights, maxSeqLen, devIdx, tieredMoe, resolvedPleIo)
                             : _weights.ArchitectureFamily == UniversalArchitecture.Gemma4
                                 ? new Gemma4VulkanModel(_weights, maxSeqLen, devIdx)
-                                : new Qwen2VulkanModel(_weights, maxSeqLen, devIdx);
+                                : new Qwen2VulkanModel(_weights, maxSeqLen, devIdx, kvPrecision);
                     if (vkModel is Qwen35VulkanModel vk35Check && vk35Check.TieredMoe && _weights.ExpertArena == null)
                     {
                         EnsureHostExpertArenaIfNeeded();
@@ -772,16 +773,23 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
             ? options.EndThinkTokenId
             : (_tokenizer.TryGetTokenId("</think>", out int resolvedEndThinkId) ? resolvedEndThinkId : -1);
         bool useSingleTokenThinkDelimiters = thinkId >= 0 && endThinkId >= 0;
-        var thinkTracker = new ReasoningBudgetTracker(thinkId, endThinkId, maxReasoningTokens, promptTokens, formattedPrompt);
+        bool isGemmaChannel = !useSingleTokenThinkDelimiters && _tokenizer.HasGemma4Turns;
+        var thinkTracker = new ReasoningBudgetTracker(thinkId, endThinkId, maxReasoningTokens, promptTokens, formattedPrompt, isGemmaChannel);
 
         int currentPos = promptTokens.Length;
+        int? prefetchedToken = null;
         for (int step = 0; step < options.MaxTokens && (IsRingBufferEnabled || currentPos < maxSeq); step++)
         {
             ct.ThrowIfCancellationRequested();
 
             // Sample next token
             int nextToken;
-            if (_pipelineSession != null)
+            if (prefetchedToken.HasValue)
+            {
+                nextToken = prefetchedToken.Value;
+                prefetchedToken = null;
+            }
+            else if (_pipelineSession != null)
             {
                 nextToken = _pipelineSession.SampleToken(options, CollectionsMarshal.AsSpan(recentTokens), _logits.AsSpan(), _sampler);
             }
@@ -836,7 +844,7 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
 
             if (shouldForceCloseThink)
             {
-                int[] closeTokens = ReasoningBudgetPolicy.BuildEndThinkTokens(_tokenizer, endThinkId);
+                int[] closeTokens = ReasoningBudgetPolicy.BuildEndThinkTokens(_tokenizer, endThinkId, isGemmaChannel);
                 ForwardToken(nextToken, currentPos, computeLogits: closeTokens.Length == 0);
                 currentPos++;
 
@@ -867,6 +875,18 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
                     ForwardToken(closeTok, currentPos, computeLogits: isLastClose);
                     currentPos++;
                 }
+            }
+            else if (step + 1 < options.MaxTokens &&
+                     (IsRingBufferEnabled || currentPos + 1 < maxSeq) &&
+                     _pipelineSession == null &&
+                     _gpuModel == null &&
+                     _d3d12Model is { SupportsDeviceSampling: true } devFwdModel)
+            {
+                ValidatePositionRange(currentPos, 1, nameof(currentPos));
+                prefetchedToken = devFwdModel.ForwardAndSampleDevice(nextToken, currentPos, options, CollectionsMarshal.AsSpan(recentTokens), _sampler);
+                _deviceLogitsValid = true;
+                _prefixCache.RecordLiveTokens(currentPos, new ReadOnlySpan<int>(ref nextToken));
+                currentPos++;
             }
             else
             {
@@ -932,7 +952,7 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
         if (snapBytes <= 0 || snapBytes > _prefixCache.MaxBytes || _prefixCache.LiveTokenCount == 0)
             return;
 
-        byte[] snapshot = new byte[snapBytes];
+        byte[] snapshot = _prefixCache.AcquireSnapshotBuffer(snapBytes);
         SaveRecurrentState(snapshot);
         _prefixCache.SaveCheckpoint(snapshot);
     }
@@ -940,6 +960,7 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
     private void ForwardBatchRange(ReadOnlySpan<int> tokens, int startPos, bool computeLogits, CancellationToken ct)
     {
         if (tokens.IsEmpty) return;
+        _stateDirty = true;
 
         if (_pipelineSession != null)
         {
@@ -1010,14 +1031,24 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
                 }
                 _prefixCache.TruncateLiveTokens(reuseLen);
             }
-            else
+            else if (_stateDirty && (snapBytes > 0 || HasUnsnapshottableRecurrentState || IsRingBufferEnabled))
             {
                 ResetKvCache();
             }
+            else
+            {
+                _deviceLogitsValid = false;
+                _prefixCache.ClearLiveTokens();
+            }
+        }
+        else if (_stateDirty && (snapBytes > 0 || HasUnsnapshottableRecurrentState || IsRingBufferEnabled))
+        {
+            ResetKvCache();
         }
         else
         {
-            ResetKvCache();
+            _deviceLogitsValid = false;
+            _prefixCache.ClearLiveTokens();
         }
 
         LastPrefillCachedTokens = reuseLen;
@@ -1042,6 +1073,7 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
     public void ResetKvCache()
     {
         _deviceLogitsValid = false;
+        _stateDirty = false;
         _prefixCache.ClearLiveTokens();
         _pipelineSession?.ResetKvCache();
         _kvCache?.Reset();
@@ -1089,6 +1121,7 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
     {
         if (tokens.IsEmpty) return;
         ValidatePositionRange(startPos, tokens.Length, nameof(startPos));
+        _stateDirty = true;
         _deviceLogitsValid = false;
 
         if (_pipelineSession != null)
@@ -1112,6 +1145,10 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
         else if (_d3d12Model is Qwen35VulkanModel vk35Verify)
         {
             vk35Verify.VerifyBatch(tokens, startPos, predictedTokens, perStepSnapshots);
+        }
+        else if (_d3d12Model is Qwen2VulkanModel vk2Verify && vk2Verify.SupportsBatchVerification)
+        {
+            vk2Verify.VerifyBatch(tokens, startPos, predictedTokens);
         }
         else if (_d3d12Model is Qwen35CudaModel cudaVerify)
         {
@@ -1159,6 +1196,7 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
     {
         if (tokens.IsEmpty) return;
         ValidatePositionRange(startPos, tokens.Length, nameof(startPos));
+        _stateDirty = true;
         _deviceLogitsValid = false;
         if (batchLogitsOut.Length < tokens.Length * _weights.VocabSize)
             throw new ArgumentException("batchLogitsOut buffer is too small.", nameof(batchLogitsOut));
@@ -1176,6 +1214,10 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
         else if (_d3d12Model is Qwen35VulkanModel vk35Logits)
         {
             vk35Logits.VerifyBatchLogits(tokens, startPos, batchLogitsOut, _weights.VocabSize, perStepSnapshots);
+        }
+        else if (_d3d12Model is Qwen2VulkanModel vk2Logits && vk2Logits.SupportsBatchVerification)
+        {
+            vk2Logits.VerifyBatchLogits(tokens, startPos, batchLogitsOut, _weights.VocabSize);
         }
         else if (_d3d12Model is Qwen35CudaModel cudaLogits)
         {
@@ -1261,6 +1303,7 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
     public void ForwardToken(int token, int pos, bool computeLogits)
     {
         ValidatePositionRange(pos, 1, nameof(pos));
+        _stateDirty = true;
         if (_pipelineSession != null)
         {
             _pipelineSession.Forward(token, pos, computeLogits ? _logits.AsSpan() : Span<float>.Empty, computeLogits);

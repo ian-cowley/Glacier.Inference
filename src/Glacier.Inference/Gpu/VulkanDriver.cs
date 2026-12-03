@@ -486,6 +486,16 @@ public static unsafe partial class VulkanDriver
         public uint queueFamilyIndex;
     }
 
+    public const int VK_STRUCTURE_TYPE_FENCE_CREATE_INFO = 8;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct VkFenceCreateInfo
+    {
+        public int sType;
+        public IntPtr pNext;
+        public uint flags;
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     public struct VkCommandBufferAllocateInfo
     {
@@ -801,6 +811,18 @@ public static unsafe partial class VulkanDriver
 
     [LibraryImport(VulkanLib, EntryPoint = "vkQueueSubmit")]
     public static partial int QueueSubmit(IntPtr queue, uint submitCount, ref VkSubmitInfo pSubmits, IntPtr fence);
+
+    [LibraryImport(VulkanLib, EntryPoint = "vkCreateFence")]
+    public static partial int CreateFence(IntPtr device, ref VkFenceCreateInfo pCreateInfo, IntPtr pAllocator, out IntPtr pFence);
+
+    [LibraryImport(VulkanLib, EntryPoint = "vkDestroyFence")]
+    public static partial void DestroyFence(IntPtr device, IntPtr fence, IntPtr pAllocator);
+
+    [LibraryImport(VulkanLib, EntryPoint = "vkResetFences")]
+    public static partial int ResetFences(IntPtr device, uint fenceCount, IntPtr* pFences);
+
+    [LibraryImport(VulkanLib, EntryPoint = "vkWaitForFences")]
+    public static partial int WaitForFences(IntPtr device, uint fenceCount, IntPtr* pFences, uint waitAll, ulong timeout);
 
     [LibraryImport(VulkanLib, EntryPoint = "vkEnumerateDeviceExtensionProperties")]
     public static partial int EnumerateDeviceExtensionProperties(IntPtr physicalDevice, IntPtr pLayerName, ref uint pPropertyCount, VkExtensionProperties* pProperties);

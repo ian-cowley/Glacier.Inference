@@ -1,0 +1,219 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#ifdef F16_KV
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+shared f16vec4 sK[16][34];
+shared f16vec4 sV[16][34];
+#elif defined(Q8_KV)
+shared uint sK[16][37];
+shared uint sV[16][37];
+#else
+shared vec4 sK[16][34];
+shared vec4 sV[16][34];
+#endif
+
+// FlashAttention-2 causal prefill kernel for headDim == 128 on Wave32:
+// Tiles 16 consecutive query tokens x 16 K/V sequence positions in LDS (sK/sV),
+// cutting global KV cache memory traffic by 16x across causal prefill chunks.
+// Dispatch: gx = nQ, gy = (B + 15) / 16, gz = 1, local_size_x = 128 (loaded with requiredSubgroupSize: 32).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QO { vec4 qOut4[]; };    // [B][nQ][32 vec4]
+#ifdef F16_KV
+layout(std430, binding = 1) readonly buffer KC { f16vec4 kCache4[]; }; // [nKv][maxSeq][32 f16vec4]
+layout(std430, binding = 2) readonly buffer VC { f16vec4 vCache4[]; }; // [nKv][maxSeq][32 f16vec4]
+#elif defined(Q8_KV)
+layout(std430, binding = 1) readonly buffer KC { uint kCache[]; };
+layout(std430, binding = 2) readonly buffer VC { uint vCache[]; };
+#else
+layout(std430, binding = 1) readonly buffer KC { vec4 kCache4[]; };    // [nKv][maxSeq][32 vec4]
+layout(std430, binding = 2) readonly buffer VC { vec4 vCache4[]; };    // [nKv][maxSeq][32 vec4]
+#endif
+layout(std430, binding = 3) writeonly buffer AO { vec4 outBuf4[]; };   // [B][nQ][32 vec4]
+layout(push_constant) uniform PC { uint startPos; uint B; uint nQ; uint nKv; uint maxSeq; uint headDim; float scale; } pc;
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint wgB = gl_WorkGroupID.y * 16u;
+    if (h >= pc.nQ || wgB >= pc.B) return;
+
+    uint kh = h / (pc.nQ / pc.nKv);
+#ifdef Q8_KV
+    uint kBase = kh * pc.maxSeq * 36u;
+#else
+    uint kBase4 = kh * pc.maxSeq * 32u;
+#endif
+
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;              // 0..3
+    uint lane = gl_SubgroupInvocationID;  // 0..31
+    float log2Scale = pc.scale * 1.4426950408889634;
+
+    uint b0 = wgB + sg * 4u;
+    uint b1 = b0 + 1u;
+    uint b2 = b0 + 2u;
+    uint b3 = b0 + 3u;
+
+    vec4 q0 = (b0 < pc.B) ? (qOut4[((b0 * pc.nQ + h) << 5) + lane] * log2Scale) : vec4(0.0);
+    vec4 q1 = (b1 < pc.B) ? (qOut4[((b1 * pc.nQ + h) << 5) + lane] * log2Scale) : vec4(0.0);
+    vec4 q2 = (b2 < pc.B) ? (qOut4[((b2 * pc.nQ + h) << 5) + lane] * log2Scale) : vec4(0.0);
+    vec4 q3 = (b3 < pc.B) ? (qOut4[((b3 * pc.nQ + h) << 5) + lane] * log2Scale) : vec4(0.0);
+
+    float m0 = -1e30, m1 = -1e30, m2 = -1e30, m3 = -1e30;
+    float l0 = 0.0, l1 = 0.0, l2 = 0.0, l3 = 0.0;
+    vec4 acc0 = vec4(0.0), acc1 = vec4(0.0), acc2 = vec4(0.0), acc3 = vec4(0.0);
+
+    uint wgMaxB = min(wgB + 16u, pc.B);
+    uint wgMaxSeq = pc.startPos + wgMaxB;
+    uint loadRow = tid >> 5;
+    uint loadD4 = tid & 31u;
+
+#define STEP_UNMASKED(Q_VEC, M_VAR, L_VAR, ACC_VEC) \
+    { \
+        float s = subgroupAdd(dot((Q_VEC), kv)); \
+        float mNew = max((M_VAR), s); \
+        float alpha = exp2((M_VAR) - mNew); \
+        float p = exp2(s - mNew); \
+        (L_VAR) = (L_VAR) * alpha + p; \
+        (ACC_VEC) = (ACC_VEC) * alpha + p * vv; \
+        (M_VAR) = mNew; \
+    }
+
+#define STEP_TOK(B_VAR, Q_VEC, M_VAR, L_VAR, ACC_VEC) \
+    if ((B_VAR) < pc.B && pos <= pc.startPos + (B_VAR)) STEP_UNMASKED((Q_VEC), (M_VAR), (L_VAR), (ACC_VEC))
+
+    for (uint tBase = 0u; tBase < wgMaxSeq; tBase += 16u) {
+        for (uint r = 0u; r < 16u; r += 4u) {
+            uint kt = r + loadRow;
+            uint pos = tBase + kt;
+            if (pos < wgMaxSeq) {
+#ifdef Q8_KV
+                uint col = tid & 31u;
+                uint rowBase = kBase + pos * 36u;
+                sK[kt][col] = kCache[rowBase + col];
+                sV[kt][col] = vCache[rowBase + col];
+                if (col < 4u) {
+                    sK[kt][32u + col] = kCache[rowBase + 32u + col];
+                    sV[kt][32u + col] = vCache[rowBase + 32u + col];
+                }
+#else
+                uint rowBase4 = kBase4 + pos * 32u + loadD4;
+                sK[kt][loadD4] = kCache4[rowBase4];
+                sV[kt][loadD4] = vCache4[rowBase4];
+#endif
+            }
+        }
+        barrier();
+
+#ifdef Q8_KV
+#define LOAD_K(KT, KV_OUT)                                                                              \
+    {                                                                                                   \
+        uint blk_ = lane >> 3;                                                                          \
+        uint inBlk_ = lane & 7u;                                                                        \
+        uint wIdx_ = blk_ * 9u;                                                                         \
+        float kd_ = uintBitsToFloat(sK[(KT)][wIdx_]);                                                   \
+        int kw_ = int(sK[(KT)][wIdx_ + 1u + inBlk_]);                                                   \
+        (KV_OUT) = vec4(float(bitfieldExtract(kw_, 0, 8)), float(bitfieldExtract(kw_, 8, 8)),           \
+                        float(bitfieldExtract(kw_, 16, 8)), float(bitfieldExtract(kw_, 24, 8))) * kd_;  \
+    }
+#define LOAD_V(KT, VV_OUT)                                                                              \
+    {                                                                                                   \
+        uint blk_ = lane >> 3;                                                                          \
+        uint inBlk_ = lane & 7u;                                                                        \
+        uint wIdx_ = blk_ * 9u;                                                                         \
+        float vd_ = uintBitsToFloat(sV[(KT)][wIdx_]);                                                   \
+        int vw_ = int(sV[(KT)][wIdx_ + 1u + inBlk_]);                                                   \
+        (VV_OUT) = vec4(float(bitfieldExtract(vw_, 0, 8)), float(bitfieldExtract(vw_, 8, 8)),           \
+                        float(bitfieldExtract(vw_, 16, 8)), float(bitfieldExtract(vw_, 24, 8))) * vd_;  \
+    }
+#else
+#define LOAD_K(KT, KV_OUT) (KV_OUT) = vec4(sK[(KT)][lane])
+#define LOAD_V(KT, VV_OUT) (VV_OUT) = vec4(sV[(KT)][lane])
+#endif
+
+        uint tileLen = min(16u, wgMaxSeq - tBase);
+        bool fullTile = (b3 < pc.B) && ((tBase + tileLen - 1u) <= (pc.startPos + b0));
+        if (fullTile) {
+            uint kt0 = 0u;
+            for (; kt0 + 4u <= tileLen; kt0 += 4u) {
+                float sa0, sb0, sc0, sd0;
+                float sa1, sb1, sc1, sd1;
+                float sa2, sb2, sc2, sd2;
+                float sa3, sb3, sc3, sd3;
+                vec4 kv;
+                LOAD_K(kt0 + 0u, kv); sa0 = subgroupAdd(dot(q0, kv)); sa1 = subgroupAdd(dot(q1, kv)); sa2 = subgroupAdd(dot(q2, kv)); sa3 = subgroupAdd(dot(q3, kv));
+                LOAD_K(kt0 + 1u, kv); sb0 = subgroupAdd(dot(q0, kv)); sb1 = subgroupAdd(dot(q1, kv)); sb2 = subgroupAdd(dot(q2, kv)); sb3 = subgroupAdd(dot(q3, kv));
+                LOAD_K(kt0 + 2u, kv); sc0 = subgroupAdd(dot(q0, kv)); sc1 = subgroupAdd(dot(q1, kv)); sc2 = subgroupAdd(dot(q2, kv)); sc3 = subgroupAdd(dot(q3, kv));
+                LOAD_K(kt0 + 3u, kv); sd0 = subgroupAdd(dot(q0, kv)); sd1 = subgroupAdd(dot(q1, kv)); sd2 = subgroupAdd(dot(q2, kv)); sd3 = subgroupAdd(dot(q3, kv));
+
+                float mn0 = max(m0, max(max(sa0, sb0), max(sc0, sd0))); float al0 = exp2(m0 - mn0); l0 *= al0; acc0 *= al0; m0 = mn0;
+                float mn1 = max(m1, max(max(sa1, sb1), max(sc1, sd1))); float al1 = exp2(m1 - mn1); l1 *= al1; acc1 *= al1; m1 = mn1;
+                float mn2 = max(m2, max(max(sa2, sb2), max(sc2, sd2))); float al2 = exp2(m2 - mn2); l2 *= al2; acc2 *= al2; m2 = mn2;
+                float mn3 = max(m3, max(max(sa3, sb3), max(sc3, sd3))); float al3 = exp2(m3 - mn3); l3 *= al3; acc3 *= al3; m3 = mn3;
+
+                vec4 vv; float p;
+                LOAD_V(kt0 + 0u, vv);
+                p = exp2(sa0 - m0); l0 += p; acc0 = fma(vec4(p), vv, acc0);
+                p = exp2(sa1 - m1); l1 += p; acc1 = fma(vec4(p), vv, acc1);
+                p = exp2(sa2 - m2); l2 += p; acc2 = fma(vec4(p), vv, acc2);
+                p = exp2(sa3 - m3); l3 += p; acc3 = fma(vec4(p), vv, acc3);
+
+                LOAD_V(kt0 + 1u, vv);
+                p = exp2(sb0 - m0); l0 += p; acc0 = fma(vec4(p), vv, acc0);
+                p = exp2(sb1 - m1); l1 += p; acc1 = fma(vec4(p), vv, acc1);
+                p = exp2(sb2 - m2); l2 += p; acc2 = fma(vec4(p), vv, acc2);
+                p = exp2(sb3 - m3); l3 += p; acc3 = fma(vec4(p), vv, acc3);
+
+                LOAD_V(kt0 + 2u, vv);
+                p = exp2(sc0 - m0); l0 += p; acc0 = fma(vec4(p), vv, acc0);
+                p = exp2(sc1 - m1); l1 += p; acc1 = fma(vec4(p), vv, acc1);
+                p = exp2(sc2 - m2); l2 += p; acc2 = fma(vec4(p), vv, acc2);
+                p = exp2(sc3 - m3); l3 += p; acc3 = fma(vec4(p), vv, acc3);
+
+                LOAD_V(kt0 + 3u, vv);
+                p = exp2(sd0 - m0); l0 += p; acc0 = fma(vec4(p), vv, acc0);
+                p = exp2(sd1 - m1); l1 += p; acc1 = fma(vec4(p), vv, acc1);
+                p = exp2(sd2 - m2); l2 += p; acc2 = fma(vec4(p), vv, acc2);
+                p = exp2(sd3 - m3); l3 += p; acc3 = fma(vec4(p), vv, acc3);
+            }
+            for (uint kt = kt0; kt < tileLen; kt++) {
+                vec4 kv, vv;
+                LOAD_K(kt, kv);
+                LOAD_V(kt, vv);
+                STEP_UNMASKED(q0, m0, l0, acc0);
+                STEP_UNMASKED(q1, m1, l1, acc1);
+                STEP_UNMASKED(q2, m2, l2, acc2);
+                STEP_UNMASKED(q3, m3, l3, acc3);
+            }
+        } else {
+            for (uint kt = 0u; kt < tileLen; kt++) {
+                uint pos = tBase + kt;
+                vec4 kv, vv;
+                LOAD_K(kt, kv);
+                LOAD_V(kt, vv);
+                STEP_TOK(b0, q0, m0, l0, acc0);
+                STEP_TOK(b1, q1, m1, l1, acc1);
+                STEP_TOK(b2, q2, m2, l2, acc2);
+                STEP_TOK(b3, q3, m3, l3, acc3);
+            }
+        }
+#undef LOAD_K
+#undef LOAD_V
+        barrier();
+    }
+#undef STEP_TOK
+#undef STEP_UNMASKED
+
+#define STORE_OUT(B_VAR, L_VAR, ACC_VEC) \
+    if ((B_VAR) < pc.B) { \
+        outBuf4[(((B_VAR) * pc.nQ + h) << 5) + lane] = (ACC_VEC) * (1.0 / (L_VAR)); \
+    }
+
+    STORE_OUT(b0, l0, acc0);
+    STORE_OUT(b1, l1, acc1);
+    STORE_OUT(b2, l2, acc2);
+    STORE_OUT(b3, l3, acc3);
+#undef STORE_OUT
+}

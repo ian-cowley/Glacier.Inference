@@ -126,6 +126,7 @@ Usage: glacier-ai <command> [options]
 | `--tiered-moe` | Flag | Off | Forces D3D12 GPU + CPU host-RAM expert slot pooling |
 | `--speculative` | `off`, `lookup`, `mtp`, `dflash`, `adaptive` | `off` | Speculative draft verification mode ([topic manual](manual/speculative-decoding.md)) |
 | `--blocks` / `--batch-size, -b` | Integers (`serve`) | `-` / `16` | PagedAttention KV block count and continuous batch limit |
+| `--reasoning` | `auto`, `on`, `off` (`serve`) | `auto` | Sets default thinking/reasoning mode (`on`/`off` can also be overridden per request) |
 | `--max-think-tokens` | `auto`, `off`, `0`, `N` (`serve`) | `auto` | Caps `<think>` tokens and auto-closes reasoning tags |
 | `--sleep-memory` | Flag (`serve`) | Off | Enables HOPE + MemEx offline sleep consolidation ([topic manual](manual/continuum-evaluation-and-formats.md)) |
 | `--temp` | Float | `0.7` | Sampling temperature (`0` for greedy) |
@@ -147,6 +148,7 @@ glacier-ai bench "models/Qwen2.5-7B-Instruct-Q4_K_M.gguf" --tokens 64 --compare-
 
 - **Ollama API:** `GET /api/tags`, `POST /api/generate` (`application/x-ndjson`), `POST /api/chat`
 - **OpenAI API:** `GET /v1/models`, `POST /v1/chat/completions` (`text/event-stream` SSE), `POST /v1/completions`
+- **Native Tool Calling & Reasoning:** Automatically selects `QwenXml` (`<tool_call><function=...>`) or `Gemma4` (`<|tool_call>call:...`) dialects with schema-aware JSON parameter typing and `reasoning_content` separation (`--reasoning auto|on|off`).
 
 > [!WARNING]
 > If you bind to `0.0.0.0` or `::` without setting `GLACIER_API_KEY`, any reachable network client can submit inference requests. Always set `GLACIER_API_KEY` before exposing the socket outside localhost. Clients must then pass `Authorization: Bearer <key>` or `x-api-key: <key>`, validated via `CryptographicOperations.FixedTimeEquals`.

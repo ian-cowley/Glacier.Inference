@@ -1,4 +1,6 @@
 #version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
 // MoE routing from precomputed router logits: softmax over all experts, parallel top-K (largest probability first,
 // lowest index wins ties - identical to the CPU SoftmaxTopK), optional renormalisation of the selected weights.
 // One workgroup, 256 threads (supports up to E <= 1024, topK <= 16).
@@ -15,11 +17,24 @@ void main() {
     uint t = gl_LocalInvocationID.x;
     float localMx = -3.4e38;
     for (uint e = t; e < pc.E; e += 256u) localMx = max(localMx, logits[e]);
-    red[t] = localMx;
-    barrier();
-    for (uint s = 128u; s > 0u; s >>= 1) { if (t < s) red[t] = max(red[t], red[t + s]); barrier(); }
-    float mx = red[0];
-    barrier();
+    bool fastSg = (gl_SubgroupSize == 32u || gl_SubgroupSize == 64u);
+    float mx;
+    if (fastSg) {
+        uint sg = gl_SubgroupID;
+        uint numSg = 256u / gl_SubgroupSize;
+        float sgMx = subgroupMax(localMx);
+        if (gl_SubgroupInvocationID == 0u) red[sg] = sgMx;
+        barrier();
+        float m0 = red[0];
+        for (uint s = 1u; s < numSg; s++) m0 = max(m0, red[s]);
+        mx = m0;
+    } else {
+        red[t] = localMx;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1) { if (t < s) red[t] = max(red[t], red[t + s]); barrier(); }
+        mx = red[0];
+        barrier();
+    }
 
     float localSum = 0.0;
     for (uint e = t; e < pc.E; e += 256u) {
@@ -27,11 +42,24 @@ void main() {
         prob[e] = ep;
         localSum += ep;
     }
-    red[t] = localSum;
-    barrier();
-    for (uint s = 128u; s > 0u; s >>= 1) { if (t < s) red[t] += red[t + s]; barrier(); }
-    float inv = red[0] > 0.0 ? 1.0 / red[0] : 1.0;
-    barrier();
+    float totalSum;
+    if (fastSg) {
+        uint sg = gl_SubgroupID;
+        uint numSg = 256u / gl_SubgroupSize;
+        float sgSum = subgroupAdd(localSum);
+        if (gl_SubgroupInvocationID == 0u) red[sg] = sgSum;
+        barrier();
+        float s0 = red[0];
+        for (uint s = 1u; s < numSg; s++) s0 += red[s];
+        totalSum = s0;
+    } else {
+        red[t] = localSum;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1) { if (t < s) red[t] += red[t + s]; barrier(); }
+        totalSum = red[0];
+        barrier();
+    }
+    float inv = totalSum > 0.0 ? 1.0 / totalSum : 1.0;
     for (uint e = t; e < pc.E; e += 256u) prob[e] *= inv;
     barrier();
 
@@ -46,18 +74,35 @@ void main() {
                 bestIT = e;
             }
         }
-        red[t] = bestT;
-        redI[t] = bestIT;
-        barrier();
-        for (uint s = 128u; s > 0u; s >>= 1) {
-            if (t < s) {
-                float ov = red[t + s]; uint oi = redI[t + s];
-                if (ov > red[t] || (ov == red[t] && oi < redI[t])) { red[t] = ov; redI[t] = oi; }
-            }
+        float best;
+        uint bi;
+        if (fastSg) {
+            uint sg = gl_SubgroupID;
+            uint numSg = 256u / gl_SubgroupSize;
+            float sgBest = subgroupMax(bestT);
+            uint sgMinIdx = subgroupMin((bestT == sgBest) ? bestIT : 0xFFFFFFFFu);
+            if (gl_SubgroupInvocationID == 0u) { red[sg] = sgBest; redI[sg] = sgMinIdx; }
             barrier();
+            best = red[0];
+            bi = redI[0];
+            for (uint s = 1u; s < numSg; s++) {
+                float ov = red[s]; uint oi = redI[s];
+                if (ov > best || (ov == best && oi < bi)) { best = ov; bi = oi; }
+            }
+        } else {
+            red[t] = bestT;
+            redI[t] = bestIT;
+            barrier();
+            for (uint s = 128u; s > 0u; s >>= 1) {
+                if (t < s) {
+                    float ov = red[t + s]; uint oi = redI[t + s];
+                    if (ov > red[t] || (ov == red[t] && oi < redI[t])) { red[t] = ov; redI[t] = oi; }
+                }
+                barrier();
+            }
+            best = red[0];
+            bi = redI[0];
         }
-        float best = red[0];
-        uint bi = redI[0];
         sum += best;
         if (t == 0u) { outIdx[k] = bi; selW[k] = best; }
         if (t == 0u && bi < pc.E) prob[bi] = -2.0;

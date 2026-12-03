@@ -5,6 +5,8 @@
 #extension GL_EXT_shader_16bit_storage : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #define KV_T float16_t
+#elif defined(Q8_KV)
+#define KV_T uint
 #else
 #define KV_T float
 #endif
@@ -19,11 +21,42 @@ layout(std430, binding = 3) writeonly buffer AO { float outBuf[]; }; // [B][nQ][
 layout(push_constant) uniform PC { uint startPos; uint B; uint nQ; uint nKv; uint maxSeq; uint headDim; float scale; } pc;
 shared float red[128];
 
+#ifdef Q8_KV
+#define KV_STRIDE ((pc.headDim >> 5) * 9u)
+float loadQ8Elem(bool isK, uint rowBase, uint dIdx) {
+    uint blk = dIdx >> 5;
+    uint in32 = dIdx & 31u;
+    uint wOff = rowBase + blk * 9u;
+    float sc = uintBitsToFloat(isK ? kCache[wOff] : vCache[wOff]);
+    uint w = isK ? kCache[wOff + 1u + (in32 >> 2)] : vCache[wOff + 1u + (in32 >> 2)];
+    return float(bitfieldExtract(int(w), int((in32 & 3u) * 8u), 8)) * sc;
+}
+vec4 loadQ8Vec4(bool isK, uint rowBase, uint d0) {
+    uint blk = d0 >> 5;
+    uint in32 = d0 & 31u;
+    uint wOff = rowBase + blk * 9u;
+    float sc = uintBitsToFloat(isK ? kCache[wOff] : vCache[wOff]);
+    uint w = isK ? kCache[wOff + 1u + (in32 >> 2)] : vCache[wOff + 1u + (in32 >> 2)];
+    int iw = int(w);
+    return vec4(float(bitfieldExtract(iw, 0, 8)), float(bitfieldExtract(iw, 8, 8)), float(bitfieldExtract(iw, 16, 8)), float(bitfieldExtract(iw, 24, 8))) * sc;
+}
+#define LOAD_K4(rb, d0) loadQ8Vec4(true, (rb), (d0))
+#define LOAD_V4(rb, d0) loadQ8Vec4(false, (rb), (d0))
+#define LOAD_K1(rb, d) loadQ8Elem(true, (rb), (d))
+#define LOAD_V1(rb, d) loadQ8Elem(false, (rb), (d))
+#else
+#define KV_STRIDE pc.headDim
+#define LOAD_K4(rb, d0) vec4(float(kCache[(rb) + (d0)]), float(kCache[(rb) + (d0) + 1u]), float(kCache[(rb) + (d0) + 2u]), float(kCache[(rb) + (d0) + 3u]))
+#define LOAD_V4(rb, d0) vec4(float(vCache[(rb) + (d0)]), float(vCache[(rb) + (d0) + 1u]), float(vCache[(rb) + (d0) + 2u]), float(vCache[(rb) + (d0) + 3u]))
+#define LOAD_K1(rb, d) float(kCache[(rb) + (d)])
+#define LOAD_V1(rb, d) float(vCache[(rb) + (d)])
+#endif
+
 void main() {
     uint h = gl_WorkGroupID.x;
     if (h >= pc.nQ) return;
     uint kh = h / (pc.nQ / pc.nKv);
-    uint kBase = kh * pc.maxSeq * pc.headDim;
+    uint kBase = kh * pc.maxSeq * KV_STRIDE;
 
     if (gl_SubgroupSize == 32u && (pc.headDim & 3u) == 0u && pc.headDim <= 256u) {
         uint sg = gl_SubgroupID;
@@ -42,15 +75,15 @@ void main() {
             float l = 0.0;
             vec4 acc0 = vec4(0.0);
             for (uint t = 0u; t < seqLen; t++) {
-                uint rowBase = kBase + t * 128u + d0;
-                vec4 k0 = vec4(float(kCache[rowBase]), float(kCache[rowBase + 1u]), float(kCache[rowBase + 2u]), float(kCache[rowBase + 3u]));
+                uint rowBase = kBase + t * KV_STRIDE;
+                vec4 k0 = LOAD_K4(rowBase, d0);
                 float s = subgroupAdd(dot(qv0, k0));
 
                 float mNew = max(m, s);
                 float alpha = exp2(m - mNew);
                 float p = exp2(s - mNew);
                 l = l * alpha + p;
-                vec4 v0 = vec4(float(vCache[rowBase]), float(vCache[rowBase + 1u]), float(vCache[rowBase + 2u]), float(vCache[rowBase + 3u]));
+                vec4 v0 = LOAD_V4(rowBase, d0);
                 acc0 = acc0 * alpha + p * v0;
                 m = mNew;
             }
@@ -74,14 +107,14 @@ void main() {
         vec4 acc0 = vec4(0.0);
         vec4 acc1 = vec4(0.0);
         for (uint t = 0u; t < seqLen; t++) {
-            uint rowBase = kBase + t * pc.headDim;
+            uint rowBase = kBase + t * KV_STRIDE;
             float part = 0.0;
             if (has0) {
-                vec4 k0 = vec4(float(kCache[rowBase + d0]), float(kCache[rowBase + d0 + 1u]), float(kCache[rowBase + d0 + 2u]), float(kCache[rowBase + d0 + 3u]));
+                vec4 k0 = LOAD_K4(rowBase, d0);
                 part += dot(qv0, k0);
             }
             if (has1) {
-                vec4 k1 = vec4(float(kCache[rowBase + d1]), float(kCache[rowBase + d1 + 1u]), float(kCache[rowBase + d1 + 2u]), float(kCache[rowBase + d1 + 3u]));
+                vec4 k1 = LOAD_K4(rowBase, d1);
                 part += dot(qv1, k1);
             }
             float s = subgroupAdd(part);
@@ -91,11 +124,11 @@ void main() {
             float p = exp2(s - mNew);
             l = l * alpha + p;
             if (has0) {
-                vec4 v0 = vec4(float(vCache[rowBase + d0]), float(vCache[rowBase + d0 + 1u]), float(vCache[rowBase + d0 + 2u]), float(vCache[rowBase + d0 + 3u]));
+                vec4 v0 = LOAD_V4(rowBase, d0);
                 acc0 = acc0 * alpha + p * v0;
             }
             if (has1) {
-                vec4 v1 = vec4(float(vCache[rowBase + d1]), float(vCache[rowBase + d1 + 1u]), float(vCache[rowBase + d1 + 2u]), float(vCache[rowBase + d1 + 3u]));
+                vec4 v1 = LOAD_V4(rowBase, d1);
                 acc1 = acc1 * alpha + p * v1;
             }
             m = mNew;
@@ -137,9 +170,9 @@ void main() {
         float acc0 = 0.0;
         float acc1 = 0.0;
         for (uint t = 0u; t < seqLen; t++) {
-            uint rowBase = kBase + t * pc.headDim;
-            float p0 = has0 ? (qv0 * float(kCache[rowBase + d0])) : 0.0;
-            float p1 = has1 ? (qv1 * float(kCache[rowBase + d1])) : 0.0;
+            uint rowBase = kBase + t * KV_STRIDE;
+            float p0 = has0 ? (qv0 * LOAD_K1(rowBase, d0)) : 0.0;
+            float p1 = has1 ? (qv1 * LOAD_K1(rowBase, d1)) : 0.0;
             red[tid] = p0 + p1;
             barrier();
             for (uint o = 64u; o > 0u; o >>= 1) { if (tid < o) red[tid] += red[tid + o]; barrier(); }
@@ -150,8 +183,8 @@ void main() {
             float alpha = exp(m - mNew);
             float p = exp(s - mNew);
             l = l * alpha + p;
-            acc0 = acc0 * alpha + (has0 ? (p * float(vCache[rowBase + d0])) : 0.0);
-            acc1 = acc1 * alpha + (has1 ? (p * float(vCache[rowBase + d1])) : 0.0);
+            acc0 = acc0 * alpha + (has0 ? (p * LOAD_V1(rowBase, d0)) : 0.0);
+            acc1 = acc1 * alpha + (has1 ? (p * LOAD_V1(rowBase, d1)) : 0.0);
             m = mNew;
         }
         if (has0) outBuf[qBase + d0] = acc0 / l;

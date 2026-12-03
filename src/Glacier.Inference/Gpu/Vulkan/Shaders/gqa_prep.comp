@@ -4,6 +4,8 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #define KV_TYPE float16_t
 #define TO_KV(v) float16_t(clamp((v), -65504.0, 65504.0))
+#elif defined(Q8_KV)
+#define KV_TYPE uint
 #else
 #define KV_TYPE float
 #define TO_KV(v) (v)
@@ -26,6 +28,42 @@ layout(push_constant) uniform PC {
 } pc;
 shared float sh[256];
 shared float red[256];
+#ifdef Q8_KV
+shared uint sq8[256];
+void storeQ8Kv(bool isK, uint kh, uint pos, uint d, float val) {
+    uint q32 = d >> 5;
+    uint in32 = d & 31u;
+    red[d] = (d < pc.headDim) ? val : 0.0;
+    barrier();
+    sh[d] = abs(red[d]);
+    barrier();
+    if (in32 < 16u) sh[d] = max(sh[d], sh[d + 16u]); barrier();
+    if (in32 < 8u)  sh[d] = max(sh[d], sh[d + 8u]);  barrier();
+    if (in32 < 4u)  sh[d] = max(sh[d], sh[d + 4u]);  barrier();
+    if (in32 < 2u)  sh[d] = max(sh[d], sh[d + 2u]);  barrier();
+    if (in32 == 0u) sh[d] = max(sh[d], sh[d + 1u]);
+    barrier();
+    float amax = sh[q32 * 32u];
+    float scaleD = amax * (1.0 / 127.0);
+    float invD = amax > 0.0 ? (127.0 / amax) : 0.0;
+    int qi = (d < pc.headDim) ? clamp(int(roundEven(red[d] * invD)), -127, 127) : 0;
+    sq8[d] = uint(qi) & 0xFFu;
+    barrier();
+    if (d < pc.headDim) {
+        uint rowBase = (kh * pc.maxSeq + pos) * ((pc.headDim >> 5) * 9u) + q32 * 9u;
+        if (in32 == 0u) {
+            if (isK) kCache[rowBase] = floatBitsToUint(scaleD);
+            else     vCache[rowBase] = floatBitsToUint(scaleD);
+        }
+        if ((d & 3u) == 0u) {
+            uint pk = sq8[d] | (sq8[d + 1u] << 8) | (sq8[d + 2u] << 16) | (sq8[d + 3u] << 24);
+            uint wOff = rowBase + 1u + (in32 >> 2);
+            if (isK) kCache[wOff] = pk;
+            else     vCache[wOff] = pk;
+        }
+    }
+}
+#endif
 
 float rmsScale(float v, uint d) {
     uint t = gl_LocalInvocationID.x;
@@ -80,9 +118,19 @@ void main() {
             if (d < pc.headDim) sh[d] = k;
         }
         barrier();
+#ifdef Q8_KV
+        float rk = (d < pc.headDim) ? ropeApply(d) : 0.0;
+        storeQ8Kv(true, kh, pc.pos, d, rk);
+    } else {
+        uint kh = w - pc.nQ - pc.nKv;
+        float rv = (d < pc.headDim) ? vRaw[kh * pc.headDim + d] : 0.0;
+        storeQ8Kv(false, kh, pc.pos, d, rv);
+    }
+#else
         if (d < pc.headDim) kCache[(kh * pc.maxSeq + pc.pos) * pc.headDim + d] = TO_KV(ropeApply(d));
     } else {
         uint kh = w - pc.nQ - pc.nKv;
         if (d < pc.headDim) vCache[(kh * pc.maxSeq + pc.pos) * pc.headDim + d] = TO_KV(vRaw[kh * pc.headDim + d]);
     }
+#endif
 }

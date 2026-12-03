@@ -160,8 +160,13 @@ public sealed unsafe class Gemma4VulkanModel : VulkanRunnerBase
             var dOutNorm = UploadFloats(_w.OutNormWeight, E);
             var dOutput = UploadBytes(_w.OutWeight, GgufTypeSize(_w.OutType, (long)_vocab * E));
             VulkanCompute.GBuf? dQ8Q = null, dQ8D = null;
-            if (_enableVkQ8Gemv && _pQuantQ8_1 != null && _ctx.SupportsIntegerDotProduct)
-                (dQ8Q, dQ8D) = AllocQ8Pair(Math.Max(E, Math.Max(maxQDim, ffnDim)));
+            if ((_enableVkQ8Gemv || _enableVkQ8Gemm) && _pQuantQ8_1 != null && _ctx.SupportsIntegerDotProduct)
+            {
+                int maxQ8Decode = Math.Max(E, Math.Max(maxQDim, ffnDim));
+                if (hasAnyMoe && moeF > 0)
+                    maxQ8Decode = Math.Max(maxQ8Decode, Math.Max(1, topK) * moeF);
+                (dQ8Q, dQ8D) = AllocQ8Pair(maxQ8Decode);
+            }
 
             _pGeGlu = pGeGlu; _pScale = pScale; _pMoeGeglu = pMoeGeglu;
             _E = E; _nQ = nQ; _ffnDim = ffnDim; _maxHeadDim = maxHeadDim; _maxQDim = maxQDim; _maxKvDim = maxKvDim;
@@ -194,8 +199,8 @@ public sealed unsafe class Gemma4VulkanModel : VulkanRunnerBase
                 var dGateW = UploadBytes(l.FfnGateWeight, GgufTypeSize(l.FfnGateType, (long)ffnDim * E));
                 var dUpW = UploadBytes(l.FfnUpWeight, GgufTypeSize(l.FfnUpType, (long)ffnDim * E));
                 var dDownW = UploadBytes(l.FfnDownWeight, GgufTypeSize(l.FfnDownType, (long)E * ffnDim));
-                var kCache = AllocStateZero(kvBytes);
-                var vCache = AllocStateZero(kvBytes);
+                var kCache = _vk.AllocDeviceOnly(kvBytes);
+                var vCache = _vk.AllocDeviceOnly(kvBytes);
 
                 var bl = new LayerBatchRef
                 {
@@ -297,7 +302,13 @@ public sealed unsafe class Gemma4VulkanModel : VulkanRunnerBase
                         long gateUpSlice = GgufTypeSize(l.FfnGateUpExpsType, (long)(2 * moeF) * E);
                         var dGateUpE = UploadBytes(l.FfnGateUpExpsWeight, gateUpSlice * nExp);
                         bl.GateUpE = dGateUpE; bl.GateUpSlice = (uint)gateUpSlice; bl.GateUpExpsType = l.FfnGateUpExpsType;
-                        if (l.FfnGateUpExpsType == GgufType.Q4_K && pMoeGateUpGegluQ0 != null)
+                        if (dQ8Q != null && CanUseMoeQ8(l.FfnGateUpExpsType, E))
+                        {
+                            AddQuantQ8(_layerOps, dMoeNorm!, dQ8Q, dQ8D!, E);
+                            AddMoeMv(_layerOps, l.FfnGateUpExpsType, dGateUpE, dIdx!, dMoeNorm!, dMoeFused!, E, 2 * moeF, gateUpSlice, 0, topK, dQ8Q, dQ8D);
+                            _layerOps.Add(new Op { K = pMoeGeglu!, Set = _vk.MakeSet(pMoeGeglu!, dMoeFused!, dMoeAct!), Push = [(uint)moeF, (uint)topK], Gx = (uint)((topK * moeF + 255) / 256) });
+                        }
+                        else if (l.FfnGateUpExpsType == GgufType.Q4_K && pMoeGateUpGegluQ0 != null)
                         {
                             _layerOps.Add(new Op { K = pMoeGateUpGegluQ0, Set = _vk.MakeSet(pMoeGateUpGegluQ0, dGateUpE, dMoeNorm!, dMoeAct!, dIdx!), Push = [(uint)E, (uint)moeF, (uint)gateUpSlice], Gx = (uint)((moeF + 3) / 4), Gy = (uint)topK });
                         }
@@ -315,15 +326,19 @@ public sealed unsafe class Gemma4VulkanModel : VulkanRunnerBase
                         var dUpE = UploadBytes(l.FfnUpExpsWeight, upSlice * nExp);
                         bl.GateE = dGateE; bl.GateSlice = (uint)gateSlice; bl.GateExpsType = l.FfnGateExpsType;
                         bl.UpE = dUpE; bl.UpSlice = (uint)upSlice; bl.UpExpsType = l.FfnUpExpsType;
-                        AddMoeMv(_layerOps, l.FfnGateExpsType, dGateE, dIdx!, dMoeNorm!, dMoeGate!, E, moeF, gateSlice, 0, topK);
-                        AddMoeMv(_layerOps, l.FfnUpExpsType, dUpE, dIdx!, dMoeNorm!, dMoeUp!, E, moeF, upSlice, 0, topK);
+                        bool canMoeGuQ8 = dQ8Q != null && (CanUseMoeQ8(l.FfnGateExpsType, E) || CanUseMoeQ8(l.FfnUpExpsType, E));
+                        if (canMoeGuQ8) AddQuantQ8(_layerOps, dMoeNorm!, dQ8Q!, dQ8D!, E);
+                        AddMoeMv(_layerOps, l.FfnGateExpsType, dGateE, dIdx!, dMoeNorm!, dMoeGate!, E, moeF, gateSlice, 0, topK, canMoeGuQ8 ? dQ8Q : null, canMoeGuQ8 ? dQ8D : null);
+                        AddMoeMv(_layerOps, l.FfnUpExpsType, dUpE, dIdx!, dMoeNorm!, dMoeUp!, E, moeF, upSlice, 0, topK, canMoeGuQ8 ? dQ8Q : null, canMoeGuQ8 ? dQ8D : null);
                         AddVec(_layerOps, pGeGlu, dMoeGate!, dMoeUp!, dMoeAct!, topK * moeF);
                     }
 
                     long downSlice = GgufTypeSize(l.FfnDownExpsType, (long)E * moeF);
                     var dDownE = UploadBytes(l.FfnDownExpsWeight, downSlice * nExp);
                     bl.DownE = dDownE; bl.DownSlice = (uint)downSlice; bl.DownExpsType = l.FfnDownExpsType;
-                    AddMoeMv(_layerOps, l.FfnDownExpsType, dDownE, dIdx!, dMoeAct!, dMoeDown!, moeF, E, downSlice, moeF, topK);
+                    bool canMoeDownQ8 = dQ8Q != null && CanUseMoeQ8(l.FfnDownExpsType, moeF) && (moeF & 31) == 0;
+                    if (canMoeDownQ8) AddQuantQ8(_layerOps, dMoeAct!, dQ8Q!, dQ8D!, topK * moeF);
+                    AddMoeMv(_layerOps, l.FfnDownExpsType, dDownE, dIdx!, dMoeAct!, dMoeDown!, moeF, E, downSlice, moeF, topK, canMoeDownQ8 ? dQ8Q : null, canMoeDownQ8 ? dQ8D : null);
 
                     uint hasDownScale = l.FfnDownExpsScaleWeight != null ? 1u : 0u;
                     var dDownScale = l.FfnDownExpsScaleWeight != null ? UploadFloats(l.FfnDownExpsScaleWeight, nExp) : dDummyNorm;
@@ -398,7 +413,7 @@ public sealed unsafe class Gemma4VulkanModel : VulkanRunnerBase
             }
         }
 
-        _batchMax = _hasAnyMoe ? Math.Clamp(2048 / Math.Max(1, _topK), 1, 256) : 512;
+        _batchMax = _hasAnyMoe ? Math.Clamp(2048 / Math.Max(1, _topK), 1, 128) : 128;
         _pGqaPrepB = _vk.LoadEmbedded("gemma4_gqa_prep_batch", 9, 48, writeBindingMask: (1u << 6) | (1u << 7) | (1u << 8));
         _pGqaDecodeB = _vk.LoadEmbedded("gemma4_gqa_decode_batch", 4, 36, writeBindingMask: 1u << 3);
 
@@ -414,7 +429,7 @@ public sealed unsafe class Gemma4VulkanModel : VulkanRunnerBase
         _bGate = _vk.AllocDeviceOnly((long)_batchMax * _ffnDim * 4);
         _bUp = _vk.AllocDeviceOnly((long)_batchMax * _ffnDim * 4);
         _bMlpOut = _vk.AllocDeviceOnly((long)_batchMax * _E * 4);
-        if (_enableVkQ8Gemm && _pQuantQ8_1 != null && _ctx.HasCooperativeMatrixInt8Rdna3)
+        if ((_enableVkQ8Gemm || _enableVkQ8Gemv) && _pQuantQ8_1 != null && (_ctx.HasCooperativeMatrixInt8Rdna3 || _ctx.SupportsIntegerDotProduct))
         {
             (_bQ8Q, _bQ8D) = AllocQ8Pair((long)_batchMax * Math.Max(_E, Math.Max(_maxQDim, _ffnDim)));
             _bNormQ8Set = _vk.MakeSet(_pQuantQ8_1, _bNorm, _bQ8Q, _bQ8D);
@@ -459,7 +474,8 @@ public sealed unsafe class Gemma4VulkanModel : VulkanRunnerBase
             _bMoeAct = _vk.AllocDeviceOnly((long)maxPairs * _moeF * 4);
             _bMoeDown = _vk.AllocDeviceOnly((long)maxPairs * _E * 4);
             _bMoeOut = _vk.AllocDeviceOnly((long)_batchMax * _E * 4);
-            if (_enableVkQ8Gemm && _pQuantQ8_1 != null && _ctx.HasCooperativeMatrixInt8Rdna3)
+            if (_pQuantQ8_1 != null && (_enableVkQ8Gemm || _enableVkQ8Gemv) &&
+                (_ctx.HasCooperativeMatrixInt8Rdna3 || _ctx.SupportsIntegerDotProduct))
             {
                 (_bMoeQ8Q, _bMoeQ8D) = AllocQ8Pair(Math.Max((long)_batchMax * _E, (long)maxPairs * Math.Max(_moeF, 1)));
                 _bMoeNormQ8Set = _vk.MakeSet(_pQuantQ8_1, _bMoeNorm, _bMoeQ8Q, _bMoeQ8D);
@@ -476,10 +492,10 @@ public sealed unsafe class Gemma4VulkanModel : VulkanRunnerBase
         foreach (var m in _batchLayers)
         {
             m.AttnNormSet = _vk.MakeSet(_pRmsNorm, _bX, m.AttnNorm, _bNorm);
-            m.NeedsQ8AttnIn = CanUseQ8Wmma(m.QType, _E) || CanUseQ8Wmma(m.KType, _E) || (m.VW != null && CanUseQ8Wmma(m.VType, _E));
-            m.NeedsQ8AttnOut = CanUseQ8Wmma(m.AttnOutType, m.QDim);
-            m.NeedsQ8FfnIn = CanUseQ8Wmma(m.GateType, _E) || CanUseQ8Wmma(m.UpType, _E);
-            m.NeedsQ8FfnDown = CanUseQ8Wmma(m.DownType, _ffnDim);
+            m.NeedsQ8AttnIn = CanUseQ8BatchGemm(m.QType, _E) || CanUseQ8BatchGemm(m.KType, _E) || (m.VW != null && CanUseQ8BatchGemm(m.VType, _E));
+            m.NeedsQ8AttnOut = CanUseQ8BatchGemm(m.AttnOutType, m.QDim);
+            m.NeedsQ8FfnIn = CanUseQ8BatchGemm(m.GateType, _E) || CanUseQ8BatchGemm(m.UpType, _E);
+            m.NeedsQ8FfnDown = CanUseQ8BatchGemm(m.DownType, _ffnDim);
             m.QSet = MakeQmmSet(m.QType, m.QW, _bNorm, _bQ, _bQ8Q, _bQ8D);
             m.KSet = MakeQmmSet(m.KType, m.KW, _bNorm, _bK, _bQ8Q, _bQ8D);
             if (m.VW != null) m.VSet = MakeQmmSet(m.VType, m.VW, _bNorm, _bV, _bQ8Q, _bQ8D);
@@ -500,9 +516,9 @@ public sealed unsafe class Gemma4VulkanModel : VulkanRunnerBase
                 m.MoePreNorm2Set = _vk.MakeSet(_pRmsNorm, _bX, m.FfnPreNorm2!, _bMoeNorm!);
                 m.RouterScaleSet = _vk.MakeSet(_pRmsNorm, _bX, m.RouterScale!, _bRouterIn!);
                 m.RouterSet = _vk.MakeSet(_pF32Mm!, m.Router!, _bRouterIn!, _bRouterLogits!);
-                m.NeedsQ8MoeUp = (m.GateUpE != null && CanUseMoeQ8Wmma(m.GateUpExpsType, _E)) ||
-                                 (m.GateE != null && (CanUseMoeQ8Wmma(m.GateExpsType, _E) || CanUseMoeQ8Wmma(m.UpExpsType, _E)));
-                m.NeedsQ8MoeDown = CanUseMoeQ8Wmma(m.DownExpsType, _moeF);
+                m.NeedsQ8MoeUp = (m.GateUpE != null && CanUseMoeQ8Batch(m.GateUpExpsType, _E)) ||
+                                 (m.GateE != null && (CanUseMoeQ8Batch(m.GateExpsType, _E) || CanUseMoeQ8Batch(m.UpExpsType, _E)));
+                m.NeedsQ8MoeDown = CanUseMoeQ8Batch(m.DownExpsType, _moeF);
                 if (m.GateUpE != null)
                     m.GateUpExpSet = MakeMoeGroupedQ8Set(m.GateUpExpsType, _bMoeQ8Q, _bMoeQ8D, m.GateUpE, _bMoeNorm!, _bMoeFused!, _bSortedPairs!, _bSortedToks!, _bGroupExpert!, _bGroupStart!, _bGroupCount!, _bGroupMeta!);
                 else
@@ -561,10 +577,12 @@ public sealed unsafe class Gemma4VulkanModel : VulkanRunnerBase
             uint pairCount = (uint)(b * _topK);
             uint maxGroups = (uint)Math.Min((int)pairCount, Math.Max(1, _nExp));
 
-            foreach (var m in _batchLayers)
+            for (int li = 0; li < _batchLayers.Count; li++)
             {
+                var m = _batchLayers[li];
                 _vk.Dispatch(_pRmsNorm, m.AttnNormSet, [(uint)_E, (uint)b, epsBits], (uint)b);
-                if (b >= 16 && m.NeedsQ8AttnIn) DispatchQuantQ8(_bNormQ8Set, _E, b);
+                if (NeedsQ8Batch(m.QType, _E, b) || NeedsQ8Batch(m.KType, _E, b) || (m.VW != null && NeedsQ8Batch(m.VType, _E, b)))
+                    DispatchQuantQ8(_bNormQ8Set, _E, b);
                 DispatchQmm(m.QType, m.QSet, _E, m.QDim, b);
                 DispatchQmm(m.KType, m.KSet, _E, m.KvDim, b);
                 if (m.VW != null) DispatchQmm(m.VType, m.VSet, _E, m.KvDim, b);
@@ -576,17 +594,18 @@ public sealed unsafe class Gemma4VulkanModel : VulkanRunnerBase
                     [(uint)chunkPos, (uint)_nQ, (uint)m.HeadsKv, (uint)_maxSeqLen, (uint)m.HeadDim, m.SlidingWindow, attnScaleBits, softcapBits, (uint)b],
                     (uint)_nQ, (uint)b);
 
-                if (b >= 16 && m.NeedsQ8AttnOut) DispatchQuantQ8(_bAttnQ8Set, m.QDim, b);
+                if (NeedsQ8Batch(m.AttnOutType, m.QDim, b)) DispatchQuantQ8(_bAttnQ8Set, m.QDim, b);
                 DispatchQmm(m.AttnOutType, m.AttnOutSet, m.QDim, _E, b);
                 if (m.AttnPostNorm != null) _vk.Dispatch(_pRmsNorm, m.AttnPostNormSet, [(uint)_E, (uint)b, epsBits], (uint)b);
                 _vk.Dispatch(_pAdd, _bAddProjSet, [(uint)(b * _E)], gxBE);
 
                 _vk.Dispatch(_pRmsNorm, m.FfnNormSet, [(uint)_E, (uint)b, epsBits], (uint)b);
-                if (b >= 16 && m.NeedsQ8FfnIn) DispatchQuantQ8(_bNormQ8Set, _E, b);
+                if (NeedsQ8Batch(m.GateType, _E, b) || NeedsQ8Batch(m.UpType, _E, b))
+                    DispatchQuantQ8(_bNormQ8Set, _E, b);
                 DispatchQmm(m.GateType, m.GateSet, _E, _ffnDim, b);
                 DispatchQmm(m.UpType, m.UpSet, _E, _ffnDim, b);
                 _vk.Dispatch(_pGeGlu, _bGegluSet, [(uint)(b * _ffnDim)], gxFfn);
-                if (b >= 16 && m.NeedsQ8FfnDown) DispatchQuantQ8(_bGateQ8Set, _ffnDim, b);
+                if (NeedsQ8Batch(m.DownType, _ffnDim, b)) DispatchQuantQ8(_bGateQ8Set, _ffnDim, b);
                 DispatchQmm(m.DownType, m.DownSet, _ffnDim, _E, b);
                 if (m.FfnPostNorm1 != null) _vk.Dispatch(_pRmsNorm, m.FfnPostNorm1Set, [(uint)_E, (uint)b, epsBits], (uint)b);
 
@@ -598,21 +617,21 @@ public sealed unsafe class Gemma4VulkanModel : VulkanRunnerBase
                     _vk.Dispatch(_pTopkB!, _bTopkSet, [(uint)_nExp, (uint)_topK, 1u], (uint)b);
                     _vk.Dispatch(_pMoeGroup!, _bMoeGroupSet, [pairCount, (uint)_topK], 1u);
 
-                    if (pairCount >= 32u && m.NeedsQ8MoeUp) DispatchQuantQ8(_bMoeNormQ8Set, _E, b);
+                    if (pairCount >= 8u && m.NeedsQ8MoeUp) DispatchQuantQ8(_bMoeNormQ8Set, _E, b);
                     if (m.GateUpE != null)
                     {
-                        DispatchMoeGrouped(m.GateUpExpsType, m.GateUpExpSet, _E, 2 * _moeF, m.GateUpSlice, 0u, maxGroups, pairCount);
+                        DispatchMoeGrouped(m.GateUpExpsType, m.GateUpExpSet, _E, 2 * _moeF, m.GateUpSlice, 0u, maxGroups, pairCount, (uint)_nExp);
                         _vk.Dispatch(_pMoeGeglu!, _bMoeGegluSet, [(uint)_moeF, pairCount], (uint)((pairCount * (uint)_moeF + 255u) / 256u));
                     }
                     else
                     {
-                        DispatchMoeGrouped(m.GateExpsType, m.GateExpSet, _E, _moeF, m.GateSlice, 0u, maxGroups, pairCount);
-                        DispatchMoeGrouped(m.UpExpsType, m.UpExpSet, _E, _moeF, m.UpSlice, 0u, maxGroups, pairCount);
+                        DispatchMoeGrouped(m.GateExpsType, m.GateExpSet, _E, _moeF, m.GateSlice, 0u, maxGroups, pairCount, (uint)_nExp);
+                        DispatchMoeGrouped(m.UpExpsType, m.UpExpSet, _E, _moeF, m.UpSlice, 0u, maxGroups, pairCount, (uint)_nExp);
                         _vk.Dispatch(_pGeGlu, _bMoeSplitGegluSet, [pairCount * (uint)_moeF], (uint)((pairCount * (uint)_moeF + 255u) / 256u));
                     }
 
-                    if (pairCount >= 32u && m.NeedsQ8MoeDown) DispatchQuantQ8(_bMoeActQ8Set, _moeF, (int)pairCount);
-                    DispatchMoeGrouped(m.DownExpsType, m.DownExpSet, _moeF, _E, m.DownSlice, 1u, maxGroups, pairCount);
+                    if (pairCount >= 8u && m.NeedsQ8MoeDown) DispatchQuantQ8(_bMoeActQ8Set, _moeF, (int)pairCount);
+                    DispatchMoeGrouped(m.DownExpsType, m.DownExpSet, _moeF, _E, m.DownSlice, 1u, maxGroups, pairCount, (uint)_nExp);
                     _vk.Dispatch(_pMoeCombB!, m.MoeCombSet, [(uint)_E, (uint)_topK, m.HasDownScale, (uint)b], (uint)((_E + 255) / 256), (uint)b);
                     if (m.FfnPostNorm2 != null) _vk.Dispatch(_pRmsNorm, m.FfnPostNorm2Set, [(uint)_E, (uint)b, epsBits], (uint)b);
                     _vk.Dispatch(_pAdd, _bAddMoeSet, [(uint)(b * _E)], gxBE);
@@ -622,6 +641,14 @@ public sealed unsafe class Gemma4VulkanModel : VulkanRunnerBase
                 _vk.Dispatch(_pAdd, _bAddMlpSet, [(uint)(b * _E)], gxBE);
                 if (m.HasLayerOutputScale)
                     _vk.Dispatch(_pScale, _bLayerScaleSet, [(uint)(b * _E), 0u, FBits(m.LayerOutputScale)], gxBE);
+
+                bool needFlush = (b >= 32 && ((li + 1) % 4 == 0)) ||
+                                 (_batchLayers.Count >= 30 && b >= 16 && ((li + 1) % 6 == 0));
+                if (needFlush && li + 1 < _batchLayers.Count)
+                {
+                    _vk.SubmitAndWait();
+                    _vk.Begin();
+                }
             }
 
             if (isLastChunk && computeLogits)

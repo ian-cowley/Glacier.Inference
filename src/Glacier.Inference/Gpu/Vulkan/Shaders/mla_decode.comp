@@ -1,27 +1,174 @@
 #version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
 // MLA attention decode for one token, one workgroup per Q head (kDim <= 256, vDim <= 256).
-layout(local_size_x = 256) in;
+// Zero-barrier Wave32 (4-subgroup split-KV) and Wave64 (2-subgroup split-KV) online FlashAttention fast paths.
+layout(local_size_x = 128) in;
 layout(std430, binding = 0) readonly buffer QO { float qOut[]; };    // [nQ][kDim]
 layout(std430, binding = 1) readonly buffer KC { float kCache[]; };  // [nQ][maxSeq][kDim]
 layout(std430, binding = 2) readonly buffer VC { float vCache[]; };  // [nQ][maxSeq][vDim]
 layout(std430, binding = 3) writeonly buffer AO { float outBuf[]; }; // [nQ][vDim]
 layout(push_constant) uniform PC { uint seqLen; uint nQ; uint maxSeq; uint kDim; uint vDim; float scale; } pc;
-shared float red[256];
+shared float red[128];
+shared float sM[4];
+shared float sL[4];
+shared float sOut[4][256];
 
 void main() {
     uint h = gl_WorkGroupID.x;
     uint d = gl_LocalInvocationID.x;
     uint kBase = h * pc.maxSeq * pc.kDim;
     uint vBase = h * pc.maxSeq * pc.vDim;
-    float qv = (d < pc.kDim) ? (qOut[h * pc.kDim + d] * pc.scale) : 0.0;
+    uint qBase = h * pc.kDim;
+    uint oBase = h * pc.vDim;
+
+    if (gl_SubgroupSize == 32u && (pc.kDim & 3u) == 0u && (pc.vDim & 3u) == 0u && pc.kDim <= 256u && pc.vDim <= 256u) {
+        uint sg = gl_SubgroupID;
+        uint lane = gl_SubgroupInvocationID;
+        uint d0 = lane * 4u;
+        uint d1 = d0 + 128u;
+        bool hasK0 = d0 < pc.kDim;
+        bool hasK1 = d1 < pc.kDim;
+        bool hasV0 = d0 < pc.vDim;
+        bool hasV1 = d1 < pc.vDim;
+        float log2Scale = pc.scale * 1.4426950408889634;
+        vec4 qv0 = hasK0 ? vec4(qOut[qBase + d0], qOut[qBase + d0 + 1u], qOut[qBase + d0 + 2u], qOut[qBase + d0 + 3u]) * log2Scale : vec4(0.0);
+        vec4 qv1 = hasK1 ? vec4(qOut[qBase + d1], qOut[qBase + d1 + 1u], qOut[qBase + d1 + 2u], qOut[qBase + d1 + 3u]) * log2Scale : vec4(0.0);
+
+        float m = -3.4e38;
+        float l = 0.0;
+        vec4 acc0 = vec4(0.0);
+        vec4 acc1 = vec4(0.0);
+        for (uint t = sg; t < pc.seqLen; t += 4u) {
+            uint rowKBase = kBase + t * pc.kDim;
+            float part = 0.0;
+            if (hasK0) {
+                vec4 k0 = vec4(kCache[rowKBase + d0], kCache[rowKBase + d0 + 1u], kCache[rowKBase + d0 + 2u], kCache[rowKBase + d0 + 3u]);
+                part += dot(qv0, k0);
+            }
+            if (hasK1) {
+                vec4 k1 = vec4(kCache[rowKBase + d1], kCache[rowKBase + d1 + 1u], kCache[rowKBase + d1 + 2u], kCache[rowKBase + d1 + 3u]);
+                part += dot(qv1, k1);
+            }
+            float s = subgroupAdd(part);
+
+            float mNew = max(m, s);
+            float alpha = exp2(m - mNew);
+            float p = exp2(s - mNew);
+            l = l * alpha + p;
+            uint rowVBase = vBase + t * pc.vDim;
+            if (hasV0) {
+                vec4 v0 = vec4(vCache[rowVBase + d0], vCache[rowVBase + d0 + 1u], vCache[rowVBase + d0 + 2u], vCache[rowVBase + d0 + 3u]);
+                acc0 = acc0 * alpha + p * v0;
+            }
+            if (hasV1) {
+                vec4 v1 = vec4(vCache[rowVBase + d1], vCache[rowVBase + d1 + 1u], vCache[rowVBase + d1 + 2u], vCache[rowVBase + d1 + 3u]);
+                acc1 = acc1 * alpha + p * v1;
+            }
+            m = mNew;
+        }
+        if (lane == 0u) {
+            sM[sg] = m;
+            sL[sg] = l;
+        }
+        if (hasV0) {
+            sOut[sg][d0 + 0u] = acc0.x;
+            sOut[sg][d0 + 1u] = acc0.y;
+            sOut[sg][d0 + 2u] = acc0.z;
+            sOut[sg][d0 + 3u] = acc0.w;
+        }
+        if (hasV1) {
+            sOut[sg][d1 + 0u] = acc1.x;
+            sOut[sg][d1 + 1u] = acc1.y;
+            sOut[sg][d1 + 2u] = acc1.z;
+            sOut[sg][d1 + 3u] = acc1.w;
+        }
+        barrier();
+
+        float mMax = max(max(sM[0], sM[1]), max(sM[2], sM[3]));
+        float sc0 = sL[0] > 0.0 ? exp2(sM[0] - mMax) : 0.0;
+        float sc1 = sL[1] > 0.0 ? exp2(sM[1] - mMax) : 0.0;
+        float sc2 = sL[2] > 0.0 ? exp2(sM[2] - mMax) : 0.0;
+        float sc3 = sL[3] > 0.0 ? exp2(sM[3] - mMax) : 0.0;
+        float invL = 1.0 / (sL[0] * sc0 + sL[1] * sc1 + sL[2] * sc2 + sL[3] * sc3);
+        for (uint idx = d; idx < pc.vDim; idx += 128u) {
+            outBuf[oBase + idx] = (sc0 * sOut[0][idx] + sc1 * sOut[1][idx] + sc2 * sOut[2][idx] + sc3 * sOut[3][idx]) * invL;
+        }
+        return;
+    }
+
+    if (gl_SubgroupSize == 64u && (pc.kDim & 3u) == 0u && (pc.vDim & 3u) == 0u && pc.kDim <= 256u && pc.vDim <= 256u) {
+        uint sg = gl_SubgroupID;
+        uint lane = gl_SubgroupInvocationID;
+        uint d0 = lane * 4u;
+        bool hasK = d0 < pc.kDim;
+        bool hasV = d0 < pc.vDim;
+        float log2Scale = pc.scale * 1.4426950408889634;
+        vec4 qv0 = hasK ? vec4(qOut[qBase + d0], qOut[qBase + d0 + 1u], qOut[qBase + d0 + 2u], qOut[qBase + d0 + 3u]) * log2Scale : vec4(0.0);
+
+        float m = -3.4e38;
+        float l = 0.0;
+        vec4 acc0 = vec4(0.0);
+        for (uint t = sg; t < pc.seqLen; t += 2u) {
+            uint rowKBase = kBase + t * pc.kDim;
+            float part = 0.0;
+            if (hasK) {
+                vec4 k0 = vec4(kCache[rowKBase + d0], kCache[rowKBase + d0 + 1u], kCache[rowKBase + d0 + 2u], kCache[rowKBase + d0 + 3u]);
+                part = dot(qv0, k0);
+            }
+            float s = subgroupAdd(part);
+
+            float mNew = max(m, s);
+            float alpha = exp2(m - mNew);
+            float p = exp2(s - mNew);
+            l = l * alpha + p;
+            if (hasV) {
+                uint rowVBase = vBase + t * pc.vDim;
+                vec4 v0 = vec4(vCache[rowVBase + d0], vCache[rowVBase + d0 + 1u], vCache[rowVBase + d0 + 2u], vCache[rowVBase + d0 + 3u]);
+                acc0 = acc0 * alpha + p * v0;
+            }
+            m = mNew;
+        }
+        if (lane == 0u) {
+            sM[sg] = m;
+            sL[sg] = l;
+        }
+        if (hasV) {
+            sOut[sg][d0 + 0u] = acc0.x;
+            sOut[sg][d0 + 1u] = acc0.y;
+            sOut[sg][d0 + 2u] = acc0.z;
+            sOut[sg][d0 + 3u] = acc0.w;
+        }
+        barrier();
+
+        float mMax = max(sM[0], sM[1]);
+        float sc0 = sL[0] > 0.0 ? exp2(sM[0] - mMax) : 0.0;
+        float sc1 = sL[1] > 0.0 ? exp2(sM[1] - mMax) : 0.0;
+        float invL = 1.0 / (sL[0] * sc0 + sL[1] * sc1);
+        for (uint idx = d; idx < pc.vDim; idx += 128u) {
+            outBuf[oBase + idx] = (sc0 * sOut[0][idx] + sc1 * sOut[1][idx]) * invL;
+        }
+        return;
+    }
+
+    uint d0 = d;
+    uint d1 = d + 128u;
+    bool hasK0 = d0 < pc.kDim;
+    bool hasK1 = d1 < pc.kDim;
+    bool hasV0 = d0 < pc.vDim;
+    bool hasV1 = d1 < pc.vDim;
+    float qv0 = hasK0 ? (qOut[qBase + d0] * pc.scale) : 0.0;
+    float qv1 = hasK1 ? (qOut[qBase + d1] * pc.scale) : 0.0;
 
     float m = -1e30;
     float l = 0.0;
-    float acc = 0.0;
+    float acc0 = 0.0;
+    float acc1 = 0.0;
     for (uint t = 0u; t < pc.seqLen; t++) {
-        red[d] = (d < pc.kDim) ? (qv * kCache[kBase + t * pc.kDim + d]) : 0.0;
+        uint rowKBase = kBase + t * pc.kDim;
+        red[d] = (hasK0 ? (qv0 * kCache[rowKBase + d0]) : 0.0) + (hasK1 ? (qv1 * kCache[rowKBase + d1]) : 0.0);
         barrier();
-        for (uint o = 128u; o > 0u; o >>= 1) { if (d < o) red[d] += red[d + o]; barrier(); }
+        for (uint o = 64u; o > 0u; o >>= 1) { if (d < o) red[d] += red[d + o]; barrier(); }
         float s = red[0];
         barrier();
 
@@ -29,9 +176,11 @@ void main() {
         float alpha = exp(m - mNew);
         float p = exp(s - mNew);
         l = l * alpha + p;
-        acc = acc * alpha + ((d < pc.vDim) ? (p * vCache[vBase + t * pc.vDim + d]) : 0.0);
+        uint rowVBase = vBase + t * pc.vDim;
+        acc0 = acc0 * alpha + (hasV0 ? (p * vCache[rowVBase + d0]) : 0.0);
+        acc1 = acc1 * alpha + (hasV1 ? (p * vCache[rowVBase + d1]) : 0.0);
         m = mNew;
     }
-    if (d < pc.vDim)
-        outBuf[h * pc.vDim + d] = acc / l;
+    if (hasV0) outBuf[oBase + d0] = acc0 / l;
+    if (hasV1) outBuf[oBase + d1] = acc1 / l;
 }

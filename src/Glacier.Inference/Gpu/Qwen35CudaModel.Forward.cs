@@ -1,8 +1,10 @@
 namespace Glacier.Inference.Gpu;
 
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Threading.Tasks;
 using Glacier.Inference.Diagnostics;
 using Glacier.Inference.Engine;
 using Glacier.Inference.Gguf;
@@ -372,7 +374,7 @@ public sealed unsafe partial class Qwen35CudaModel
             _bQ81Q = Alloc((long)_batchMax * _maxLayerK);
             _bQ81DS = Alloc((long)_batchMax * ((_maxLayerK + 31) >> 5) * 8L);
         }
-        _hostEmbBatch = new float[(long)_batchMax * _dim];
+        _hostEmbBatch = GC.AllocateArray<float>((int)((long)_batchMax * _dim), pinned: true);
     }
 
     private void EnsureVerifyBuffers()
@@ -414,14 +416,34 @@ public sealed unsafe partial class Qwen35CudaModel
                 off += (long)_layers[l].ConvStateBytes + (long)_layers[l].RecStateBytes;
             }
 
-            ulong neededBytes = (ulong)MaxVerifySlots * (ulong)snapBytes;
+            (int Slots, ulong HeadroomBytes)[] candidates =
+            [
+                (MaxVerifySlots, 256UL * 1024 * 1024),
+                (5, 96UL * 1024 * 1024),
+                (4, 64UL * 1024 * 1024),
+            ];
+            int chosenSlots = 0;
+            ulong chosenBytes = 0;
             var (freeBytes, _) = _ctx.GetMemoryInfo();
-            if (freeBytes >= neededBytes + 256UL * 1024 * 1024)
+            foreach (var (cand, headroom) in candidates)
+            {
+                if (cand > MaxVerifySlots) continue;
+                ulong candBytes = (ulong)cand * (ulong)snapBytes;
+                if (freeBytes >= candBytes + headroom)
+                {
+                    chosenSlots = cand;
+                    chosenBytes = candBytes;
+                    break;
+                }
+            }
+
+            if (chosenSlots > 0)
             {
                 _verifySnapshotsInVram = true;
-                _verifyConvDeviceSlots = new IntPtr[MaxVerifySlots][];
-                _verifyRecDeviceSlots = new IntPtr[MaxVerifySlots][];
-                for (int s = 0; s < MaxVerifySlots; s++)
+                _verifyDeviceSlotCount = chosenSlots;
+                _verifyConvDeviceSlots = new IntPtr[chosenSlots][];
+                _verifyRecDeviceSlots = new IntPtr[chosenSlots][];
+                for (int s = 0; s < chosenSlots; s++)
                 {
                     _verifyConvDeviceSlots[s] = new IntPtr[_layers.Length];
                     _verifyRecDeviceSlots[s] = new IntPtr[_layers.Length];
@@ -432,17 +454,19 @@ public sealed unsafe partial class Qwen35CudaModel
                         _verifyRecDeviceSlots[s][l] = Alloc((long)_layers[l].RecStateBytes);
                     }
                 }
-                GlacierDiagnostics.LogInformation($"[CUDA SpecVerify] Allocated {MaxVerifySlots} device VRAM snapshot slots ({neededBytes / (1024.0 * 1024.0):F1} MiB; free={freeBytes / (1024.0 * 1024.0):F1} MiB).");
+                GlacierDiagnostics.LogInformation($"[CUDA SpecVerify] Allocated {chosenSlots} device VRAM snapshot slots ({chosenBytes / (1024.0 * 1024.0):F1} MiB; free={freeBytes / (1024.0 * 1024.0):F1} MiB).");
             }
             else
             {
+                ulong neededBytes = (ulong)MaxVerifySlots * (ulong)snapBytes;
                 _verifySnapshotsInVram = false;
+                _verifyDeviceSlotCount = 0;
                 _verifyPinnedSlots = new IntPtr[MaxVerifySlots];
                 for (int s = 0; s < MaxVerifySlots; s++)
                 {
                     _ctx.Check(_ctx.MemHostAlloc(out _verifyPinnedSlots[s], (nuint)snapBytes, 0), "cuMemHostAlloc(verify_snap)");
                 }
-                GlacierDiagnostics.LogInformation($"[CUDA SpecVerify] Free VRAM {freeBytes / (1024.0 * 1024.0):F1} MiB < needed {neededBytes / (1024.0 * 1024.0):F1} MiB + 256 MiB headroom; using {MaxVerifySlots} page-locked host DMA slots.");
+                GlacierDiagnostics.LogInformation($"[CUDA SpecVerify] Free VRAM {freeBytes / (1024.0 * 1024.0):F1} MiB < needed {((ulong)4 * (ulong)snapBytes) / (1024.0 * 1024.0):F1} MiB + 64 MiB headroom; using {MaxVerifySlots} page-locked host DMA slots (8-slot target={neededBytes / (1024.0 * 1024.0):F1} MiB).");
             }
         }
     }
@@ -481,7 +505,7 @@ public sealed unsafe partial class Qwen35CudaModel
     }
 
     private bool CanUseVerifyGraph(int b) =>
-        b >= 2 && b <= MaxVerifySlots && StateSnapshotBytes > 0 && _verifySnapshotsInVram &&
+        b >= 2 && b <= _verifyDeviceSlotCount && StateSnapshotBytes > 0 && _verifySnapshotsInVram &&
         _fnConvBSnap != IntPtr.Zero && _fnRecBSnap != IntPtr.Zero &&
         (_useQ8Kv
             ? (_fnPrepBQ8Dpos != IntPtr.Zero && _fnDecBQ8Dpos != IntPtr.Zero)
@@ -570,7 +594,7 @@ public sealed unsafe partial class Qwen35CudaModel
         float freqBase = _w.RopeFreqBase;
         IntPtr* a = stackalloc IntPtr[19];
 
-        bool canFusedSnap = captureAnySnap && _verifySnapshotsInVram && b > 1 && b <= MaxVerifySlots &&
+        bool canFusedSnap = captureAnySnap && _verifySnapshotsInVram && b > 1 && b <= _verifyDeviceSlotCount &&
                             _fnConvBSnap != IntPtr.Zero && _fnRecBSnap != IntPtr.Zero &&
                             (perStepSnapshots == null || perStepSnapshots.Length <= 7 || perStepSnapshots[7] == null);
 
@@ -590,13 +614,13 @@ public sealed unsafe partial class Qwen35CudaModel
 
                 if (canFusedSnap)
                 {
-                    IntPtr cs0 = (perStepSnapshots != null ? (0 < perStepSnapshots.Length && perStepSnapshots[0] != null) : 0 < b - 1) ? _verifyConvDeviceSlots![0][l] : IntPtr.Zero;
-                    IntPtr cs1 = (perStepSnapshots != null ? (1 < perStepSnapshots.Length && perStepSnapshots[1] != null) : 1 < b - 1) ? _verifyConvDeviceSlots![1][l] : IntPtr.Zero;
-                    IntPtr cs2 = (perStepSnapshots != null ? (2 < perStepSnapshots.Length && perStepSnapshots[2] != null) : 2 < b - 1) ? _verifyConvDeviceSlots![2][l] : IntPtr.Zero;
-                    IntPtr cs3 = (perStepSnapshots != null ? (3 < perStepSnapshots.Length && perStepSnapshots[3] != null) : 3 < b - 1) ? _verifyConvDeviceSlots![3][l] : IntPtr.Zero;
-                    IntPtr cs4 = (perStepSnapshots != null ? (4 < perStepSnapshots.Length && perStepSnapshots[4] != null) : 4 < b - 1) ? _verifyConvDeviceSlots![4][l] : IntPtr.Zero;
-                    IntPtr cs5 = (perStepSnapshots != null ? (5 < perStepSnapshots.Length && perStepSnapshots[5] != null) : 5 < b - 1) ? _verifyConvDeviceSlots![5][l] : IntPtr.Zero;
-                    IntPtr cs6 = (perStepSnapshots != null ? (6 < perStepSnapshots.Length && perStepSnapshots[6] != null) : 6 < b - 1) ? _verifyConvDeviceSlots![6][l] : IntPtr.Zero;
+                    IntPtr cs0 = (_verifyDeviceSlotCount > 0 && (perStepSnapshots != null ? (0 < perStepSnapshots.Length && perStepSnapshots[0] != null) : 0 < b - 1)) ? _verifyConvDeviceSlots![0][l] : IntPtr.Zero;
+                    IntPtr cs1 = (_verifyDeviceSlotCount > 1 && (perStepSnapshots != null ? (1 < perStepSnapshots.Length && perStepSnapshots[1] != null) : 1 < b - 1)) ? _verifyConvDeviceSlots![1][l] : IntPtr.Zero;
+                    IntPtr cs2 = (_verifyDeviceSlotCount > 2 && (perStepSnapshots != null ? (2 < perStepSnapshots.Length && perStepSnapshots[2] != null) : 2 < b - 1)) ? _verifyConvDeviceSlots![2][l] : IntPtr.Zero;
+                    IntPtr cs3 = (_verifyDeviceSlotCount > 3 && (perStepSnapshots != null ? (3 < perStepSnapshots.Length && perStepSnapshots[3] != null) : 3 < b - 1)) ? _verifyConvDeviceSlots![3][l] : IntPtr.Zero;
+                    IntPtr cs4 = (_verifyDeviceSlotCount > 4 && (perStepSnapshots != null ? (4 < perStepSnapshots.Length && perStepSnapshots[4] != null) : 4 < b - 1)) ? _verifyConvDeviceSlots![4][l] : IntPtr.Zero;
+                    IntPtr cs5 = (_verifyDeviceSlotCount > 5 && (perStepSnapshots != null ? (5 < perStepSnapshots.Length && perStepSnapshots[5] != null) : 5 < b - 1)) ? _verifyConvDeviceSlots![5][l] : IntPtr.Zero;
+                    IntPtr cs6 = (_verifyDeviceSlotCount > 6 && (perStepSnapshots != null ? (6 < perStepSnapshots.Length && perStepSnapshots[6] != null) : 6 < b - 1)) ? _verifyConvDeviceSlots![6][l] : IntPtr.Zero;
                     {
                         IntPtr qkv = _bQkv, cw = L.ConvW, cs = L.ConvState, co = _bConvOut;
                         int ch = _ch, rows = b;
@@ -839,6 +863,31 @@ public sealed unsafe partial class Qwen35CudaModel
         }
     }
 
+    private void PrepareBatchEmbeddings(ReadOnlySpan<int> tokens)
+    {
+        int b = tokens.Length;
+        for (int t = 0; t < b; t++)
+        {
+            if ((uint)tokens[t] >= (uint)_vocab)
+                throw new ArgumentOutOfRangeException(nameof(tokens), "Token id outside vocabulary.");
+        }
+        if (b >= 8 && GgufTypes.IsTrellis(_w.EmbdType))
+        {
+            int[] tokArr = ArrayPool<int>.Shared.Rent(b);
+            tokens.CopyTo(tokArr);
+            Parallel.For(0, b, t =>
+            {
+                ExtractAndRotateEmbedding(_w.EmbdType, _w.EmbdWeight, tokArr[t], _hostEmbBatch!.AsSpan(t * _dim, _dim), checkInverse: true);
+            });
+            ArrayPool<int>.Shared.Return(tokArr);
+        }
+        else
+        {
+            for (int t = 0; t < b; t++)
+                ExtractAndRotateEmbedding(_w.EmbdType, _w.EmbdWeight, tokens[t], _hostEmbBatch!.AsSpan(t * _dim, _dim), checkInverse: true);
+        }
+    }
+
     private void ExecuteBatchCore(
         ReadOnlySpan<int> tokens,
         int startPos,
@@ -859,8 +908,9 @@ public sealed unsafe partial class Qwen35CudaModel
             EnsureBatchBuffers();
 
         bool captureAnySnap = (captureDeviceSnapshots || perStepSnapshots != null) && StateSnapshotBytes > 0;
-        if (captureAnySnap && tokens.Length > MaxVerifySlots)
-            throw new ArgumentOutOfRangeException(nameof(tokens), tokens.Length, $"Snapshot-capturing batch length exceeds MaxVerifySlots ({MaxVerifySlots}).");
+        int maxSnapSlots = _verifySnapshotsInVram ? _verifyDeviceSlotCount : MaxVerifySlots;
+        if (captureAnySnap && tokens.Length > maxSnapSlots)
+            throw new ArgumentOutOfRangeException(nameof(tokens), tokens.Length, $"Snapshot-capturing batch length exceeds maxSnapSlots ({maxSnapSlots}).");
 
         IntPtr* a = stackalloc IntPtr[4];
 
@@ -871,15 +921,9 @@ public sealed unsafe partial class Qwen35CudaModel
             bool isLastChunk = (offset + b) == tokens.Length;
             var chunkTokens = tokens.Slice(offset, b);
 
-            for (int t = 0; t < b; t++)
-            {
-                int tok = chunkTokens[t];
-                if ((uint)tok >= (uint)_vocab)
-                    throw new ArgumentOutOfRangeException(nameof(tokens), "Token id outside vocabulary.");
-                ExtractAndRotateEmbedding(_w.EmbdType, _w.EmbdWeight, tok, _hostEmbBatch!.AsSpan(t * _dim, _dim), checkInverse: true);
-            }
+            PrepareBatchEmbeddings(chunkTokens);
             fixed (float* pEmbAll = _hostEmbBatch)
-                _ctx.Check(_ctx.MemcpyHtoD(_bX, (IntPtr)pEmbAll, (nuint)((long)b * _dim * 4)), "HtoD(emb_batch)");
+                _ctx.Check(_ctx.MemcpyHtoDAsync(_bX, (IntPtr)pEmbAll, (nuint)((long)b * _dim * 4), _stream), "HtoD(emb_batch)");
 
             if (_layers.Length > 0)
                 LaunchRms(_bX, _layers[0].AttnNorm, _bNorm, _dim, b);

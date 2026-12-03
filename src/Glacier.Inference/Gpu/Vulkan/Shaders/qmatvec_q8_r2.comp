@@ -1,0 +1,480 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_KHR_shader_subgroup_shuffle_relative : enable
+
+// Wave32 low-VGPR 128-bit coalesced pre-quantized Q8_1 dotPacked4x8EXT GEMV for RDNA2 (Radeon 680M):
+//   - 4 Wave32/WG x 2 rows/wave = 8 rows/WG (128 threads/WG, ~28-32 VGPRs, zero LDS, zero barriers).
+//   - Q4_K / Q5_K: 16B-aligned uvec4 weight/activation streaming across 4 superblocks in parallel.
+//   - Q6_K: 2 coalesced uint loads per superblock + subgroupShuffleDown byte realignment in registers.
+// Compile with -DQTYPE=0,1,2,3,9,12 via vulkan1.3 (requiredSubgroupSize: 32); add -DMOE for indexed-expert variant.
+// Dispatch: gx = min((N + 7) / 8, 32768), gy = ((N + 7) / 8 + 32767) / 32768 (or topK for MOE), gz = 1.
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+#if QTYPE == 0 || QTYPE == 1
+layout(std430, binding = 0) readonly buffer W   { uvec4 w4[]; };
+layout(std430, binding = 1) readonly buffer XQ  { uvec4 xQ4[]; };
+#elif QTYPE == 12
+layout(std430, binding = 0) readonly buffer W   { uint w[]; };
+layout(std430, binding = 1) readonly buffer XQ  { uvec4 xQ4[]; };
+#else
+layout(std430, binding = 0) readonly buffer W   { uint w[]; };
+layout(std430, binding = 1) readonly buffer XQ  { uint xQ[]; };
+#endif
+layout(std430, binding = 2) readonly buffer XDS { vec2 xDS[]; };
+layout(std430, binding = 3) writeonly buffer Y  { float y[]; };
+#ifdef MOE
+layout(std430, binding = 4) readonly buffer IDX { uint idx[]; };
+layout(push_constant) uniform PC { uint K; uint N; uint sliceBytes; uint xStride; } pc;
+#else
+layout(push_constant) uniform PC { uint K; uint N; } pc;
+#endif
+
+#if QTYPE == 0
+void scaleMin2(uint g, uint s0, uint s1, uint s2, out float sc0, out float mn0, out float sc1, out float mn1) {
+    uint gBit = (g & 1u) * 16u;
+    uint sLo = s0 >> gBit, mLo = s1 >> gBit;
+    uint sc0i, sc1i, m0i, m1i;
+    if (g < 2u) {
+        sc0i = sLo & 63u;         sc1i = (sLo >> 8) & 63u;
+        m0i  = mLo & 63u;         m1i  = (mLo >> 8) & 63u;
+    } else {
+        uint hw = s2 >> gBit;
+        sc0i = (hw & 15u)         | ((sLo >> 2)  & 48u);
+        m0i  = ((hw >> 4) & 15u)  | ((mLo >> 2)  & 48u);
+        sc1i = ((hw >> 8) & 15u)  | ((sLo >> 10) & 48u);
+        m1i  = ((hw >> 12) & 15u) | ((mLo >> 10) & 48u);
+    }
+    sc0 = float(sc0i); mn0 = float(m0i);
+    sc1 = float(sc1i); mn1 = float(m1i);
+}
+#elif QTYPE == 1
+uint sbk(uint j, uint s0, uint s1, uint s2) {
+    uint word = j < 4u ? s0 : (j < 8u ? s1 : s2);
+    return (word >> ((j & 3u) * 8u)) & 0xFFu;
+}
+void scaleMin(uint j, uint s0, uint s1, uint s2, out float sc, out float mn) {
+    if (j < 4u) {
+        sc = float(sbk(j, s0, s1, s2) & 63u);
+        mn = float(sbk(j + 4u, s0, s1, s2) & 63u);
+    } else {
+        sc = float((sbk(j + 4u, s0, s1, s2) & 0x0Fu) | ((sbk(j - 4u, s0, s1, s2) >> 6) << 4));
+        mn = float((sbk(j + 4u, s0, s1, s2) >> 4) | ((sbk(j, s0, s1, s2) >> 6) << 4));
+    }
+}
+#endif
+
+#if QTYPE == 2 || QTYPE == 3 || QTYPE == 9 || QTYPE == 12
+uint u32at2(uint o) {
+    uint i = o >> 2;
+    uint a = w[i];
+    return ((o & 2u) == 0u) ? a : ((a >> 16) | (w[i + 1u] << 16));
+}
+float halfAt2(uint o) {
+    vec2 h = unpackHalf2x16(w[o >> 2]);
+    return ((o & 2u) == 0u) ? h.x : h.y;
+}
+#endif
+
+#if QTYPE == 12
+uint unpackQ2Byte(uint qb) {
+    uint q4 = (qb & 0x03u)
+            | ((qb & 0x0Cu) << 6)
+            | ((qb & 0x30u) << 12)
+            | ((qb & 0xC0u) << 18);
+    return ((q4 | 0x80808080u) - 0x01010101u) ^ 0x80808080u;
+}
+#endif
+
+void main() {
+    uint ly = gl_LocalInvocationID.y;
+    uint t = gl_LocalInvocationID.x;
+#ifdef MOE
+    uint rBase = gl_WorkGroupID.x * 8u + ly * 2u;
+    if (rBase >= pc.N) return;
+    uint slot = gl_WorkGroupID.y;
+    uint wbase = idx[slot] * pc.sliceBytes;
+    uint xQOff = (slot * pc.xStride) >> 2;
+    uint xDSOff = (slot * pc.xStride) >> 5;
+    uint yOff = slot * pc.N;
+#else
+    uint rBase = (gl_WorkGroupID.x + gl_WorkGroupID.y * 32768u) * 8u + ly * 2u;
+    if (rBase >= pc.N) return;
+    uint wbase = 0u, xQOff = 0u, xDSOff = 0u, yOff = 0u;
+#endif
+    bool v1 = (rBase + 1u) < pc.N;
+    float acc0 = 0.0, acc1 = 0.0;
+
+#if QTYPE == 0
+    uint nb = pc.K >> 8;
+    uint blkGrp = t >> 3;      // 0..3
+    uint lane8 = t & 7u;       // 0..7
+    uint g = lane8 >> 1;       // 0..3
+    uint sub = lane8 & 1u;     // 0..1
+    uint rowStride4 = nb * 9u; // 144 / 16 = 9 uvec4/blk
+    uint wBase4_0 = (wbase >> 4) + rBase * rowStride4;
+    uint wBase4_1 = wBase4_0 + rowStride4;
+    uint xQ4Off = xQOff >> 2;
+
+    for (uint blk = blkGrp; blk < nb; blk += 4u) {
+        uint xblk0 = blk * 8u + g * 2u;
+        uint xb0 = xQ4Off + xblk0 * 2u + sub;
+        uvec4 xv0 = xQ4[xb0];
+        uvec4 xv1 = xQ4[xb0 + 2u];
+        vec2 ds0 = xDS[xDSOff + xblk0];
+        vec2 ds1 = xDS[xDSOff + xblk0 + 1u];
+
+        uint wi0 = wBase4_0 + blk * 9u;
+        uvec4 h0 = w4[wi0];
+        uvec4 q0 = w4[wi0 + 1u + lane8];
+
+        uint wi1 = wBase4_1 + blk * 9u;
+        uvec4 h1 = v1 ? w4[wi1] : uvec4(0u);
+        uvec4 q1 = v1 ? w4[wi1 + 1u + lane8] : uvec4(0u);
+
+        vec2 dm0 = unpackHalf2x16(h0.x);
+        float sc0a, m0a, sc0b, m0b;
+        scaleMin2(g, h0.y, h0.z, h0.w, sc0a, m0a, sc0b, m0b);
+        uvec4 ql0 = q0 & uvec4(0x0F0F0F0Fu);
+        uvec4 qh0 = (q0 >> 4) & uvec4(0x0F0F0F0Fu);
+        int il0 = dotPacked4x8EXT(int(ql0.x), int(xv0.x))
+                + dotPacked4x8EXT(int(ql0.y), int(xv0.y))
+                + dotPacked4x8EXT(int(ql0.z), int(xv0.z))
+                + dotPacked4x8EXT(int(ql0.w), int(xv0.w));
+        int ih0 = dotPacked4x8EXT(int(qh0.x), int(xv1.x))
+                + dotPacked4x8EXT(int(qh0.y), int(xv1.y))
+                + dotPacked4x8EXT(int(qh0.z), int(xv1.z))
+                + dotPacked4x8EXT(int(qh0.w), int(xv1.w));
+        acc0 += dm0.x * (sc0a * ds0.x * float(il0) + sc0b * ds1.x * float(ih0));
+        if (sub == 0u) acc0 -= dm0.y * (m0a * ds0.y + m0b * ds1.y);
+
+        if (v1) {
+            vec2 dm1 = unpackHalf2x16(h1.x);
+            float sc1a, m1a, sc1b, m1b;
+            scaleMin2(g, h1.y, h1.z, h1.w, sc1a, m1a, sc1b, m1b);
+            uvec4 ql1 = q1 & uvec4(0x0F0F0F0Fu);
+            uvec4 qh1 = (q1 >> 4) & uvec4(0x0F0F0F0Fu);
+            int il1 = dotPacked4x8EXT(int(ql1.x), int(xv0.x))
+                    + dotPacked4x8EXT(int(ql1.y), int(xv0.y))
+                    + dotPacked4x8EXT(int(ql1.z), int(xv0.z))
+                    + dotPacked4x8EXT(int(ql1.w), int(xv0.w));
+            int ih1 = dotPacked4x8EXT(int(qh1.x), int(xv1.x))
+                    + dotPacked4x8EXT(int(qh1.y), int(xv1.y))
+                    + dotPacked4x8EXT(int(qh1.z), int(xv1.z))
+                    + dotPacked4x8EXT(int(qh1.w), int(xv1.w));
+            acc1 += dm1.x * (sc1a * ds0.x * float(il1) + sc1b * ds1.x * float(ih1));
+            if (sub == 0u) acc1 -= dm1.y * (m1a * ds0.y + m1b * ds1.y);
+        }
+    }
+
+#elif QTYPE == 1
+    uint nb = pc.K >> 8;
+    uint blkGrp = t >> 3;
+    uint lane8 = t & 7u;
+    uint g = lane8 >> 1;
+    uint sub = lane8 & 1u;
+    uint sl = 2u * g, sh = 2u * g + 1u;
+    uint rowStride4 = nb * 11u; // 176 / 16 = 11 uvec4/blk
+    uint wBase4_0 = (wbase >> 4) + rBase * rowStride4;
+    uint wBase4_1 = wBase4_0 + rowStride4;
+    uint xQ4Off = xQOff >> 2;
+
+    for (uint blk = blkGrp; blk < nb; blk += 4u) {
+        uint xblk0 = blk * 8u + g * 2u;
+        uint xb0 = xQ4Off + xblk0 * 2u + sub;
+        uvec4 xv0 = xQ4[xb0];
+        uvec4 xv1 = xQ4[xb0 + 2u];
+        vec2 ds0 = xDS[xDSOff + xblk0];
+        vec2 ds1 = xDS[xDSOff + xblk0 + 1u];
+
+        uint wi0 = wBase4_0 + blk * 11u;
+        uvec4 h0 = w4[wi0];
+        uvec4 hb0 = w4[wi0 + 1u + sub];
+        uvec4 q0 = w4[wi0 + 3u + lane8];
+
+        uint wi1 = wBase4_1 + blk * 11u;
+        uvec4 h1 = v1 ? w4[wi1] : uvec4(0u);
+        uvec4 hb1 = v1 ? w4[wi1 + 1u + sub] : uvec4(0u);
+        uvec4 q1 = v1 ? w4[wi1 + 3u + lane8] : uvec4(0u);
+
+        vec2 dm0 = unpackHalf2x16(h0.x);
+        float sc0a, m0a, sc0b, m0b;
+        scaleMin(2u * g, h0.y, h0.z, h0.w, sc0a, m0a);
+        scaleMin(2u * g + 1u, h0.y, h0.z, h0.w, sc0b, m0b);
+        uvec4 ql0 = (q0 & uvec4(0x0F0F0F0Fu)) | (((hb0 >> sl) & uvec4(0x01010101u)) << 4);
+        uvec4 qh0 = ((q0 >> 4) & uvec4(0x0F0F0F0Fu)) | (((hb0 >> sh) & uvec4(0x01010101u)) << 4);
+        int il0 = dotPacked4x8EXT(int(ql0.x), int(xv0.x))
+                + dotPacked4x8EXT(int(ql0.y), int(xv0.y))
+                + dotPacked4x8EXT(int(ql0.z), int(xv0.z))
+                + dotPacked4x8EXT(int(ql0.w), int(xv0.w));
+        int ih0 = dotPacked4x8EXT(int(qh0.x), int(xv1.x))
+                + dotPacked4x8EXT(int(qh0.y), int(xv1.y))
+                + dotPacked4x8EXT(int(qh0.z), int(xv1.z))
+                + dotPacked4x8EXT(int(qh0.w), int(xv1.w));
+        acc0 += dm0.x * (sc0a * ds0.x * float(il0) + sc0b * ds1.x * float(ih0));
+        if (sub == 0u) acc0 -= dm0.y * (m0a * ds0.y + m0b * ds1.y);
+
+        if (v1) {
+            vec2 dm1 = unpackHalf2x16(h1.x);
+            float sc1a, m1a, sc1b, m1b;
+            scaleMin(2u * g, h1.y, h1.z, h1.w, sc1a, m1a);
+            scaleMin(2u * g + 1u, h1.y, h1.z, h1.w, sc1b, m1b);
+            uvec4 ql1 = (q1 & uvec4(0x0F0F0F0Fu)) | (((hb1 >> sl) & uvec4(0x01010101u)) << 4);
+            uvec4 qh1 = ((q1 >> 4) & uvec4(0x0F0F0F0Fu)) | (((hb1 >> sh) & uvec4(0x01010101u)) << 4);
+            int il1 = dotPacked4x8EXT(int(ql1.x), int(xv0.x))
+                    + dotPacked4x8EXT(int(ql1.y), int(xv0.y))
+                    + dotPacked4x8EXT(int(ql1.z), int(xv0.z))
+                    + dotPacked4x8EXT(int(ql1.w), int(xv0.w));
+            int ih1 = dotPacked4x8EXT(int(qh1.x), int(xv1.x))
+                    + dotPacked4x8EXT(int(qh1.y), int(xv1.y))
+                    + dotPacked4x8EXT(int(qh1.z), int(xv1.z))
+                    + dotPacked4x8EXT(int(qh1.w), int(xv1.w));
+            acc1 += dm1.x * (sc1a * ds0.x * float(il1) + sc1b * ds1.x * float(ih1));
+            if (sub == 0u) acc1 -= dm1.y * (m1a * ds0.y + m1b * ds1.y);
+        }
+    }
+
+#elif QTYPE == 2
+    uint nb = pc.K >> 8;
+    uint n = t >> 4;
+    uint halfQ = (t >> 3) & 1u;
+    uint lb4 = t & 7u;
+    uint is = lb4 >> 2;
+    uint rowBytes = nb * 210u;
+    uint bBase0 = wbase + rBase * rowBytes;
+    uint bBase1 = bBase0 + rowBytes;
+    uint qhIdx = n * 8u + lb4;
+    uint scIdx = 16u + n * 2u;
+    uint qhShiftA = halfQ * 2u;
+    uint qhShiftB = halfQ * 2u + 4u;
+    int scBitOff = int((halfQ * 2u + is) * 8u);
+
+    for (uint blk = 0u; blk < nb; blk++) {
+        uint xSub = blk * 8u + n * 4u + halfQ;
+        uint xb = xQOff + blk * 64u + n * 32u + halfQ * 8u + lb4;
+        int xA = int(xQ[xb]);
+        int xB = int(xQ[xb + 16u]);
+        float xdA = xDS[xDSOff + xSub].x;
+        float xdB = xDS[xDSOff + xSub + 2u].x;
+
+        uint b0 = bBase0 + blk * 210u;
+        uint base4_0 = b0 >> 2;
+        bool odd0 = (b0 & 2u) != 0u;
+        uint wA0 = w[base4_0 + t];
+        uint wB0 = (t < 21u) ? w[base4_0 + 32u + t] : 0u;
+
+        uint b1 = bBase1 + blk * 210u;
+        uint base4_1 = b1 >> 2;
+        bool odd1 = (b1 & 2u) != 0u;
+        uint wA1 = v1 ? w[base4_1 + t] : 0u;
+        uint wB1 = (v1 && t < 21u) ? w[base4_1 + 32u + t] : 0u;
+
+        uint wA0n = subgroupShuffleDown(wA0, 1u);
+        uint wB0h = subgroupShuffle(wB0, 0u);
+        uint wB0n = subgroupShuffleDown(wB0, 1u);
+        uint qlW0 = odd0 ? ((wA0 >> 16) | (((t == 31u) ? wB0h : wA0n) << 16)) : wA0;
+        uint restW0 = odd0 ? ((wB0 >> 16) | (wB0n << 16)) : wB0;
+
+        uint qhw0 = subgroupShuffle(restW0, qhIdx);
+        uint scLo0 = subgroupShuffle(restW0, scIdx);
+        uint scHi0 = subgroupShuffle(restW0, scIdx + 1u);
+        float d0 = unpackHalf2x16(subgroupShuffle(restW0, 20u)).x;
+        float sc0a = float(bitfieldExtract(int(scLo0), scBitOff, 8));
+        float sc0b = float(bitfieldExtract(int(scHi0), scBitOff, 8));
+        uint v0a = (qlW0 & 0x0F0F0F0Fu) | (((qhw0 >> qhShiftA) & 0x03030303u) << 4);
+        uint v0b = ((qlW0 >> 4) & 0x0F0F0F0Fu) | (((qhw0 >> qhShiftB) & 0x03030303u) << 4);
+        v0a = ((v0a | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+        v0b = ((v0b | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+        acc0 += d0 * (sc0a * xdA * float(dotPacked4x8EXT(int(v0a), xA))
+                    + sc0b * xdB * float(dotPacked4x8EXT(int(v0b), xB)));
+
+        if (v1) {
+            uint wA1n = subgroupShuffleDown(wA1, 1u);
+            uint wB1h = subgroupShuffle(wB1, 0u);
+            uint wB1n = subgroupShuffleDown(wB1, 1u);
+            uint qlW1 = odd1 ? ((wA1 >> 16) | (((t == 31u) ? wB1h : wA1n) << 16)) : wA1;
+            uint restW1 = odd1 ? ((wB1 >> 16) | (wB1n << 16)) : wB1;
+
+            uint qhw1 = subgroupShuffle(restW1, qhIdx);
+            uint scLo1 = subgroupShuffle(restW1, scIdx);
+            uint scHi1 = subgroupShuffle(restW1, scIdx + 1u);
+            float d1 = unpackHalf2x16(subgroupShuffle(restW1, 20u)).x;
+            float sc1a = float(bitfieldExtract(int(scLo1), scBitOff, 8));
+            float sc1b = float(bitfieldExtract(int(scHi1), scBitOff, 8));
+            uint v1a = (qlW1 & 0x0F0F0F0Fu) | (((qhw1 >> qhShiftA) & 0x03030303u) << 4);
+            uint v1b = ((qlW1 >> 4) & 0x0F0F0F0Fu) | (((qhw1 >> qhShiftB) & 0x03030303u) << 4);
+            v1a = ((v1a | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+            v1b = ((v1b | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+            acc1 += d1 * (sc1a * xdA * float(dotPacked4x8EXT(int(v1a), xA))
+                        + sc1b * xdB * float(dotPacked4x8EXT(int(v1b), xB)));
+        }
+    }
+
+#elif QTYPE == 3
+    uint nb = pc.K >> 5;
+    uint j = t & 7u;
+    uint grpLane = t & ~7u;
+    uint rowBytes = nb * 34u;
+    uint bBase0 = wbase + rBase * rowBytes;
+    uint bBase1 = bBase0 + rowBytes;
+    for (uint blk = t >> 3; blk < nb; blk += 4u) {
+        int xv = int(xQ[xQOff + blk * 8u + j]);
+        float xd = xDS[xDSOff + blk].x;
+        uint b0 = bBase0 + blk * 34u;
+        uint b1 = bBase1 + blk * 34u;
+        float d0raw = (j == 0u) ? halfAt2(b0) : 0.0;
+        float d1raw = (v1 && j == 0u) ? halfAt2(b1) : 0.0;
+        int q0 = int(u32at2(b0 + 2u + 4u * j));
+        int q1 = v1 ? int(u32at2(b1 + 2u + 4u * j)) : 0;
+        float d0 = subgroupShuffle(d0raw, grpLane);
+        acc0 += d0 * xd * float(dotPacked4x8EXT(q0, xv));
+        if (v1) {
+            float d1 = subgroupShuffle(d1raw, grpLane);
+            acc1 += d1 * xd * float(dotPacked4x8EXT(q1, xv));
+        }
+    }
+
+#elif QTYPE == 9
+    uint nb = pc.K >> 5;
+    uint j = t & 7u;
+    uint grpLane = t & ~7u;
+    uint shift = (j >= 4u) ? 4u : 0u;
+    uint rowBytes = nb * 18u;
+    uint bBase0 = wbase + rBase * rowBytes;
+    uint bBase1 = bBase0 + rowBytes;
+    for (uint blk = t >> 3; blk < nb; blk += 4u) {
+        int xv = int(xQ[xQOff + blk * 8u + j]);
+        float xd = xDS[xDSOff + blk].x;
+        uint b0 = bBase0 + blk * 18u;
+        uint b1 = bBase1 + blk * 18u;
+        float d0raw = (j == 0u) ? halfAt2(b0) : 0.0;
+        float d1raw = (v1 && j == 0u) ? halfAt2(b1) : 0.0;
+        uint qw0 = u32at2(b0 + 2u + (j & 3u) * 4u);
+        uint qw1 = v1 ? u32at2(b1 + 2u + (j & 3u) * 4u) : 0u;
+        uint nib0 = (qw0 >> shift) & 0x0F0F0F0Fu;
+        int qv0 = int(((nib0 | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
+        float d0 = subgroupShuffle(d0raw, grpLane);
+        acc0 += d0 * xd * float(dotPacked4x8EXT(qv0, xv));
+        if (v1) {
+            uint nib1 = (qw1 >> shift) & 0x0F0F0F0Fu;
+            int qv1 = int(((nib1 | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
+            float d1 = subgroupShuffle(d1raw, grpLane);
+            acc1 += d1 * xd * float(dotPacked4x8EXT(qv1, xv));
+        }
+    }
+
+#elif QTYPE == 12
+    uint nb64 = pc.K >> 6;
+    uint fullEnd = nb64 & ~7u;
+    uint bLoc = t >> 2;
+    uint j = t & 3u;
+    uint pair = bLoc >> 1;
+    bool isOddBlk = (bLoc & 1u) != 0u;
+    uint pairBase = pair * 9u;
+    uint dWordIdx = pairBase + (isOddBlk ? 4u : 0u);
+    uint idxA = isOddBlk ? (bLoc == 7u ? 0u : (pairBase + 5u + j)) : (pairBase + j);
+    uint idxB = isOddBlk ? 0u : (pairBase + j + 1u);
+    uint rowBytes = nb64 * 18u;
+    uint bBase0 = wbase + rBase * rowBytes;
+    uint bBase1 = bBase0 + rowBytes;
+    uint xQ4Off = xQOff >> 2;
+
+    for (uint blkBase = 0u; blkBase < fullEnd; blkBase += 8u) {
+        uint blk = blkBase + bLoc;
+        uint xblk = blk * 2u + (j >> 1);
+        uvec4 xv = xQ4[xQ4Off + blk * 4u + j];
+        float xd = xDS[xDSOff + xblk].x;
+
+        {
+            uint bStart = bBase0 + blkBase * 18u;
+            uint base4 = bStart >> 2;
+            bool odd = (bStart & 2u) != 0u;
+            uint wA = w[base4 + t];
+            uint wB = (t < 4u || (odd && t == 4u)) ? w[base4 + 32u + t] : 0u;
+            uint wAn = subgroupShuffleDown(wA, 1u);
+            uint wB0 = subgroupShuffle(wB, 0u);
+            uint wBn = subgroupShuffleDown(wB, 1u);
+            uint uA = odd ? ((wA >> 16) | (((t == 31u) ? wB0 : wAn) << 16)) : wA;
+            uint uB = odd ? ((wB >> 16) | (wBn << 16)) : wB;
+
+            vec2 dm = unpackHalf2x16(subgroupShuffle(uA, dWordIdx));
+            float d = isOddBlk ? dm.y : dm.x;
+            uint wordA = subgroupShuffle(uA, idxA);
+            uint wordB = subgroupShuffle(uA, idxB);
+            uint wordC = subgroupShuffle(uB, j);
+            uint qw = isOddBlk ? ((bLoc == 7u) ? wordC : wordA) : ((wordA >> 16) | (wordB << 16));
+
+            int isum0 = dotPacked4x8EXT(int(unpackQ2Byte(qw)), int(xv.x))
+                      + dotPacked4x8EXT(int(unpackQ2Byte(qw >> 8)), int(xv.y))
+                      + dotPacked4x8EXT(int(unpackQ2Byte(qw >> 16)), int(xv.z))
+                      + dotPacked4x8EXT(int(unpackQ2Byte(qw >> 24)), int(xv.w));
+            acc0 += d * xd * float(isum0);
+        }
+
+        if (v1) {
+            uint bStart = bBase1 + blkBase * 18u;
+            uint base4 = bStart >> 2;
+            bool odd = (bStart & 2u) != 0u;
+            uint wA = w[base4 + t];
+            uint wB = (t < 4u || (odd && t == 4u)) ? w[base4 + 32u + t] : 0u;
+            uint wAn = subgroupShuffleDown(wA, 1u);
+            uint wB0 = subgroupShuffle(wB, 0u);
+            uint wBn = subgroupShuffleDown(wB, 1u);
+            uint uA = odd ? ((wA >> 16) | (((t == 31u) ? wB0 : wAn) << 16)) : wA;
+            uint uB = odd ? ((wB >> 16) | (wBn << 16)) : wB;
+
+            vec2 dm = unpackHalf2x16(subgroupShuffle(uA, dWordIdx));
+            float d = isOddBlk ? dm.y : dm.x;
+            uint wordA = subgroupShuffle(uA, idxA);
+            uint wordB = subgroupShuffle(uA, idxB);
+            uint wordC = subgroupShuffle(uB, j);
+            uint qw = isOddBlk ? ((bLoc == 7u) ? wordC : wordA) : ((wordA >> 16) | (wordB << 16));
+
+            int isum1 = dotPacked4x8EXT(int(unpackQ2Byte(qw)), int(xv.x))
+                      + dotPacked4x8EXT(int(unpackQ2Byte(qw >> 8)), int(xv.y))
+                      + dotPacked4x8EXT(int(unpackQ2Byte(qw >> 16)), int(xv.z))
+                      + dotPacked4x8EXT(int(unpackQ2Byte(qw >> 24)), int(xv.w));
+            acc1 += d * xd * float(isum1);
+        }
+    }
+
+    for (uint blk = fullEnd + bLoc; blk < nb64; blk += 8u) {
+        uint xblk = blk * 2u + (j >> 1);
+        uvec4 xv = xQ4[xQ4Off + blk * 4u + j];
+        float xd = xDS[xDSOff + xblk].x;
+
+        uint b0 = bBase0 + blk * 18u;
+        uint b1 = bBase1 + blk * 18u;
+        float d0raw = (j == 0u) ? halfAt2(b0) : 0.0;
+        float d1raw = (v1 && j == 0u) ? halfAt2(b1) : 0.0;
+        uint qw0 = u32at2(b0 + 2u + j * 4u);
+        uint qw1 = v1 ? u32at2(b1 + 2u + j * 4u) : 0u;
+
+        float d0 = subgroupShuffle(d0raw, t & ~3u);
+        int isum0 = dotPacked4x8EXT(int(unpackQ2Byte(qw0)), int(xv.x))
+                  + dotPacked4x8EXT(int(unpackQ2Byte(qw0 >> 8)), int(xv.y))
+                  + dotPacked4x8EXT(int(unpackQ2Byte(qw0 >> 16)), int(xv.z))
+                  + dotPacked4x8EXT(int(unpackQ2Byte(qw0 >> 24)), int(xv.w));
+        acc0 += d0 * xd * float(isum0);
+
+        if (v1) {
+            float d1 = subgroupShuffle(d1raw, t & ~3u);
+            int isum1 = dotPacked4x8EXT(int(unpackQ2Byte(qw1)), int(xv.x))
+                      + dotPacked4x8EXT(int(unpackQ2Byte(qw1 >> 8)), int(xv.y))
+                      + dotPacked4x8EXT(int(unpackQ2Byte(qw1 >> 16)), int(xv.z))
+                      + dotPacked4x8EXT(int(unpackQ2Byte(qw1 >> 24)), int(xv.w));
+            acc1 += d1 * xd * float(isum1);
+        }
+    }
+#endif
+
+    float r0 = subgroupAdd(acc0);
+    float r1 = v1 ? subgroupAdd(acc1) : 0.0;
+    if (t == 0u) {
+        y[yOff + rBase + 0u] = r0;
+        if (v1) y[yOff + rBase + 1u] = r1;
+    }
+}

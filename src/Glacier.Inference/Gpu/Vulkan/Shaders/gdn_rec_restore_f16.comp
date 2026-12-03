@@ -1,0 +1,22 @@
+#version 450
+// Restores packed FP16 Gated DeltaNet recurrent state snapshot slot back into FP32 state[nV, 128, 128].
+// Dispatch: gx = (nV * 64 * 128 + 255) / 256, gy = 1, gz = 1, local_size_x = 256.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer SNAP { uint recSnap[]; };
+layout(std430, binding = 1) writeonly buffer ST  { float st[]; };
+layout(push_constant) uniform PC { uint nV; uint slot; } pc;
+
+void main() {
+    uint totalHalf = pc.nV * 64u * 128u;
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= totalHalf) return;
+
+    vec2 pair = unpackHalf2x16(recSnap[pc.slot * totalHalf + idx]);
+    uint h = idx >> 13;         // idx / (64 * 128)
+    uint rem = idx & 8191u;
+    uint kHalf = rem >> 7;      // rem / 128
+    uint v = rem & 127u;
+    uint stBase = h * 16384u + (kHalf * 2u) * 128u + v;
+    st[stBase] = pair.x;
+    st[stBase + 128u] = pair.y;
+}
