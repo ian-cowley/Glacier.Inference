@@ -1,14 +1,16 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using Glacier.Inference.Gguf;
 using Glacier.Inference.Model;
+using Glacier.Inference.Sampling;
 
 namespace Glacier.Inference.Gpu;
 
 /// <summary>
 /// Vulkan 1.1 compute runner for Gemma 4 (Dense ISWA &amp; Dual MoE) on Linux/non-Windows GPUs.
 /// </summary>
-public sealed unsafe class Gemma4VulkanModel : VulkanRunnerBase
+public sealed unsafe partial class Gemma4VulkanModel : VulkanRunnerBase, Engine.IGpuMtpDraftCapable
 {
     private sealed class LayerBatchRef
     {
@@ -27,23 +29,31 @@ public sealed unsafe class Gemma4VulkanModel : VulkanRunnerBase
         public IntPtr MoePreNorm2Set, RouterScaleSet, RouterSet, GateUpExpSet, GateExpSet, UpExpSet, DownExpSet, MoeCombSet, FfnPostNorm2Set, FfnPostNormSet;
     }
 
-    private readonly VulkanCompute.Kernel _pGeGlu, _pScale;
+    private const int MaxVerifyBatch = 16;
+    private static readonly Sampler s_greedyFallbackSampler = new(0);
+
+    private readonly VulkanCompute.Kernel _pGeGlu, _pScale, _pGqaPrep, _pGqaDecode;
     private readonly VulkanCompute.Kernel? _pMoeGeglu;
     private readonly int _E, _nQ, _ffnDim, _maxHeadDim, _maxQDim, _maxKvDim, _nExp, _topK, _moeF;
     private readonly float _eps;
-    private readonly bool _hasAnyMoe, _hasAnyGateUpExps, _hasAnySplitExps;
-    private readonly VulkanCompute.GBuf _dX, _dDummyNorm, _dRopeFreqs, _dEmbd;
+    private readonly bool _hasAnyMoe, _hasAnyGateUpExps, _hasAnySplitExps, _canBatch;
+    private readonly VulkanCompute.GBuf _dX, _dNorm, _dDummyNorm, _dRopeFreqs, _dEmbd, _dOutNorm, _dOutput;
+    private readonly VulkanCompute.GBuf? _dQ8Q, _dQ8D;
     private readonly List<LayerBatchRef> _batchLayers = new();
 
-    private bool _batchAlloc;
+    private bool _batchAlloc, _verifyAlloc;
     private int _batchMax;
     private VulkanCompute.Kernel? _pGqaPrepB, _pGqaDecodeB, _pF32Mm, _pTopkB, _pMoeGroup, _pMoeCombB;
-    private VulkanCompute.GBuf? _dTokIds, _bX, _bNorm, _bQ, _bK, _bV, _bQOut, _bAttnOut, _bProj, _bGate, _bUp, _bMlpOut, _bQ8Q, _bQ8D;
+    private VulkanCompute.GBuf? _dTokIds, _bX, _bNorm, _bQ, _bK, _bV, _bQOut, _bAttnOut, _bProj, _bGate, _bUp, _bMlpOut, _bQ8Q, _bQ8D, _bVerifyLogits;
     private VulkanCompute.GBuf? _bMoeNorm, _bRouterIn, _bRouterLogits, _bIdx, _bTw, _bSortedPairs, _bSortedToks, _bGroupExpert, _bGroupStart, _bGroupCount, _bGroupMeta;
     private VulkanCompute.GBuf? _bMoeFused, _bMoeGate, _bMoeUp, _bMoeAct, _bMoeDown, _bMoeOut, _bMoeQ8Q, _bMoeQ8D;
     private IntPtr _bEmbedSet, _bEmbedScaleSet, _bCopyLastSet, _bAddProjSet, _bGegluSet, _bAddMoeSet, _bAddMlpSet, _bLayerScaleSet;
     private IntPtr _bTopkSet, _bMoeGroupSet, _bMoeGegluSet, _bMoeSplitGegluSet, _bNormQ8Set, _bAttnQ8Set, _bGateQ8Set, _bMoeNormQ8Set, _bMoeActQ8Set;
+    private IntPtr _bVerifyOutNormSet, _bVerifyOutSet, _bVerifySoftcapSet;
     private uint[]? _tokUpload;
+    private float[]? _hostVerifyLogits;
+
+    public bool SupportsBatchVerification => _canBatch;
 
     public static bool IsSupported(ModelWeights w, out string reason)
     {
@@ -168,11 +178,14 @@ public sealed unsafe class Gemma4VulkanModel : VulkanRunnerBase
                 (dQ8Q, dQ8D) = AllocQ8Pair(maxQ8Decode);
             }
 
-            _pGeGlu = pGeGlu; _pScale = pScale; _pMoeGeglu = pMoeGeglu;
+            _pGeGlu = pGeGlu; _pScale = pScale; _pGqaPrep = pGqaPrep; _pGqaDecode = pGqaDecode; _pMoeGeglu = pMoeGeglu;
             _E = E; _nQ = nQ; _ffnDim = ffnDim; _maxHeadDim = maxHeadDim; _maxQDim = maxQDim; _maxKvDim = maxKvDim;
             _eps = eps; _nExp = nExp; _topK = topK; _moeF = moeF; _hasAnyMoe = hasAnyMoe;
             _hasAnyGateUpExps = dMoeFused != null; _hasAnySplitExps = dMoeGate != null;
-            _dX = dX; _dDummyNorm = dDummyNorm; _dRopeFreqs = dRopeFreqs; _dEmbd = dEmbd;
+            _dX = dX; _dNorm = dNorm; _dDummyNorm = dDummyNorm; _dRopeFreqs = dRopeFreqs; _dEmbd = dEmbd;
+            _dOutNorm = dOutNorm; _dOutput = dOutput; _dQ8Q = dQ8Q; _dQ8D = dQ8D;
+            _canBatch = _w.BlockCount > 0 && HasEmbeddedShader("gemma4_gqa_prep_batch") &&
+                        HasEmbeddedShader("gemma4_gqa_decode_batch") && HasEmbeddedShader($"embed_batch_q{QIdx(_w.EmbdType)}");
 
             _embedOps.Add(new Op { K = _pEmbed[QIdx(_w.EmbdType)], Set = _vk.MakeSet(_pEmbed[QIdx(_w.EmbdType)], dEmbd, dX), Push = [(uint)E, 0u], Gx = (uint)((E + 255) / 256), Patch = Patch.Token });
             _embedOps.Add(new Op { K = pScale, Set = _vk.MakeSet(pScale, dX, dX), Push = [(uint)E, 0u, FBits(MathF.Sqrt(E))], Gx = (uint)((E + 255) / 256) });
@@ -535,6 +548,120 @@ public sealed unsafe class Gemma4VulkanModel : VulkanRunnerBase
         return true;
     }
 
+    private bool EnsureVerifyResources()
+    {
+        if (_verifyAlloc) return _bVerifyLogits != null;
+        _verifyAlloc = true;
+        if (!EnsureBatchResources() || _pQmm[QIdx(_w.OutType)] == null) return false;
+        _bVerifyLogits = _vk.AllocDeviceOnly((long)MaxVerifyBatch * _vocab * sizeof(float));
+        _bVerifyOutNormSet = _vk.MakeSet(_pRmsNorm, _bX!, _dOutNorm, _bNorm!);
+        _bVerifyOutSet = MakeQmmSet(_w.OutType, _dOutput, _bNorm!, _bVerifyLogits, _bQ8Q, _bQ8D);
+        if (_w.FinalLogitSoftcapping > 0)
+            _bVerifySoftcapSet = _vk.MakeSet(_pScale, _bVerifyLogits, _bVerifyLogits);
+        _hostVerifyLogits = new float[MaxVerifyBatch * _vocab];
+        return true;
+    }
+
+    private void RunBatchChunk(ReadOnlySpan<int> tokens, int chunkPos, uint epsBits, uint embedScaleBits, uint attnScaleBits, uint softcapBits)
+    {
+        int b = tokens.Length;
+        for (int i = 0; i < b; i++)
+        {
+            int tok = tokens[i];
+            if ((uint)tok >= (uint)_vocab)
+                throw new ArgumentOutOfRangeException(nameof(tokens), tok, "Token id outside vocabulary.");
+            _tokUpload![i] = (uint)tok;
+        }
+        fixed (uint* pTok = _tokUpload)
+            _dTokIds!.UploadFrom(pTok, b * 4L);
+
+        var embK = _pEmbedBatch[QIdx(_w.EmbdType)]!;
+        _vk.Dispatch(embK, _bEmbedSet, [(uint)_E, (uint)b], (uint)b);
+        uint gxBE = (uint)((b * _E + 255) / 256);
+        _vk.Dispatch(_pScale, _bEmbedScaleSet, [(uint)(b * _E), 0u, embedScaleBits], gxBE);
+
+        uint gxFfn = (uint)((b * _ffnDim + 255) / 256);
+        uint gyB16 = (uint)((b + 15) / 16);
+        uint pairCount = (uint)(b * _topK);
+        uint maxGroups = (uint)Math.Min((int)pairCount, Math.Max(1, _nExp));
+
+        for (int li = 0; li < _batchLayers.Count; li++)
+        {
+            var m = _batchLayers[li];
+            _vk.Dispatch(_pRmsNorm, m.AttnNormSet, [(uint)_E, (uint)b, epsBits], (uint)b);
+            if (NeedsQ8Batch(m.QType, _E, b) || NeedsQ8Batch(m.KType, _E, b) || (m.VW != null && NeedsQ8Batch(m.VType, _E, b)))
+                DispatchQuantQ8(_bNormQ8Set, _E, b);
+            DispatchQmm(m.QType, m.QSet, _E, m.QDim, b);
+            DispatchQmm(m.KType, m.KSet, _E, m.KvDim, b);
+            if (m.VW != null) DispatchQmm(m.VType, m.VSet, _E, m.KvDim, b);
+
+            _vk.Dispatch(_pGqaPrepB!, m.GqaPrepSet,
+                [(uint)chunkPos, (uint)_nQ, (uint)m.HeadsKv, (uint)_maxSeqLen, (uint)m.HeadDim, (uint)m.HeadDim, m.HasQkNorm, 1u, m.HasRopeFreqs, epsBits, FBits(m.FreqBase), (uint)b],
+                (uint)(_nQ + 2 * m.HeadsKv), (uint)b);
+            _vk.Dispatch(_pGqaDecodeB!, m.GqaDecSet,
+                [(uint)chunkPos, (uint)_nQ, (uint)m.HeadsKv, (uint)_maxSeqLen, (uint)m.HeadDim, m.SlidingWindow, attnScaleBits, softcapBits, (uint)b],
+                (uint)_nQ, (uint)b);
+
+            if (NeedsQ8Batch(m.AttnOutType, m.QDim, b)) DispatchQuantQ8(_bAttnQ8Set, m.QDim, b);
+            DispatchQmm(m.AttnOutType, m.AttnOutSet, m.QDim, _E, b);
+            if (m.AttnPostNorm != null) _vk.Dispatch(_pRmsNorm, m.AttnPostNormSet, [(uint)_E, (uint)b, epsBits], (uint)b);
+            _vk.Dispatch(_pAdd, _bAddProjSet, [(uint)(b * _E)], gxBE);
+
+            _vk.Dispatch(_pRmsNorm, m.FfnNormSet, [(uint)_E, (uint)b, epsBits], (uint)b);
+            if (NeedsQ8Batch(m.GateType, _E, b) || NeedsQ8Batch(m.UpType, _E, b))
+                DispatchQuantQ8(_bNormQ8Set, _E, b);
+            DispatchQmm(m.GateType, m.GateSet, _E, _ffnDim, b);
+            DispatchQmm(m.UpType, m.UpSet, _E, _ffnDim, b);
+            _vk.Dispatch(_pGeGlu, _bGegluSet, [(uint)(b * _ffnDim)], gxFfn);
+            if (NeedsQ8Batch(m.DownType, _ffnDim, b)) DispatchQuantQ8(_bGateQ8Set, _ffnDim, b);
+            DispatchQmm(m.DownType, m.DownSet, _ffnDim, _E, b);
+            if (m.FfnPostNorm1 != null) _vk.Dispatch(_pRmsNorm, m.FfnPostNorm1Set, [(uint)_E, (uint)b, epsBits], (uint)b);
+
+            if (m.HasMoe)
+            {
+                _vk.Dispatch(_pRmsNorm, m.MoePreNorm2Set, [(uint)_E, (uint)b, epsBits], (uint)b);
+                _vk.Dispatch(_pRmsNorm, m.RouterScaleSet, [(uint)_E, (uint)b, epsBits], (uint)b);
+                _vk.Dispatch(_pF32Mm!, m.RouterSet, [(uint)_E, (uint)_nExp, (uint)b], (uint)((_nExp + 3) / 4), gyB16);
+                _vk.Dispatch(_pTopkB!, _bTopkSet, [(uint)_nExp, (uint)_topK, 1u], (uint)b);
+                _vk.Dispatch(_pMoeGroup!, _bMoeGroupSet, [pairCount, (uint)_topK], 1u);
+
+                if (pairCount >= 8u && m.NeedsQ8MoeUp) DispatchQuantQ8(_bMoeNormQ8Set, _E, b);
+                if (m.GateUpE != null)
+                {
+                    DispatchMoeGrouped(m.GateUpExpsType, m.GateUpExpSet, _E, 2 * _moeF, m.GateUpSlice, 0u, maxGroups, pairCount, (uint)_nExp);
+                    _vk.Dispatch(_pMoeGeglu!, _bMoeGegluSet, [(uint)_moeF, pairCount], (uint)((pairCount * (uint)_moeF + 255u) / 256u));
+                }
+                else
+                {
+                    DispatchMoeGrouped(m.GateExpsType, m.GateExpSet, _E, _moeF, m.GateSlice, 0u, maxGroups, pairCount, (uint)_nExp);
+                    DispatchMoeGrouped(m.UpExpsType, m.UpExpSet, _E, _moeF, m.UpSlice, 0u, maxGroups, pairCount, (uint)_nExp);
+                    _vk.Dispatch(_pGeGlu, _bMoeSplitGegluSet, [pairCount * (uint)_moeF], (uint)((pairCount * (uint)_moeF + 255u) / 256u));
+                }
+
+                if (pairCount >= 8u && m.NeedsQ8MoeDown) DispatchQuantQ8(_bMoeActQ8Set, _moeF, (int)pairCount);
+                DispatchMoeGrouped(m.DownExpsType, m.DownExpSet, _moeF, _E, m.DownSlice, 1u, maxGroups, pairCount, (uint)_nExp);
+                _vk.Dispatch(_pMoeCombB!, m.MoeCombSet, [(uint)_E, (uint)_topK, m.HasDownScale, (uint)b], (uint)((_E + 255) / 256), (uint)b);
+                if (m.FfnPostNorm2 != null) _vk.Dispatch(_pRmsNorm, m.FfnPostNorm2Set, [(uint)_E, (uint)b, epsBits], (uint)b);
+                _vk.Dispatch(_pAdd, _bAddMoeSet, [(uint)(b * _E)], gxBE);
+            }
+
+            if (m.FfnPostNorm != null) _vk.Dispatch(_pRmsNorm, m.FfnPostNormSet, [(uint)_E, (uint)b, epsBits], (uint)b);
+            _vk.Dispatch(_pAdd, _bAddMlpSet, [(uint)(b * _E)], gxBE);
+            if (m.HasLayerOutputScale)
+                _vk.Dispatch(_pScale, _bLayerScaleSet, [(uint)(b * _E), 0u, FBits(m.LayerOutputScale)], gxBE);
+
+            bool needFlush = (b >= 32 && ((li + 1) % 4 == 0)) ||
+                             (_batchLayers.Count >= 30 && b >= 16 && ((li + 1) % 6 == 0));
+            if (needFlush && li + 1 < _batchLayers.Count)
+            {
+                _vk.SubmitAndWait();
+                _vk.Begin();
+            }
+        }
+
+        RecordGpuHiddenHistoryBatch(chunkPos, b);
+    }
+
     public override void ForwardBatchDeviceOnly(ReadOnlySpan<int> tokens, int startPos, bool computeLogits = true)
     {
         if (tokens.Length <= 1 || !EnsureBatchResources())
@@ -549,7 +676,6 @@ public sealed unsafe class Gemma4VulkanModel : VulkanRunnerBase
         uint embedScaleBits = FBits(MathF.Sqrt(_E));
         uint attnScaleBits = FBits(1.0f);
         uint softcapBits = FBits(_w.AttnLogitSoftcapping);
-        var embK = _pEmbedBatch[QIdx(_w.EmbdType)]!;
 
         for (int offset = 0; offset < tokens.Length; offset += _batchMax)
         {
@@ -557,100 +683,8 @@ public sealed unsafe class Gemma4VulkanModel : VulkanRunnerBase
             int chunkPos = startPos + offset;
             bool isLastChunk = offset + b == tokens.Length;
 
-            for (int i = 0; i < b; i++)
-            {
-                int tok = tokens[offset + i];
-                if ((uint)tok >= (uint)_vocab)
-                    throw new ArgumentOutOfRangeException(nameof(tokens), tok, "Token id outside vocabulary.");
-                _tokUpload![i] = (uint)tok;
-            }
-            fixed (uint* pTok = _tokUpload)
-                _dTokIds!.UploadFrom(pTok, b * 4L);
-
             _vk.Begin();
-            _vk.Dispatch(embK, _bEmbedSet, [(uint)_E, (uint)b], (uint)b);
-            uint gxBE = (uint)((b * _E + 255) / 256);
-            _vk.Dispatch(_pScale, _bEmbedScaleSet, [(uint)(b * _E), 0u, embedScaleBits], gxBE);
-
-            uint gxFfn = (uint)((b * _ffnDim + 255) / 256);
-            uint gyB16 = (uint)((b + 15) / 16);
-            uint pairCount = (uint)(b * _topK);
-            uint maxGroups = (uint)Math.Min((int)pairCount, Math.Max(1, _nExp));
-
-            for (int li = 0; li < _batchLayers.Count; li++)
-            {
-                var m = _batchLayers[li];
-                _vk.Dispatch(_pRmsNorm, m.AttnNormSet, [(uint)_E, (uint)b, epsBits], (uint)b);
-                if (NeedsQ8Batch(m.QType, _E, b) || NeedsQ8Batch(m.KType, _E, b) || (m.VW != null && NeedsQ8Batch(m.VType, _E, b)))
-                    DispatchQuantQ8(_bNormQ8Set, _E, b);
-                DispatchQmm(m.QType, m.QSet, _E, m.QDim, b);
-                DispatchQmm(m.KType, m.KSet, _E, m.KvDim, b);
-                if (m.VW != null) DispatchQmm(m.VType, m.VSet, _E, m.KvDim, b);
-
-                _vk.Dispatch(_pGqaPrepB!, m.GqaPrepSet,
-                    [(uint)chunkPos, (uint)_nQ, (uint)m.HeadsKv, (uint)_maxSeqLen, (uint)m.HeadDim, (uint)m.HeadDim, m.HasQkNorm, 1u, m.HasRopeFreqs, epsBits, FBits(m.FreqBase), (uint)b],
-                    (uint)(_nQ + 2 * m.HeadsKv), (uint)b);
-                _vk.Dispatch(_pGqaDecodeB!, m.GqaDecSet,
-                    [(uint)chunkPos, (uint)_nQ, (uint)m.HeadsKv, (uint)_maxSeqLen, (uint)m.HeadDim, m.SlidingWindow, attnScaleBits, softcapBits, (uint)b],
-                    (uint)_nQ, (uint)b);
-
-                if (NeedsQ8Batch(m.AttnOutType, m.QDim, b)) DispatchQuantQ8(_bAttnQ8Set, m.QDim, b);
-                DispatchQmm(m.AttnOutType, m.AttnOutSet, m.QDim, _E, b);
-                if (m.AttnPostNorm != null) _vk.Dispatch(_pRmsNorm, m.AttnPostNormSet, [(uint)_E, (uint)b, epsBits], (uint)b);
-                _vk.Dispatch(_pAdd, _bAddProjSet, [(uint)(b * _E)], gxBE);
-
-                _vk.Dispatch(_pRmsNorm, m.FfnNormSet, [(uint)_E, (uint)b, epsBits], (uint)b);
-                if (NeedsQ8Batch(m.GateType, _E, b) || NeedsQ8Batch(m.UpType, _E, b))
-                    DispatchQuantQ8(_bNormQ8Set, _E, b);
-                DispatchQmm(m.GateType, m.GateSet, _E, _ffnDim, b);
-                DispatchQmm(m.UpType, m.UpSet, _E, _ffnDim, b);
-                _vk.Dispatch(_pGeGlu, _bGegluSet, [(uint)(b * _ffnDim)], gxFfn);
-                if (NeedsQ8Batch(m.DownType, _ffnDim, b)) DispatchQuantQ8(_bGateQ8Set, _ffnDim, b);
-                DispatchQmm(m.DownType, m.DownSet, _ffnDim, _E, b);
-                if (m.FfnPostNorm1 != null) _vk.Dispatch(_pRmsNorm, m.FfnPostNorm1Set, [(uint)_E, (uint)b, epsBits], (uint)b);
-
-                if (m.HasMoe)
-                {
-                    _vk.Dispatch(_pRmsNorm, m.MoePreNorm2Set, [(uint)_E, (uint)b, epsBits], (uint)b);
-                    _vk.Dispatch(_pRmsNorm, m.RouterScaleSet, [(uint)_E, (uint)b, epsBits], (uint)b);
-                    _vk.Dispatch(_pF32Mm!, m.RouterSet, [(uint)_E, (uint)_nExp, (uint)b], (uint)((_nExp + 3) / 4), gyB16);
-                    _vk.Dispatch(_pTopkB!, _bTopkSet, [(uint)_nExp, (uint)_topK, 1u], (uint)b);
-                    _vk.Dispatch(_pMoeGroup!, _bMoeGroupSet, [pairCount, (uint)_topK], 1u);
-
-                    if (pairCount >= 8u && m.NeedsQ8MoeUp) DispatchQuantQ8(_bMoeNormQ8Set, _E, b);
-                    if (m.GateUpE != null)
-                    {
-                        DispatchMoeGrouped(m.GateUpExpsType, m.GateUpExpSet, _E, 2 * _moeF, m.GateUpSlice, 0u, maxGroups, pairCount, (uint)_nExp);
-                        _vk.Dispatch(_pMoeGeglu!, _bMoeGegluSet, [(uint)_moeF, pairCount], (uint)((pairCount * (uint)_moeF + 255u) / 256u));
-                    }
-                    else
-                    {
-                        DispatchMoeGrouped(m.GateExpsType, m.GateExpSet, _E, _moeF, m.GateSlice, 0u, maxGroups, pairCount, (uint)_nExp);
-                        DispatchMoeGrouped(m.UpExpsType, m.UpExpSet, _E, _moeF, m.UpSlice, 0u, maxGroups, pairCount, (uint)_nExp);
-                        _vk.Dispatch(_pGeGlu, _bMoeSplitGegluSet, [pairCount * (uint)_moeF], (uint)((pairCount * (uint)_moeF + 255u) / 256u));
-                    }
-
-                    if (pairCount >= 8u && m.NeedsQ8MoeDown) DispatchQuantQ8(_bMoeActQ8Set, _moeF, (int)pairCount);
-                    DispatchMoeGrouped(m.DownExpsType, m.DownExpSet, _moeF, _E, m.DownSlice, 1u, maxGroups, pairCount, (uint)_nExp);
-                    _vk.Dispatch(_pMoeCombB!, m.MoeCombSet, [(uint)_E, (uint)_topK, m.HasDownScale, (uint)b], (uint)((_E + 255) / 256), (uint)b);
-                    if (m.FfnPostNorm2 != null) _vk.Dispatch(_pRmsNorm, m.FfnPostNorm2Set, [(uint)_E, (uint)b, epsBits], (uint)b);
-                    _vk.Dispatch(_pAdd, _bAddMoeSet, [(uint)(b * _E)], gxBE);
-                }
-
-                if (m.FfnPostNorm != null) _vk.Dispatch(_pRmsNorm, m.FfnPostNormSet, [(uint)_E, (uint)b, epsBits], (uint)b);
-                _vk.Dispatch(_pAdd, _bAddMlpSet, [(uint)(b * _E)], gxBE);
-                if (m.HasLayerOutputScale)
-                    _vk.Dispatch(_pScale, _bLayerScaleSet, [(uint)(b * _E), 0u, FBits(m.LayerOutputScale)], gxBE);
-
-                bool needFlush = (b >= 32 && ((li + 1) % 4 == 0)) ||
-                                 (_batchLayers.Count >= 30 && b >= 16 && ((li + 1) % 6 == 0));
-                if (needFlush && li + 1 < _batchLayers.Count)
-                {
-                    _vk.SubmitAndWait();
-                    _vk.Begin();
-                }
-            }
-
+            RunBatchChunk(tokens.Slice(offset, b), chunkPos, epsBits, embedScaleBits, attnScaleBits, softcapBits);
             if (isLastChunk && computeLogits)
             {
                 _vk.Dispatch(_pCopyF32!, _bCopyLastSet, [(uint)_E, (uint)((b - 1) * _E), 0u], (uint)((_E + 255) / 256));
@@ -659,4 +693,100 @@ public sealed unsafe class Gemma4VulkanModel : VulkanRunnerBase
             _vk.SubmitAndWait();
         }
     }
+
+    public void VerifyBatch(ReadOnlySpan<int> tokens, int startPos, Span<int> predictedTokens)
+    {
+        if (tokens.IsEmpty) return;
+        if ((uint)startPos >= (uint)_maxSeqLen || tokens.Length > _maxSeqLen - startPos)
+            throw new ArgumentOutOfRangeException(nameof(startPos), startPos, $"Sequence range [{startPos}, {startPos + tokens.Length}) exceeds MaxSeqLen ({_maxSeqLen}).");
+        if (predictedTokens.Length < tokens.Length)
+            throw new ArgumentException($"predictedTokens length {predictedTokens.Length} < tokens length {tokens.Length}.", nameof(predictedTokens));
+
+        if (tokens.Length > 1 && tokens.Length <= MaxVerifyBatch && EnsureBatchResources() && tokens.Length <= _batchMax && EnsureVerifyResources())
+        {
+            int b = tokens.Length;
+            uint epsBits = FBits(_eps);
+            _vk.Begin();
+            RunBatchChunk(tokens, startPos, epsBits, FBits(MathF.Sqrt(_E)), FBits(1.0f), FBits(_w.AttnLogitSoftcapping));
+            _vk.Dispatch(_pRmsNorm, _bVerifyOutNormSet, [(uint)_E, (uint)b, epsBits], (uint)b);
+            if (NeedsQ8Batch(_w.OutType, _E, b)) DispatchQuantQ8(_bNormQ8Set, _E, b);
+            DispatchQmm(_w.OutType, _bVerifyOutSet, _E, _vocab, b);
+            if (_w.FinalLogitSoftcapping > 0)
+                _vk.Dispatch(_pScale, _bVerifySoftcapSet, [(uint)(b * _vocab), 1u, FBits(_w.FinalLogitSoftcapping)], (uint)((b * _vocab + 255) / 256));
+            _vk.SubmitAndWait();
+
+            fixed (float* pOut = _hostVerifyLogits)
+                _vk.DownloadDeviceBuffer(_bVerifyLogits!, pOut, (long)b * _vocab * sizeof(float));
+            for (int t = 0; t < b; t++)
+                predictedTokens[t] = ArgMax(_hostVerifyLogits.AsSpan(t * _vocab, _vocab));
+            return;
+        }
+
+        for (int t = 0; t < tokens.Length; t++)
+        {
+            ForwardDeviceOnly(tokens[t], startPos + t, computeLogits: true);
+            predictedTokens[t] = SampleDeviceToken(SamplingOptions.Greedy, default, s_greedyFallbackSampler);
+        }
+    }
+
+    public void VerifyBatchLogits(ReadOnlySpan<int> tokens, int startPos, Span<float> flatLogits, int vocabStride)
+    {
+        if (tokens.IsEmpty) return;
+        if ((uint)startPos >= (uint)_maxSeqLen || tokens.Length > _maxSeqLen - startPos)
+            throw new ArgumentOutOfRangeException(nameof(startPos), startPos, $"Sequence range [{startPos}, {startPos + tokens.Length}) exceeds MaxSeqLen ({_maxSeqLen}).");
+        if (vocabStride < _vocab || flatLogits.Length < tokens.Length * vocabStride)
+            throw new ArgumentException("flatLogits buffer is too small.", nameof(flatLogits));
+
+        if (tokens.Length > 1 && tokens.Length <= MaxVerifyBatch && EnsureBatchResources() && tokens.Length <= _batchMax && EnsureVerifyResources())
+        {
+            int b = tokens.Length;
+            uint epsBits = FBits(_eps);
+            _vk.Begin();
+            RunBatchChunk(tokens, startPos, epsBits, FBits(MathF.Sqrt(_E)), FBits(1.0f), FBits(_w.AttnLogitSoftcapping));
+            _vk.Dispatch(_pRmsNorm, _bVerifyOutNormSet, [(uint)_E, (uint)b, epsBits], (uint)b);
+            if (NeedsQ8Batch(_w.OutType, _E, b)) DispatchQuantQ8(_bNormQ8Set, _E, b);
+            DispatchQmm(_w.OutType, _bVerifyOutSet, _E, _vocab, b);
+            if (_w.FinalLogitSoftcapping > 0)
+                _vk.Dispatch(_pScale, _bVerifySoftcapSet, [(uint)(b * _vocab), 1u, FBits(_w.FinalLogitSoftcapping)], (uint)((b * _vocab + 255) / 256));
+            _vk.SubmitAndWait();
+
+            if (vocabStride == _vocab)
+            {
+                fixed (float* pOut = flatLogits)
+                    _vk.DownloadDeviceBuffer(_bVerifyLogits!, pOut, (long)b * _vocab * sizeof(float));
+            }
+            else
+            {
+                fixed (float* pOut = _hostVerifyLogits)
+                    _vk.DownloadDeviceBuffer(_bVerifyLogits!, pOut, (long)b * _vocab * sizeof(float));
+                for (int t = 0; t < b; t++)
+                    _hostVerifyLogits.AsSpan(t * _vocab, _vocab).CopyTo(flatLogits.Slice(t * vocabStride, _vocab));
+            }
+            return;
+        }
+
+        for (int t = 0; t < tokens.Length; t++)
+        {
+            Forward(tokens[t], startPos + t, flatLogits.Slice(t * vocabStride, _vocab), computeLogits: true);
+        }
+    }
+
+    private static int ArgMax(ReadOnlySpan<float> row)
+    {
+        int bestId = 0;
+        float bestVal = row[0];
+        for (int i = 1; i < row.Length; i++)
+        {
+            if (row[i] > bestVal)
+            {
+                bestVal = row[i];
+                bestId = i;
+            }
+        }
+        return bestId;
+    }
+
+    protected override void OnAfterSingleTokenLayers(int pos) => RecordGpuHiddenHistorySingle(pos);
+    protected override void OnResetKvCache() => ResetGpuMtpState();
+    protected override void OnDispose() => DisposeGpuMtp();
 }

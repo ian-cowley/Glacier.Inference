@@ -801,12 +801,27 @@ public abstract unsafe class VulkanRunnerBase : ID3D12Model
 
     private protected void RunFinalOps(int pos) => Run(_finalOps, 0, pos);
 
+    protected virtual void OnAfterSingleTokenLayers(int pos) { }
+    protected virtual void OnResetKvCache() { }
+    protected virtual void OnDispose() { }
+
+    private protected void EnqueueDeviceGreedyArgMax()
+    {
+        _deviceSampler ??= new VulkanDeviceSampler(_vk);
+        _deviceSampler.EnqueueGreedyArgMax(_dLogits, _vocab);
+    }
+
+    private protected int ReadDeviceGreedyArgMaxResult() => _deviceSampler!.ReadGreedyArgMaxResult();
+
     public void ResetKvCache()
     {
-        if (_recurrentStates.Count == 0) return;
-        _vk.Begin();
-        foreach (var buf in _recurrentStates) buf.Zero();
-        _vk.SubmitAndWait();
+        if (_recurrentStates.Count > 0)
+        {
+            _vk.Begin();
+            foreach (var buf in _recurrentStates) buf.Zero();
+            _vk.SubmitAndWait();
+        }
+        OnResetKvCache();
     }
 
     public virtual void ForwardBatch(ReadOnlySpan<int> tokens, int startPos, Span<float> logits, bool computeLogits = true)
@@ -842,6 +857,7 @@ public abstract unsafe class VulkanRunnerBase : ID3D12Model
         _vk.Begin();
         Run(_embedOps, token, pos);
         Run(_layerOps, token, pos);
+        OnAfterSingleTokenLayers(pos);
         if (computeLogits) Run(_finalOps, token, pos);
         _vk.SubmitAndWait();
     }
@@ -878,6 +894,7 @@ public abstract unsafe class VulkanRunnerBase : ID3D12Model
         _vk.Begin();
         Run(_embedOps, token, pos);
         Run(_layerOps, token, pos);
+        OnAfterSingleTokenLayers(pos);
         Run(_finalOps, token, pos);
         _deviceSampler.EnqueueSampleDispatches(_dLogits, _vocab, options, isGreedy);
         _vk.SubmitAndWait();
@@ -911,6 +928,9 @@ public abstract unsafe class VulkanRunnerBase : ID3D12Model
         }
         RunTimed(_embedOps);
         RunTimed(_layerOps);
+        _vk.Begin();
+        OnAfterSingleTokenLayers(pos);
+        _vk.SubmitAndWait();
         if (computeLogits) RunTimed(_finalOps);
         if (sampleOps != null)
         {
@@ -951,5 +971,5 @@ public abstract unsafe class VulkanRunnerBase : ID3D12Model
         }
     }
 
-    public void Dispose() { _deviceSampler?.Dispose(); _vk.Dispose(); _ctx.Dispose(); }
+    public void Dispose() { OnDispose(); _deviceSampler?.Dispose(); _vk.Dispose(); _ctx.Dispose(); }
 }

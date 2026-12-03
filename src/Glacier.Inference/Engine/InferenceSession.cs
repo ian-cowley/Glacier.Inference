@@ -1150,6 +1150,10 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
         {
             vk2Verify.VerifyBatch(tokens, startPos, predictedTokens);
         }
+        else if (_d3d12Model is Gemma4VulkanModel vkGemma4Verify && vkGemma4Verify.SupportsBatchVerification)
+        {
+            vkGemma4Verify.VerifyBatch(tokens, startPos, predictedTokens);
+        }
         else if (_d3d12Model is Qwen35CudaModel cudaVerify)
         {
             cudaVerify.VerifyBatch(tokens, startPos, predictedTokens, perStepSnapshots);
@@ -1218,6 +1222,10 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
         else if (_d3d12Model is Qwen2VulkanModel vk2Logits && vk2Logits.SupportsBatchVerification)
         {
             vk2Logits.VerifyBatchLogits(tokens, startPos, batchLogitsOut, _weights.VocabSize);
+        }
+        else if (_d3d12Model is Gemma4VulkanModel vkGemma4Logits && vkGemma4Logits.SupportsBatchVerification)
+        {
+            vkGemma4Logits.VerifyBatchLogits(tokens, startPos, batchLogitsOut, _weights.VocabSize);
         }
         else if (_d3d12Model is Qwen35CudaModel cudaLogits)
         {
