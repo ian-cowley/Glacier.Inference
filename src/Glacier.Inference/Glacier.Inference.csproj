@@ -14,8 +14,8 @@
 
     <!-- NuGet Package Properties -->
     <PackageId>Glacier.Inference</PackageId>
-    <Version>1.10.3</Version>
-    <PackageReleaseNotes>v1.10.3: CUDA Q8_K/MMA_Q8 prefill, Vulkan Q8 MoE/MTP optimizations, HIP parity tuning, and 9.3x AVX-512 VecDotF16 SIMD acceleration.</PackageReleaseNotes>
+    <Version>1.10.4</Version>
+    <PackageReleaseNotes>v1.10.4: Gemma-4 GPU MTP speculative drafting, ToolDialect OpenAI tool-calling APIs, NormalizeOpenAiFinishReason, and ReasoningBudgetPolicy open/close tag length parity.</PackageReleaseNotes>
 
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>

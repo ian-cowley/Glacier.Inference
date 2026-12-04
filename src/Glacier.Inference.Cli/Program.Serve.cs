@@ -1169,7 +1169,7 @@ public static partial class Program
                     sleepMemory?.RecordTurnCompletion(rawLastUser, result.Text);
                     var (cleanText, reasoningContent, parsedCalls) = OpenAiToolCallHelper.ExtractToolCallsAndReasoning(result.Text, toolsSchema);
                     string? outContent = !thinkingMode || !string.IsNullOrEmpty(reasoningContent) ? cleanText : result.Text;
-                    string finishReason = result.FinishReason;
+                    string finishReason = NormalizeOpenAiFinishReason(result.FinishReason);
                     List<OpenAiToolCallDto>? outToolCalls = null;
                     if (hasTools && parsedCalls.Count > 0)
                     {
@@ -1299,7 +1299,7 @@ public static partial class Program
 
                 var genResult = await genTask;
                 sleepMemory?.RecordTurnCompletion(rawLastUser, genResult.Text);
-                string finalReason = genResult.FinishReason;
+                string finalReason = NormalizeOpenAiFinishReason(genResult.FinishReason);
                 if (hasTools)
                 {
                     var (cleanText, reasoningText, parsedCalls) = OpenAiToolCallHelper.ExtractToolCallsAndReasoning(genResult.Text, toolsSchema);
@@ -2085,5 +2085,18 @@ public static partial class Program
 
         FlushPendingTools();
         return list;
+    }
+
+    internal static string NormalizeOpenAiFinishReason(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return "stop";
+
+        string trimmed = raw.Trim();
+        return trimmed switch
+        {
+            "stop" or "length" or "tool_calls" or "content_filter" or "function_call" => trimmed,
+            _ => "stop"
+        };
     }
 }

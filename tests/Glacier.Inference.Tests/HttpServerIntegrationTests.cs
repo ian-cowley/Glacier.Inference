@@ -210,4 +210,21 @@ public class HttpServerIntegrationTests
             await app.DisposeAsync();
         }
     }
+
+    [Theory]
+    [InlineData("stop(106)", "stop")]
+    [InlineData("stop(2)", "stop")]
+    [InlineData("stop", "stop")]
+    [InlineData("length", "length")]
+    [InlineData("tool_calls", "tool_calls")]
+    [InlineData("content_filter", "content_filter")]
+    [InlineData("function_call", "function_call")]
+    [InlineData("empty_prompt", "stop")]
+    [InlineData("completed", "stop")]
+    [InlineData("", "stop")]
+    [InlineData(null, "stop")]
+    public void NormalizeOpenAiFinishReason_MapsInternalReasonsToOpenAiSpec(string? raw, string expected)
+    {
+        Assert.Equal(expected, Program.NormalizeOpenAiFinishReason(raw));
+    }
 }

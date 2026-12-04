@@ -224,11 +224,13 @@ public struct ReasoningBudgetTracker
 
         string openTag = IsGemmaChannel ? GemmaOpenTag : OpenTag;
         string closeTag = IsGemmaChannel ? GemmaCloseTag : CloseTag;
-        int scanStart = Math.Max(_minTagSearchPos, _scannedTextLen - (closeTag.Length - 1));
+        int minTagLen = Math.Min(openTag.Length, closeTag.Length);
+        int maxTagLen = Math.Max(openTag.Length, closeTag.Length);
+        int scanStart = Math.Max(_minTagSearchPos, _scannedTextLen - (maxTagLen - 1));
         int windowLen = curLen - scanStart;
         bool sawTag = false;
 
-        if (windowLen >= closeTag.Length)
+        if (windowLen >= minTagLen)
         {
             Span<char> stackBuf = windowLen <= 256 ? stackalloc char[windowLen] : default;
             char[]? rented = windowLen > 256 ? new char[windowLen] : null;
@@ -236,7 +238,7 @@ public struct ReasoningBudgetTracker
             responseSb.CopyTo(scanStart, window, windowLen);
 
             int cursor = 0;
-            while (cursor <= window.Length - closeTag.Length)
+            while (cursor <= window.Length - minTagLen)
             {
                 ReadOnlySpan<char> rem = window.Slice(cursor);
                 int openRel = rem.IndexOf(openTag.AsSpan(), StringComparison.Ordinal);
