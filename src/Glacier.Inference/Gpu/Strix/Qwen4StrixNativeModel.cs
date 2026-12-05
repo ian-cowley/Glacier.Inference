@@ -1,0 +1,484 @@
+namespace Glacier.Inference.Gpu.Strix;
+
+using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
+using Glacier.Inference.Gpu.D3D12;
+using Glacier.Inference.Memory;
+using Glacier.Inference.Sampling;
+
+/// <summary>
+/// Load configuration passed across the C ABI into <c>libglacier_strix.so</c>.
+/// </summary>
+public sealed class StrixLoadOptions
+{
+    public required string ModelGgufPath { get; init; }
+    public string? EngramGgufPath { get; init; }
+    public string? MtpGgufPath { get; init; }
+    public string? ShortlistPath { get; init; }
+    public string? CsvSvdPath { get; init; }
+    public string? ShaderDir { get; init; }
+    public int DeviceOrdinal { get; init; } = 0;
+    public int MaxSeqLen { get; init; } = 8192;
+    public int MaxBatch { get; init; } = 256;
+    public bool UseMtp { get; init; } = true;
+    public int MtpDepth { get; init; } = 2;
+    public bool UseTreeMtp { get; init; } = false;
+    public bool UseCsvSvd { get; init; } = false;
+    public bool UseCpuShortlist { get; init; } = false;
+    public float AdaptiveKThreshold { get; init; } = 1.0f;
+    public int AdaptiveKMin { get; init; } = 8;
+    public int MoeSpecBudget { get; init; } = 0;
+}
+
+/// <summary>
+/// Telemetry returned by <see cref="Qwen4StrixNativeModel.Generate"/>.
+/// </summary>
+public readonly record struct StrixGenerationMetrics(
+    int PromptTokens,
+    int GeneratedTokens,
+    double PrefillMs,
+    double DecodeMs,
+    double PrefillTokPerSec,
+    double DecodeTokPerSec,
+    double MtpAcceptRate,
+    double MtpMeanAcceptLen,
+    long MtpRounds,
+    long MtpAcceptedTokens);
+
+/// <summary>
+/// Thin NativeAOT-compatible <c>[LibraryImport]</c> wrapper bridging <c>Glacier.Inference</c>
+/// to the bare-metal C++20 + Vulkan 1.4 RADV + Zen 5 AVX-512 <c>libglacier_strix.so</c> engine.
+/// </summary>
+public sealed unsafe partial class Qwen4StrixNativeModel : ID3D12Model
+{
+    private const string NativeLib = "libglacier_strix";
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeLoadParams
+    {
+        public byte* ModelGgufPath;
+        public byte* EngramGgufPath;
+        public byte* MtpGgufPath;
+        public byte* ShortlistPath;
+        public byte* CsvSvdPath;
+        public byte* ShaderDir;
+        public int DeviceOrdinal;
+        public int MaxSeqLen;
+        public int MaxBatch;
+        public int UseMtp;
+        public int MtpDepth;
+        public int UseTreeMtp;
+        public int UseCsvSvd;
+        public int UseCpuShortlist;
+        public float AdaptiveKThreshold;
+        public int AdaptiveKMin;
+        public int MoeSpecBudget;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeGenParams
+    {
+        public int MaxTokens;
+        public float Temperature;
+        public int TopK;
+        public float TopP;
+        public ulong Seed;
+        public int EnableThinking;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeMetrics
+    {
+        public int PromptTokens;
+        public int GeneratedTokens;
+        public double PrefillMs;
+        public double DecodeMs;
+        public double PrefillTokPerSec;
+        public double DecodeTokPerSec;
+        public double MtpAcceptRate;
+        public double MtpMeanAcceptLen;
+        public long MtpRounds;
+        public long MtpAcceptedTokens;
+    }
+
+    [LibraryImport(NativeLib, EntryPoint = "strix_default_load_params")]
+    private static partial void NativeDefaultLoadParams(NativeLoadParams* p);
+
+    [LibraryImport(NativeLib, EntryPoint = "strix_default_gen_params")]
+    private static partial void NativeDefaultGenParams(NativeGenParams* p);
+
+    [LibraryImport(NativeLib, EntryPoint = "strix_load")]
+    private static partial IntPtr NativeLoad(NativeLoadParams* p, byte* errBuf, nuint errBufLen);
+
+    [LibraryImport(NativeLib, EntryPoint = "strix_free")]
+    private static partial void NativeFree(IntPtr engine);
+
+    [LibraryImport(NativeLib, EntryPoint = "strix_reset")]
+    private static partial void NativeReset(IntPtr engine);
+
+    [LibraryImport(NativeLib, EntryPoint = "strix_prefill")]
+    private static partial int NativePrefill(IntPtr engine, int* tokens, int nTokens, int startPos, float* outLogits);
+
+    [LibraryImport(NativeLib, EntryPoint = "strix_step")]
+    private static partial int NativeStep(
+        IntPtr engine,
+        int tokenId,
+        int pos,
+        NativeGenParams* genParams,
+        int* outTokens,
+        int maxOut,
+        float* outLogits);
+
+    [LibraryImport(NativeLib, EntryPoint = "strix_generate")]
+    private static partial int NativeGenerate(
+        IntPtr engine,
+        int* promptTokens,
+        int nPrompt,
+        NativeGenParams* genParams,
+        delegate* unmanaged[Cdecl]<int, byte*, void*, int> callback,
+        void* userData,
+        NativeMetrics* outMetrics);
+
+    [LibraryImport(NativeLib, EntryPoint = "strix_vocab_size")]
+    private static partial int NativeVocabSize(IntPtr engine);
+
+    [LibraryImport(NativeLib, EntryPoint = "strix_eos_token")]
+    private static partial int NativeEosToken(IntPtr engine);
+
+    [LibraryImport(NativeLib, EntryPoint = "strix_encode")]
+    private static partial int NativeEncode(IntPtr engine, byte* utf8Text, int parseSpecial, int* outIds, int maxIds);
+
+    [LibraryImport(NativeLib, EntryPoint = "strix_decode")]
+    private static partial int NativeDecode(IntPtr engine, int* ids, int nIds, byte* outUtf8, int maxBytes);
+
+    private IntPtr _handle;
+    private readonly int _vocabSize;
+    private readonly int _eosToken;
+    private readonly float[] _lastLogits;
+    private int _lastSampledToken = -1;
+    private bool _disposed;
+
+    public int VocabSize => _vocabSize;
+    public int EosToken => _eosToken;
+    public KvCachePrecision KvPrecision => KvCachePrecision.Fp16;
+    public bool SupportsDeviceSampling => true;
+
+    public Qwen4StrixNativeModel(StrixLoadOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        if (string.IsNullOrWhiteSpace(options.ModelGgufPath))
+            throw new ArgumentException("ModelGgufPath is required.", nameof(options));
+
+        byte[]? modelBytes = ToNullTerminatedUtf8(options.ModelGgufPath);
+        byte[]? engramBytes = ToNullTerminatedUtf8(options.EngramGgufPath);
+        byte[]? mtpBytes = ToNullTerminatedUtf8(options.MtpGgufPath);
+        byte[]? shortlistBytes = ToNullTerminatedUtf8(options.ShortlistPath);
+        byte[]? csvSvdBytes = ToNullTerminatedUtf8(options.CsvSvdPath);
+        byte[]? shaderDirBytes = ToNullTerminatedUtf8(options.ShaderDir);
+        byte[] errBuf = new byte[1024];
+
+        fixed (byte* pModel = modelBytes)
+        fixed (byte* pEngram = engramBytes)
+        fixed (byte* pMtp = mtpBytes)
+        fixed (byte* pShortlist = shortlistBytes)
+        fixed (byte* pCsvSvd = csvSvdBytes)
+        fixed (byte* pShaderDir = shaderDirBytes)
+        fixed (byte* pErr = errBuf)
+        {
+            NativeLoadParams nativeParams = default;
+            NativeDefaultLoadParams(&nativeParams);
+            nativeParams.ModelGgufPath = pModel;
+            nativeParams.EngramGgufPath = pEngram;
+            nativeParams.MtpGgufPath = pMtp;
+            nativeParams.ShortlistPath = pShortlist;
+            nativeParams.CsvSvdPath = pCsvSvd;
+            nativeParams.ShaderDir = pShaderDir;
+            nativeParams.DeviceOrdinal = options.DeviceOrdinal;
+            nativeParams.MaxSeqLen = options.MaxSeqLen;
+            nativeParams.MaxBatch = options.MaxBatch;
+            nativeParams.UseMtp = options.UseMtp ? 1 : 0;
+            nativeParams.MtpDepth = options.MtpDepth;
+            nativeParams.UseTreeMtp = options.UseTreeMtp ? 1 : 0;
+            nativeParams.UseCsvSvd = options.UseCsvSvd ? 1 : 0;
+            nativeParams.UseCpuShortlist = options.UseCpuShortlist ? 1 : 0;
+            nativeParams.AdaptiveKThreshold = options.AdaptiveKThreshold;
+            nativeParams.AdaptiveKMin = options.AdaptiveKMin;
+            nativeParams.MoeSpecBudget = options.MoeSpecBudget;
+
+            _handle = NativeLoad(&nativeParams, pErr, (nuint)errBuf.Length);
+            if (_handle == IntPtr.Zero)
+            {
+                string msg = Marshal.PtrToStringUTF8((IntPtr)pErr) ?? "Unknown strix_load error.";
+                throw new InvalidOperationException($"Failed to initialize Glacier.Strix native engine: {msg}");
+            }
+        }
+
+        _vocabSize = NativeVocabSize(_handle);
+        _eosToken = NativeEosToken(_handle);
+        _lastLogits = _vocabSize > 0 ? new float[_vocabSize] : Array.Empty<float>();
+    }
+
+    public void ResetKvCache()
+    {
+        ThrowIfDisposed();
+        _lastSampledToken = -1;
+        NativeReset(_handle);
+    }
+
+    public void Forward(int token, int pos, Span<float> logits, bool computeLogits = true)
+    {
+        ThrowIfDisposed();
+        NativeGenParams gp = default;
+        NativeDefaultGenParams(&gp);
+        gp.Temperature = 0.0f;
+        gp.TopK = 1;
+        gp.TopP = 1.0f;
+        gp.MaxTokens = 1;
+
+        int emittedToken = 0;
+        if (computeLogits && !logits.IsEmpty)
+        {
+            fixed (float* pLogits = logits)
+            {
+                int rc = NativeStep(_handle, token, pos, &gp, &emittedToken, 1, pLogits);
+                if (rc < 0)
+                    throw new InvalidOperationException($"strix_step failed with status {rc}.");
+            }
+        }
+        else
+        {
+            int rc = NativeStep(_handle, token, pos, &gp, &emittedToken, 1, null);
+            if (rc < 0)
+                throw new InvalidOperationException($"strix_step failed with status {rc}.");
+        }
+        _lastSampledToken = emittedToken;
+    }
+
+    public void ForwardBatch(ReadOnlySpan<int> tokens, int startPos, Span<float> logits, bool computeLogits = true)
+    {
+        ThrowIfDisposed();
+        if (tokens.IsEmpty) return;
+
+        fixed (int* pToks = tokens)
+        {
+            if (computeLogits && !logits.IsEmpty)
+            {
+                fixed (float* pLogits = logits)
+                {
+                    int rc = NativePrefill(_handle, pToks, tokens.Length, startPos, pLogits);
+                    if (rc != 0)
+                        throw new InvalidOperationException($"strix_prefill failed with status {rc}.");
+                }
+            }
+            else
+            {
+                int rc = NativePrefill(_handle, pToks, tokens.Length, startPos, null);
+                if (rc != 0)
+                    throw new InvalidOperationException($"strix_prefill failed with status {rc}.");
+            }
+        }
+    }
+
+    public void ForwardDeviceOnly(int token, int pos, bool computeLogits = true)
+    {
+        ThrowIfDisposed();
+        if (computeLogits && _lastLogits.Length > 0)
+        {
+            Forward(token, pos, _lastLogits, computeLogits: true);
+        }
+        else
+        {
+            Forward(token, pos, Span<float>.Empty, computeLogits: false);
+        }
+    }
+
+    public void ForwardBatchDeviceOnly(ReadOnlySpan<int> tokens, int startPos, bool computeLogits = true)
+    {
+        ThrowIfDisposed();
+        if (computeLogits && _lastLogits.Length > 0)
+        {
+            ForwardBatch(tokens, startPos, _lastLogits, computeLogits: true);
+        }
+        else
+        {
+            ForwardBatch(tokens, startPos, Span<float>.Empty, computeLogits: false);
+        }
+    }
+
+    public int SampleDeviceToken(SamplingOptions options, ReadOnlySpan<int> recentTokens, Sampler fallbackSampler)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(options);
+        if (options.Temperature <= Sampler.GreedyTemperatureThreshold && _lastSampledToken >= 0)
+        {
+            return _lastSampledToken;
+        }
+        ArgumentNullException.ThrowIfNull(fallbackSampler);
+        return fallbackSampler.Sample(_lastLogits, options, recentTokens);
+    }
+
+    public int ForwardAndSampleDevice(
+        int token,
+        int pos,
+        SamplingOptions options,
+        ReadOnlySpan<int> recentTokens,
+        Sampler fallbackSampler)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(options);
+
+        NativeGenParams gp = default;
+        NativeDefaultGenParams(&gp);
+        gp.MaxTokens = 1;
+        gp.Temperature = options.Temperature;
+        gp.TopK = options.TopK;
+        gp.TopP = options.TopP;
+        gp.Seed = 0;
+
+        int emittedToken = 0;
+        int rc = NativeStep(_handle, token, pos, &gp, &emittedToken, 1, null);
+        if (rc < 0)
+            throw new InvalidOperationException($"strix_step failed with status {rc}.");
+        _lastSampledToken = emittedToken;
+        return emittedToken;
+    }
+
+    public void CopyDeviceLogitsToHost(Span<float> destination)
+    {
+        ThrowIfDisposed();
+        int n = Math.Min(destination.Length, _lastLogits.Length);
+        _lastLogits.AsSpan(0, n).CopyTo(destination);
+    }
+
+    /// <summary>
+    /// High-throughput single-P/Invoke native generation loop (prefill + full MTP-tree decode inside C++).
+    /// Return <c>false</c> from <paramref name="onToken"/> to stop early.
+    /// </summary>
+    public StrixGenerationMetrics Generate(
+        ReadOnlySpan<int> promptTokens,
+        SamplingOptions options,
+        Func<int, string, bool>? onToken = null,
+        ulong seed = 0,
+        bool enableThinking = false)
+    {
+        ThrowIfDisposed();
+        ArgumentNullException.ThrowIfNull(options);
+
+        NativeGenParams gp = default;
+        NativeDefaultGenParams(&gp);
+        gp.MaxTokens = options.MaxTokens;
+        gp.Temperature = options.Temperature;
+        gp.TopK = options.TopK;
+        gp.TopP = options.TopP;
+        gp.Seed = seed;
+        gp.EnableThinking = enableThinking ? 1 : 0;
+
+        NativeMetrics metrics = default;
+        GCHandle cbHandle = default;
+        try
+        {
+            void* userData = null;
+            delegate* unmanaged[Cdecl]<int, byte*, void*, int> cbPtr = null;
+            if (onToken is not null)
+            {
+                cbHandle = GCHandle.Alloc(onToken);
+                userData = (void*)GCHandle.ToIntPtr(cbHandle);
+                cbPtr = &NativeTokenTrampoline;
+            }
+
+            fixed (int* pPrompt = promptTokens)
+            {
+                int rc = NativeGenerate(_handle, pPrompt, promptTokens.Length, &gp, cbPtr, userData, &metrics);
+                if (rc < 0)
+                    throw new InvalidOperationException($"strix_generate failed with status {rc}.");
+            }
+        }
+        finally
+        {
+            if (cbHandle.IsAllocated) cbHandle.Free();
+        }
+
+        return new StrixGenerationMetrics(
+            metrics.PromptTokens,
+            metrics.GeneratedTokens,
+            metrics.PrefillMs,
+            metrics.DecodeMs,
+            metrics.PrefillTokPerSec,
+            metrics.DecodeTokPerSec,
+            metrics.MtpAcceptRate,
+            metrics.MtpMeanAcceptLen,
+            metrics.MtpRounds,
+            metrics.MtpAcceptedTokens);
+    }
+
+    public int[] Encode(string text, bool parseSpecial = true)
+    {
+        ThrowIfDisposed();
+        if (string.IsNullOrEmpty(text)) return Array.Empty<int>();
+        byte[] utf8 = ToNullTerminatedUtf8(text)!;
+        int cap = Math.Max(64, utf8.Length + 16);
+        int[] buf = new int[cap];
+        fixed (byte* pText = utf8)
+        fixed (int* pIds = buf)
+        {
+            int n = NativeEncode(_handle, pText, parseSpecial ? 1 : 0, pIds, buf.Length);
+            if (n < 0)
+                throw new InvalidOperationException($"strix_encode failed with status {n}.");
+            if (n == buf.Length) return buf;
+            return buf.AsSpan(0, n).ToArray();
+        }
+    }
+
+    public string Decode(ReadOnlySpan<int> tokenIds)
+    {
+        ThrowIfDisposed();
+        if (tokenIds.IsEmpty) return string.Empty;
+        byte[] buf = new byte[Math.Max(256, tokenIds.Length * 16)];
+        fixed (int* pIds = tokenIds)
+        fixed (byte* pOut = buf)
+        {
+            int n = NativeDecode(_handle, pIds, tokenIds.Length, pOut, buf.Length);
+            if (n < 0)
+                throw new InvalidOperationException($"strix_decode failed with status {n}.");
+            return Encoding.UTF8.GetString(buf, 0, n);
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+    private static int NativeTokenTrampoline(int tokenId, byte* utf8Piece, void* userData)
+    {
+        if (userData == null) return 0;
+        var handle = GCHandle.FromIntPtr((IntPtr)userData);
+        if (handle.Target is not Func<int, string, bool> cb) return 0;
+        string piece = utf8Piece != null ? (Marshal.PtrToStringUTF8((IntPtr)utf8Piece) ?? string.Empty) : string.Empty;
+        return cb(tokenId, piece) ? 0 : 1;
+    }
+
+    private static byte[]? ToNullTerminatedUtf8(string? s)
+    {
+        if (s is null) return null;
+        int byteCount = Encoding.UTF8.GetByteCount(s);
+        byte[] buf = new byte[byteCount + 1];
+        Encoding.UTF8.GetBytes(s, buf);
+        buf[byteCount] = 0;
+        return buf;
+    }
+
+    private void ThrowIfDisposed()
+    {
+        ObjectDisposedException.ThrowIf(_disposed || _handle == IntPtr.Zero, this);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        if (_handle != IntPtr.Zero)
+        {
+            NativeFree(_handle);
+            _handle = IntPtr.Zero;
+        }
+    }
+}
