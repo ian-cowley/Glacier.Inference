@@ -83,4 +83,53 @@ public sealed class OpenAiToolCallHelperTests
         Assert.Equal("Photosynthesis converts sunlight into chemical energy.", cleanPlain);
         Assert.Empty(callsPlain);
     }
+
+    [Fact]
+    public void StreamingToolCallFilter_SuppressesSplitXmlTagsAndPreservesSurrogatePairs()
+    {
+        var filter = new StreamingToolCallFilter(filterToolXml: true);
+        var visible = new System.Text.StringBuilder();
+
+        // Emoji split across two chunks (\uD83D then \uDE00), plus "<tool_call>" split across "<too" and "l_call>"!
+        string[] chunks =
+        [
+            "Checking weather \uD83D",
+            "\uDE00 now.<too",
+            "l_call>\n<function=get_weather>\n<parameter=location>\nLondon",
+            "\n</parameter>\n</function>\n</tool_",
+            "call> Done!"
+        ];
+
+        foreach (string c in chunks)
+        {
+            filter.Feed(c, visible);
+        }
+        filter.Flush(visible);
+
+        Assert.Equal("Checking weather \uD83D\uDE00 now. Done!", visible.ToString());
+        var (content, _, calls) = OpenAiToolCallHelper.ExtractToolCallsAndReasoning(filter.FullRawText);
+        Assert.Equal("Checking weather \uD83D\uDE00 now. Done!", content);
+        Assert.Single(calls);
+        Assert.Equal("get_weather", calls[0].Name);
+        using var args = JsonDocument.Parse(calls[0].ArgumentsJson);
+        Assert.Equal("London", args.RootElement.GetProperty("location").GetString());
+    }
+
+    [Fact]
+    public void ExtractToolCalls_ToleratesTruncatedToolCallTagAndUnpairedSurrogates()
+    {
+        // Truncated closing </tool_call> after </function>, plus valid surrogate pair AND lone surrogates
+        string raw = "Hi\n<tool_call>\n<function=search>\n<parameter=q>\nhello \uD83D\uDE00 bad:\uD800end\uDC00\n</parameter>\n</function>";
+        var (content, _, calls) = OpenAiToolCallHelper.ExtractToolCallsAndReasoning(raw);
+        Assert.Equal("Hi", content);
+        Assert.Single(calls);
+        Assert.Equal("search", calls[0].Name);
+
+        using var args = JsonDocument.Parse(calls[0].ArgumentsJson);
+        string? q = args.RootElement.GetProperty("q").GetString();
+        Assert.NotNull(q);
+        Assert.Contains("\uD83D\uDE00", q);
+        Assert.Contains("\uFFFD", q);
+        Assert.Equal("hello \uD83D\uDE00 bad:\uFFFDend\uFFFD", q);
+    }
 }

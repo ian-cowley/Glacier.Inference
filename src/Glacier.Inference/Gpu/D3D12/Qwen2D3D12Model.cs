@@ -16,7 +16,7 @@ using Vortice.Direct3D12;
 /// Bare-metal Direct3D 12 Compute transformer runtime for Qwen2 / Qwen2.5 models.
 /// Executes directly on AMD Radeon (Wave32 RDNA 2/3/3.5) and DirectX 12 hardware with zero external C++ DLL dependencies.
 /// </summary>
-public sealed unsafe partial class Qwen2D3D12Model : ID3D12Model
+public sealed unsafe partial class Qwen2D3D12Model : ID3D12Model, IGpuPrefixCacheCapable
 {
     private readonly D3D12Context _ctx;
     private readonly ModelWeights _weights;
@@ -220,6 +220,7 @@ public sealed unsafe partial class Qwen2D3D12Model : ID3D12Model
     // GPU KV Cache per layer [n_heads_kv, max_seq_len, head_dim]
     private readonly ID3D12Resource[] _dKeyCache;
     private readonly ID3D12Resource[] _dValCache;
+    private D3D12PrefixSlotCache? _prefixCache;
 
     // Model Weights in GPU VRAM
     private ID3D12Resource? _dOutNormWeight;
@@ -474,6 +475,7 @@ public sealed unsafe partial class Qwen2D3D12Model : ID3D12Model
             _dKeyCache[l] = _ctx.CreateDeviceBuffer(kvBytes);
             _dValCache[l] = _ctx.CreateDeviceBuffer(kvBytes);
         }
+        _prefixCache = new D3D12PrefixSlotCache(_ctx, _maxSeqLen, _nHeadsKv, _headDim, KvPrecision, _dKeyCache, _dValCache);
 
         if (_weights.IsMoe)
         {
@@ -800,6 +802,7 @@ public sealed unsafe partial class Qwen2D3D12Model : ID3D12Model
         {
             _disposed = true;
             _ctx.Synchronize();
+            _prefixCache?.Dispose();
 
             _dX?.Dispose();
             _dNormX?.Dispose();
@@ -1033,6 +1036,11 @@ public sealed unsafe partial class Qwen2D3D12Model : ID3D12Model
     /// <summary>
     /// Resets layer-local KV caches on this stage.
     /// </summary>
+    public int MaxGpuPrefixSlots => _prefixCache?.MaxGpuPrefixSlots ?? 0;
+    public bool TrySaveGpuPrefixSlot(int slotId, int tokenCount) => _prefixCache != null && _prefixCache.TrySaveGpuPrefixSlot(slotId, tokenCount);
+    public bool TryRestoreGpuPrefixSlot(int slotId, int tokenCount) => _prefixCache != null && _prefixCache.TryRestoreGpuPrefixSlot(slotId, tokenCount);
+    public void ReleaseGpuPrefixSlot(int slotId) => _prefixCache?.ReleaseGpuPrefixSlot(slotId);
+
     public void ResetKvCache()
     {
         if (_disposed) return;

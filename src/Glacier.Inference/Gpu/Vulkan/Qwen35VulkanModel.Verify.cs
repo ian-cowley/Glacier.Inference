@@ -97,27 +97,34 @@ public sealed unsafe partial class Qwen35VulkanModel
         if (hasDeviceCopies)
         {
             _vk.Begin();
-            for (int l = 0; l < _batchMeta.Count; l++)
+            if (_lastVerifyUsedTreeWy && _verifyConvPacked != null && _kTreeWyCommit != null)
             {
-                var m = _batchMeta[l];
-                if (!m.IsGdn) continue;
-                if (_lastVerifyUsedPacked && _verifyConvPacked != null && _verifyRecPacked != null)
+                RecordTreeWyCommit(stepIndex + 1);
+            }
+            else
+            {
+                for (int l = 0; l < _batchMeta.Count; l++)
                 {
-                    _vk.CopyBuffer(_verifyConvPacked[l]!, m.ConvState!, (ulong)stepIndex * m.ConvState!.Size, 0, m.ConvState!.Size);
-                    if (_verifyRecSnapIsF16 && _kRecRestoreF16 != null && m.BRecRestoreF16Set != IntPtr.Zero)
+                    var m = _batchMeta[l];
+                    if (!m.IsGdn) continue;
+                    if (_lastVerifyUsedPacked && _verifyConvPacked != null && _verifyRecPacked != null)
                     {
-                        uint nV = (uint)_w.SsmTimeStepRank;
-                        _vk.Dispatch(_kRecRestoreF16, m.BRecRestoreF16Set, new uint[] { nV, (uint)stepIndex }, (nV * 64u * 128u + 255u) / 256u);
+                        _vk.CopyBuffer(_verifyConvPacked[l]!, m.ConvState!, (ulong)stepIndex * m.ConvState!.Size, 0, m.ConvState!.Size);
+                        if (_verifyRecSnapIsF16 && _kRecRestoreF16 != null && m.BRecRestoreF16Set != IntPtr.Zero)
+                        {
+                            uint nV = (uint)_w.SsmTimeStepRank;
+                            _vk.Dispatch(_kRecRestoreF16, m.BRecRestoreF16Set, new uint[] { nV, (uint)stepIndex }, (nV * 64u * 128u + 255u) / 256u);
+                        }
+                        else
+                        {
+                            _vk.CopyBuffer(_verifyRecPacked[l]!, m.RecState!, (ulong)stepIndex * m.RecState!.Size, 0, m.RecState!.Size);
+                        }
                     }
                     else
                     {
-                        _vk.CopyBuffer(_verifyRecPacked[l]!, m.RecState!, (ulong)stepIndex * m.RecState!.Size, 0, m.RecState!.Size);
+                        _vk.CopyBuffer(_verifyConvSlots![stepIndex][l]!, m.ConvState!);
+                        _vk.CopyBuffer(_verifyRecSlots![stepIndex][l]!, m.RecState!);
                     }
-                }
-                else
-                {
-                    _vk.CopyBuffer(_verifyConvSlots![stepIndex][l]!, m.ConvState!);
-                    _vk.CopyBuffer(_verifyRecSlots![stepIndex][l]!, m.RecState!);
                 }
             }
             if (_pleGpuLayers != null && _verifyPleHistSlots != null)
@@ -148,10 +155,38 @@ public sealed unsafe partial class Qwen35VulkanModel
         _pleEmbReadyForToken = false;
         _pendingQsaDecodeSlots.Clear();
         _pendingBatchQsaSlots.Clear();
+        _pendingTreeWyCommitSteps = 0;
+        _lastVerifyUsedTreeWy = false;
+    }
+
+    internal void RecordTreeWyCommit(int commitSteps)
+    {
+        if (commitSteps <= 0 || _verifyConvPacked == null || _kTreeWyCommit == null) return;
+        uint nK = (uint)_w.SsmGroupCount;
+        uint nV = (uint)_w.SsmTimeStepRank;
+        int srcSlot = commitSteps - 1;
+        for (int l = 0; l < _batchMeta.Count; l++)
+        {
+            var m = _batchMeta[l];
+            if (!m.IsGdn || _verifyConvPacked[l] == null || m.BTreeWyCommitSet == IntPtr.Zero) continue;
+            _vk.CopyBuffer(_verifyConvPacked[l]!, m.ConvState!, (ulong)srcSlot * m.ConvState!.Size, 0, m.ConvState!.Size);
+            _vk.Dispatch(_kTreeWyCommit, m.BTreeWyCommitSet, new uint[] { nK, nV, (uint)commitSteps }, nV, 4u);
+        }
+    }
+
+    internal void FlushPendingTreeWyCommit()
+    {
+        if (_pendingTreeWyCommitSteps <= 0) return;
+        _vk.Begin();
+        RecordTreeWyCommit(_pendingTreeWyCommitSteps);
+        _vk.SubmitAndWait();
+        _pendingTreeWyCommitSteps = 0;
+        _lastVerifyUsedTreeWy = false;
     }
 
     public void SaveRecurrentState(Span<byte> destination)
     {
+        FlushPendingTreeWyCommit();
         long required = StateSnapshotBytes;
         if (destination.Length < required)
             throw new ArgumentException($"Destination span length {destination.Length} < required {required} bytes.", nameof(destination));
@@ -206,6 +241,8 @@ public sealed unsafe partial class Qwen35VulkanModel
 
     public void RestoreRecurrentState(ReadOnlySpan<byte> snapshot)
     {
+        _pendingTreeWyCommitSteps = 0;
+        _lastVerifyUsedTreeWy = false;
         long required = StateSnapshotBytes;
         if (snapshot.Length < required)
             throw new ArgumentException($"Snapshot span length {snapshot.Length} < required {required} bytes.", nameof(snapshot));

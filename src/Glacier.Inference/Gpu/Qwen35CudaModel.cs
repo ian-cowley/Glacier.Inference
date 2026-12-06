@@ -18,7 +18,7 @@ using Glacier.Inference.Sampling;
 /// All 64 layers + 16-band mixed-bitrate LM head run asynchronously on a single CUDA stream with zero host syncs
 /// until logits download.
 /// </summary>
-public sealed unsafe partial class Qwen35CudaModel : ID3D12Model, IHiddenStateSource, IGpuMtpDraftCapable
+public sealed unsafe partial class Qwen35CudaModel : ID3D12Model, IHiddenStateSource, IGpuMtpDraftCapable, IGpuPrefixCacheCapable
 {
     private const int HeadDim = 256, StateDim = 128, ConvKernel = 4;
 
@@ -893,6 +893,7 @@ public sealed unsafe partial class Qwen35CudaModel : ID3D12Model, IHiddenStateSo
             _deviceSampler?.Dispose();
             foreach (var p in _allocs) _ctx.FreeDevice(p);
             _allocs.Clear();
+            DisposeGpuPrefixSlots();
             if (_module != IntPtr.Zero) _ctx.ModuleUnload(_module);
             if (_stream != IntPtr.Zero) _ctx.StreamDestroy(_stream);
             if (_stream2 != IntPtr.Zero) _ctx.StreamDestroy(_stream2);

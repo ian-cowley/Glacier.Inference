@@ -2,10 +2,13 @@ namespace Glacier.Inference.Engine;
 
 using System;
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using System.Text;
 using Glacier.Inference.Gguf;
 using Glacier.Inference.Quant;
@@ -20,8 +23,11 @@ public sealed class DraftVocabularySubset
 {
     private static readonly byte[] Magic = "GDVB"u8.ToArray();
     private const int BinaryVersion = 1;
+    private const int DirectLookupMaxVocab = 524_288;
 
     private readonly int[] _subsetTokenIds;
+    private readonly ushort[]? _tokenToSubsetU16;
+    private readonly int[]? _tokenToSubsetI32;
 
     public int FullVocabSize { get; }
     public int SubsetSize => _subsetTokenIds.Length;
@@ -31,14 +37,52 @@ public sealed class DraftVocabularySubset
     {
         FullVocabSize = fullVocabSize;
         _subsetTokenIds = sortedUniqueTokenIds;
+
+        // L2/L3-resident O(1) map eliminates 14+ random binary-search branches per probe.
+        if (fullVocabSize <= DirectLookupMaxVocab)
+        {
+            if (sortedUniqueTokenIds.Length <= ushort.MaxValue - 1)
+            {
+                _tokenToSubsetU16 = new ushort[fullVocabSize];
+                Array.Fill(_tokenToSubsetU16, ushort.MaxValue);
+                for (int i = 0; i < sortedUniqueTokenIds.Length; i++)
+                {
+                    _tokenToSubsetU16[sortedUniqueTokenIds[i]] = (ushort)i;
+                }
+            }
+            else
+            {
+                _tokenToSubsetI32 = new int[fullVocabSize];
+                Array.Fill(_tokenToSubsetI32, -1);
+                for (int i = 0; i < sortedUniqueTokenIds.Length; i++)
+                {
+                    _tokenToSubsetI32[sortedUniqueTokenIds[i]] = i;
+                }
+            }
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public int MapSubsetIndexToTokenId(int subsetIndex) => _subsetTokenIds[subsetIndex];
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public int FindSubsetIndex(int tokenId) => Array.BinarySearch(_subsetTokenIds, tokenId);
+    public int FindSubsetIndex(int tokenId)
+    {
+        if ((uint)tokenId >= (uint)FullVocabSize)
+            return -1;
+        if (_tokenToSubsetU16 != null)
+        {
+            ushort slot = _tokenToSubsetU16[tokenId];
+            return slot == ushort.MaxValue ? -1 : slot;
+        }
+        if (_tokenToSubsetI32 != null)
+        {
+            return _tokenToSubsetI32[tokenId];
+        }
+        return Array.BinarySearch(_subsetTokenIds, tokenId);
+    }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool ContainsTokenId(int tokenId) => FindSubsetIndex(tokenId) >= 0;
 
     /// <summary>
@@ -292,12 +336,138 @@ public sealed unsafe class PackedDraftOutputHead : IDisposable
         if (subsetLogitsOut.Length < _subsetSize)
             throw new ArgumentException($"Destination span too small ({subsetLogitsOut.Length} < {_subsetSize}).", nameof(subsetLogitsOut));
 
-        ComputeSubsetLogitsInternal(normedHidden);
+        ComputeSubsetLogitsInternal(normedHidden, _subsetSize);
         new ReadOnlySpan<float>(_subsetLogits, _subsetSize).CopyTo(subsetLogitsOut);
     }
 
+    /// <summary>
+    /// Loads a Strix <c>STXSL16K</c> v1 Q4_K shortlist sidecar directly into L3-resident 64-byte aligned memory.
+    /// </summary>
+    public static PackedDraftOutputHead LoadStxSl16k(string path, int fullVocabSize)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(fullVocabSize);
+
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        Span<byte> header = stackalloc byte[64];
+        fs.ReadExactly(header);
+
+        if (!header.Slice(0, 8).SequenceEqual("STXSL16K"u8))
+            throw new InvalidDataException($"Invalid shortlist sidecar magic in '{path}'.");
+        uint version = BinaryPrimitives.ReadUInt32LittleEndian(header.Slice(8, 4));
+        int staticCount = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(header.Slice(12, 4)));
+        int totalSlots = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(header.Slice(16, 4)));
+        int nCols = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(header.Slice(20, 4)));
+        uint ggmlType = BinaryPrimitives.ReadUInt32LittleEndian(header.Slice(24, 4));
+        int rowBytes = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(header.Slice(28, 4)));
+
+        if (version != 1 || ggmlType != (uint)GgufType.Q4_K || staticCount <= 0 || totalSlots < staticCount)
+            throw new InvalidDataException($"Unsupported STXSL16K header in '{path}'.");
+
+        int[] rawIds = new int[totalSlots];
+        fs.ReadExactly(MemoryMarshal.AsBytes(rawIds.AsSpan()));
+        if (!BitConverter.IsLittleEndian)
+        {
+            for (int i = 0; i < totalSlots; i++)
+                rawIds[i] = BinaryPrimitives.ReadInt32LittleEndian(MemoryMarshal.AsBytes(rawIds.AsSpan(i, 1)));
+        }
+
+        long weightsBytes = (long)totalSlots * rowBytes;
+        byte* alignedWeights = (byte*)NativeMemory.AlignedAlloc((nuint)Math.Max(64L, weightsBytes), 64);
+        try
+        {
+            const int Chunk = 1 << 20;
+            byte[] buf = ArrayPool<byte>.Shared.Rent(Chunk);
+            try
+            {
+                long rem = weightsBytes;
+                long off = 0;
+                while (rem > 0)
+                {
+                    int toRead = (int)Math.Min(rem, Chunk);
+                    fs.ReadExactly(buf.AsSpan(0, toRead));
+                    fixed (byte* pBuf = buf)
+                    {
+                        Buffer.MemoryCopy(pBuf, alignedWeights + off, (ulong)toRead, (ulong)toRead);
+                    }
+                    off += toRead;
+                    rem -= toRead;
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buf);
+            }
+
+            int validStatic = 0;
+            for (int i = 0; i < staticCount; i++)
+                if ((uint)rawIds[i] < (uint)fullVocabSize) validStatic++;
+
+            int[] pairs = new int[validStatic];
+            int[] idxMap = new int[validStatic];
+            int p = 0;
+            for (int i = 0; i < staticCount; i++)
+            {
+                if ((uint)rawIds[i] < (uint)fullVocabSize)
+                {
+                    pairs[p] = rawIds[i];
+                    idxMap[p] = i;
+                    p++;
+                }
+            }
+            Array.Sort(pairs, idxMap);
+            var subset = DraftVocabularySubset.FromTokenIds(fullVocabSize, pairs);
+            byte* sortedWeights = (byte*)NativeMemory.AlignedAlloc((nuint)Math.Max(64L, (long)subset.SubsetSize * rowBytes), 64);
+            try
+            {
+                ReadOnlySpan<int> sortedIds = subset.SubsetTokenIds.Span;
+                int srcPos = 0;
+                for (int dstIdx = 0; dstIdx < sortedIds.Length; dstIdx++)
+                {
+                    while (pairs[srcPos] != sortedIds[dstIdx]) srcPos++;
+                    Buffer.MemoryCopy(
+                        alignedWeights + (long)idxMap[srcPos] * rowBytes,
+                        sortedWeights + (long)dstIdx * rowBytes,
+                        (ulong)rowBytes,
+                        (ulong)rowBytes);
+                }
+                return new PackedDraftOutputHead(GgufType.Q4_K, nCols, fullVocabSize, subset, rowBytes, sortedWeights);
+            }
+            catch
+            {
+                NativeMemory.AlignedFree(sortedWeights);
+                throw;
+            }
+        }
+        finally
+        {
+            NativeMemory.AlignedFree(alignedWeights);
+        }
+    }
+
+    private PackedDraftOutputHead(
+        GgufType weightType,
+        int dim,
+        int fullVocabSize,
+        DraftVocabularySubset subset,
+        long rowBytes,
+        byte* preOwnedPackedWeights)
+    {
+        _weightType = weightType;
+        _dim = dim;
+        _fullVocabSize = fullVocabSize;
+        _subset = subset;
+        _subsetSize = subset.SubsetSize;
+        _rowBytes = rowBytes;
+        _packedWeights = preOwnedPackedWeights;
+        _subsetLogits = (float*)NativeMemory.AlignedAlloc((nuint)((long)_subsetSize * sizeof(float)), 64);
+        int chunks = Math.Max(1, (dim + 31) / 32);
+        _xSums = (float*)NativeMemory.AlignedAlloc((nuint)((long)chunks * sizeof(float)), 64);
+        _subsetProbsScratch = new float[_subsetSize];
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private void ComputeSubsetLogitsInternal(float* normedHidden)
+    private void ComputeSubsetLogitsInternal(float* normedHidden, int rowCount)
     {
         float* xSums = null;
         if (_dim >= 32)
@@ -306,7 +476,7 @@ public sealed unsafe class PackedDraftOutputHead : IDisposable
             xSums = _xSums;
         }
 
-        QuantKernels.MatVecMul(_weightType, _packedWeights, normedHidden, _subsetLogits, _dim, _subsetSize, xSums);
+        QuantKernels.MatVecMul(_weightType, _packedWeights, normedHidden, _subsetLogits, _dim, rowCount, xSums);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -337,20 +507,70 @@ public sealed unsafe class PackedDraftOutputHead : IDisposable
         if (allowedCount == 0)
             return 0;
 
-        ComputeSubsetLogitsInternal(normedHidden);
+        ComputeSubsetLogitsInternal(normedHidden, allowedCount);
 
-        int bestIdx = 0;
-        float bestVal = float.NegativeInfinity;
-        for (int i = 0; i < allowedCount; i++)
+        int bestIdx = ArgMaxF32(_subsetLogits, allowedCount);
+        return _subset.MapSubsetIndexToTokenId(bestIdx);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static int ArgMaxF32(float* values, int count)
+    {
+        float globalMax = float.NegativeInfinity;
+        int i = 0;
+        if (Avx512F.IsSupported && count >= 16)
         {
-            float v = _subsetLogits[i];
-            if (v > bestVal)
+            Vector512<float> vmax = Vector512.Create(float.NegativeInfinity);
+            for (; i + 16 <= count; i += 16)
             {
-                bestVal = v;
-                bestIdx = i;
+                vmax = Avx512F.Max(vmax, Avx512F.LoadVector512(values + i));
+            }
+            Vector256<float> m8 = Vector256.Max(vmax.GetLower(), vmax.GetUpper());
+            Vector128<float> m4 = Vector128.Max(m8.GetLower(), m8.GetUpper());
+            globalMax = MathF.Max(MathF.Max(m4[0], m4[1]), MathF.Max(m4[2], m4[3]));
+        }
+        else if (Avx.IsSupported && count >= 8)
+        {
+            Vector256<float> vmax = Vector256.Create(float.NegativeInfinity);
+            for (; i + 8 <= count; i += 8)
+            {
+                vmax = Avx.Max(vmax, Avx.LoadVector256(values + i));
+            }
+            Vector128<float> m4 = Vector128.Max(vmax.GetLower(), vmax.GetUpper());
+            globalMax = MathF.Max(MathF.Max(m4[0], m4[1]), MathF.Max(m4[2], m4[3]));
+        }
+        for (; i < count; i++)
+        {
+            if (values[i] > globalMax) globalMax = values[i];
+        }
+
+        if (Avx512F.IsSupported && count >= 16)
+        {
+            Vector512<float> target = Vector512.Create(globalMax);
+            int k = 0;
+            for (; k + 16 <= count; k += 16)
+            {
+                if (!Avx512F.CompareEqual(Avx512F.LoadVector512(values + k), target).Equals(Vector512<float>.Zero))
+                {
+                    for (int lane = 0; lane < 16; lane++)
+                    {
+                        if (values[k + lane] == globalMax) return k + lane;
+                    }
+                }
+            }
+            for (; k < count; k++)
+            {
+                if (values[k] == globalMax) return k;
             }
         }
-        return _subset.MapSubsetIndexToTokenId(bestIdx);
+        else
+        {
+            for (int k = 0; k < count; k++)
+            {
+                if (values[k] == globalMax) return k;
+            }
+        }
+        return 0;
     }
 
     /// <summary>
@@ -380,7 +600,7 @@ public sealed unsafe class PackedDraftOutputHead : IDisposable
             return 0;
         }
 
-        ComputeSubsetLogitsInternal(normedHidden);
+        ComputeSubsetLogitsInternal(normedHidden, allowedCount);
 
         Span<float> subLogits = new Span<float>(_subsetLogits, allowedCount);
         Sampler.SanitizeLogits(subLogits);

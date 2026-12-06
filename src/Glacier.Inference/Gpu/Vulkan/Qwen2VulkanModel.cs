@@ -11,7 +11,7 @@ namespace Glacier.Inference.Gpu;
 /// Vulkan 1.1 compute runner for standard Transformer models (Dense GQA; MoE &amp; MLA to follow)
 /// on Linux/non-Windows GPUs (AMD RADV, Intel ANV, NVIDIA).
 /// </summary>
-public sealed unsafe class Qwen2VulkanModel : VulkanRunnerBase
+public sealed unsafe class Qwen2VulkanModel : VulkanRunnerBase, IGpuPrefixCacheCapable
 {
     private readonly VulkanCompute.GBuf _dX, _dNorm, _dQ, _dK, _dV, _dQOut, _dAttnOut, _dProj;
     private readonly VulkanCompute.GBuf _dGate, _dUp, _dDummyNorm;
@@ -41,6 +41,9 @@ public sealed unsafe class Qwen2VulkanModel : VulkanRunnerBase
     }
 
     private const int MaxVerifyBatch = 16;
+    private readonly List<VulkanKvPrefixSlotCache.LayerKvDesc> _gqaKvLayers = new();
+    private readonly bool _hasUnsupportedPrefixState;
+    private readonly VulkanKvPrefixSlotCache? _prefixCache;
     private readonly int _batchMax;
     private readonly int _E, _nQ, _nKv, _hd, _qDim, _kvDim, _ffnDim, _nExp, _topK, _moeF, _shF;
     private readonly uint _isNeox;
@@ -345,6 +348,7 @@ public sealed unsafe class Qwen2VulkanModel : VulkanRunnerBase
                 }
                 if (l.SsmConv1dWeight != null && l.SsmOutWeight != null)
                 {
+                    _hasUnsupportedPrefixState = true;
                     int scK = Math.Max(1, _w.SsmConvKernel > 0 ? _w.SsmConvKernel : 3);
                     var dInW = UploadBytes(l.QkvWeight, GgufTypeSize(l.QkvType, (long)E * 3 * E));
                     var dConvW = UploadFloats(l.SsmConv1dWeight, E * scK);
@@ -437,6 +441,10 @@ public sealed unsafe class Qwen2VulkanModel : VulkanRunnerBase
                     var dKNorm = l.AttnKNormWeight != null ? UploadFloats(l.AttnKNormWeight, hd) : _dDummyNorm;
                     var kCache = _vk.AllocDeviceOnly(kvBytes);
                     var vCache = _vk.AllocDeviceOnly(kvBytes);
+                    long headRowBytes = _kvPrecision == KvCachePrecision.Q8_0
+                        ? (hd / 32L) * 36L
+                        : (long)hd * (_kvPrecision == KvCachePrecision.Fp16 ? 2L : 4L);
+                    _gqaKvLayers.Add(new VulkanKvPrefixSlotCache.LayerKvDesc(kCache, vCache, nKv, headRowBytes));
                     VulkanCompute.GBuf dQ, dK, dV;
                     VulkanCompute.GBuf? dQBias = null, dKBias = null, dVBias = null, dAttnOutBias = null;
                     GgufType qType, kType, vType;
@@ -818,6 +826,8 @@ public sealed unsafe class Qwen2VulkanModel : VulkanRunnerBase
             AddQmv(_batchFinalOps, _w.OutType, _dOutput, _dNorm, _dLogits, E, _vocab, dQ8Q, dQ8D);
             if (useLogitScale)
                 _batchFinalOps.Add(new Op { K = pScale!, Set = _vk.MakeSet(pScale!, _dLogits, _dLogits), Push = [(uint)_vocab, 0u, FBits(1.0f / _w.LogitScale)], Gx = (uint)((_vocab + 255) / 256) });
+            if (!_w.IsMla && !_hasUnsupportedPrefixState && _gqaKvLayers.Count == _w.BlockCount)
+                _prefixCache = new VulkanKvPrefixSlotCache(_vk, _maxSeqLen, _gqaKvLayers);
         }
         catch
         {
@@ -1393,6 +1403,23 @@ public sealed unsafe class Qwen2VulkanModel : VulkanRunnerBase
         {
             Forward(tokens[t], startPos + t, flatLogits.Slice(t * vocabStride, _vocab), computeLogits: true);
         }
+    }
+
+    public int MaxGpuPrefixSlots => _prefixCache?.MaxGpuPrefixSlots ?? 0;
+
+    public bool TrySaveGpuPrefixSlot(int slotId, int tokenCount)
+        => _prefixCache != null && _prefixCache.TrySaveGpuPrefixSlot(slotId, tokenCount);
+
+    public bool TryRestoreGpuPrefixSlot(int slotId, int tokenCount)
+        => _prefixCache != null && _prefixCache.TryRestoreGpuPrefixSlot(slotId, tokenCount);
+
+    public void ReleaseGpuPrefixSlot(int slotId)
+        => _prefixCache?.ReleaseGpuPrefixSlot(slotId);
+
+    protected override void OnDispose()
+    {
+        _prefixCache?.Dispose();
+        base.OnDispose();
     }
 
     private static int ArgMax(ReadOnlySpan<float> row)

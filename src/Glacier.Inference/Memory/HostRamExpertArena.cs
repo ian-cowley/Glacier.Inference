@@ -40,6 +40,77 @@ public sealed unsafe class HostRamExpertArena : IDisposable
     public bool IsLayerResident(int layerIdx)
         => (uint)layerIdx < (uint)_residentLayerMask.Length && _residentLayerMask[layerIdx];
 
+    /// <summary>
+    /// Issues batched asynchronous OS page-in hints (<c>PrefetchVirtualMemory</c> on Windows /
+    /// <c>madvise(MADV_WILLNEED)</c> on Linux) for non-resident mmap-backed MoE layers.
+    /// No-ops immediately when <paramref name="layerIdx"/> is already pinned in DRAM.
+    /// </summary>
+    public int PrefetchNonResidentExpertPages(
+        LayerWeights layer,
+        int layerIdx,
+        ReadOnlySpan<int> expertIndices,
+        long gateUpRowBytes,
+        long downRowBytes = 0)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(layer);
+        if (IsLayerResident(layerIdx) || expertIndices.IsEmpty)
+            return 0;
+
+        int maxPerExpert = (layer.FfnGateUpExpsWeight != null ? 1 : 0)
+                         + (layer.FfnGateExpsWeight != null ? 1 : 0)
+                         + (layer.FfnUpExpsWeight != null ? 1 : 0)
+                         + (layer.FfnDownExpsWeight != null && downRowBytes > 0 ? 1 : 0);
+        if (maxPerExpert == 0)
+            return 0;
+
+        const int MaxBatch = 64;
+        Span<VirtualMemoryInterop.WIN32_MEMORY_RANGE_ENTRY> batch = stackalloc VirtualMemoryInterop.WIN32_MEMORY_RANGE_ENTRY[MaxBatch];
+        int batchCount = 0;
+        int totalRanges = 0;
+
+        for (int i = 0; i < expertIndices.Length; i++)
+        {
+            int exp = expertIndices[i];
+            if (exp < 0) continue;
+
+            if (layer.FfnGateUpExpsWeight != null && gateUpRowBytes > 0)
+                PushPrefetchEntry(ref batch, ref batchCount, ref totalRanges, layer.FfnGateUpExpsWeight + (long)exp * gateUpRowBytes, (nuint)gateUpRowBytes);
+            if (layer.FfnGateExpsWeight != null && gateUpRowBytes > 0)
+                PushPrefetchEntry(ref batch, ref batchCount, ref totalRanges, layer.FfnGateExpsWeight + (long)exp * gateUpRowBytes, (nuint)gateUpRowBytes);
+            if (layer.FfnUpExpsWeight != null && gateUpRowBytes > 0)
+                PushPrefetchEntry(ref batch, ref batchCount, ref totalRanges, layer.FfnUpExpsWeight + (long)exp * gateUpRowBytes, (nuint)gateUpRowBytes);
+            if (layer.FfnDownExpsWeight != null && downRowBytes > 0)
+                PushPrefetchEntry(ref batch, ref batchCount, ref totalRanges, layer.FfnDownExpsWeight + (long)exp * downRowBytes, (nuint)downRowBytes);
+        }
+
+        if (batchCount > 0)
+        {
+            MmapWeightBank.PrefetchBatch(batch.Slice(0, batchCount));
+        }
+        return totalRanges;
+    }
+
+    private static void PushPrefetchEntry(
+        ref Span<VirtualMemoryInterop.WIN32_MEMORY_RANGE_ENTRY> batch,
+        ref int batchCount,
+        ref int totalRanges,
+        byte* addr,
+        nuint bytes)
+    {
+        batch[batchCount++] = new VirtualMemoryInterop.WIN32_MEMORY_RANGE_ENTRY
+        {
+            VirtualAddress = addr,
+            NumberOfBytes = bytes
+        };
+        totalRanges++;
+        if (batchCount == batch.Length)
+        {
+            MmapWeightBank.PrefetchBatch(batch);
+            batchCount = 0;
+        }
+    }
+
     private HostRamExpertArena(
         List<IntPtr> slabs,
         int totalMoeLayers,

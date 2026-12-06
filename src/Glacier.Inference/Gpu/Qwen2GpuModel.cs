@@ -870,6 +870,8 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
                     _dEmbdCache = IntPtr.Zero;
                 }
 
+                DisposeGpuPrefixSlots();
+
                 if (_dKeyCache != null)
                 {
                     for (int l = 0; l < _dKeyCache.Length; l++)

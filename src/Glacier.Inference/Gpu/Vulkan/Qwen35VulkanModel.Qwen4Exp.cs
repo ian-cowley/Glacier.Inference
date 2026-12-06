@@ -187,10 +187,20 @@ public sealed unsafe partial class Qwen35VulkanModel
 
         if (_qsaIndexers != null)
         {
-            string qsaShader = (_useFp16Kv && HasEmbeddedShader("qsa_sparse_decode_f16"))
-                ? "qsa_sparse_decode_f16"
-                : "qsa_sparse_decode";
-            _kQsaDecode = _vk.LoadEmbedded(qsaShader, 6, 20, 1u << 5);
+            bool canWave32 = _ctx.SubgroupSize == 32 || _ctx.SupportsRequiredSubgroupSize32;
+            string flashName = _useFp16Kv ? "qsa_flash_attn_f16" : "qsa_flash_attn";
+            bool useQsaFlash = HeadDim == 256
+                && _ctx.SupportsSubgroupArithmetic
+                && canWave32
+                && Environment.GetEnvironmentVariable("GLACIER_NO_VK_QSA_FLASH") != "1"
+                && HasEmbeddedShader(flashName);
+            string qsaShader = useQsaFlash
+                ? flashName
+                : ((_useFp16Kv && HasEmbeddedShader("qsa_sparse_decode_f16"))
+                    ? "qsa_sparse_decode_f16"
+                    : "qsa_sparse_decode");
+            uint reqSg = useQsaFlash && _ctx.SubgroupSize != 32 ? 32u : 0u;
+            _kQsaDecode = _vk.LoadEmbedded(qsaShader, 6, 20, 1u << 5, reqSg);
         }
 
         if (_pleProcessor != null && HasEmbeddedShader("ple_gate_norm") && HasEmbeddedShader("ple_conv_update"))

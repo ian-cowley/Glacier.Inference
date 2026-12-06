@@ -509,6 +509,13 @@ public sealed unsafe class DirectIoNgramTable : IDisposable
 
     private void PrefetchSortedPages(long[] pages, int count)
     {
+        if (count <= 0 || _mmapBasePtr == null)
+            return;
+
+        const int MaxBatchEntries = 64;
+        Span<VirtualMemoryInterop.WIN32_MEMORY_RANGE_ENTRY> batch = stackalloc VirtualMemoryInterop.WIN32_MEMORY_RANGE_ENTRY[MaxBatchEntries];
+        int batchCount = 0;
+
         int i = 0;
         while (i < count)
         {
@@ -521,8 +528,23 @@ public sealed unsafe class DirectIoNgramTable : IDisposable
 
             long offset = startPage << 12;
             nuint bytes = (nuint)Math.Min((long)run * PageSize, _fileLength - offset);
-            VirtualMemoryInterop.PrefetchMemory(_mmapBasePtr + offset, bytes);
+            batch[batchCount++] = new VirtualMemoryInterop.WIN32_MEMORY_RANGE_ENTRY
+            {
+                VirtualAddress = _mmapBasePtr + offset,
+                NumberOfBytes = bytes
+            };
+
+            if (batchCount == MaxBatchEntries)
+            {
+                MmapWeightBank.PrefetchBatch(batch);
+                batchCount = 0;
+            }
             i += run;
+        }
+
+        if (batchCount > 0)
+        {
+            MmapWeightBank.PrefetchBatch(batch.Slice(0, batchCount));
         }
     }
 

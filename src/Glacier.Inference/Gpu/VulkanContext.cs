@@ -40,6 +40,8 @@ public sealed unsafe class VulkanContext : IDisposable
     /// with a power-of-two subgroup size up to 128.
     /// </summary>
     public bool SupportsSubgroupShuffle { get; }
+    public bool SupportsSubgroupArithmetic { get; }
+    public ulong MinStorageBufferOffsetAlignment { get; }
     public uint SubgroupSize { get; }
     /// <summary>
     /// True when Vulkan 1.3 <c>subgroupSizeControl</c> and <c>computeFullSubgroups</c> are enabled and
@@ -278,6 +280,7 @@ public sealed unsafe class VulkanContext : IDisposable
                 };
                 VulkanDriver.GetPhysicalDeviceProperties2(_physicalDevice, ref props2);
                 SubgroupSize = sgProps.subgroupSize;
+                MinStorageBufferOffsetAlignment = Math.Max(1UL, props.limits.minStorageBufferOffsetAlignment);
                 const uint requiredSgOps = VulkanDriver.VK_SUBGROUP_FEATURE_BASIC_BIT | VulkanDriver.VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
                 SupportsSubgroupShuffle =
                     (sgProps.supportedStages & VulkanDriver.VK_SHADER_STAGE_COMPUTE_BIT) != 0 &&
@@ -285,6 +288,12 @@ public sealed unsafe class VulkanContext : IDisposable
                     sgProps.subgroupSize >= 1 &&
                     sgProps.subgroupSize <= 128 &&
                     (sgProps.subgroupSize & (sgProps.subgroupSize - 1)) == 0;
+                const uint arithOps = VulkanDriver.VK_SUBGROUP_FEATURE_BASIC_BIT | VulkanDriver.VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+                SupportsSubgroupArithmetic =
+                    (sgProps.supportedStages & VulkanDriver.VK_SHADER_STAGE_COMPUTE_BIT) != 0 &&
+                    (sgProps.supportedOperations & arithOps) == arithOps &&
+                    sgProps.subgroupSize >= 1 &&
+                    sgProps.subgroupSize <= 128;
                 if (querySgCtrl)
                 {
                     canReqSg32Prop =
@@ -761,9 +770,9 @@ public sealed unsafe class VulkanContext : IDisposable
             VulkanDriver.FreeMemory(_device, memory, IntPtr.Zero);
     }
 
-    public void CopyToBuffer(IntPtr memory, IntPtr srcHost, ulong bytes)
+    public void CopyToBuffer(IntPtr memory, IntPtr srcHost, ulong bytes, ulong dstOffset = 0)
     {
-        int mapRes = VulkanDriver.MapMemory(_device, memory, 0, bytes, 0, out IntPtr mapped);
+        int mapRes = VulkanDriver.MapMemory(_device, memory, dstOffset, bytes, 0, out IntPtr mapped);
         if (mapRes != 0)
             throw new InvalidOperationException($"vkMapMemory failed: code {mapRes}");
 

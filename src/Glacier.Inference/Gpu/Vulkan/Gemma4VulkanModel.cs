@@ -10,7 +10,7 @@ namespace Glacier.Inference.Gpu;
 /// <summary>
 /// Vulkan 1.1 compute runner for Gemma 4 (Dense ISWA &amp; Dual MoE) on Linux/non-Windows GPUs.
 /// </summary>
-public sealed unsafe partial class Gemma4VulkanModel : VulkanRunnerBase, Engine.IGpuMtpDraftCapable
+public sealed unsafe partial class Gemma4VulkanModel : VulkanRunnerBase, Engine.IGpuMtpDraftCapable, IGpuPrefixCacheCapable
 {
     private sealed class LayerBatchRef
     {
@@ -40,6 +40,7 @@ public sealed unsafe partial class Gemma4VulkanModel : VulkanRunnerBase, Engine.
     private readonly VulkanCompute.GBuf _dX, _dNorm, _dDummyNorm, _dRopeFreqs, _dEmbd, _dOutNorm, _dOutput;
     private readonly VulkanCompute.GBuf? _dQ8Q, _dQ8D;
     private readonly List<LayerBatchRef> _batchLayers = new();
+    private readonly VulkanKvPrefixSlotCache? _prefixCache;
 
     private bool _batchAlloc, _verifyAlloc;
     private int _batchMax;
@@ -389,6 +390,13 @@ public sealed unsafe partial class Gemma4VulkanModel : VulkanRunnerBase, Engine.
             AddQmv(_finalOps, _w.OutType, dOutput, dNorm, _dLogits, E, _vocab, dQ8Q, dQ8D);
             if (_w.FinalLogitSoftcapping > 0)
                 _finalOps.Add(new Op { K = pScale, Set = _vk.MakeSet(pScale, _dLogits, _dLogits), Push = [(uint)_vocab, 1u, FBits(_w.FinalLogitSoftcapping)], Gx = (uint)((_vocab + 255) / 256) });
+            var kvDescs = new VulkanKvPrefixSlotCache.LayerKvDesc[_batchLayers.Count];
+            for (int i = 0; i < _batchLayers.Count; i++)
+            {
+                var bl = _batchLayers[i];
+                kvDescs[i] = new VulkanKvPrefixSlotCache.LayerKvDesc(bl.KCache, bl.VCache, bl.HeadsKv, (long)bl.HeadDim * 4L);
+            }
+            _prefixCache = new VulkanKvPrefixSlotCache(_vk, _maxSeqLen, kvDescs);
         }
         catch
         {
@@ -786,7 +794,22 @@ public sealed unsafe partial class Gemma4VulkanModel : VulkanRunnerBase, Engine.
         return bestId;
     }
 
+    public int MaxGpuPrefixSlots => _prefixCache?.MaxGpuPrefixSlots ?? 0;
+
+    public bool TrySaveGpuPrefixSlot(int slotId, int tokenCount)
+        => _prefixCache != null && _prefixCache.TrySaveGpuPrefixSlot(slotId, tokenCount);
+
+    public bool TryRestoreGpuPrefixSlot(int slotId, int tokenCount)
+        => _prefixCache != null && _prefixCache.TryRestoreGpuPrefixSlot(slotId, tokenCount);
+
+    public void ReleaseGpuPrefixSlot(int slotId)
+        => _prefixCache?.ReleaseGpuPrefixSlot(slotId);
+
     protected override void OnAfterSingleTokenLayers(int pos) => RecordGpuHiddenHistorySingle(pos);
     protected override void OnResetKvCache() => ResetGpuMtpState();
-    protected override void OnDispose() => DisposeGpuMtp();
+    protected override void OnDispose()
+    {
+        _prefixCache?.Dispose();
+        DisposeGpuMtp();
+    }
 }

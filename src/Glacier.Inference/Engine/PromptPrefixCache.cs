@@ -2,6 +2,7 @@ namespace Glacier.Inference.Engine;
 
 using System;
 using System.Collections.Generic;
+using Glacier.Inference.Gpu;
 using Glacier.Inference.Tokenizer;
 
 /// <summary>
@@ -17,12 +18,14 @@ internal sealed class PromptPrefixCache
     {
         public required int[] Tokens { get; init; }
         public required byte[] RecurrentState { get; set; }
+        public int GpuSlotId { get; set; } = -1;
         public long LastUsedTick { get; set; }
     }
 
     private readonly long _maxBytes;
     private readonly List<int> _liveKvTokens = new();
     private readonly List<PrefixCheckpoint> _checkpoints = new();
+    private IGpuPrefixCacheCapable? _gpuCache;
     private long _cachedBytes;
     private long _tick;
 
@@ -36,14 +39,32 @@ internal sealed class PromptPrefixCache
     public int CheckpointCount => _checkpoints.Count;
     public long CachedBytes => _cachedBytes;
     public long MaxBytes => _maxBytes;
+    internal IGpuPrefixCacheCapable? GpuCache => _gpuCache;
+
+    internal void AttachGpuPrefixCache(IGpuPrefixCacheCapable? gpuCache) => _gpuCache = gpuCache;
 
     public void ClearLiveTokens() => _liveKvTokens.Clear();
 
     public void ClearAll()
     {
+        if (_gpuCache != null)
+        {
+            for (int i = 0; i < _checkpoints.Count; i++)
+            {
+                if (_checkpoints[i].GpuSlotId >= 0)
+                    _gpuCache.ReleaseGpuPrefixSlot(_checkpoints[i].GpuSlotId);
+            }
+        }
         _liveKvTokens.Clear();
         _checkpoints.Clear();
         _cachedBytes = 0;
+    }
+
+    public void SetLiveTokens(ReadOnlySpan<int> tokens)
+    {
+        _liveKvTokens.Clear();
+        for (int i = 0; i < tokens.Length; i++)
+            _liveKvTokens.Add(tokens[i]);
     }
 
     public void TruncateLiveTokens(int count)
@@ -84,45 +105,199 @@ internal sealed class PromptPrefixCache
     /// falls within the live KV longest common prefix.
     /// </summary>
     public int ComputeReusePlan(ReadOnlySpan<int> promptTokens, long stateSnapshotBytes, out PrefixCheckpoint? matchedCheckpoint)
+        => ComputeReusePlan(promptTokens, stateSnapshotBytes, out matchedCheckpoint, out _);
+
+    public int ComputeReusePlan(
+        ReadOnlySpan<int> promptTokens,
+        long stateSnapshotBytes,
+        out PrefixCheckpoint? matchedCheckpoint,
+        out bool requiresGpuSlotRestore)
     {
         matchedCheckpoint = null;
-        if (promptTokens.Length < 2 || _liveKvTokens.Count == 0)
+        requiresGpuSlotRestore = false;
+        if (promptTokens.Length < 2)
             return 0;
 
-        int maxReuse = Math.Min(_liveKvTokens.Count, promptTokens.Length - 1);
-        int lcp = 0;
-        while (lcp < maxReuse && _liveKvTokens[lcp] == promptTokens[lcp])
+        int maxReuseAllowed = promptTokens.Length - 1;
+        int liveReuseLen = 0;
+        PrefixCheckpoint? liveCkpt = null;
+
+        if (_liveKvTokens.Count > 0)
         {
-            lcp++;
-        }
+            int maxLive = Math.Min(_liveKvTokens.Count, maxReuseAllowed);
+            int lcp = 0;
+            while (lcp < maxLive && _liveKvTokens[lcp] == promptTokens[lcp])
+                lcp++;
 
-        if (lcp == 0)
-            return 0;
-
-        if (stateSnapshotBytes == 0)
-            return lcp;
-
-        PrefixCheckpoint? best = null;
-        for (int i = 0; i < _checkpoints.Count; i++)
-        {
-            var ckpt = _checkpoints[i];
-            int len = ckpt.Tokens.Length;
-            if (len == 0 || len > lcp)
-                continue;
-            if (best != null && len <= best.Tokens.Length)
-                continue;
-            if (ckpt.Tokens.AsSpan().SequenceEqual(promptTokens.Slice(0, len)))
+            if (lcp > 0)
             {
-                best = ckpt;
+                if (stateSnapshotBytes == 0)
+                {
+                    liveReuseLen = lcp;
+                }
+                else
+                {
+                    PrefixCheckpoint? best = null;
+                    for (int i = 0; i < _checkpoints.Count; i++)
+                    {
+                        var ckpt = _checkpoints[i];
+                        int len = ckpt.Tokens.Length;
+                        if (len == 0 || len > lcp)
+                            continue;
+                        if (best != null && len <= best.Tokens.Length)
+                            continue;
+                        if (ckpt.Tokens.AsSpan().SequenceEqual(promptTokens.Slice(0, len)))
+                            best = ckpt;
+                    }
+                    if (best != null)
+                    {
+                        liveReuseLen = best.Tokens.Length;
+                        liveCkpt = best;
+                    }
+                }
             }
         }
 
-        if (best == null)
-            return 0;
+        int bestGpuLen = 0;
+        PrefixCheckpoint? bestGpuCkpt = null;
+        if (_gpuCache != null && _gpuCache.MaxGpuPrefixSlots > 0)
+        {
+            for (int i = 0; i < _checkpoints.Count; i++)
+            {
+                var ckpt = _checkpoints[i];
+                if (ckpt.GpuSlotId < 0 || ckpt.Tokens.Length == 0)
+                    continue;
 
-        best.LastUsedTick = ++_tick;
-        matchedCheckpoint = best;
-        return best.Tokens.Length;
+                int candLen;
+                if (stateSnapshotBytes == 0)
+                {
+                    int maxCand = Math.Min(ckpt.Tokens.Length, maxReuseAllowed);
+                    int lcpC = 0;
+                    while (lcpC < maxCand && ckpt.Tokens[lcpC] == promptTokens[lcpC])
+                        lcpC++;
+                    candLen = lcpC;
+                }
+                else
+                {
+                    int len = ckpt.Tokens.Length;
+                    candLen = (len <= maxReuseAllowed && ckpt.Tokens.AsSpan().SequenceEqual(promptTokens.Slice(0, len)))
+                        ? len
+                        : 0;
+                }
+
+                if (candLen > bestGpuLen)
+                {
+                    bestGpuLen = candLen;
+                    bestGpuCkpt = ckpt;
+                }
+            }
+        }
+
+        if (bestGpuCkpt != null && bestGpuLen > liveReuseLen)
+        {
+            bestGpuCkpt.LastUsedTick = ++_tick;
+            matchedCheckpoint = bestGpuCkpt;
+            requiresGpuSlotRestore = true;
+            return bestGpuLen;
+        }
+
+        if (liveReuseLen > 0)
+        {
+            if (liveCkpt != null)
+            {
+                liveCkpt.LastUsedTick = ++_tick;
+                matchedCheckpoint = liveCkpt;
+                if (liveCkpt.RecurrentState.Length == 0 && liveCkpt.GpuSlotId >= 0)
+                    requiresGpuSlotRestore = true;
+            }
+            return liveReuseLen;
+        }
+
+        return 0;
+    }
+
+    internal bool SaveGpuCheckpoint(IGpuPrefixCacheCapable gpuCache, int tokenCount)
+    {
+        int maxSlots = gpuCache.MaxGpuPrefixSlots;
+        if (maxSlots <= 0 || tokenCount <= 0 || tokenCount > _liveKvTokens.Count)
+            return false;
+
+        for (int i = 0; i < _checkpoints.Count; i++)
+        {
+            var existing = _checkpoints[i];
+            if (existing.Tokens.Length != tokenCount)
+                continue;
+            bool eq = true;
+            for (int k = 0; k < tokenCount; k++)
+            {
+                if (existing.Tokens[k] != _liveKvTokens[k]) { eq = false; break; }
+            }
+            if (eq)
+            {
+                if (existing.GpuSlotId >= 0)
+                {
+                    if (!gpuCache.TrySaveGpuPrefixSlot(existing.GpuSlotId, tokenCount))
+                        return false;
+                    existing.LastUsedTick = ++_tick;
+                    return true;
+                }
+                int allocSlot = AcquireFreeOrEvictGpuSlot(gpuCache, maxSlots);
+                if (allocSlot < 0 || !gpuCache.TrySaveGpuPrefixSlot(allocSlot, tokenCount))
+                    return false;
+                existing.GpuSlotId = allocSlot;
+                existing.LastUsedTick = ++_tick;
+                return true;
+            }
+        }
+
+        int slotId = AcquireFreeOrEvictGpuSlot(gpuCache, maxSlots);
+        if (slotId < 0 || !gpuCache.TrySaveGpuPrefixSlot(slotId, tokenCount))
+            return false;
+
+        _checkpoints.Add(new PrefixCheckpoint
+        {
+            Tokens = _liveKvTokens.GetRange(0, tokenCount).ToArray(),
+            RecurrentState = Array.Empty<byte>(),
+            GpuSlotId = slotId,
+            LastUsedTick = ++_tick
+        });
+        return true;
+    }
+
+    private int AcquireFreeOrEvictGpuSlot(IGpuPrefixCacheCapable gpuCache, int maxSlots)
+    {
+        Span<bool> used = maxSlots <= 64 ? stackalloc bool[maxSlots] : new bool[maxSlots];
+        int victimIdx = -1;
+        long victimTick = long.MaxValue;
+        for (int i = 0; i < _checkpoints.Count; i++)
+        {
+            int sid = _checkpoints[i].GpuSlotId;
+            if (sid >= 0 && sid < maxSlots)
+            {
+                used[sid] = true;
+                if (_checkpoints[i].LastUsedTick < victimTick)
+                {
+                    victimTick = _checkpoints[i].LastUsedTick;
+                    victimIdx = i;
+                }
+            }
+        }
+        for (int s = 0; s < maxSlots; s++)
+        {
+            if (!used[s]) return s;
+        }
+        if (victimIdx < 0) return -1;
+        int reusedSlot = _checkpoints[victimIdx].GpuSlotId;
+        gpuCache.ReleaseGpuPrefixSlot(reusedSlot);
+        if (_checkpoints[victimIdx].RecurrentState.Length == 0)
+        {
+            _checkpoints.RemoveAt(victimIdx);
+        }
+        else
+        {
+            _checkpoints[victimIdx].GpuSlotId = -1;
+        }
+        return reusedSlot;
     }
 
     public bool SaveCheckpoint(byte[] stateSnapshot)
@@ -157,6 +332,8 @@ internal sealed class PromptPrefixCache
         while (_cachedBytes + stateSnapshot.LongLength > _maxBytes && _checkpoints.Count > 0)
         {
             int victim = FindLruVictimIndex();
+            if (_checkpoints[victim].GpuSlotId >= 0)
+                _gpuCache?.ReleaseGpuPrefixSlot(_checkpoints[victim].GpuSlotId);
             _cachedBytes -= _checkpoints[victim].RecurrentState.LongLength;
             _checkpoints.RemoveAt(victim);
         }

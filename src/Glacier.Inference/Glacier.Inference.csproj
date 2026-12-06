@@ -14,8 +14,8 @@
 
     <!-- NuGet Package Properties -->
     <PackageId>Glacier.Inference</PackageId>
-    <Version>1.10.4</Version>
-    <PackageReleaseNotes>v1.10.4: Gemma-4 GPU MTP speculative drafting, ToolDialect OpenAI tool-calling APIs, NormalizeOpenAiFinishReason, and ReasoningBudgetPolicy open/close tag length parity.</PackageReleaseNotes>
+    <Version>1.11.0</Version>
+    <PackageReleaseNotes>v1.11.0: TriAttention decode-time KV eviction, O(1) LZ77 PromptLookup + HybridLookupMtpDraftProvider, exact CSV-SVD branch-and-bound lm_head, Ternary/Q2_K/T-MAC VBMI SIMD + batched OS page prefetch, VulkanMegaArena + pre-recorded secondary CBs + qsa_flash_attn, zero-copy Vulkan TreeWY DeltaNet verify, and multi-slot D2D GPU prefix cache.</PackageReleaseNotes>
 
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>

@@ -3,6 +3,17 @@
 All notable changes to Glacier.Inference are recorded here. Versions follow the package version in
 `src/Glacier.Inference/Glacier.Inference.csproj`.
 
+## [1.11.0] - 2026-12-06
+
+### Added
+- **TriAttention Decode-Time KV Eviction (`TriAttentionSidecar`, `TriAttentionEvictor`, `KVCache`):** Added pre-RoPE Q/K trigonometric distance scoring + Mean Resultant Length `R_f` adaptive norm backup (`GLTRIA01` v1 binary + JSON + `triattention.*` GGUF KV keys), partial-RoPE/NoPE/MLA support, sink + recent window + `ProtectedPrefixLength` protection, and sparse slot eviction across `Fp32`/`Fp16`/`Fp8`/`Q8_0`/`Q4_0`.
+- **O(1) LZ77 Hash-Chain PromptLookup & Hybrid Chaining (`PromptLookupDraftProvider`, `HybridLookupMtpDraftProvider`):** Ported O(1) 4/3/2-gram hash chains (`15.50 ns` incremental, `10.7x–83.5x` faster lookup at 4K–128K), strict 4-gram cold-probe guard, streak-unlocked 3-gram fallback, and confidence-scaled draft length with MTP/draft-model fallback.
+- **Exact CSV-SVD Branch-and-Bound `lm_head` & L3 Shortlist (`CsvSvdLmHead`, `DraftVocabularySubset`):** Ported `STXCSV64` v1 + ceiling-rounded FP16 residual bounds (`FloatToHalfCeil` -> `0x7C00` above `65504.0f`) with AVX-512/AVX2 pruning (`1.50x` faster at 248K vocab with `0.0` exact argmax error) and `STXSL16K` v1 L3-resident shortlist (`27.8x` faster index probe).
+- **SIMD Ternary / Q2_K / T-MAC VBMI & Batched OS Prefetch:** Added AVX-512/AVX2 `VecDotTernary256` (`9.3x`), `PackTMac2Bit`/`TMacVbmiGemv2Bit`, `VecDotQ2_K` (`3.1x`) / 4-row `MatVecMulQ2_K` (`2.83x`), and single-syscall batched `PrefetchVirtualMemory`/`madvise(MADV_WILLNEED)` (`1.78x` faster 16-expert prefetch).
+- **Streaming Qwen4 XML & RFC 8259 Surrogate Hardening (`OpenAiToolCallHelper`):** Added `StreamingToolCallFilter` suppressing split `<tool_call>...</tool_call>` blocks and buffering trailing high surrogates, plus `SanitizeUtf16ForJson`.
+- **VulkanMegaArena, Pre-Recorded Secondary CBs & `qsa_flash_attn` (`VulkanCompute`, `Qwen35VulkanModel`):** Added 2 MiB slab sub-allocator (`12.0x–101.3x` faster alloc storm), pre-recorded secondary CBs (`1.13x` RTX 4060 single-token), and embedded `qsa_flash_attn` / `qsa_flash_attn_f16` SPIR-V (`6.12x–9.58x`).
+- **Zero-Copy Vulkan TreeWY DeltaNet Verify & Multi-Slot D2D Prefix Cache:** Added `gdn_tree_wy_verify`/`commit`/`gdn_conv_tree_snap` (`-87.4%` verify snap VRAM, `1.16x` Radeon 890M `K=4+Restore(1)`) and multi-slot device-to-device (`vkCmdCopyBuffer`/CUDA/D3D12) KV + recurrent state backup/restore (`2.65x–4.30x` faster prefix switch across RTX 4060, Radeon 890M, and CUDA).
+
 ## [1.10.3] - 2026-12-03
 
 ### Added

@@ -1,6 +1,7 @@
 namespace Glacier.Inference.Memory;
 
 using System;
+using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -33,6 +34,13 @@ public sealed unsafe class KVCache : IDisposable
     private readonly long _totalBytesV;
 
     private readonly int[] _slotLogicalPos;
+    private readonly bool[] _layerHasSparseSlots;
+    private readonly long[] _evictionCounts;
+    private readonly int[] _minEvictedPos;
+    private Dictionary<int, int>[]? _posToSlot;
+    private int[][]? _freeSlots;
+    private int[]? _freeTop;
+    private TriAttentionEvictor? _triAttentionEvictor;
     private int _slidingWindow;
     private bool _isRingBuffer;
     private byte* _kBuffer;
@@ -59,7 +67,7 @@ public sealed unsafe class KVCache : IDisposable
             if (_isRingBuffer != value)
             {
                 _isRingBuffer = value;
-                Array.Fill(_slotLogicalPos, -1);
+                ResetSparseTracking();
             }
         }
     }
@@ -74,7 +82,7 @@ public sealed unsafe class KVCache : IDisposable
             if (_slidingWindow != value)
             {
                 _slidingWindow = value;
-                Array.Fill(_slotLogicalPos, -1);
+                ResetSparseTracking();
             }
         }
     }
@@ -142,6 +150,212 @@ public sealed unsafe class KVCache : IDisposable
             _vBuffer = (byte*)NativeMemory.AllocZeroed((nuint)_totalBytesV);
             _slotLogicalPos = new int[checked(_layers * _maxSeqLen)];
             Array.Fill(_slotLogicalPos, -1);
+            _layerHasSparseSlots = new bool[_layers];
+            _evictionCounts = new long[_layers];
+            _minEvictedPos = new int[_layers];
+            Array.Fill(_minEvictedPos, int.MaxValue);
+        }
+    }
+
+    public TriAttentionEvictor? TriAttentionEvictor => _triAttentionEvictor;
+
+    public void AttachTriAttention(TriAttentionEvictor? evictor)
+    {
+        if (_disposed) ThrowDisposed();
+        _triAttentionEvictor = evictor;
+    }
+
+    public long GetEvictionCount(int layer)
+    {
+        if (_disposed) ThrowDisposed();
+        if ((uint)layer >= (uint)_layers)
+            throw new ArgumentOutOfRangeException(nameof(layer), layer, $"Layer must be between 0 and {_layers - 1}.");
+        return _evictionCounts[layer];
+    }
+
+    public int GetMinEvictedPosition(int layer)
+    {
+        if (_disposed) ThrowDisposed();
+        if ((uint)layer >= (uint)_layers)
+            throw new ArgumentOutOfRangeException(nameof(layer), layer, $"Layer must be between 0 and {_layers - 1}.");
+        return _minEvictedPos[layer];
+    }
+
+    public bool HasEvictedWithinPrefix(int layer, int prefixLength) =>
+        prefixLength > 0 && GetMinEvictedPosition(layer) < prefixLength;
+
+    public int GetActiveSlotCount(int layer)
+    {
+        if (_disposed) ThrowDisposed();
+        if ((uint)layer >= (uint)_layers)
+            throw new ArgumentOutOfRangeException(nameof(layer), layer, $"Layer must be between 0 and {_layers - 1}.");
+
+        if (_layerHasSparseSlots[layer])
+            return _posToSlot![layer].Count;
+
+        int count = 0;
+        int baseIdx = layer * _maxSeqLen;
+        int limit = (_isRingBuffer || _slidingWindow > 0) ? EffectiveWindowSize : _maxSeqLen;
+        for (int s = 0; s < limit; s++)
+        {
+            if (_slotLogicalPos[baseIdx + s] >= 0) count++;
+        }
+        return count;
+    }
+
+    public int GetActivePositions(int layer, Span<int> logicalPositionsOut)
+    {
+        if (_disposed) ThrowDisposed();
+        if ((uint)layer >= (uint)_layers)
+            throw new ArgumentOutOfRangeException(nameof(layer), layer, $"Layer must be between 0 and {_layers - 1}.");
+
+        int count = 0;
+        int baseIdx = layer * _maxSeqLen;
+        int limit = (_isRingBuffer || _slidingWindow > 0) ? EffectiveWindowSize : _maxSeqLen;
+        for (int s = 0; s < limit; s++)
+        {
+            int pos = _slotLogicalPos[baseIdx + s];
+            if (pos >= 0)
+            {
+                if (count >= logicalPositionsOut.Length)
+                    throw new ArgumentException($"Destination span too small ({logicalPositionsOut.Length}).", nameof(logicalPositionsOut));
+                logicalPositionsOut[count++] = pos;
+            }
+        }
+        logicalPositionsOut.Slice(0, count).Sort();
+        return count;
+    }
+
+    public bool EvictPosition(int layer, int logicalPos)
+    {
+        if (_disposed) ThrowDisposed();
+        if ((uint)layer >= (uint)_layers)
+            throw new ArgumentOutOfRangeException(nameof(layer), layer, $"Layer must be between 0 and {_layers - 1}.");
+        if (logicalPos < 0)
+            return false;
+
+        EnsureSparseMode(layer);
+        var map = _posToSlot![layer];
+        if (!map.Remove(logicalPos, out int slot))
+            return false;
+
+        _slotLogicalPos[layer * _maxSeqLen + slot] = -1;
+        _freeSlots![layer][_freeTop![layer]++] = slot;
+        _evictionCounts[layer]++;
+        if (logicalPos < _minEvictedPos[layer])
+            _minEvictedPos[layer] = logicalPos;
+        return true;
+    }
+
+    public int EvictBatch(int layer, ReadOnlySpan<int> logicalPositions)
+    {
+        if (_disposed) ThrowDisposed();
+        if ((uint)layer >= (uint)_layers)
+            throw new ArgumentOutOfRangeException(nameof(layer), layer, $"Layer must be between 0 and {_layers - 1}.");
+        if (logicalPositions.IsEmpty)
+            return 0;
+
+        EnsureSparseMode(layer);
+        var map = _posToSlot![layer];
+        int[] free = _freeSlots![layer];
+        int top = _freeTop![layer];
+        int baseIdx = layer * _maxSeqLen;
+        int evicted = 0;
+
+        for (int i = 0; i < logicalPositions.Length; i++)
+        {
+            int pos = logicalPositions[i];
+            if (pos >= 0 && map.Remove(pos, out int slot))
+            {
+                _slotLogicalPos[baseIdx + slot] = -1;
+                free[top++] = slot;
+                evicted++;
+                if (pos < _minEvictedPos[layer])
+                    _minEvictedPos[layer] = pos;
+            }
+        }
+
+        _freeTop[layer] = top;
+        _evictionCounts[layer] += evicted;
+        return evicted;
+    }
+
+    public int EvictWithTriAttention(int layer, int currentPos, int targetActiveSlots)
+    {
+        if (_disposed) ThrowDisposed();
+        if (_triAttentionEvictor == null)
+            throw new InvalidOperationException("No TriAttentionEvictor is attached to this KVCache.");
+        return _triAttentionEvictor.EvictToBudget(this, layer, currentPos, targetActiveSlots);
+    }
+
+    private void EnsureSparseMode(int layer)
+    {
+        if (_layerHasSparseSlots[layer])
+            return;
+
+        _posToSlot ??= new Dictionary<int, int>[_layers];
+        _freeSlots ??= new int[_layers][];
+        _freeTop ??= new int[_layers];
+
+        int capacity = (_isRingBuffer || _slidingWindow > 0) ? EffectiveWindowSize : _maxSeqLen;
+        var map = new Dictionary<int, int>(capacity);
+        var free = new int[capacity];
+        int top = 0;
+        int baseIdx = layer * _maxSeqLen;
+
+        for (int s = 0; s < capacity; s++)
+        {
+            int pos = _slotLogicalPos[baseIdx + s];
+            if (pos >= 0)
+                map[pos] = s;
+            else
+                free[top++] = s;
+        }
+
+        _posToSlot[layer] = map;
+        _freeSlots[layer] = free;
+        _freeTop[layer] = top;
+        _layerHasSparseSlots[layer] = true;
+    }
+
+    private int AcquireSlotForStore(int layer, int pos)
+    {
+        var map = _posToSlot![layer];
+        if (map.TryGetValue(pos, out int existingSlot))
+            return existingSlot;
+
+        if (_freeTop![layer] > 0)
+            return _freeSlots![layer][--_freeTop[layer]];
+
+        if (_triAttentionEvictor != null)
+        {
+            int capacity = (_isRingBuffer || _slidingWindow > 0) ? EffectiveWindowSize : _maxSeqLen;
+            int target = _triAttentionEvictor.Options.AutoEvictTargetSlots > 0 &&
+                         _triAttentionEvictor.Options.AutoEvictTargetSlots < capacity
+                ? _triAttentionEvictor.Options.AutoEvictTargetSlots
+                : capacity - 1;
+            _triAttentionEvictor.EvictToBudget(this, layer, pos, target);
+            if (_freeTop[layer] > 0)
+                return _freeSlots![layer][--_freeTop[layer]];
+        }
+
+        throw new InvalidOperationException(
+            $"KV cache layer {layer} is full ({map.Count} active slots) and has no free or evictable slots for logical position {pos}.");
+    }
+
+    private void ResetSparseTracking()
+    {
+        Array.Fill(_slotLogicalPos, -1);
+        Array.Clear(_layerHasSparseSlots);
+        Array.Clear(_evictionCounts);
+        Array.Fill(_minEvictedPos, int.MaxValue);
+        if (_posToSlot != null)
+        {
+            for (int l = 0; l < _posToSlot.Length; l++) _posToSlot[l]?.Clear();
+        }
+        if (_freeTop != null)
+        {
+            Array.Clear(_freeTop);
         }
     }
 
@@ -156,6 +370,8 @@ public sealed unsafe class KVCache : IDisposable
             ThrowDisposed();
         if ((uint)layer >= (uint)_layers || pos < 0)
             return false;
+        if (_layerHasSparseSlots[layer])
+            return _posToSlot![layer].ContainsKey(pos);
         if (!_isRingBuffer && _slidingWindow == 0 && (uint)pos >= (uint)_maxSeqLen)
             return false;
 
@@ -166,6 +382,16 @@ public sealed unsafe class KVCache : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private int GetValidatedPhysicalSlot(int layer, int pos)
     {
+        if (_layerHasSparseSlots[layer])
+        {
+            if (pos >= 0 && _posToSlot![layer].TryGetValue(pos, out int sparseSlot) &&
+                _slotLogicalPos[layer * _maxSeqLen + sparseSlot] == pos)
+            {
+                return sparseSlot;
+            }
+            ThrowInvalidSlotPosition(layer, pos, -1);
+        }
+
         int slot = GetPhysicalSlot(pos);
         int storedPos = _slotLogicalPos[layer * _maxSeqLen + slot];
         if (storedPos != pos)
@@ -286,7 +512,14 @@ public sealed unsafe class KVCache : IDisposable
         if ((uint)layer >= (uint)_layers)
             throw new ArgumentOutOfRangeException(nameof(layer), layer, $"Layer must be between 0 and {_layers - 1}.");
 
-        int slot = GetPhysicalSlot(pos);
+        if (!_layerHasSparseSlots[layer] && !_isRingBuffer && _slidingWindow == 0 && pos >= _maxSeqLen && _triAttentionEvictor != null)
+        {
+            EnsureSparseMode(layer);
+        }
+
+        int slot = _layerHasSparseSlots[layer]
+            ? AcquireSlotForStore(layer, pos)
+            : GetPhysicalSlot(pos);
         long layerOffsetK = (long)layer * _layerByteStrideK + (long)slot * _slotBytesK;
         long layerOffsetV = (long)layer * _layerByteStrideV + (long)slot * _slotBytesV;
 
@@ -325,6 +558,10 @@ public sealed unsafe class KVCache : IDisposable
         }
 
         _slotLogicalPos[layer * _maxSeqLen + slot] = pos;
+        if (_layerHasSparseSlots[layer])
+        {
+            _posToSlot![layer][pos] = slot;
+        }
     }
 
     public void Store(int layer, int pos, ReadOnlySpan<float> kSrc, ReadOnlySpan<float> vSrc)
@@ -506,7 +743,7 @@ public sealed unsafe class KVCache : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         NativeMemory.Clear(_kBuffer, (nuint)_totalBytesK);
         NativeMemory.Clear(_vBuffer, (nuint)_totalBytesV);
-        Array.Fill(_slotLogicalPos, -1);
+        ResetSparseTracking();
     }
 
     public void Dispose()

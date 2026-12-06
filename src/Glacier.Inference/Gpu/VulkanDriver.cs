@@ -29,6 +29,7 @@ public static unsafe partial class VulkanDriver
     public const int VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET = 35;
     public const int VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO = 39;
     public const int VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO = 40;
+    public const int VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO = 41;
     public const int VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO = 42;
     public const int VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 = 1000059000;
     public const int VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 = 1000059001;
@@ -45,12 +46,15 @@ public static unsafe partial class VulkanDriver
     public const uint VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT = 0x00000002;
 
     public const uint VK_SUBGROUP_FEATURE_BASIC_BIT = 0x00000001;
+    public const uint VK_SUBGROUP_FEATURE_ARITHMETIC_BIT = 0x00000004;
     public const uint VK_SUBGROUP_FEATURE_SHUFFLE_BIT = 0x00000010;
 
     public const uint VK_QUEUE_COMPUTE_BIT = 0x00000002;
     public const uint VK_BUFFER_USAGE_TRANSFER_SRC_BIT = 0x00000001;
     public const uint VK_BUFFER_USAGE_TRANSFER_DST_BIT = 0x00000002;
     public const uint VK_BUFFER_USAGE_STORAGE_BUFFER_BIT = 0x00000020;
+    public const uint VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT = 0x00000001;
+    public const uint VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT = 0x00000004;
     public const uint VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT = 0x00000001;
     public const uint VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT = 0x00000002;
     public const uint VK_MEMORY_PROPERTY_HOST_COHERENT_BIT = 0x00000004;
@@ -507,6 +511,19 @@ public static unsafe partial class VulkanDriver
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    public struct VkCommandBufferInheritanceInfo
+    {
+        public int sType;
+        public IntPtr pNext;
+        public IntPtr renderPass;
+        public uint subpass;
+        public IntPtr framebuffer;
+        public uint occlusionQueryEnable;
+        public uint queryFlags;
+        public uint pipelineStatistics;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     public struct VkCommandBufferBeginInfo
     {
         public int sType;
@@ -600,6 +617,9 @@ public static unsafe partial class VulkanDriver
 
     [LibraryImport(VulkanLib, EntryPoint = "vkAllocateCommandBuffers")]
     public static partial int AllocateCommandBuffers(IntPtr device, ref VkCommandBufferAllocateInfo pAllocateInfo, [Out] IntPtr[] pCommandBuffers);
+
+    [LibraryImport(VulkanLib, EntryPoint = "vkFreeCommandBuffers")]
+    public static partial void FreeCommandBuffers(IntPtr device, IntPtr commandPool, uint commandBufferCount, IntPtr* pCommandBuffers);
 
     [LibraryImport(VulkanLib, EntryPoint = "vkBeginCommandBuffer")]
     public static partial int BeginCommandBuffer(IntPtr commandBuffer, ref VkCommandBufferBeginInfo pBeginInfo);
@@ -796,6 +816,9 @@ public static unsafe partial class VulkanDriver
 
     [LibraryImport(VulkanLib, EntryPoint = "vkCmdDispatch")]
     public static partial void CmdDispatch(IntPtr commandBuffer, uint groupCountX, uint groupCountY, uint groupCountZ);
+
+    [LibraryImport(VulkanLib, EntryPoint = "vkCmdExecuteCommands")]
+    public static partial void CmdExecuteCommands(IntPtr commandBuffer, uint commandBufferCount, IntPtr* pCommandBuffers);
 
     [LibraryImport(VulkanLib, EntryPoint = "vkCmdCopyBuffer")]
     public static partial void CmdCopyBuffer(IntPtr commandBuffer, IntPtr srcBuffer, IntPtr dstBuffer, uint regionCount, VkBufferCopy* pRegions);

@@ -321,7 +321,7 @@ public sealed class GpuMtpParityTests : IDisposable
         return best;
     }
 
-    private static void BuildVulkanCompatibleQwen35NextNGguf(string path)
+    internal static void BuildVulkanCompatibleQwen35NextNGguf(string path)
     {
         const int dim = 256;
         const int ffnDim = 256;
@@ -470,7 +470,7 @@ public sealed class GpuMtpParityTests : IDisposable
         HostedTestGgufBuilder.Write(path, kv, tensors);
     }
 
-    private static void BuildVulkanCompatibleGemma4Gguf(
+    internal static void BuildVulkanCompatibleGemma4Gguf(
         string path, int dim, int ffnDim, int vocabSize, int nHeads, int nHeadsKv, int headDim, float softcap, bool nonUniformOutNorm = false)
     {
         var tokList = new object[vocabSize];

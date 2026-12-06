@@ -72,6 +72,51 @@ dotnet run --project benchmarks/Glacier.Inference.Benchmarks/Glacier.Inference.B
 | `Sample_RepetitionPenalty_TopK40` | 151,936 | 190.90 us | 191.20 us | 7.554 us | 88 B |
 | `Sample_TopK100_TopP` | 151,936 | 226.07 us | 247.50 us | 51.417 us | 88 B |
 
+### Algorithmic, Quantization & Prefetch Upgrades (`AlgoBaselineBenchmarks` / `AlgoAfterBenchmarks`)
+
+Measured on the same Ryzen AI 9 HX 370 host (`BenchmarkDotNet v0.15.8`, `ShortRun`, `.NET 10.0.15`, `X64 RyuJIT x86-64-v4`):
+
+| Benchmark | Before | After | Speedup | Allocated |
+| :--- | ---: | ---: | :---: | ---: |
+| `PromptLookup_4K_Hit` | 2.270 us | **180.7 ns** | 12.6x | 0 B |
+| `PromptLookup_32K_Hit` | 17.984 us | **1.150 us** | 15.6x | 0 B |
+| `PromptLookup_128K_Hit` | 72.944 us | **6.821 us** | 10.7x | 0 B |
+| `PromptLookup_4K_Miss` | 9.887 us | **172.9 ns** | 57.2x | 0 B |
+| `PromptLookup_32K_Miss` | 85.918 us | **1.399 us** | 61.4x | 0 B |
+| `PromptLookup_128K_Miss` | 590.620 us | **7.075 us** | 83.5x | 0 B |
+| `PromptLookup_128K_IncrementalO1` *(pre-indexed)* | — | **15.50 ns** | — | 0 B |
+| `VecDot_Ternary256_3584` *(AVX-512 vs scalar)* | 2.093 us | **224.1 ns** | 9.3x | 0 B |
+| `VecDot_Q2_K_3584` *(AVX-512 vs scalar)* | 2.946 us | **956.4 ns** | 3.1x | 0 B |
+| `MatVecMul_Q2_K_512x3584` | 263.250 us | **93.18 us** | 2.83x | 0 B |
+| `MatVecMul_Q2_K_Generic_512x3072` vs `MatVecMul_Q2_K_New_512x3072` | 80.72 us | **68.50 us** | 1.18x | 0 B |
+| `TMacVbmiGemv2Bit_512x3072` *(`Avx512Vbmi`, 2.00 bpw)* | — | **95.32 us** | — | 0 B |
+| `DraftSubset_SampleGreedy_16Kx2048` | 767.695 us | **661.40 us** | 1.16x | 0 B |
+| `DraftSubset_FindIndex_1024Probes` | 20.172 us | **724.8 ns** | 27.8x | 0 B |
+| `MmapBank_Prefetch16Experts` *(batched syscall)* | 132.666 us | **74.73 us** | 1.78x | 0 B |
+| `FullLmHead_Q8_248K_Argmax` (`dim=256`) vs `CsvSvdLmHead_248K_ExactGreedy` | 2,043.09 us | **1,359.94 us** | 1.50x | 176 B |
+| `CsvSvdLmHead_151K_ExactGreedy` (`dim=256`, exact) | — | **1,136.44 us** | — | 176 B |
+| `TriAttention_Score2048Positions_Q8_0` | — | **40.44 us** | — | 0 B |
+
+### GPU Runtime, Multi-Slot Prefix Cache & Vulkan Microkernel Upgrades (`GpuRuntimeBenchmarks` / `VulkanKernelMicrobenchTests`)
+
+Measured on Machine B (`NVIDIA GeForce RTX 4060 Laptop GPU` + `AMD Radeon(TM) 890M Graphics`, `.NET 10.0.15`, SDK `11.0.100`) with `GLACIER_NO_VK_Q8_GEMM=1` on synthetic 8-layer `Q4_K` hybrid Qwen3.5 (`--gpu-bench`, `dim=1024, nK=8, nV=16, stateDim=128`) and isolated Vulkan microkernels (`VulkanKernelMicrobenchTests`):
+
+| Benchmark & Device | Before | After | Speedup / Outcome |
+| :--- | ---: | ---: | :---: |
+| `VK[0] RTX 4060` — `AllocStorm (300x 16–512 KiB)` *(`VkMegaArena` 16 MiB slabs)* | `86.08 ms` | **`0.85 ms`** | **`101.3x`** |
+| `VK[2] Radeon 890M` — `AllocStorm (300x 16–512 KiB)` *(`VkMegaArena` 16 MiB slabs)* | `78.95 ms` | **`6.59 ms`** | **`12.0x`** |
+| `VK[0] RTX 4060` — `qsa_flash_attn` (`nH=16, sel=2048, hd=256`, `maxDiff=3.73e-9`) | `1.789 ms` | **`0.195 ms`** | **`9.17x`** *(F16: `1.360 -> 0.142 ms`, **9.58x**, `maxDiff=2.62e-9`)* |
+| `VK[2] Radeon 890M` — `qsa_flash_attn` (`nH=16, sel=2048, hd=256`, `maxDiff=4.31e-9`) | `1.493 ms` | **`0.244 ms`** | **`6.12x`** *(F16: `1.516 -> 0.235 ms`, **6.45x**, `maxDiff=2.68e-9`)* |
+| `VK[0] RTX 4060` — `SingleToken ForwardDeviceOnly` *(100 steps, Pre-Recorded Secondary CBs)* | `1.031 ms/tok` (`970.1 tok/s`) | **`0.910 ms/tok` (`1,099.3 tok/s`)** | **`1.13x`** *(`0.00` diff)* |
+| `VK[2] Radeon 890M` — `SingleToken ForwardDeviceOnly` *(100 steps, Pre-Recorded Secondary CBs)* | `1.230 ms/tok` (`813.1 tok/s`) | `1.166–1.258 ms/tok` (`794.6–857.4 tok/s`) | Neutral (`~1.00x–1.05x`, `0.00` diff) |
+| `VK[0] RTX 4060` — `PrefixSwitch` (`L=256 + 16` after 32-tok side-req, 4 D2D slots) | `6.531 ms` (`0` cached) | **`2.465 ms` (`256` cached)** | **`2.65x`** *(`0.00` restore diff)* |
+| `VK[2] Radeon 890M` — `PrefixSwitch` (`L=256 + 16` after 32-tok side-req, 4 D2D slots) | `22.669 ms` (`0` cached) | **`5.271 ms` (`256` cached)** | **`4.30x`** *(`0.00` restore diff)* |
+| `CUDA[0] RTX 4060` — `PrefixSwitch` (`L=256 + 16` after 32-tok side-req, 4 D2D slots) | `10.044 ms` (`0` cached) | **`3.607 ms` (`256` cached)** | **`2.78x`** *(`0.00` restore diff)* |
+| `Vulkan TreeWY Speculative Verify` *(zero-copy `U/K/gamma` WY factors, `MaxVerifySlots=8`)* | `6.28 MiB` F16Snap | **`0.79 MiB` (`-87.4%` snap VRAM)** | Auto-gated under tight VRAM / `GLACIER_VK_TREE_WY=1`; `K=4+Restore(1)` `2.274 ms` vs `2.641 ms` (`1.16x`) on 890M (`2.393` vs `2.214 ms` on 4060), `0.00` `restore(2)Next` diff (`2.98e-7`/`4.77e-7` vs serial FP32) |
+
+- **Kept**: `VkMegaArena` 16 MiB slab sub-allocator (`<= 2 MiB` non-evictable allocations; dedicated allocations for LRU prefix slots to avoid slab leaks), Wave32 `qsa_flash_attn` + `qsa_flash_attn_f16`, pre-recorded secondary command buffers (`StepSegment` in `ForwardDeviceOnly` & `ForwardAndSampleDevice`), multi-slot D2D GPU prefix cache (`IGpuPrefixCacheCapable` across Vulkan/CUDA/D3D12 with 4 LRU slots), and auto-gated zero-copy `TreeWY` DeltaNet verify/commit.
+- **Dropped / Reverted**: Unused Vulkan `VK_KHR_buffer_device_address` (BDA) device/buffer address plumbing (`0` BDA shader callers in `Glacier.Inference`; reverted from `VulkanContext`, `VulkanDriver`, and `VulkanCompute`).
+
 ---
 
 ## 2. Real-World GPU Suite & Reproducibility Parameters (Nov 2026)

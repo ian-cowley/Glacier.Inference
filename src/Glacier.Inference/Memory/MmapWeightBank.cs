@@ -1,6 +1,7 @@
 namespace Glacier.Inference.Memory;
 
 using System;
+using System.Buffers;
 using System.IO;
 using System.IO.MemoryMappedFiles;
 using System.Runtime.CompilerServices;
@@ -10,7 +11,7 @@ using System.Runtime.InteropServices;
 /// Contiguous memory-mapped expert weight bank adhering to strict 4KB/2MB OS page boundary alignments.
 /// Enables zero-copy demand paging from NVMe storage directly into unmanaged memory space.
 /// </summary>
-public sealed unsafe class MmapWeightBank : IDisposable
+public sealed unsafe partial class MmapWeightBank : IDisposable
 {
     public const long PageSize4KB = 4096;
     public const long PageSize2MB = 2 * 1024 * 1024;
@@ -228,6 +229,58 @@ public sealed unsafe class MmapWeightBank : IDisposable
         return new ReadOnlySpan<byte>(ptr, (int)_expertRawBytes);
     }
 
+    private const int LinuxMadviseWillNeed = 3;
+
+    [LibraryImport("libc", SetLastError = true)]
+    private static partial int madvise(void* addr, nuint length, int advice);
+
+    /// <summary>
+    /// Issues a single batched OS virtual-memory prefetch syscall (<c>PrefetchVirtualMemory</c> on Windows,
+    /// <c>madvise(MADV_WILLNEED)</c> on Linux/Android) across multiple page-aligned ranges.
+    /// </summary>
+    internal static void PrefetchBatch(ReadOnlySpan<VirtualMemoryInterop.WIN32_MEMORY_RANGE_ENTRY> entries)
+    {
+        if (entries.IsEmpty)
+            return;
+
+        if (OperatingSystem.IsWindows())
+        {
+            fixed (VirtualMemoryInterop.WIN32_MEMORY_RANGE_ENTRY* pEntries = entries)
+            {
+                VirtualMemoryInterop.PrefetchVirtualMemory(
+                    VirtualMemoryInterop.GetCurrentProcess(),
+                    (nuint)entries.Length,
+                    pEntries,
+                    0);
+            }
+            return;
+        }
+
+        if (OperatingSystem.IsLinux() || OperatingSystem.IsAndroid())
+        {
+            const ulong pageMask = (ulong)PageSize4KB - 1UL;
+            for (int i = 0; i < entries.Length; i++)
+            {
+                ulong raw = (ulong)entries[i].VirtualAddress;
+                ulong len = entries[i].NumberOfBytes;
+                if (raw == 0 || len == 0) continue;
+
+                ulong alignedStart = raw & ~pageMask;
+                ulong alignedEnd = (raw + len + pageMask) & ~pageMask;
+                if (alignedEnd > alignedStart)
+                {
+                    madvise((void*)alignedStart, (nuint)(alignedEnd - alignedStart), LinuxMadviseWillNeed);
+                }
+            }
+            return;
+        }
+
+        for (int i = 0; i < entries.Length; i++)
+        {
+            VirtualMemoryInterop.PrefetchMemory(entries[i].VirtualAddress, entries[i].NumberOfBytes);
+        }
+    }
+
     /// <summary>
     /// Advises OS kernel to prefetch physical pages for speculative expert execution into RAM.
     /// </summary>
@@ -235,19 +288,65 @@ public sealed unsafe class MmapWeightBank : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         byte* ptr = GetExpertPointer(layerIdx, expertIdx);
-        VirtualMemoryInterop.PrefetchMemory(ptr, (nuint)_expertStrideBytes);
+        VirtualMemoryInterop.WIN32_MEMORY_RANGE_ENTRY entry = new()
+        {
+            VirtualAddress = ptr,
+            NumberOfBytes = (nuint)_expertStrideBytes
+        };
+        PrefetchBatch(new ReadOnlySpan<VirtualMemoryInterop.WIN32_MEMORY_RANGE_ENTRY>(&entry, 1));
     }
 
     /// <summary>
-    /// Proactively prefetches a batch of speculative experts across OS page cache.
+    /// Proactively prefetches a batch of speculative experts in a single batched OS page-in syscall.
     /// </summary>
     public void PrefetchRange(int layerIdx, ReadOnlySpan<int> expertIndices)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        for (int i = 0; i < expertIndices.Length; i++)
+        if (expertIndices.IsEmpty)
+            return;
+
+        if (expertIndices.Length <= 64)
         {
-            PrefetchExpertPages(layerIdx, expertIndices[i]);
+            Span<VirtualMemoryInterop.WIN32_MEMORY_RANGE_ENTRY> entries = stackalloc VirtualMemoryInterop.WIN32_MEMORY_RANGE_ENTRY[expertIndices.Length];
+            for (int i = 0; i < expertIndices.Length; i++)
+            {
+                entries[i] = new VirtualMemoryInterop.WIN32_MEMORY_RANGE_ENTRY
+                {
+                    VirtualAddress = GetExpertPointer(layerIdx, expertIndices[i]),
+                    NumberOfBytes = (nuint)_expertStrideBytes
+                };
+            }
+            PrefetchBatch(entries);
+            return;
         }
+
+        var rented = ArrayPool<VirtualMemoryInterop.WIN32_MEMORY_RANGE_ENTRY>.Shared.Rent(expertIndices.Length);
+        try
+        {
+            for (int i = 0; i < expertIndices.Length; i++)
+            {
+                rented[i] = new VirtualMemoryInterop.WIN32_MEMORY_RANGE_ENTRY
+                {
+                    VirtualAddress = GetExpertPointer(layerIdx, expertIndices[i]),
+                    NumberOfBytes = (nuint)_expertStrideBytes
+                };
+            }
+            PrefetchBatch(rented.AsSpan(0, expertIndices.Length));
+        }
+        finally
+        {
+            ArrayPool<VirtualMemoryInterop.WIN32_MEMORY_RANGE_ENTRY>.Shared.Return(rented);
+        }
+    }
+
+    /// <summary>
+    /// Lookahead prefetch helper for the next MoE layer (safely no-ops when layer/expert bounds are invalid).
+    /// </summary>
+    public void PrefetchLookaheadLayer(int nextLayerIdx, ReadOnlySpan<int> predictedExpertIndices)
+    {
+        if (_disposed || (uint)nextLayerIdx >= (uint)_numLayers || predictedExpertIndices.IsEmpty)
+            return;
+        PrefetchRange(nextLayerIdx, predictedExpertIndices);
     }
 
     /// <summary>

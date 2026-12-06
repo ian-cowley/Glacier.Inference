@@ -35,6 +35,10 @@ public static partial class OpenAiToolCallHelper
         @"<tool_call>\s*<function=([A-Za-z0-9_.\-:]+)>\s*([\s\S]*?)\s*</function>\s*</tool_call>",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
+    private static readonly Regex s_xmlTruncatedFunctionBlockRegex = new(
+        @"<tool_call>\s*<function=([A-Za-z0-9_.\-:]+)>\s*([\s\S]*?)\s*</function>",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
     private static readonly Regex s_xmlParamRegex = new(
         @"<parameter=([A-Za-z0-9_.\-:]+)>\r?\n?([\s\S]*?)\r?\n?</parameter>",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
@@ -425,6 +429,17 @@ public static partial class OpenAiToolCallHelper
             return string.Empty;
         });
 
+        // Tolerate truncated closing </tool_call> when </function> is already complete
+        cleaned = s_xmlTruncatedFunctionBlockRegex.Replace(cleaned, match =>
+        {
+            string fnName = match.Groups[1].Value.Trim();
+            string body = match.Groups[2].Value;
+            if (string.IsNullOrEmpty(fnName)) return match.Value;
+            string argsJson = ParseXmlParametersToJson(body, toolsElement, fnName);
+            calls.Add(new ParsedToolCall($"call_{Guid.NewGuid():N}".Substring(0, 14), fnName, argsJson));
+            return string.Empty;
+        });
+
         // 2. JSON <tool_call>...</tool_call> and <|tool_call|>...<|/tool_call|> (single object, JSON array, or multiple objects)
         cleaned = ExtractJsonMatches(cleaned, s_xmlToolCallRegex, calls);
         cleaned = ExtractJsonMatches(cleaned, s_pipeToolCallRegex, calls);
@@ -454,16 +469,16 @@ public static partial class OpenAiToolCallHelper
                 string rawVal = pm.Groups[2].Value;
                 string trimmedVal = rawVal.Trim();
 
-                writer.WritePropertyName(key);
+                writer.WritePropertyName(SanitizeUtf16ForJson(key));
                 string? declaredType = TryGetDeclaredParameterType(toolsElement, fnName, key);
                 if (string.Equals(declaredType, "string", StringComparison.OrdinalIgnoreCase))
                 {
-                    writer.WriteStringValue(trimmedVal);
+                    writer.WriteStringValue(SanitizeUtf16ForJson(trimmedVal));
                     continue;
                 }
                 if (TryWriteRawJsonIfStructured(writer, trimmedVal))
                     continue;
-                writer.WriteStringValue(trimmedVal);
+                writer.WriteStringValue(SanitizeUtf16ForJson(trimmedVal));
             }
             writer.WriteEndObject();
         }
@@ -934,14 +949,227 @@ public static partial class OpenAiToolCallHelper
         }
     }
 
+    /// <summary>
+    /// Ensures valid RFC 8259 UTF-16 text for JSON encoding: preserves valid surrogate pairs (e.g. U+1F600)
+    /// while replacing unpaired high/low UTF-16 surrogates with U+FFFD so <see cref="Utf8JsonWriter"/> never throws.
+    /// </summary>
+    public static string SanitizeUtf16ForJson(string? s)
+    {
+        if (string.IsNullOrEmpty(s)) return s ?? string.Empty;
+
+        for (int i = 0; i < s.Length; i++)
+        {
+            char c = s[i];
+            if (!char.IsSurrogate(c)) continue;
+
+            if (char.IsHighSurrogate(c) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1]))
+            {
+                i++; // Valid surrogate pair
+                continue;
+            }
+
+            // Slow path: rebuild replacing only lone surrogates with U+FFFD
+            var sb = new StringBuilder(s.Length);
+            sb.Append(s, 0, i);
+            for (int j = i; j < s.Length; j++)
+            {
+                char ch = s[j];
+                if (char.IsHighSurrogate(ch))
+                {
+                    if (j + 1 < s.Length && char.IsLowSurrogate(s[j + 1]))
+                    {
+                        sb.Append(ch).Append(s[j + 1]);
+                        j++;
+                    }
+                    else
+                    {
+                        sb.Append('\uFFFD');
+                    }
+                }
+                else if (char.IsLowSurrogate(ch))
+                {
+                    sb.Append('\uFFFD');
+                }
+                else
+                {
+                    sb.Append(ch);
+                }
+            }
+            return sb.ToString();
+        }
+
+        return s;
+    }
+
     private static string EscapeJsonString(string s)
     {
+        string safe = SanitizeUtf16ForJson(s);
         using var ms = new MemoryStream();
         using (var w = new Utf8JsonWriter(ms))
         {
-            w.WriteStringValue(s);
+            w.WriteStringValue(safe);
         }
         string quoted = Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
-        return quoted.Length >= 2 ? quoted.Substring(1, quoted.Length - 2) : s;
+        return quoted.Length >= 2 ? quoted.Substring(1, quoted.Length - 2) : safe;
+    }
+}
+
+/// <summary>
+/// Stateful streaming filter modeled after Strix's <c>StreamCtx</c> (<c>strix_server.cpp</c>) that:
+/// <list type="bullet">
+/// <item>Streams visible prose immediately while buffering partial <c>&lt;tool_call&gt;</c> tag prefixes across token boundaries.</item>
+/// <item>Suppresses complete and in-flight <c>&lt;tool_call&gt;...&lt;/tool_call&gt;</c> XML/JSON payloads from streamed delta text.</item>
+/// <item>Holds trailing unpaired high UTF-16 surrogates across chunk boundaries so multi-piece emojis emit intact.</item>
+/// </list>
+/// </summary>
+public sealed class StreamingToolCallFilter
+{
+    private const string OpenTag = "<tool_call>";
+    private const string CloseTag = "</tool_call>";
+
+    private readonly bool _filterToolXml;
+    private readonly StringBuilder _holdBuf = new(64);
+    private readonly StringBuilder _fullRaw = new(512);
+    private char _pendingHighSurrogate;
+    private bool _inToolCall;
+
+    public bool IsInsideToolCall => _inToolCall;
+    public string FullRawText => _fullRaw.ToString();
+
+    public StreamingToolCallFilter(bool filterToolXml = true)
+    {
+        _filterToolXml = filterToolXml;
+    }
+
+    public void Reset()
+    {
+        _holdBuf.Clear();
+        _fullRaw.Clear();
+        _pendingHighSurrogate = '\0';
+        _inToolCall = false;
+    }
+
+    /// <summary>
+    /// Feeds a streamed text piece and appends any safe, tool-filtered visible prose to <paramref name="visibleOut"/>.
+    /// </summary>
+    public void Feed(ReadOnlySpan<char> piece, StringBuilder visibleOut)
+    {
+        ArgumentNullException.ThrowIfNull(visibleOut);
+        if (piece.IsEmpty) return;
+
+        _fullRaw.Append(piece);
+        if (!_filterToolXml)
+        {
+            EmitWithSurrogatePairHold(piece, visibleOut);
+            return;
+        }
+
+        _holdBuf.Append(piece);
+        while (_holdBuf.Length > 0)
+        {
+            string current = _holdBuf.ToString();
+            if (_inToolCall)
+            {
+                int endIdx = current.IndexOf(CloseTag, StringComparison.Ordinal);
+                if (endIdx < 0)
+                {
+                    int keep = CloseTag.Length - 1;
+                    if (_holdBuf.Length > keep)
+                    {
+                        _holdBuf.Remove(0, _holdBuf.Length - keep);
+                    }
+                    break;
+                }
+                _holdBuf.Remove(0, endIdx + CloseTag.Length);
+                _inToolCall = false;
+            }
+            else
+            {
+                int startIdx = current.IndexOf(OpenTag, StringComparison.Ordinal);
+                if (startIdx >= 0)
+                {
+                    if (startIdx > 0)
+                    {
+                        EmitWithSurrogatePairHold(current.AsSpan(0, startIdx), visibleOut);
+                    }
+                    _holdBuf.Remove(0, startIdx + OpenTag.Length);
+                    _inToolCall = true;
+                }
+                else
+                {
+                    int keep = PartialTagSuffixLength(current, OpenTag);
+                    int emitLen = current.Length - keep;
+                    if (emitLen > 0)
+                    {
+                        EmitWithSurrogatePairHold(current.AsSpan(0, emitLen), visibleOut);
+                        _holdBuf.Remove(0, emitLen);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Flushes any trailing non-tool buffered prose and dangling high surrogate at end of generation.
+    /// </summary>
+    public void Flush(StringBuilder visibleOut)
+    {
+        ArgumentNullException.ThrowIfNull(visibleOut);
+        if (!_inToolCall && _holdBuf.Length > 0)
+        {
+            EmitWithSurrogatePairHold(_holdBuf.ToString().AsSpan(), visibleOut);
+            _holdBuf.Clear();
+        }
+        if (_pendingHighSurrogate != '\0')
+        {
+            visibleOut.Append('\uFFFD');
+            _pendingHighSurrogate = '\0';
+        }
+    }
+
+    private void EmitWithSurrogatePairHold(ReadOnlySpan<char> text, StringBuilder visibleOut)
+    {
+        if (text.IsEmpty) return;
+
+        int start = 0;
+        if (_pendingHighSurrogate != '\0')
+        {
+            if (char.IsLowSurrogate(text[0]))
+            {
+                visibleOut.Append(_pendingHighSurrogate).Append(text[0]);
+                start = 1;
+            }
+            else
+            {
+                visibleOut.Append('\uFFFD');
+            }
+            _pendingHighSurrogate = '\0';
+        }
+
+        if (start >= text.Length) return;
+
+        ReadOnlySpan<char> slice = text.Slice(start);
+        if (char.IsHighSurrogate(slice[^1]))
+        {
+            _pendingHighSurrogate = slice[^1];
+            slice = slice.Slice(0, slice.Length - 1);
+        }
+
+        if (!slice.IsEmpty)
+        {
+            visibleOut.Append(OpenAiToolCallHelper.SanitizeUtf16ForJson(slice.ToString()));
+        }
+    }
+
+    private static int PartialTagSuffixLength(string text, string tag)
+    {
+        int maxTry = Math.Min(text.Length, tag.Length - 1);
+        for (int len = maxTry; len >= 1; len--)
+        {
+            if (text.AsSpan(text.Length - len, len).SequenceEqual(tag.AsSpan(0, len)))
+                return len;
+        }
+        return 0;
     }
 }

@@ -118,6 +118,150 @@ public static unsafe partial class QuantKernels
     public static float VecDotTernary256(BlockTernary256* row, float* x, int k)
     {
         int nb = k / QK_K;
+        if (Avx512F.IsSupported && Ssse3.IsSupported)
+        {
+            return VecDotTernary256_Avx512(row, x, nb);
+        }
+        if (Avx2.IsSupported && Ssse3.IsSupported)
+        {
+            return VecDotTernary256_Avx2(row, x, nb);
+        }
+        return VecDotTernary256_Scalar(row, x, nb);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static float VecDotTernary256_Avx512(BlockTernary256* row, float* x, int nb)
+    {
+        float totalSum = 0f;
+        Vector128<byte> mask03 = Vector128.Create((byte)0x03);
+        Vector128<sbyte> lut16 = Vector128.Create(
+            (sbyte)0, 1, -1, 0, 0, 1, -1, 0,
+            0, 1, -1, 0, 0, 1, -1, 0);
+
+        for (int b = 0; b < nb; b++)
+        {
+            float d = (float)row[b].Delta;
+            byte* qs = row[b].Qs;
+            float* xb = x + b * QK_K;
+
+            Vector512<float> acc0 = Vector512<float>.Zero;
+            Vector512<float> acc1 = Vector512<float>.Zero;
+            Vector512<float> acc2 = Vector512<float>.Zero;
+            Vector512<float> acc3 = Vector512<float>.Zero;
+
+            for (int chunk = 0; chunk < 4; chunk++)
+            {
+                Vector128<byte> raw = Vector128.Load(qs + chunk * 16);
+                Vector128<sbyte> c0 = (raw & mask03).AsSByte();
+                Vector128<sbyte> c1 = (Sse2.ShiftRightLogical(raw.AsUInt16(), 2).AsByte() & mask03).AsSByte();
+                Vector128<sbyte> c2 = (Sse2.ShiftRightLogical(raw.AsUInt16(), 4).AsByte() & mask03).AsSByte();
+                Vector128<sbyte> c3 = (Sse2.ShiftRightLogical(raw.AsUInt16(), 6).AsByte() & mask03).AsSByte();
+
+                Vector128<sbyte> w0 = Ssse3.Shuffle(lut16, c0);
+                Vector128<sbyte> w1 = Ssse3.Shuffle(lut16, c1);
+                Vector128<sbyte> w2 = Ssse3.Shuffle(lut16, c2);
+                Vector128<sbyte> w3 = Ssse3.Shuffle(lut16, c3);
+
+                Vector128<short> d01Lo = Sse2.UnpackLow(w0, w1).AsInt16();
+                Vector128<short> d23Lo = Sse2.UnpackLow(w2, w3).AsInt16();
+                Vector128<short> d01Hi = Sse2.UnpackHigh(w0, w1).AsInt16();
+                Vector128<short> d23Hi = Sse2.UnpackHigh(w2, w3).AsInt16();
+
+                Vector128<sbyte> g0 = Sse2.UnpackLow(d01Lo, d23Lo).AsSByte();
+                Vector128<sbyte> g1 = Sse2.UnpackHigh(d01Lo, d23Lo).AsSByte();
+                Vector128<sbyte> g2 = Sse2.UnpackLow(d01Hi, d23Hi).AsSByte();
+                Vector128<sbyte> g3 = Sse2.UnpackHigh(d01Hi, d23Hi).AsSByte();
+
+                float* xc = xb + chunk * 64;
+                acc0 = Avx512F.FusedMultiplyAdd(Vector512.ConvertToSingle(Avx512F.ConvertToVector512Int32(g0)), Avx512F.LoadVector512(xc + 0), acc0);
+                acc1 = Avx512F.FusedMultiplyAdd(Vector512.ConvertToSingle(Avx512F.ConvertToVector512Int32(g1)), Avx512F.LoadVector512(xc + 16), acc1);
+                acc2 = Avx512F.FusedMultiplyAdd(Vector512.ConvertToSingle(Avx512F.ConvertToVector512Int32(g2)), Avx512F.LoadVector512(xc + 32), acc2);
+                acc3 = Avx512F.FusedMultiplyAdd(Vector512.ConvertToSingle(Avx512F.ConvertToVector512Int32(g3)), Avx512F.LoadVector512(xc + 48), acc3);
+            }
+
+            Vector512<float> sum512 = (acc0 + acc1) + (acc2 + acc3);
+            totalSum += Vector512.Sum(sum512) * d;
+        }
+
+        return totalSum;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static float VecDotTernary256_Avx2(BlockTernary256* row, float* x, int nb)
+    {
+        float totalSum = 0f;
+        Vector128<byte> mask03 = Vector128.Create((byte)0x03);
+        Vector128<sbyte> lut16 = Vector128.Create(
+            (sbyte)0, 1, -1, 0, 0, 1, -1, 0,
+            0, 1, -1, 0, 0, 1, -1, 0);
+
+        for (int b = 0; b < nb; b++)
+        {
+            float d = (float)row[b].Delta;
+            byte* qs = row[b].Qs;
+            float* xb = x + b * QK_K;
+
+            Vector256<float> acc0 = Vector256<float>.Zero;
+            Vector256<float> acc1 = Vector256<float>.Zero;
+
+            for (int chunk = 0; chunk < 4; chunk++)
+            {
+                Vector128<byte> raw = Vector128.Load(qs + chunk * 16);
+                Vector128<sbyte> c0 = (raw & mask03).AsSByte();
+                Vector128<sbyte> c1 = (Sse2.ShiftRightLogical(raw.AsUInt16(), 2).AsByte() & mask03).AsSByte();
+                Vector128<sbyte> c2 = (Sse2.ShiftRightLogical(raw.AsUInt16(), 4).AsByte() & mask03).AsSByte();
+                Vector128<sbyte> c3 = (Sse2.ShiftRightLogical(raw.AsUInt16(), 6).AsByte() & mask03).AsSByte();
+
+                Vector128<sbyte> w0 = Ssse3.Shuffle(lut16, c0);
+                Vector128<sbyte> w1 = Ssse3.Shuffle(lut16, c1);
+                Vector128<sbyte> w2 = Ssse3.Shuffle(lut16, c2);
+                Vector128<sbyte> w3 = Ssse3.Shuffle(lut16, c3);
+
+                Vector128<short> d01Lo = Sse2.UnpackLow(w0, w1).AsInt16();
+                Vector128<short> d23Lo = Sse2.UnpackLow(w2, w3).AsInt16();
+                Vector128<short> d01Hi = Sse2.UnpackHigh(w0, w1).AsInt16();
+                Vector128<short> d23Hi = Sse2.UnpackHigh(w2, w3).AsInt16();
+
+                Vector128<sbyte> g0 = Sse2.UnpackLow(d01Lo, d23Lo).AsSByte();
+                Vector128<sbyte> g1 = Sse2.UnpackHigh(d01Lo, d23Lo).AsSByte();
+                Vector128<sbyte> g2 = Sse2.UnpackLow(d01Hi, d23Hi).AsSByte();
+                Vector128<sbyte> g3 = Sse2.UnpackHigh(d01Hi, d23Hi).AsSByte();
+
+                float* xc = xb + chunk * 64;
+                Accumulate16_Avx2(g0, xc + 0, ref acc0, ref acc1);
+                Accumulate16_Avx2(g1, xc + 16, ref acc0, ref acc1);
+                Accumulate16_Avx2(g2, xc + 32, ref acc0, ref acc1);
+                Accumulate16_Avx2(g3, xc + 48, ref acc0, ref acc1);
+            }
+
+            totalSum += Vector256.Sum(acc0 + acc1) * d;
+        }
+
+        return totalSum;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Accumulate16_Avx2(Vector128<sbyte> g, float* x, ref Vector256<float> acc0, ref Vector256<float> acc1)
+    {
+        Vector256<float> f0 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(g));
+        Vector256<float> f1 = Avx.ConvertToVector256Single(Avx2.ConvertToVector256Int32(Sse2.ShiftRightLogical128BitLane(g, 8)));
+        Vector256<float> x0 = Avx.LoadVector256(x);
+        Vector256<float> x1 = Avx.LoadVector256(x + 8);
+        if (Fma.IsSupported)
+        {
+            acc0 = Fma.MultiplyAdd(f0, x0, acc0);
+            acc1 = Fma.MultiplyAdd(f1, x1, acc1);
+        }
+        else
+        {
+            acc0 = Avx.Add(acc0, Avx.Multiply(f0, x0));
+            acc1 = Avx.Add(acc1, Avx.Multiply(f1, x1));
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static float VecDotTernary256_Scalar(BlockTernary256* row, float* x, int nb)
+    {
         float totalSum = 0f;
 
         for (int b = 0; b < nb; b++)
@@ -126,7 +270,6 @@ public static unsafe partial class QuantKernels
             float blockAcc = 0f;
             float* xBlock = x + b * QK_K;
 
-            // Unroll 64 bytes (256 weights)
             for (int j = 0; j < 64; j++)
             {
                 byte q = row[b].Qs[j];
@@ -135,7 +278,6 @@ public static unsafe partial class QuantKernels
                 int c2 = (q >> 4) & 3;
                 int c3 = (q >> 6) & 3;
 
-                // Branchless multiplication-free accumulation
                 if (c0 == 1) blockAcc += xBlock[j * 4 + 0];
                 else if (c0 == 2) blockAcc -= xBlock[j * 4 + 0];
 
@@ -153,5 +295,335 @@ public static unsafe partial class QuantKernels
         }
 
         return totalSum;
+    }
+
+    // =========================================================================
+    // Strix 3-Weight AVX-512 VBMI T-MAC 2-bit GEMV (tmac_vbmi_gemv_2bit)
+    // Layout:
+    //   nRows % 64 == 0 (interleaved 64-row tiles), nCols % 96 == 0 (nGroups = nCols / 96).
+    //   packedWeights: [nRows/64, nGroups, 8 quads, 192 bytes] (2.00 bpw: 4 x 6-bit triple indices in 3 x 64B).
+    //   groupScales:   [nRows/64, nGroups, 64] FP32 per-row group scales; levels {-3, -1, 1, 3}.
+    // =========================================================================
+
+    private static ReadOnlySpan<sbyte> TMac2BitLevels => [-3, -1, 1, 3];
+
+    /// <summary>
+    /// Packs FP32 weights (<c>[nRows, nCols]</c>, <c>nRows % 64 == 0</c>, <c>nCols % 96 == 0</c>)
+    /// into Strix's 2.00 bpw interleaved 64-row T-MAC layout for <see cref="TMacVbmiGemv2Bit"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static void PackTMac2Bit(
+        float* weightsF32,
+        int nRows,
+        int nCols,
+        byte* packedWeightsOut,
+        float* groupScalesOut)
+    {
+        if (nRows <= 0 || nCols <= 0 || (nRows % 64) != 0 || (nCols % 96) != 0)
+            throw new ArgumentException("PackTMac2Bit requires nRows % 64 == 0 and nCols % 96 == 0.");
+
+        int nTiles = nRows / 64;
+        int nGroups = nCols / 96;
+
+        for (int tile = 0; tile < nTiles; tile++)
+        {
+            byte* wTile = packedWeightsOut + (long)tile * nGroups * (8 * 192);
+            float* sTile = groupScalesOut + (long)tile * nGroups * 64;
+
+            for (int g = 0; g < nGroups; g++)
+            {
+                byte* wg = wTile + (long)g * (8 * 192);
+                float* sg = sTile + (long)g * 64;
+
+                for (int r = 0; r < 64; r++)
+                {
+                    float* srcRow = weightsF32 + (long)(tile * 64 + r) * nCols + g * 96;
+                    float amax = 0f;
+                    for (int c = 0; c < 96; c++)
+                    {
+                        float a = MathF.Abs(srcRow[c]);
+                        if (a > amax) amax = a;
+                    }
+                    float scale = amax > 0f ? amax / 3.0f : 0f;
+                    sg[r] = scale;
+                    float invScale = scale > 0f ? 1.0f / scale : 0f;
+
+                    for (int q = 0; q < 8; q++)
+                    {
+                        byte* p = wg + q * 192;
+                        float* xq = srcRow + q * 12;
+
+                        int idx0 = EncodeTriple2Bit(xq + 0, invScale);
+                        int idx1 = EncodeTriple2Bit(xq + 3, invScale);
+                        int idx2 = EncodeTriple2Bit(xq + 6, invScale);
+                        int idx3 = EncodeTriple2Bit(xq + 9, invScale);
+
+                        p[0 + r] = (byte)(idx0 | ((idx3 & 0x03) << 6));
+                        p[64 + r] = (byte)(idx1 | ((idx3 & 0x0C) << 4));
+                        p[128 + r] = (byte)(idx2 | ((idx3 & 0x30) << 2));
+                    }
+                }
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int EncodeTriple2Bit(float* w, float invScale)
+    {
+        int q0 = QuantizeLevel2Bit(w[0] * invScale);
+        int q1 = QuantizeLevel2Bit(w[1] * invScale);
+        int q2 = QuantizeLevel2Bit(w[2] * invScale);
+        return q0 | (q1 << 2) | (q2 << 4);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int QuantizeLevel2Bit(float v)
+    {
+        if (v < -2.0f) return 0; // -3
+        if (v < 0.0f) return 1;  // -1
+        if (v < 2.0f) return 2;  // +1
+        return 3;                // +3
+    }
+
+    [StructLayout(LayoutKind.Sequential, Size = 2080)]
+    private struct TMacActGroup96
+    {
+        public fixed sbyte Lut[32 * 64];
+        public fixed float Scale[8];
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void BuildLut3Int8(float a0, float a1, float a2, float invScale, sbyte* lut)
+    {
+        float s0 = a0 * invScale;
+        float s1 = a1 * invScale;
+        float s2 = a2 * invScale;
+        var levels = TMac2BitLevels;
+
+        for (int q2 = 0; q2 < 4; q2++)
+        {
+            float base2 = levels[q2] * s2;
+            int off2 = q2 * 16;
+            for (int q1 = 0; q1 < 4; q1++)
+            {
+                float base12 = base2 + levels[q1] * s1;
+                int off1 = off2 + q1 * 4;
+                for (int q0 = 0; q0 < 4; q0++)
+                {
+                    int val = (int)MathF.Round(base12 + levels[q0] * s0);
+                    if (val < -31) val = -31;
+                    else if (val > 31) val = 31;
+                    lut[off1 + q0] = (sbyte)val;
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Executes Strix's 3-weight LUT 2-bit T-MAC GEMV (<c>tmac_vbmi_gemv_2bit</c>) using
+    /// <see cref="Avx512Vbmi.PermuteVar64x8(Vector512{sbyte}, Vector512{sbyte})"/> on x86 Zen 4/5 hardware
+    /// with portable fallback on other architectures.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static void TMacVbmiGemv2Bit(
+        byte* packedWeights,
+        float* groupScales,
+        float* xIn,
+        float* yOut,
+        int nRows,
+        int nCols)
+    {
+        if (packedWeights == null || groupScales == null || xIn == null || yOut == null)
+            return;
+        if (nRows <= 0 || nCols <= 0 || (nRows % 64) != 0 || (nCols % 96) != 0)
+            throw new ArgumentException("TMacVbmiGemv2Bit requires nRows % 64 == 0 and nCols % 96 == 0.");
+
+        int nGroups = nCols / 96;
+        int nTiles = nRows / 64;
+
+        TMacActGroup96* actGroups = (TMacActGroup96*)NativeMemory.AlignedAlloc(
+            (nuint)((long)nGroups * sizeof(TMacActGroup96)), 64);
+
+        try
+        {
+            for (int g = 0; g < nGroups; g++)
+            {
+                float* xg = xIn + (long)g * 96;
+                TMacActGroup96* ag = actGroups + g;
+
+                for (int q = 0; q < 8; q++)
+                {
+                    float* xq = xg + q * 12;
+                    float maxTri = 0f;
+                    for (int t = 0; t < 4; t++)
+                    {
+                        float s = 3.0f * (MathF.Abs(xq[t * 3 + 0]) + MathF.Abs(xq[t * 3 + 1]) + MathF.Abs(xq[t * 3 + 2]));
+                        if (s > maxTri) maxTri = s;
+                    }
+                    float sc = maxTri / 31.0f;
+                    float isc = sc > 0f ? 1.0f / sc : 0f;
+                    ag->Scale[q] = sc;
+                    for (int t = 0; t < 4; t++)
+                    {
+                        BuildLut3Int8(xq[t * 3 + 0], xq[t * 3 + 1], xq[t * 3 + 2], isc, ag->Lut + (q * 4 + t) * 64);
+                    }
+                }
+            }
+
+            var ctx = new TMacGemvContext(packedWeights, groupScales, actGroups, yOut, nGroups);
+            if (nTiles >= 4)
+            {
+                GlacierCpuPool.ParallelFor(nTiles, &TMacGemvTileRange, (nint)(&ctx), minItemsPerWorker: 1);
+            }
+            else
+            {
+                TMacGemvTileRange(0, nTiles, (nint)(&ctx));
+            }
+        }
+        finally
+        {
+            NativeMemory.AlignedFree(actGroups);
+        }
+    }
+
+    private readonly struct TMacGemvContext
+    {
+        public readonly byte* PackedWeights;
+        public readonly float* GroupScales;
+        public readonly TMacActGroup96* ActGroups;
+        public readonly float* YOut;
+        public readonly int NGroups;
+
+        public TMacGemvContext(byte* packedWeights, float* groupScales, TMacActGroup96* actGroups, float* yOut, int nGroups)
+        {
+            PackedWeights = packedWeights;
+            GroupScales = groupScales;
+            ActGroups = actGroups;
+            YOut = yOut;
+            NGroups = nGroups;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void TMacGemvTileRange(int startTile, int endTile, nint context)
+    {
+        TMacGemvContext* ctx = (TMacGemvContext*)context;
+        int nGroups = ctx->NGroups;
+        byte* packedWeights = ctx->PackedWeights;
+        float* groupScales = ctx->GroupScales;
+        TMacActGroup96* actPtr = ctx->ActGroups;
+        float* yOut = ctx->YOut;
+
+        if (Avx512Vbmi.IsSupported && Avx512F.IsSupported && Avx512BW.IsSupported)
+        {
+            Vector512<sbyte> m3f = Vector512.Create((sbyte)0x3F);
+            Vector512<sbyte> m03 = Vector512.Create((sbyte)0x03);
+            Vector512<sbyte> m0c = Vector512.Create((sbyte)0x0C);
+            Vector512<sbyte> m30 = Vector512.Create((sbyte)0x30);
+
+            for (int tile = startTile; tile < endTile; tile++)
+            {
+                Vector512<float> f0 = Vector512<float>.Zero;
+                Vector512<float> f1 = Vector512<float>.Zero;
+                Vector512<float> f2 = Vector512<float>.Zero;
+                Vector512<float> f3 = Vector512<float>.Zero;
+
+                byte* wTile = packedWeights + (long)tile * nGroups * (8 * 192);
+                float* sTile = groupScales + (long)tile * nGroups * 64;
+
+                for (int g = 0; g < nGroups; g++)
+                {
+                    byte* wg = wTile + (long)g * (8 * 192);
+                    float* sg = sTile + (long)g * 64;
+                    TMacActGroup96* ag = actPtr + g;
+
+                    Vector512<float> ws0 = Avx512F.LoadVector512(sg + 0);
+                    Vector512<float> ws1 = Avx512F.LoadVector512(sg + 16);
+                    Vector512<float> ws2 = Avx512F.LoadVector512(sg + 32);
+                    Vector512<float> ws3 = Avx512F.LoadVector512(sg + 48);
+
+                    for (int q = 0; q < 8; q++)
+                    {
+                        byte* p = wg + q * 192;
+                        Vector512<sbyte> b0 = Vector512.Load(p + 0).AsSByte();
+                        Vector512<sbyte> b1 = Vector512.Load(p + 64).AsSByte();
+                        Vector512<sbyte> b2 = Vector512.Load(p + 128).AsSByte();
+
+                        Vector512<sbyte> idx0 = b0 & m3f;
+                        Vector512<sbyte> idx1 = b1 & m3f;
+                        Vector512<sbyte> idx2 = b2 & m3f;
+                        Vector512<sbyte> idx3 =
+                            (Avx512BW.ShiftRightLogical(b0.AsUInt16(), 6).AsSByte() & m03) |
+                            (Avx512BW.ShiftRightLogical(b1.AsUInt16(), 4).AsSByte() & m0c) |
+                            (Avx512BW.ShiftRightLogical(b2.AsUInt16(), 2).AsSByte() & m30);
+
+                        Vector512<sbyte> lut0 = Vector512.Load(ag->Lut + (q * 4 + 0) * 64);
+                        Vector512<sbyte> lut1 = Vector512.Load(ag->Lut + (q * 4 + 1) * 64);
+                        Vector512<sbyte> lut2 = Vector512.Load(ag->Lut + (q * 4 + 2) * 64);
+                        Vector512<sbyte> lut3 = Vector512.Load(ag->Lut + (q * 4 + 3) * 64);
+
+                        Vector512<sbyte> s8 =
+                            Avx512BW.Add(
+                                Avx512BW.Add(Avx512Vbmi.PermuteVar64x8(lut0, idx0), Avx512Vbmi.PermuteVar64x8(lut1, idx1)),
+                                Avx512BW.Add(Avx512Vbmi.PermuteVar64x8(lut2, idx2), Avx512Vbmi.PermuteVar64x8(lut3, idx3)));
+
+                        Vector512<float> asVec = Vector512.Create(ag->Scale[q]);
+                        Vector128<sbyte> c0 = Avx512F.ExtractVector128(s8.AsInt32(), 0).AsSByte();
+                        Vector128<sbyte> c1 = Avx512F.ExtractVector128(s8.AsInt32(), 1).AsSByte();
+                        Vector128<sbyte> c2 = Avx512F.ExtractVector128(s8.AsInt32(), 2).AsSByte();
+                        Vector128<sbyte> c3 = Avx512F.ExtractVector128(s8.AsInt32(), 3).AsSByte();
+
+                        f0 = Avx512F.FusedMultiplyAdd(Vector512.ConvertToSingle(Avx512F.ConvertToVector512Int32(c0)), ws0 * asVec, f0);
+                        f1 = Avx512F.FusedMultiplyAdd(Vector512.ConvertToSingle(Avx512F.ConvertToVector512Int32(c1)), ws1 * asVec, f1);
+                        f2 = Avx512F.FusedMultiplyAdd(Vector512.ConvertToSingle(Avx512F.ConvertToVector512Int32(c2)), ws2 * asVec, f2);
+                        f3 = Avx512F.FusedMultiplyAdd(Vector512.ConvertToSingle(Avx512F.ConvertToVector512Int32(c3)), ws3 * asVec, f3);
+                    }
+                }
+
+                float* yt = yOut + (long)tile * 64;
+                Avx512F.Store(yt + 0, f0);
+                Avx512F.Store(yt + 16, f1);
+                Avx512F.Store(yt + 32, f2);
+                Avx512F.Store(yt + 48, f3);
+            }
+            return;
+        }
+
+        // Portable scalar LUT fallback for non-AVX512VBMI platforms (e.g., ARM64/Android).
+        for (int tile = startTile; tile < endTile; tile++)
+        {
+            byte* wTile = packedWeights + (long)tile * nGroups * (8 * 192);
+            float* sTile = groupScales + (long)tile * nGroups * 64;
+            float* yt = yOut + (long)tile * 64;
+            new Span<float>(yt, 64).Clear();
+
+            for (int g = 0; g < nGroups; g++)
+            {
+                byte* wg = wTile + (long)g * (8 * 192);
+                float* sg = sTile + (long)g * 64;
+                TMacActGroup96* ag = actPtr + g;
+
+                for (int q = 0; q < 8; q++)
+                {
+                    byte* p = wg + q * 192;
+                    sbyte* l0 = ag->Lut + (q * 4 + 0) * 64;
+                    sbyte* l1 = ag->Lut + (q * 4 + 1) * 64;
+                    sbyte* l2 = ag->Lut + (q * 4 + 2) * 64;
+                    sbyte* l3 = ag->Lut + (q * 4 + 3) * 64;
+                    float qScale = ag->Scale[q];
+
+                    for (int r = 0; r < 64; r++)
+                    {
+                        byte b0 = p[0 + r], b1 = p[64 + r], b2 = p[128 + r];
+                        int i0 = b0 & 0x3F;
+                        int i1 = b1 & 0x3F;
+                        int i2 = b2 & 0x3F;
+                        int i3 = ((b0 >> 6) & 0x03) | ((b1 >> 4) & 0x0C) | ((b2 >> 2) & 0x30);
+                        int sum = l0[i0] + l1[i1] + l2[i2] + l3[i3];
+                        yt[r] += sum * qScale * sg[r];
+                    }
+                }
+            }
+        }
     }
 }

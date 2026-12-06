@@ -830,6 +830,84 @@ public sealed unsafe partial class Qwen35VulkanModel
         _vk.Dispatch(op.K, op.Set, op.Push, op.Gx, op.Gy);
     }
 
+    private static bool IsStaticSingleOp(Op op)
+        => op.Patch == Patch.None && op.TieredMoeLayer < 0 && op.PleLayer < 0 && op.QsaLayer < 0 && op.K != null;
+
+    private StepSegment[] CompileOpSegments(List<Op> ops)
+    {
+        if (ops.Count == 0) return Array.Empty<StepSegment>();
+        var segs = new List<StepSegment>();
+        int i = 0;
+        while (i < ops.Count)
+        {
+            if (IsStaticSingleOp(ops[i]))
+            {
+                int start = i;
+                while (i < ops.Count && IsStaticSingleOp(ops[i])) i++;
+                int len = i - start;
+                if (len >= 2)
+                {
+                    IntPtr secCb = _vk.CreateSecondaryCommandBuffer();
+                    _vk.BeginSecondary(secCb);
+                    for (int j = start; j < i; j++)
+                    {
+                        var o = ops[j];
+                        _vk.Dispatch(o.K, o.Set, o.Push, o.Gx, o.Gy);
+                    }
+                    _vk.EndSecondary();
+                    segs.Add(new StepSegment(secCb));
+                }
+                else
+                {
+                    segs.Add(new StepSegment(ops[start]));
+                }
+            }
+            else
+            {
+                segs.Add(new StepSegment(ops[i]));
+                i++;
+            }
+        }
+        return segs.ToArray();
+    }
+
+    private void EnsureSingleSegmentsCompiled()
+    {
+        if (_singleSegmentsCompiled || !_enableVkPreRecord) return;
+        _singleSegmentsCompiled = true;
+        _compiledEmbedSegments = CompileOpSegments(_embedOps);
+        _compiledLayerSegments = CompileOpSegments(_layerOps);
+        _compiledFinalSegments = CompileOpSegments(_finalOps);
+    }
+
+    private void RunSegments(StepSegment[]? segs, List<Op> fallbackOps, int token, int pos)
+    {
+        if (segs == null)
+        {
+            Run(fallbackOps, token, pos);
+            return;
+        }
+        for (int i = 0; i < segs.Length; i++)
+        {
+            ref readonly var seg = ref segs[i];
+            if (seg.SecondaryCb != IntPtr.Zero)
+            {
+                _vk.ExecuteSecondary(seg.SecondaryCb);
+            }
+            else
+            {
+                var op = seg.SingleOp!;
+                switch (op.Patch)
+                {
+                    case Patch.Pos: op.Push[0] = (uint)pos; break;
+                    case Patch.KvLen: op.Push[0] = (uint)(pos + 1); break;
+                    case Patch.Token: op.Push[1] = (uint)token; break;
+                }
+                DispatchOp(op, pos);
+            }
+        }
+    }
+
     private void Run(List<Op> ops, int token, int pos)
     {
         for (int i = 0; i < ops.Count; i++)
@@ -957,12 +1035,19 @@ public sealed unsafe partial class Qwen35VulkanModel
 
         BeginPleForToken(token);
         PreparePleGpuEmbeddingForToken();
+        EnsureSingleSegmentsCompiled();
         _pendingQsaDecodeSlots.Clear();
         _vk.Begin();
-        if (_embedOps.Count > 0) Run(_embedOps, token, pos);
-        Run(_layerOps, token, pos);
+        if (_pendingTreeWyCommitSteps > 0)
+        {
+            RecordTreeWyCommit(_pendingTreeWyCommitSteps);
+            _pendingTreeWyCommitSteps = 0;
+            _lastVerifyUsedTreeWy = false;
+        }
+        if (_embedOps.Count > 0) RunSegments(_compiledEmbedSegments, _embedOps, token, pos);
+        RunSegments(_compiledLayerSegments, _layerOps, token, pos);
         RecordGpuHiddenHistorySingle(pos);
-        if (computeLogits) Run(_finalOps, token, pos);
+        if (computeLogits) RunSegments(_compiledFinalSegments, _finalOps, token, pos);
         _vk.SubmitAndWait();
         FlushDeferredQsaKeys();
         EndPleForToken(token);
@@ -1016,12 +1101,19 @@ public sealed unsafe partial class Qwen35VulkanModel
 
         BeginPleForToken(token);
         PreparePleGpuEmbeddingForToken();
+        EnsureSingleSegmentsCompiled();
         _pendingQsaDecodeSlots.Clear();
         _vk.Begin();
-        if (_embedOps.Count > 0) Run(_embedOps, token, pos);
-        Run(_layerOps, token, pos);
+        if (_pendingTreeWyCommitSteps > 0)
+        {
+            RecordTreeWyCommit(_pendingTreeWyCommitSteps);
+            _pendingTreeWyCommitSteps = 0;
+            _lastVerifyUsedTreeWy = false;
+        }
+        if (_embedOps.Count > 0) RunSegments(_compiledEmbedSegments, _embedOps, token, pos);
+        RunSegments(_compiledLayerSegments, _layerOps, token, pos);
         RecordGpuHiddenHistorySingle(pos);
-        Run(_finalOps, token, pos);
+        if (_finalOps.Count > 0) RunSegments(_compiledFinalSegments, _finalOps, token, pos);
         _deviceSampler.EnqueueSampleDispatches(_gLogits, _vocab, options, isGreedy);
         _vk.SubmitAndWait();
         FlushDeferredQsaKeys();

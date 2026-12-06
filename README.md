@@ -88,6 +88,10 @@ Every number below comes from executed runs on physical machines using greedy de
 | `Qwen2.5-7B-Instruct` (`Q4_K_M`) | RTX 4060 8 GB Laptop (CUDA `Q8_K` + `MMA_Q8K`) | `1,317.6 tok/s` | **51.1 tok/s** | Prefill at 128 tok (`64` tok: `1,021.1 tok/s`); `+11.6%` decode over FP32 (`45.8 tok/s`) |
 | `Qwen3-4B-Instruct-2507` (`Q4_K_M`) | RTX 3060 12 GB Windows (CUDA Graph) | `114.2 tok/s` | **71.0 tok/s** | `glacier-ai bench`, 128 tokens |
 
+Runtime highlights (`Machine B` RTX 4060 + Radeon 890M, [benchmarks.md](docs/benchmarks.md)):
+- **Multi-slot D2D GPU prefix cache** (Vulkan `vkCmdCopyBuffer`, CUDA `cuMemcpyDtoDAsync`, D3D12 `CopyBufferRegion`, 4 LRU slots): cuts side-request prefix resume (`L=256 + 16` after 32-tok interruption on synthetic 8-layer Qwen3.5) from `6.53 -> 2.47 ms` on RTX 4060 Vulkan (**2.65x**), `22.67 -> 5.27 ms` on Radeon 890M (**4.30x**), and `10.04 -> 3.61 ms` on CUDA (**2.78x**) with `0.00` D2D restore diff.
+- **Vulkan runtime & QSA FlashAttention**: `VkMegaArena` 16 MiB slab allocator (`101.3x` faster `AllocStorm` on RTX 4060, `12.0x` on Radeon 890M), Wave32 `qsa_flash_attn` (`0.195 ms` vs `1.789 ms` = **9.17x** on RTX 4060; `0.244 ms` vs `1.493 ms` = **6.12x** on Radeon 890M, `maxDiff <= 4.31e-9`), pre-recorded secondary command buffers (`1.13x` single-token `ForwardDeviceOnly` on RTX 4060), and auto-gated zero-copy `TreeWY` DeltaNet verify (`-87.4%` snapshot VRAM).
+
 ### CPU Microbenchmarks (Ryzen AI 9 HX 370, .NET 10.0.15, Dim = 3584)
 
 | Kernel | Mean Latency | Allocated | Notes |
@@ -98,6 +102,11 @@ Every number below comes from executed runs on physical machines using greedy de
 | `VecDotF16` | `505.1 ns` | `0 B` | **9.3x** faster via bit-exact AVX-512 widening |
 | `MatVecMul_Q8_0` | `245.5 us` | `5.32 KB` | `3584×3584` multithreaded CPU GEMV |
 | `MatVecMul_Q4_K` | `284.3 us` | `5.54 KB` | `3584×3584` multithreaded CPU GEMV |
+| `VecDot_Ternary256_3584` | `224.1 ns` | `0 B` | **9.3x** faster via AVX-512 bit-exact ternary dot (`2.093 us -> 224.1 ns`) |
+| `MatVecMul_Q2_K_New_512x3072` | `68.50 us` | `0 B` | 4-row parallel AVX-512 Q2_K (`MatVecMul_Q2_K_512x3584`: `263.25 -> 93.18 us`, **2.83x**) |
+| `PromptLookup_128K_IncrementalO1` | `15.50 ns` | `0 B` | O(1) LZ77 hash-chain lookup (128K history miss: `590.62 -> 7.075 us`, **83.5x**) |
+| `DraftSubset_FindIndex_1024Probes` | `724.8 ns` | `0 B` | L2/L3-resident O(1) shortlist index (**27.8x** vs binary search) |
+| `CsvSvdLmHead_248K_ExactGreedy` | `1,359.94 us` | `176 B` | Exact branch-and-bound argmax (`dim=256`, **1.50x** vs full `Q8_0` `2,043.09 us`) |
 
 Reproduce CPU microbenchmarks locally:
 

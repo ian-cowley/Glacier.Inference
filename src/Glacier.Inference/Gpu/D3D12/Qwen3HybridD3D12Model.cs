@@ -17,7 +17,7 @@ using Vortice.Direct3D12;
 /// Accelerates Gated DeltaNet (linear attention SSM with recurrent associative memory),
 /// multi-stream Hyper-Connections, PLE overlap, QSA sparse attention, and VRAM/DDR4 Co-Scheduled MoE.
 /// </summary>
-public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenStateSource
+public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenStateSource, IGpuPrefixCacheCapable
 {
     private readonly D3D12Context _ctx;
     private readonly ModelWeights _weights;
@@ -156,6 +156,7 @@ public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenS
     // Interleaved Full Attention per-layer KV cache
     private readonly ID3D12Resource[] _dKeyCache;
     private readonly ID3D12Resource[] _dValCache;
+    private D3D12PrefixSlotCache? _prefixCache;
 
     // MLP Buffers
     private ID3D12Resource _dMlpNorm = null!;
@@ -355,6 +356,8 @@ public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenS
         InitPipelines();
         AllocateBuffers();
         UploadWeights();
+        if (_pleProcessor == null && _qsaIndexers == null)
+            _prefixCache = new D3D12PrefixSlotCache(_ctx, _maxSeqLen, _headsKv, _headDim, KvPrecision, _dKeyCache, _dValCache, _dConvState, _dSsmState);
     }
 
     private void InitPipelines()
@@ -1005,6 +1008,11 @@ public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenS
         InitHostedMoeSlotPool();
     }
 
+    public int MaxGpuPrefixSlots => _prefixCache?.MaxGpuPrefixSlots ?? 0;
+    public bool TrySaveGpuPrefixSlot(int slotId, int tokenCount) => _prefixCache != null && _prefixCache.TrySaveGpuPrefixSlot(slotId, tokenCount);
+    public bool TryRestoreGpuPrefixSlot(int slotId, int tokenCount) => _prefixCache != null && _prefixCache.TryRestoreGpuPrefixSlot(slotId, tokenCount);
+    public void ReleaseGpuPrefixSlot(int slotId) => _prefixCache?.ReleaseGpuPrefixSlot(slotId);
+
     public void ResetKvCache()
     {
         if (_disposed) return;
@@ -1031,6 +1039,7 @@ public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenS
         {
             _disposed = true;
             _ctx.Synchronize();
+            _prefixCache?.Dispose();
 
             foreach (var lw in _layerWeights) lw.Dispose();
             foreach (var res in _dConvState) res?.Dispose();

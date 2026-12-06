@@ -948,8 +948,19 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
         if (!EnablePrefixCache || IsRingBufferEnabled || _pipelineSession != null || HasUnsnapshottableRecurrentState)
             return;
 
+        if (_prefixCache.LiveTokenCount == 0)
+            return;
+
+        var gpuCache = (_d3d12Model as IGpuPrefixCacheCapable) ?? ((object?)_gpuModel as IGpuPrefixCacheCapable);
+        if (gpuCache is { MaxGpuPrefixSlots: > 0 })
+        {
+            _prefixCache.AttachGpuPrefixCache(gpuCache);
+            if (_prefixCache.SaveGpuCheckpoint(gpuCache, _prefixCache.LiveTokenCount))
+                return;
+        }
+
         long snapBytes = StateSnapshotBytes;
-        if (snapBytes <= 0 || snapBytes > _prefixCache.MaxBytes || _prefixCache.LiveTokenCount == 0)
+        if (snapBytes <= 0 || snapBytes > _prefixCache.MaxBytes)
             return;
 
         byte[] snapshot = _prefixCache.AcquireSnapshotBuffer(snapBytes);
@@ -1019,17 +1030,37 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
             && !HasUnsnapshottableRecurrentState
             && promptTokens.Length >= 2;
 
+        var gpuCache = (_d3d12Model as IGpuPrefixCacheCapable) ?? ((object?)_gpuModel as IGpuPrefixCacheCapable);
+        _prefixCache.AttachGpuPrefixCache(gpuCache is { MaxGpuPrefixSlots: > 0 } ? gpuCache : null);
+
         int reuseLen = 0;
         if (canReuse)
         {
-            reuseLen = _prefixCache.ComputeReusePlan(promptTokens, snapBytes, out var ckpt);
+            reuseLen = _prefixCache.ComputeReusePlan(promptTokens, snapBytes, out var ckpt, out bool restoreGpuSlot);
             if (reuseLen > 0)
             {
-                if (ckpt != null)
+                if (restoreGpuSlot && ckpt != null && ckpt.GpuSlotId >= 0 && _prefixCache.GpuCache != null)
                 {
-                    RestoreRecurrentState(ckpt.RecurrentState);
+                    if (_prefixCache.GpuCache.TryRestoreGpuPrefixSlot(ckpt.GpuSlotId, reuseLen))
+                    {
+                        _prefixCache.SetLiveTokens(promptTokens.Slice(0, reuseLen));
+                        _stateDirty = true;
+                        _deviceLogitsValid = false;
+                    }
+                    else
+                    {
+                        ResetKvCache();
+                        reuseLen = 0;
+                    }
                 }
-                _prefixCache.TruncateLiveTokens(reuseLen);
+                else
+                {
+                    if (ckpt != null && ckpt.RecurrentState.Length > 0)
+                    {
+                        RestoreRecurrentState(ckpt.RecurrentState);
+                    }
+                    _prefixCache.TruncateLiveTokens(reuseLen);
+                }
             }
             else if (_stateDirty && (snapBytes > 0 || HasUnsnapshottableRecurrentState || IsRingBufferEnabled))
             {
@@ -1052,7 +1083,7 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
         }
 
         LastPrefillCachedTokens = reuseLen;
-        if (EnablePrefixCache && snapBytes > 0 && snapBytes <= _prefixCache.MaxBytes && _pipelineSession == null)
+        if (EnablePrefixCache && (snapBytes > 0 && snapBytes <= _prefixCache.MaxBytes || _prefixCache.GpuCache != null) && _pipelineSession == null)
         {
             int boundary = PromptPrefixCache.FindSystemBoundary(promptTokens, _tokenizer);
             if (boundary - reuseLen >= 64 && boundary < promptTokens.Length)
@@ -1060,11 +1091,18 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
                 ForwardBatchRange(promptTokens.Slice(reuseLen, boundary - reuseLen), reuseLen, computeLogits: false, ct);
                 TrySavePrefixCheckpoint();
                 ForwardBatchRange(promptTokens.Slice(boundary), boundary, computeLogits: true, ct);
+                if (_prefixCache.GpuCache != null && _prefixCache.LiveTokenCount >= 32)
+                    TrySavePrefixCheckpoint();
                 return;
             }
         }
 
         ForwardBatchRange(promptTokens.Slice(reuseLen), reuseLen, computeLogits: true, ct);
+        if (EnablePrefixCache && _pipelineSession == null && !IsRingBufferEnabled && !HasUnsnapshottableRecurrentState
+            && _prefixCache.GpuCache != null && _prefixCache.LiveTokenCount >= 32)
+        {
+            TrySavePrefixCheckpoint();
+        }
     }
 
     /// <summary>
@@ -1421,6 +1459,7 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
     {
         if (!_disposed)
         {
+            _prefixCache.ClearAll();
             _pipelineSession?.Dispose();
             _gpuModel?.Dispose();
             _gpu?.Dispose();

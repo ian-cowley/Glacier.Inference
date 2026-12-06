@@ -623,7 +623,43 @@ public sealed unsafe partial class Qwen35VulkanModel
 
         if (_states.Count > 0)
         {
-            if (_kConvChunkSnap != null && (_kRecChunkSnap != null || (_kRecChunkSnapF16 != null && _kRecRestoreF16 != null)))
+            bool hasTreeWy = _kConvTreeSnap != null && _kTreeWyVerify != null && _kTreeWyCommit != null;
+            bool hasPackedSnap = _kConvChunkSnap != null && (_kRecChunkSnap != null || (_kRecChunkSnapF16 != null && _kRecRestoreF16 != null));
+            bool forceTreeWy = string.Equals(Environment.GetEnvironmentVariable("GLACIER_VK_TREE_WY"), "1", StringComparison.Ordinal);
+            long f16SnapBytes = 0;
+            for (int l = 0; l < _batchMeta.Count; l++)
+            {
+                var m = _batchMeta[l];
+                if (m.IsGdn && m.RecState != null)
+                    f16SnapBytes += MaxVerifySlots * ((long)m.RecState.Size / 2L);
+            }
+            ulong vramThreshold = _ctx.DeviceLocalVramBytes > 0
+                ? Math.Min(64UL * 1024 * 1024, _ctx.DeviceLocalVramBytes / 64UL)
+                : 64UL * 1024 * 1024;
+            bool selectTreeWy = hasTreeWy && (!hasPackedSnap || forceTreeWy || (ulong)f16SnapBytes > vramThreshold);
+
+            if (selectTreeWy)
+            {
+                _verifyConvPacked = new VulkanCompute.GBuf?[_batchMeta.Count];
+                _verifyTreeU = new VulkanCompute.GBuf?[_batchMeta.Count];
+                _verifyTreeK = new VulkanCompute.GBuf?[_batchMeta.Count];
+                _verifyTreeGamma = new VulkanCompute.GBuf?[_batchMeta.Count];
+                uint nK = (uint)_w.SsmGroupCount;
+                uint nV = (uint)_w.SsmTimeStepRank;
+                for (int l = 0; l < _batchMeta.Count; l++)
+                {
+                    var m = _batchMeta[l];
+                    if (!m.IsGdn) continue;
+                    _verifyConvPacked[l] = _vk.AllocDeviceOnly(MaxVerifySlots * (long)m.ConvState!.Size);
+                    _verifyTreeU[l] = _vk.AllocDeviceOnly((long)MaxVerifySlots * nV * 128L * 4L);
+                    _verifyTreeK[l] = _vk.AllocDeviceOnly((long)MaxVerifySlots * nK * 128L * 4L);
+                    _verifyTreeGamma[l] = _vk.AllocDeviceOnly((long)MaxVerifySlots * nV * 4L);
+                    m.BConvTreeSnapSet = _vk.MakeSet(_kConvTreeSnap!, _bQkv!, m.ConvW!, m.ConvState!, _bConvOut!, _verifyConvPacked[l]!);
+                    m.BTreeWyVerifySet = _vk.MakeSet(_kTreeWyVerify!, _bConvOut!, _bAlpha!, _bBeta!, m.DtBias!, m.AW!, m.RecState!, _bY!, _verifyTreeU[l]!, _verifyTreeK[l]!, _verifyTreeGamma[l]!);
+                    m.BTreeWyCommitSet = _vk.MakeSet(_kTreeWyCommit!, _verifyTreeU[l]!, _verifyTreeK[l]!, _verifyTreeGamma[l]!, m.RecState!);
+                }
+            }
+            else if (hasPackedSnap)
             {
                 bool useF16Snap = _kRecChunkSnapF16 != null && _kRecRestoreF16 != null;
                 _verifyRecSnapIsF16 = useF16Snap;
@@ -636,7 +672,7 @@ public sealed unsafe partial class Qwen35VulkanModel
                     _verifyConvPacked[l] = _vk.AllocDeviceOnly(MaxVerifySlots * (long)m.ConvState!.Size);
                     long recSlotBytes = useF16Snap ? ((long)m.RecState!.Size / 2L) : (long)m.RecState!.Size;
                     _verifyRecPacked[l] = _vk.AllocDeviceOnly(MaxVerifySlots * recSlotBytes);
-                    m.BConvChunkSnapSet = _vk.MakeSet(_kConvChunkSnap, _bQkv!, m.ConvW!, m.ConvState!, _bConvOut!, _verifyConvPacked[l]!);
+                    m.BConvChunkSnapSet = _vk.MakeSet(_kConvChunkSnap!, _bQkv!, m.ConvW!, m.ConvState!, _bConvOut!, _verifyConvPacked[l]!);
                     var recSnapK = useF16Snap ? _kRecChunkSnapF16! : _kRecChunkSnap!;
                     m.BRecChunkSnapSet = _vk.MakeSet(recSnapK, _bConvOut!, _bAlpha!, _bBeta!, m.DtBias!, m.AW!, m.RecState!, _bY!, _verifyRecPacked[l]!);
                     if (useF16Snap)
@@ -855,10 +891,13 @@ public sealed unsafe partial class Qwen35VulkanModel
             EnsureBatchState();
 
         bool captureLastSlot = perStepSnapshots != null;
-        bool usePackedSnap = captureSnaps && perStepSnapshots == null && _kConvChunkSnap != null &&
+        bool useTreeWy = captureSnaps && perStepSnapshots == null && _kConvTreeSnap != null && _kTreeWyVerify != null && _kTreeWyCommit != null &&
+                         _verifyConvPacked != null && _verifyTreeU != null && _verifyTreeK != null && _verifyTreeGamma != null &&
+                         tokens.Length > 1 && tokens.Length <= MaxVerifySlots;
+        bool usePackedSnap = !useTreeWy && captureSnaps && perStepSnapshots == null && _kConvChunkSnap != null &&
                              (_kRecChunkSnap != null || (_kRecChunkSnapF16 != null && _kRecRestoreF16 != null)) &&
                              _verifyConvPacked != null && _verifyRecPacked != null && tokens.Length > 1;
-        if (captureSnaps && !usePackedSnap)
+        if (captureSnaps && !useTreeWy && !usePackedSnap)
         {
             EnsurePerStepVerifySlots();
         }
@@ -908,6 +947,12 @@ public sealed unsafe partial class Qwen35VulkanModel
             PreparePleGpuBatchEmbeddings(chunkTokens);
 
             _vk.Begin();
+            if (_pendingTreeWyCommitSteps > 0)
+            {
+                RecordTreeWyCommit(_pendingTreeWyCommitSteps);
+                _pendingTreeWyCommitSteps = 0;
+                _lastVerifyUsedTreeWy = false;
+            }
             if (_bHostTrellisEmb == null)
             {
                 _vk.Dispatch(_kEmbedB[QIdx(w.EmbdType)], _bEmbedSet, new uint[] { (uint)dim, (uint)b }, (uint)b);
@@ -981,7 +1026,13 @@ public sealed unsafe partial class Qwen35VulkanModel
                     _vk.Dispatch(_kF32Mm, m.BBetaSet, new uint[] { (uint)dim, (uint)nV, (uint)b }, (uint)((nV + 3) / 4), gyB16);
                     if (profLayer) pAlphaBeta = MarkProfile(ref pt0);
 
-                    if (usePackedSnap && m.BConvChunkSnapSet != IntPtr.Zero && m.BRecChunkSnapSet != IntPtr.Zero)
+                    if (useTreeWy && m.BConvTreeSnapSet != IntPtr.Zero && m.BTreeWyVerifySet != IntPtr.Zero)
+                    {
+                        _vk.Dispatch(_kConvTreeSnap!, m.BConvTreeSnapSet, new uint[] { (uint)ch, (uint)b, (uint)b }, gxCh);
+                        _vk.Dispatch(_kL2B, m.BL2Set, new uint[] { (uint)nK, (uint)ch }, (uint)nK, (uint)b);
+                        _vk.Dispatch(_kTreeWyVerify!, m.BTreeWyVerifySet, new uint[] { (uint)nK, (uint)nV, (uint)ch, (uint)b, 0u }, (uint)nV, 4u);
+                    }
+                    else if (usePackedSnap && m.BConvChunkSnapSet != IntPtr.Zero && m.BRecChunkSnapSet != IntPtr.Zero)
                     {
                         uint snapCount = captureLastSlot ? (uint)b : (uint)(b - 1);
                         _vk.Dispatch(_kConvChunkSnap!, m.BConvChunkSnapSet, new uint[] { (uint)ch, (uint)b, snapCount }, gxCh);
@@ -1364,6 +1415,8 @@ public sealed unsafe partial class Qwen35VulkanModel
         if (captureSnaps)
         {
             _verifyCapturedSteps = tokens.Length;
+            _lastVerifyUsedTreeWy = useTreeWy;
+            _pendingTreeWyCommitSteps = useTreeWy ? tokens.Length : 0;
             _lastVerifyUsedPacked = usePackedSnap;
             if (perStepSnapshots != null && StateSnapshotBytes > 0)
             {
