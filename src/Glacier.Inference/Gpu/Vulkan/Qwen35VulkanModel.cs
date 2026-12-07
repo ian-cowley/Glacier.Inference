@@ -64,7 +64,7 @@ public sealed unsafe partial class Qwen35VulkanModel : ID3D12Model, IHiddenState
     private sealed class BatchLayerMeta
     {
         public VulkanCompute.GBuf? AttnNorm, FfnNorm;
-        public bool IsGdn, IsMoe, UseHc, HasPle, IsQsa, MoeHasShGate, CanBatchMoe;
+        public bool IsGdn, IsMoe, UseHc, HasPle, IsQsa, MoeHasShGate, CanBatchMoe, CanTieredBatchMoe;
         public int LayerIdx, QsaSlot, FfnDim, MoeRoutedStart, MoeRoutedCount, MoeSharedFfnDim;
         public HcLayerMats HcMats;
         public Op? QsaDenseOp, QsaSparseOp, MoeCombineProjOp, MoeCombineXOp;
@@ -169,7 +169,7 @@ public sealed unsafe partial class Qwen35VulkanModel : ID3D12Model, IHiddenState
     private readonly bool _useFp16Kv;
     public Glacier.Inference.Memory.KvCachePrecision KvPrecision => _useFp16Kv ? Glacier.Inference.Memory.KvCachePrecision.Fp16 : Glacier.Inference.Memory.KvCachePrecision.Fp32;
     private VulkanCompute.GBuf? _gNormHost, _gIdxHost, _gDownOutHost;
-    private float[]? _tieredNormX, _tieredNormXSums, _tieredGateBuf, _tieredUpBuf, _tieredActBuf, _tieredActSums, _tieredDownOutSingle, _tieredDownOutBatch;
+    private float[]? _tieredNormX, _tieredNormXSums, _tieredDownOutBatch;
     private int[]? _tieredTopKIdx;
     private int _tieredTopK, _tieredExpertFfnDim;
     private VulkanCompute.GBuf? _bTokens, _bX, _bNorm, _bProj, _bQkv, _bZ, _bAlpha, _bBeta, _bConvOut, _bY, _bGated;
@@ -204,7 +204,6 @@ public sealed unsafe partial class Qwen35VulkanModel : ID3D12Model, IHiddenState
 
     public string DeviceName => _ctx.DeviceName;
     public bool TieredMoe => _tieredMoe;
-    public double ExpertVramHitRate => _tieredMoe ? 0.0 : 1.0;
     public bool SupportsDeviceSampling => Environment.GetEnvironmentVariable("GLACIER_NO_DEVICE_SAMPLING") != "1";
 
     /// <summary>
@@ -272,7 +271,7 @@ public sealed unsafe partial class Qwen35VulkanModel : ID3D12Model, IHiddenState
                 ("attn_qkv", l.QkvWeight != null, l.QkvType), ("attn_gate", l.AttnGateWeight != null, l.AttnGateType), ("ssm_out", l.SsmOutWeight != null, l.SsmOutType),
                 ("attn_q", l.QWeight != null, l.QType), ("attn_k", l.KWeight != null, l.KType), ("attn_v", l.VWeight != null, l.VType), ("attn_output", l.AttnOutWeight != null, l.AttnOutType),
                 ("ffn_gate", l.FfnGateWeight != null, l.FfnGateType), ("ffn_up", l.FfnUpWeight != null, l.FfnUpType), ("ffn_down", l.FfnDownWeight != null, l.FfnDownType),
-                ("ffn_gate_exps", l.FfnGateExpsWeight != null, l.FfnGateExpsType), ("ffn_up_exps", l.FfnUpExpsWeight != null, l.FfnUpExpsType), ("ffn_down_exps", l.FfnDownExpsWeight != null, l.FfnDownExpsType),
+                ("ffn_gate_exps", l.FfnGateExpsWeight != null, l.FfnGateExpsType), ("ffn_up_exps", l.FfnUpExpsWeight != null, l.FfnUpExpsType), ("ffn_gate_up_exps", l.FfnGateUpExpsWeight != null, l.FfnGateUpExpsType), ("ffn_down_exps", l.FfnDownExpsWeight != null, l.FfnDownExpsType),
                 ("ffn_gate_shexp", l.FfnGateShexpWeight != null, l.FfnGateShexpType), ("ffn_up_shexp", l.FfnUpShexpWeight != null, l.FfnUpShexpType), ("ffn_down_shexp", l.FfnDownShexpWeight != null, l.FfnDownShexpType),
                 ("hc_attn_down", l.HcAttnDownWeight != null, l.HcAttnDownType), ("hc_attn_up", l.HcAttnUpWeight != null, l.HcAttnUpType), ("hc_attn_inject", l.HcAttnInjectWeight != null, l.HcAttnInjectType),
                 ("hc_ffn_down", l.HcFfnDownWeight != null, l.HcFfnDownType), ("hc_ffn_up", l.HcFfnUpWeight != null, l.HcFfnUpType), ("hc_ffn_inject", l.HcFfnInjectWeight != null, l.HcFfnInjectType),
@@ -318,7 +317,7 @@ public sealed unsafe partial class Qwen35VulkanModel : ID3D12Model, IHiddenState
         return s != null;
     }
 
-    public Qwen35VulkanModel(ModelWeights weights, int maxSeqLen, int deviceOrdinal = 0, bool? tieredMoe = null, PleIoMode pleIoMode = PleIoMode.Auto)
+    public Qwen35VulkanModel(ModelWeights weights, int maxSeqLen, int deviceOrdinal = 0, bool? tieredMoe = null, PleIoMode pleIoMode = PleIoMode.Auto, ulong explicitVramReserveBytes = 0)
     {
         if (!IsSupported(weights, out string why))
             throw new NotSupportedException($"Vulkan runner cannot execute this model: {why}.");
@@ -327,9 +326,10 @@ public sealed unsafe partial class Qwen35VulkanModel : ID3D12Model, IHiddenState
         _maxSeq = maxSeqLen;
         _dim = weights.EmbeddingLength;
         _vocab = weights.VocabSize;
+        _explicitVramReserveBytes = explicitVramReserveBytes;
         long scoreBytesPerTok = Math.Max(1L, (long)weights.HeadCount * Math.Max(1, maxSeqLen) * 4L);
         int capByScores = (int)Math.Clamp((256L * 1024 * 1024) / scoreBytesPerTok, 32, MaxBatchCap);
-        _batchMax = weights.IsMoe ? Math.Min(capByScores, Math.Max(32, 4096 / Math.Max(1, weights.ExpertUsedCount))) : capByScores;
+        int baseBatchMax = weights.IsMoe ? Math.Min(capByScores, Math.Max(32, 4096 / Math.Max(1, weights.ExpertUsedCount))) : capByScores;
         _lastHidden = new float[_dim];
         _ctx = new VulkanContext(deviceOrdinal);
         _vk = new VulkanCompute(_ctx);
@@ -346,10 +346,11 @@ public sealed unsafe partial class Qwen35VulkanModel : ID3D12Model, IHiddenState
             ulong budget = _ctx.DeviceLocalVramBytes;
             _tieredMoe = budget > 0 && (expertBytes + trunkMargin) > budget;
         }
+        _batchMax = _tieredMoe ? Math.Min(baseBatchMax, 64) : baseBatchMax;
 
         if (_tieredMoe)
         {
-            GlacierDiagnostics.LogInformation($"[Vulkan TieredMoE] Attention, Router & Shared Experts pinned on GPU ({_ctx.DeviceName}); Routed experts offloaded to Host RAM/CPU SIMD.");
+            GlacierDiagnostics.LogInformation($"[Vulkan TieredMoE] Attention, Router & Shared Experts pinned on GPU ({_ctx.DeviceName}); initializing VRAM Expert Slot Cache + Co-Scheduled Parallel CPU Overflow.");
         }
 
         try
@@ -695,6 +696,7 @@ public sealed unsafe partial class Qwen35VulkanModel : ID3D12Model, IHiddenState
         }
         catch
         {
+            DisposeTieredMoe();
             DisposeQwen4Exp();
             _vk.Dispose();
             _ctx.Dispose();
@@ -1308,6 +1310,7 @@ public sealed unsafe partial class Qwen35VulkanModel : ID3D12Model, IHiddenState
         if (_disposed) return;
         _disposed = true;
         _deviceSampler?.Dispose();
+        DisposeTieredMoe();
         DisposeGpuMtp();
         DisposeQwen4Exp();
         DisposeGpuPrefixSlots();

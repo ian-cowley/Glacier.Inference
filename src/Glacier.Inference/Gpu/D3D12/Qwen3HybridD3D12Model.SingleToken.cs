@@ -238,7 +238,6 @@ public sealed unsafe partial class Qwen3HybridD3D12Model
             }
 
             uint* ropeConsts = stackalloc uint[7];
-            uint* kvConsts = stackalloc uint[4];
             uint* convConsts = stackalloc uint[1];
             uint* l2Consts = stackalloc uint[2];
             uint* dnConsts = stackalloc uint[4];
@@ -492,32 +491,7 @@ public sealed unsafe partial class Qwen3HybridD3D12Model
                     cmd.Dispatch((totalPairs + 255) / 256, 1, 1);
                     cmd.ResourceBarrierUnorderedAccessView(null!);
 
-                    cmd.SetComputeRootSignature(_sigKvStore);
-                    cmd.SetPipelineState(_psoKvStore);
-                    kvConsts[0] = (uint)_headsKv;
-                    kvConsts[1] = (uint)_headDim;
-                    kvConsts[2] = (uint)_maxSeqLen;
-                    kvConsts[3] = (uint)pos;
-                    cmd.SetComputeRoot32BitConstants(0, 4, (IntPtr)kvConsts, 0);
-                    cmd.SetComputeRootUnorderedAccessView(1, _dK.GPUVirtualAddress);
-                    cmd.SetComputeRootUnorderedAccessView(2, _dV.GPUVirtualAddress);
-                    cmd.SetComputeRootUnorderedAccessView(3, _dKeyCache[l].GPUVirtualAddress);
-                    cmd.SetComputeRootUnorderedAccessView(4, _dValCache[l].GPUVirtualAddress);
-                    if (KvPrecision == KvCachePrecision.Q4_0)
-                    {
-                        uint nb = (uint)((_headDim + 31) / 32);
-                        uint numPairs = (nb + 1) / 2;
-                        cmd.Dispatch((uint)_headsKv * numPairs, 1, 1);
-                    }
-                    else if (KvPrecision == KvCachePrecision.Fp16)
-                    {
-                        uint totalHalf = (uint)(_headsKv * ((_headDim + 1) / 2));
-                        cmd.Dispatch((totalHalf + 127) / 128, 1, 1);
-                    }
-                    else
-                    {
-                        cmd.Dispatch(((uint)kvDim + 255) / 256, 1, 1);
-                    }
+                    DispatchHybridKvStoreStep(ref cmd, l, pos, _dK.GPUVirtualAddress, _dV.GPUVirtualAddress, ref qsaIdsInSrv, ref xWrittenInCmd, ref rWrittenInCmd);
                     cmd.ResourceBarrierUnorderedAccessView(null!);
 
                     var qsa = lwHost.IsQsa && _qsaIndexers != null ? _qsaIndexers[modelLayer] : null;
@@ -528,6 +502,7 @@ public sealed unsafe partial class Qwen3HybridD3D12Model
                         cmd.ResourceBarrierTransition(_dNormX, ResourceStates.CopySource, ResourceStates.Common);
                         _ctx.EndCommandsAndExecute();
                         _ctx.Synchronize();
+                        CommitPendingRamTieredKvReadback();
                         xWrittenInCmd = false;
                         rWrittenInCmd = false;
                         qsaIdsInSrv = false;
@@ -544,12 +519,11 @@ public sealed unsafe partial class Qwen3HybridD3D12Model
                             QNormWeight = lwHost.IndexerQNormWeight,
                             KNormWeight = lwHost.IndexerKNormWeight
                         };
-                        DispatchSparseOrFlashAttention(cmd, l, pos, _dQ.GPUVirtualAddress, _dAttnOut.GPUVirtualAddress, qsa, _pReadbackNormX, in qsaWeights, syncSelectedIds: qsaIdsInSrv);
-                        qsaIdsInSrv = true;
+                        DispatchHybridSparseOrFlashAttention(ref cmd, l, pos, _dQ.GPUVirtualAddress, _dAttnOut.GPUVirtualAddress, qsa, _pReadbackNormX, in qsaWeights, ref qsaIdsInSrv, ref xWrittenInCmd, ref rWrittenInCmd);
                     }
                     else
                     {
-                        DispatchFlashAttentionKernel(cmd, l, pos, _dQ.GPUVirtualAddress, _dAttnOut.GPUVirtualAddress);
+                        DispatchHybridFlashAttentionKernel(cmd, l, pos, _dQ.GPUVirtualAddress, _dAttnOut.GPUVirtualAddress);
                     }
                     cmd.ResourceBarrierUnorderedAccessView(null!);
 

@@ -14,8 +14,8 @@
 
     <!-- NuGet Package Properties -->
     <PackageId>Glacier.Inference</PackageId>
-    <Version>1.11.0</Version>
-    <PackageReleaseNotes>v1.11.0: TriAttention decode-time KV eviction, O(1) LZ77 PromptLookup + HybridLookupMtpDraftProvider, exact CSV-SVD branch-and-bound lm_head, Ternary/Q2_K/T-MAC VBMI SIMD + batched OS page prefetch, VulkanMegaArena + pre-recorded secondary CBs + qsa_flash_attn, zero-copy Vulkan TreeWY DeltaNet verify, and multi-slot D2D GPU prefix cache.</PackageReleaseNotes>
+    <Version>1.12.0</Version>
+    <PackageReleaseNotes>v1.12.0: Chunk-grouped D3D12 Hosted MoE prefill (4.87x) + O(1) GpuResidentSlotManager + profile-guided prewarming + lock-free multi-GPU disjoint peer guard, RAM-tiered Q8_0 QSA KV pool (87.13 MiB VRAM across 32K-1M context) + long-context Auto policy, and segmented DEVICE_LOCAL Vulkan TieredMoE VRAM slot caching (2.26x prefill / 1.95x decode).</PackageReleaseNotes>
 
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>

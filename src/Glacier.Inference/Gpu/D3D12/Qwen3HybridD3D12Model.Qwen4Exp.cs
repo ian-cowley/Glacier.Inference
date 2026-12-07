@@ -115,6 +115,64 @@ public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenS
     private long _gpuExpertHitCount;
     private long _gpuExpertTransferCount;
     private long _cpuExpertOverflowCount;
+    private long _hostedMoeBatchSyncCount;
+
+    // ── Chunk-Grouped Hosted MoE Pipelines, Buffers, & Scratch ──────────
+    private ID3D12RootSignature? _sigMoeZeroBuffer;
+    private ID3D12PipelineState? _psoMoeZeroBuffer;
+    private ID3D12RootSignature? _sigMoeGatherTokens;
+    private ID3D12PipelineState? _psoMoeGatherTokens;
+    private ID3D12RootSignature? _sigMoeScatterAddTokens;
+    private ID3D12PipelineState? _psoMoeScatterAddTokens;
+    private ID3D12RootSignature? _sigMoeShexpGateScaleBatch;
+    private ID3D12PipelineState? _psoMoeShexpGateScaleBatch;
+
+    private ID3D12Resource? _dExpertInBatch;
+    private ID3D12Resource? _dExpertGateBatch;
+    private ID3D12Resource? _dExpertUpBatch;
+    private ID3D12Resource? _dExpertActBatch;
+    private ID3D12Resource? _dExpertDownOutBatch;
+    private ID3D12Resource? _dShexpGateBatch;
+    private ID3D12Resource? _dShexpUpBatch;
+    private ID3D12Resource? _dShexpActBatch;
+    private ID3D12Resource? _dMoeTokenPairs;
+    private ID3D12Resource? _uploadMoeTokenPairs;
+    private uint* _pUploadMoeTokenPairs;
+    private ID3D12Resource? _uploadMlpOutBatch;
+    private float* _pUploadMlpOutBatch;
+
+    private int _hostedMoeBatchScratchCapacity;
+    private float* _cpuMoeXBatch;
+    private float* _cpuMoeXSumsBatch;
+    private float* _cpuMoeAllNormXSums;
+    private float* _cpuMoeGateBatch;
+    private float* _cpuMoeUpBatch;
+    private float* _cpuMoeActBatch;
+    private float* _cpuMoeActSumsBatch;
+    private float* _cpuMoeDownBatch;
+    private float* _cpuMoeSingleOuts;
+    private int[]? _moeBatchExpToGroup;
+    private HostedMoeUniqueGroup[]? _moeBatchGroups;
+    private HostedMoeTokenWeight[]? _moeBatchOccPairs;
+    private int[]? _moeBatchMissGroupOrder;
+    private int[]? _moeBatchProtectedExperts;
+
+    private struct HostedMoeUniqueGroup
+    {
+        public int ExpertIdx;
+        public int SlotIdx;
+        public int PairStart;
+        public int PairCount;
+        public float TotalWeight;
+        public double ProfileScore;
+        public byte Disposition; // 0 = VramHit, 1 = PcieTransfer, 2 = CpuExecute
+    }
+
+    private struct HostedMoeTokenWeight
+    {
+        public int TokenIdx;
+        public float Weight;
+    }
 
     // ── Hidden State History, Recurrent Snapshots, & Batched Verify ──────
     private float* _lastHidden;
@@ -146,9 +204,17 @@ public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenS
     public DirectIoNgramTable? PleTable => _pleTable;
     public int HostedMoeSlotCapacity => _hostedSlotCapacity;
     public int ActiveHostedMoeSlots => _hostedActiveSlots;
+    public GpuResidentSlotManager? HostedMoeSlotManager => _slotManager;
+    public ExpertRoutingProfile? HostedMoeRoutingProfile => _routingProfile;
     public long GpuExpertHitCount => Interlocked.Read(ref _gpuExpertHitCount);
     public long GpuExpertTransferCount => Interlocked.Read(ref _gpuExpertTransferCount);
     public long CpuExpertOverflowCount => Interlocked.Read(ref _cpuExpertOverflowCount);
+    public long HostedMoeBatchSyncCount => Interlocked.Read(ref _hostedMoeBatchSyncCount);
+
+    public void ConfigureHostedMoePeerOwnershipGuard(Func<int, int, bool>? peerHoldsExpert)
+    {
+        _slotManager?.ConfigurePeerOwnershipGuard(peerHoldsExpert);
+    }
     public double GpuExpertExecutionRatio
     {
         get
@@ -378,14 +444,135 @@ public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenS
                 new(RootParameterType.UnorderedAccessView, new RootDescriptor(2, 0), ShaderVisibility.All),
                 new(RootParameterType.UnorderedAccessView, new RootDescriptor(3, 0), ShaderVisibility.All)
             };
-            string sparseShader = KvPrecision switch
-            {
-                KvCachePrecision.Q4_0 => D3D12Shaders.Qwen3SparseAttentionQ4_0,
-                KvCachePrecision.Fp16 => D3D12Shaders.Qwen3SparseAttentionF16,
-                _ => D3D12Shaders.Qwen3SparseAttention
-            };
+            string sparseShader = GetHybridSparseAttentionShaderSource();
             _sigSparseAttn = _ctx.CreateRootSignature(new RootSignatureDescription(RootSignatureFlags.None, qsaParams));
             _psoSparseAttn = _ctx.CreatePipelineState(_sigSparseAttn, _ctx.CompileShader(sparseShader));
+        }
+
+        if (_weights.IsMoe && _tieredMoe)
+        {
+            const string moeZeroHlsl = @"
+cbuffer Params : register(b0) { uint total_len; };
+RWStructuredBuffer<float> dst : register(u0);
+[numthreads(256, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < total_len) dst[id.x] = 0.0f;
+}";
+            _sigMoeZeroBuffer = _ctx.CreateRootSignature(new RootSignatureDescription(RootSignatureFlags.None,
+            [
+                new(new RootConstants(0, 0, 1), ShaderVisibility.All),
+                new(RootParameterType.UnorderedAccessView, new RootDescriptor(0, 0), ShaderVisibility.All)
+            ]));
+            _psoMoeZeroBuffer = _ctx.CreatePipelineState(_sigMoeZeroBuffer, _ctx.CompileShader(moeZeroHlsl));
+
+            const string moeGatherHlsl = @"
+cbuffer Params : register(b0)
+{
+    uint pair_start;
+    uint count;
+    uint dim;
+};
+StructuredBuffer<uint2> pairs : register(t0);
+RWStructuredBuffer<float> src_batch : register(u0);
+RWStructuredBuffer<float> dst_compact : register(u1);
+[numthreads(256, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint total = count * dim;
+    if (id.x >= total) return;
+    uint j = id.x / dim;
+    uint d = id.x % dim;
+    uint tok = pairs[pair_start + j].x;
+    dst_compact[id.x] = src_batch[tok * dim + d];
+}";
+            _sigMoeGatherTokens = _ctx.CreateRootSignature(new RootSignatureDescription(RootSignatureFlags.None,
+            [
+                new(new RootConstants(0, 0, 3), ShaderVisibility.All),
+                new(RootParameterType.ShaderResourceView, new RootDescriptor(0, 0), ShaderVisibility.All),
+                new(RootParameterType.UnorderedAccessView, new RootDescriptor(0, 0), ShaderVisibility.All),
+                new(RootParameterType.UnorderedAccessView, new RootDescriptor(1, 0), ShaderVisibility.All)
+            ]));
+            _psoMoeGatherTokens = _ctx.CreatePipelineState(_sigMoeGatherTokens, _ctx.CompileShader(moeGatherHlsl));
+
+            const string moeScatterHlsl = @"
+cbuffer Params : register(b0)
+{
+    uint pair_start;
+    uint count;
+    uint dim;
+};
+StructuredBuffer<uint2> pairs : register(t0);
+RWStructuredBuffer<float> src_compact : register(u0);
+RWStructuredBuffer<float> dst_batch : register(u1);
+[numthreads(256, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint total = count * dim;
+    if (id.x >= total) return;
+    uint j = id.x / dim;
+    uint d = id.x % dim;
+    uint2 p = pairs[pair_start + j];
+    uint tok = p.x;
+    float w = asfloat(p.y);
+    dst_batch[tok * dim + d] += w * src_compact[id.x];
+}";
+            _sigMoeScatterAddTokens = _ctx.CreateRootSignature(new RootSignatureDescription(RootSignatureFlags.None,
+            [
+                new(new RootConstants(0, 0, 3), ShaderVisibility.All),
+                new(RootParameterType.ShaderResourceView, new RootDescriptor(0, 0), ShaderVisibility.All),
+                new(RootParameterType.UnorderedAccessView, new RootDescriptor(0, 0), ShaderVisibility.All),
+                new(RootParameterType.UnorderedAccessView, new RootDescriptor(1, 0), ShaderVisibility.All)
+            ]));
+            _psoMoeScatterAddTokens = _ctx.CreatePipelineState(_sigMoeScatterAddTokens, _ctx.CompileShader(moeScatterHlsl));
+
+            const string moeShexpGateScaleHlsl = @"
+cbuffer Params : register(b0)
+{
+    uint dim;
+    uint batch_size;
+};
+RWStructuredBuffer<float> weight : register(u0);
+RWStructuredBuffer<float> x_batch : register(u1);
+RWStructuredBuffer<float> out_batch : register(u2);
+groupshared float s_dot[256];
+[numthreads(256, 1, 1)]
+void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
+{
+    uint t = gid.x;
+    if (t >= batch_size) return;
+    uint tid = gtid.x;
+    uint base_off = t * dim;
+
+    float local_sum = 0.0f;
+    for (uint i = tid; i < dim; i += 256u)
+    {
+        local_sum += x_batch[base_off + i] * weight[i];
+    }
+    s_dot[tid] = local_sum;
+    GroupMemoryBarrierWithGroupSync();
+
+    [unroll]
+    for (uint s = 128u; s > 0u; s >>= 1)
+    {
+        if (tid < s) s_dot[tid] += s_dot[tid + s];
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    float g = 1.0f / (1.0f + exp(-s_dot[0]));
+    for (uint j = tid; j < dim; j += 256u)
+    {
+        out_batch[base_off + j] *= g;
+    }
+}";
+            _sigMoeShexpGateScaleBatch = _ctx.CreateRootSignature(new RootSignatureDescription(RootSignatureFlags.None,
+            [
+                new(new RootConstants(0, 0, 2), ShaderVisibility.All),
+                new(RootParameterType.UnorderedAccessView, new RootDescriptor(0, 0), ShaderVisibility.All),
+                new(RootParameterType.UnorderedAccessView, new RootDescriptor(1, 0), ShaderVisibility.All),
+                new(RootParameterType.UnorderedAccessView, new RootDescriptor(2, 0), ShaderVisibility.All)
+            ]));
+            _psoMoeShexpGateScaleBatch = _ctx.CreatePipelineState(_sigMoeShexpGateScaleBatch, _ctx.CompileShader(moeShexpGateScaleHlsl));
         }
     }
 
@@ -539,14 +726,19 @@ public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenS
             _readbackNormXBatch.Map(0, null, &pRbNorm);
             _pReadbackNormXBatch = (float*)pRbNorm;
 
-            if (_weights.IsMoe && _tieredMoe && chunkCapacity > 32)
+            if (_weights.IsMoe && _tieredMoe)
             {
-                if (_readbackTopK != null) { _readbackTopK.Unmap(0); _readbackTopK.Dispose(); }
-                ulong topKBytes = (ulong)chunkCapacity * (ulong)Math.Max(1, _weights.ExpertUsedCount) * (sizeof(uint) + sizeof(float));
-                _readbackTopK = _ctx.CreateReadbackBuffer(topKBytes);
-                void* pRbTopK = null;
-                _readbackTopK.Map(0, null, &pRbTopK);
-                _pReadbackTopK = (byte*)pRbTopK;
+                if (chunkCapacity > 32)
+                {
+                    if (_readbackTopK != null) { _readbackTopK.Unmap(0); _readbackTopK.Dispose(); }
+                    ulong topKBytes = (ulong)chunkCapacity * (ulong)Math.Max(1, _weights.ExpertUsedCount) * (sizeof(uint) + sizeof(float));
+                    _readbackTopK = _ctx.CreateReadbackBuffer(topKBytes);
+                    void* pRbTopK = null;
+                    _readbackTopK.Map(0, null, &pRbTopK);
+                    _pReadbackTopK = (byte*)pRbTopK;
+                }
+
+                EnsureHostedMoeBatchScratchBuffers(chunkCapacity);
             }
         }
 
@@ -1009,11 +1201,12 @@ public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenS
             return;
         }
 
-        // Upgrade expert workspaces so topK overflow experts can execute in parallel via Parallel.For
-        if (_expertWorkspaces == null || _expertWorkspaces.Length < topK)
+        // Upgrade expert workspaces so topK / chunk single-occurrence CPU experts can execute in parallel
+        int desiredWorkspaces = Math.Max(topK, Environment.ProcessorCount);
+        if (_expertWorkspaces == null || _expertWorkspaces.Length < desiredWorkspaces)
         {
-            _expertWorkspaces = new ExpertCpuWorkspace[topK];
-            for (int i = 0; i < topK; i++)
+            _expertWorkspaces = new ExpertCpuWorkspace[desiredWorkspaces];
+            for (int i = 0; i < desiredWorkspaces; i++)
             {
                 _expertWorkspaces[i] = new ExpertCpuWorkspace(expertFfnDim, _dim);
             }
@@ -1021,7 +1214,14 @@ public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenS
 
         var snapshot = HardwareRuntimeProfiler.CaptureSnapshot();
         _coScheduler = HardwareRuntimeProfiler.CreateCalibratedCoScheduler(snapshot);
-        _routingProfile = new ExpertRoutingProfile(_weights.BlockCount, numExperts);
+
+        ExpertRoutingProfile? loadedProfile = null;
+        string? ggufPath = _weights.Gguf.FilePath;
+        if (!string.IsNullOrWhiteSpace(ggufPath))
+        {
+            ExpertRoutingProfile.TryLoad(ggufPath + ".gmoe.profile", _weights.BlockCount, numExperts, out loadedProfile);
+        }
+        _routingProfile = loadedProfile ?? new ExpertRoutingProfile(_weights.BlockCount, numExperts);
 
         VramHeadroomSnapshot vramSnap = _ctx.QueryVramHeadroom(_explicitVramReserveBytes);
         ulong usableVram = vramSnap.SafeAvailableBytes;
@@ -1077,16 +1277,41 @@ public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenS
         _uploadExpertStaging.Map(0, null, &pStg);
         _pUploadExpertStaging = (byte*)pStg;
 
-        PrewarmHostedMoeSlotsRoundRobin(numExperts, expertFfnDim);
+        PrewarmHostedMoeSlots(numExperts, expertFfnDim);
 
         double residentGiB = ((ulong)_hostedActiveSlots * _maxAlignedSlotBytes) / (1024.0 * 1024 * 1024);
         GlacierDiagnostics.LogInformation(
-            $"[Hosted MoE] Initialized {_hostedActiveSlots}/{_hostedSlotCapacity} VRAM expert slots across {_expertSegments.Count} segments ({residentGiB:F2} GiB, slot={_maxAlignedSlotBytes / 1024.0:F0} KB, safeVRAM={headroomAfterBatch / (1024.0 * 1024 * 1024):F2} GiB).");
+            $"[Hosted MoE] Initialized {_hostedActiveSlots}/{_hostedSlotCapacity} VRAM expert slots across {_expertSegments.Count} segments ({residentGiB:F2} GiB, slot={_maxAlignedSlotBytes / 1024.0:F0} KB, safeVRAM={headroomAfterBatch / (1024.0 * 1024 * 1024):F2} GiB{(loadedProfile != null ? ", profile-warmed" : "")}).");
     }
 
-    private void PrewarmHostedMoeSlotsRoundRobin(int numExperts, int expertFfnDim)
+    /// <summary>
+    /// Re-seeds the Hosted MoE VRAM slot pool using empirical routing scores from <paramref name="profile"/>
+    /// with round-robin fallback for any remaining slot capacity.
+    /// </summary>
+    public int WarmHostedMoeFromProfile(ExpertRoutingProfile profile)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        if (!_tieredMoe || !_weights.IsMoe || _slotManager == null || _hostedSlotCapacity <= 0)
+            return 0;
+
+        _routingProfile = profile;
+        _slotManager.ConfigurePolicy(SlotEvictionPolicy.DecayedFrequency, profile);
+        _slotManager.ClearNonPinned();
+        _hostedActiveSlots = 0;
+
+        PrewarmHostedMoeSlots(_weights.ExpertCount, _weights.ExpertFeedForwardLength);
+        return _hostedActiveSlots;
+    }
+
+    private void PrewarmHostedMoeSlots(int numExperts, int expertFfnDim)
     {
         if (_slotManager == null || _pUploadExpertStaging == null || _hostedSlotCapacity <= 0)
+            return;
+
+        int targetSlots = Math.Min(_hostedSlotCapacity, _slotManager.ActiveSlotCount);
+        if (targetSlots <= 0)
             return;
 
         int filled = 0;
@@ -1124,33 +1349,169 @@ public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenS
             batch.Clear();
         }
 
-        for (int exp = 0; exp < numExperts && filled < _hostedSlotCapacity; exp++)
+        void EnqueueSlotPrewarm(LayerWeights lw, int ml, int exp, int slotIdx)
         {
-            for (int l = 0; l < LayerCount && filled < _hostedSlotCapacity; l++)
+            int stagingSlot = batch.Count;
+            ulong stagingOffset = (ulong)stagingSlot * _maxAlignedSlotBytes;
+            ulong slotBytes = StageExpertIntoHostBuffer(lw, ml, exp, expertFfnDim, _pUploadExpertStaging + stagingOffset);
+
+            int segIdx = slotIdx / _slotsPerSegment;
+            int localIdx = slotIdx % _slotsPerSegment;
+            batch.Add((segIdx, (ulong)localIdx * _maxAlignedSlotBytes, stagingOffset, slotBytes));
+            filled++;
+
+            if (batch.Count >= _stagingSlotCapacity)
+            {
+                FlushPrewarmBatch();
+            }
+        }
+
+        // 1. Profile-guided prewarming: load top-ranked (layer, expert) pairs first
+        if (_routingProfile != null && _routingProfile.StepCount > 0)
+        {
+            int totalPossible = _routingProfile.NumLayers * _routingProfile.NumExperts;
+            var pairs = new (int LayerIndex, int ExpertIndex, double Score)[totalPossible];
+            int pairCount = _routingProfile.GetTopLayerExpertPairs(pairs, includeZeroScores: false);
+
+            for (int i = 0; i < pairCount && filled < targetSlots; i++)
+            {
+                var (ml, exp, _) = pairs[i];
+                if (ml < StartLayer || ml >= StartLayer + LayerCount) continue;
+                if ((uint)exp >= (uint)numExperts) continue;
+
+                var lw = _weights.Layers[ml];
+                if (lw == null || !lw.IsMoe || _layerHasExpertBiases![ml]) continue;
+                if (_slotManager.ContainsSlot(ml, exp) || _slotManager.IsPeerOwned(ml, exp)) continue;
+
+                _slotManager.AllocateOrEvictSlot(ml, exp, ReadOnlySpan<int>.Empty, out int slotIdx, out _, out _, out _);
+                if (slotIdx >= 0)
+                {
+                    EnqueueSlotPrewarm(lw, ml, exp, slotIdx);
+                }
+            }
+        }
+
+        // 2. Round-robin fallback for remaining slot capacity
+        for (int exp = 0; exp < numExperts && filled < targetSlots; exp++)
+        {
+            for (int l = 0; l < LayerCount && filled < targetSlots; l++)
             {
                 int ml = StartLayer + l;
                 var lw = _weights.Layers[ml];
                 if (lw == null || !lw.IsMoe || _layerHasExpertBiases![ml]) continue;
+                if (_slotManager.ContainsSlot(ml, exp) || _slotManager.IsPeerOwned(ml, exp)) continue;
 
                 _slotManager.AllocateOrEvictSlot(ml, exp, ReadOnlySpan<int>.Empty, out int slotIdx, out _, out _, out _);
-                int stagingSlot = batch.Count;
-                ulong stagingOffset = (ulong)stagingSlot * _maxAlignedSlotBytes;
-                ulong slotBytes = StageExpertIntoHostBuffer(lw, ml, exp, expertFfnDim, _pUploadExpertStaging + stagingOffset);
-
-                int segIdx = slotIdx / _slotsPerSegment;
-                int localIdx = slotIdx % _slotsPerSegment;
-                batch.Add((segIdx, (ulong)localIdx * _maxAlignedSlotBytes, stagingOffset, slotBytes));
-                filled++;
-
-                if (batch.Count >= _stagingSlotCapacity)
+                if (slotIdx >= 0)
                 {
-                    FlushPrewarmBatch();
+                    EnqueueSlotPrewarm(lw, ml, exp, slotIdx);
                 }
             }
         }
 
         FlushPrewarmBatch();
-        _hostedActiveSlots = filled;
+        _hostedActiveSlots = Math.Max(_hostedActiveSlots, _slotManager.OccupiedSlotCount);
+    }
+
+    private void EnsureHostedMoeBatchScratchBuffers(int chunkCapacity)
+    {
+        if (!_weights.IsMoe || !_tieredMoe || chunkCapacity <= _hostedMoeBatchScratchCapacity)
+            return;
+
+        FreeHostedMoeBatchScratchBuffers();
+
+        int expertFfnDim = Math.Max(1, _weights.ExpertFeedForwardLength);
+        int numExperts = Math.Max(1, _weights.ExpertCount);
+        int topK = Math.Max(1, _weights.ExpertUsedCount);
+        int maxPairs = checked(chunkCapacity * topK);
+
+        int maxShexpDim = expertFfnDim * 2;
+        bool anyShexp = false;
+        for (int l = 0; l < LayerCount; l++)
+        {
+            var mlw = _weights.Layers[StartLayer + l];
+            if (mlw?.FfnGateShexpWeight != null)
+            {
+                anyShexp = true;
+                maxShexpDim = Math.Max(maxShexpDim, ResolveSharedExpertFfnDim(StartLayer + l, expertFfnDim));
+            }
+        }
+
+        _dExpertInBatch = _ctx.CreateDeviceBuffer((ulong)chunkCapacity * (ulong)_dim * sizeof(float));
+        _dExpertGateBatch = _ctx.CreateDeviceBuffer((ulong)chunkCapacity * (ulong)expertFfnDim * sizeof(float));
+        _dExpertUpBatch = _ctx.CreateDeviceBuffer((ulong)chunkCapacity * (ulong)expertFfnDim * sizeof(float));
+        _dExpertActBatch = _ctx.CreateDeviceBuffer((ulong)chunkCapacity * (ulong)expertFfnDim * sizeof(float));
+        _dExpertDownOutBatch = _ctx.CreateDeviceBuffer((ulong)chunkCapacity * (ulong)_dim * sizeof(float));
+
+        if (anyShexp)
+        {
+            _dShexpGateBatch = _ctx.CreateDeviceBuffer((ulong)chunkCapacity * (ulong)maxShexpDim * sizeof(float));
+            _dShexpUpBatch = _ctx.CreateDeviceBuffer((ulong)chunkCapacity * (ulong)maxShexpDim * sizeof(float));
+            _dShexpActBatch = _ctx.CreateDeviceBuffer((ulong)chunkCapacity * (ulong)maxShexpDim * sizeof(float));
+        }
+
+        ulong pairBytes = (ulong)maxPairs * 2UL * sizeof(uint);
+        _dMoeTokenPairs = _ctx.CreateDeviceBuffer(pairBytes);
+        _uploadMoeTokenPairs = _ctx.CreateUploadBuffer(pairBytes);
+        void* pUpPairs = null;
+        _uploadMoeTokenPairs.Map(0, null, &pUpPairs);
+        _pUploadMoeTokenPairs = (uint*)pUpPairs;
+
+        ulong mlpBatchBytes = (ulong)chunkCapacity * (ulong)_dim * sizeof(float);
+        _uploadMlpOutBatch = _ctx.CreateUploadBuffer(mlpBatchBytes);
+        void* pUpMlp = null;
+        _uploadMlpOutBatch.Map(0, null, &pUpMlp);
+        _pUploadMlpOutBatch = (float*)pUpMlp;
+
+        int normSumCols = Math.Max(1, (_dim + 31) / 32);
+        int actSumCols = Math.Max(1, (expertFfnDim + 31) / 32);
+
+        _cpuMoeXBatch = (float*)NativeMemory.AlignedAlloc((nuint)((ulong)chunkCapacity * (ulong)_dim * sizeof(float)), 64);
+        _cpuMoeXSumsBatch = (float*)NativeMemory.AlignedAlloc((nuint)((ulong)chunkCapacity * (ulong)normSumCols * sizeof(float)), 64);
+        _cpuMoeAllNormXSums = (float*)NativeMemory.AlignedAlloc((nuint)((ulong)chunkCapacity * (ulong)normSumCols * sizeof(float)), 64);
+        _cpuMoeGateBatch = (float*)NativeMemory.AlignedAlloc((nuint)((ulong)chunkCapacity * (ulong)expertFfnDim * sizeof(float)), 64);
+        _cpuMoeUpBatch = (float*)NativeMemory.AlignedAlloc((nuint)((ulong)chunkCapacity * (ulong)expertFfnDim * sizeof(float)), 64);
+        _cpuMoeActBatch = (float*)NativeMemory.AlignedAlloc((nuint)((ulong)chunkCapacity * (ulong)expertFfnDim * sizeof(float)), 64);
+        _cpuMoeActSumsBatch = (float*)NativeMemory.AlignedAlloc((nuint)((ulong)chunkCapacity * (ulong)actSumCols * sizeof(float)), 64);
+        _cpuMoeDownBatch = (float*)NativeMemory.AlignedAlloc((nuint)((ulong)chunkCapacity * (ulong)_dim * sizeof(float)), 64);
+        _cpuMoeSingleOuts = (float*)NativeMemory.AlignedAlloc((nuint)((ulong)maxPairs * (ulong)_dim * sizeof(float)), 64);
+
+        _moeBatchExpToGroup = new int[numExperts];
+        Array.Fill(_moeBatchExpToGroup, -1);
+        _moeBatchGroups = new HostedMoeUniqueGroup[maxPairs];
+        _moeBatchOccPairs = new HostedMoeTokenWeight[maxPairs];
+        _moeBatchMissGroupOrder = new int[maxPairs];
+        _moeBatchProtectedExperts = new int[maxPairs];
+
+        _hostedMoeBatchScratchCapacity = chunkCapacity;
+    }
+
+    private void FreeHostedMoeBatchScratchBuffers()
+    {
+        _dExpertInBatch?.Dispose(); _dExpertInBatch = null;
+        _dExpertGateBatch?.Dispose(); _dExpertGateBatch = null;
+        _dExpertUpBatch?.Dispose(); _dExpertUpBatch = null;
+        _dExpertActBatch?.Dispose(); _dExpertActBatch = null;
+        _dExpertDownOutBatch?.Dispose(); _dExpertDownOutBatch = null;
+        _dShexpGateBatch?.Dispose(); _dShexpGateBatch = null;
+        _dShexpUpBatch?.Dispose(); _dShexpUpBatch = null;
+        _dShexpActBatch?.Dispose(); _dShexpActBatch = null;
+        _dMoeTokenPairs?.Dispose(); _dMoeTokenPairs = null;
+
+        if (_uploadMoeTokenPairs != null) { _uploadMoeTokenPairs.Unmap(0); _uploadMoeTokenPairs.Dispose(); _uploadMoeTokenPairs = null; _pUploadMoeTokenPairs = null; }
+        if (_uploadMlpOutBatch != null) { _uploadMlpOutBatch.Unmap(0); _uploadMlpOutBatch.Dispose(); _uploadMlpOutBatch = null; _pUploadMlpOutBatch = null; }
+
+        if (_cpuMoeXBatch != null) { NativeMemory.AlignedFree(_cpuMoeXBatch); _cpuMoeXBatch = null; }
+        if (_cpuMoeXSumsBatch != null) { NativeMemory.AlignedFree(_cpuMoeXSumsBatch); _cpuMoeXSumsBatch = null; }
+        if (_cpuMoeAllNormXSums != null) { NativeMemory.AlignedFree(_cpuMoeAllNormXSums); _cpuMoeAllNormXSums = null; }
+        if (_cpuMoeGateBatch != null) { NativeMemory.AlignedFree(_cpuMoeGateBatch); _cpuMoeGateBatch = null; }
+        if (_cpuMoeUpBatch != null) { NativeMemory.AlignedFree(_cpuMoeUpBatch); _cpuMoeUpBatch = null; }
+        if (_cpuMoeActBatch != null) { NativeMemory.AlignedFree(_cpuMoeActBatch); _cpuMoeActBatch = null; }
+        if (_cpuMoeActSumsBatch != null) { NativeMemory.AlignedFree(_cpuMoeActSumsBatch); _cpuMoeActSumsBatch = null; }
+        if (_cpuMoeDownBatch != null) { NativeMemory.AlignedFree(_cpuMoeDownBatch); _cpuMoeDownBatch = null; }
+        if (_cpuMoeSingleOuts != null) { NativeMemory.AlignedFree(_cpuMoeSingleOuts); _cpuMoeSingleOuts = null; }
+
+        _hostedMoeBatchScratchCapacity = 0;
     }
 
     private ulong StageExpertIntoHostBuffer(LayerWeights lw, int modelLayer, int expertIdx, int expertFfnDim, byte* dstSlotPtr)
@@ -1304,10 +1665,14 @@ public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenS
             deferredHasShexpGate: false);
     }
 
+    private static bool SupportsGemmBatch(GgufType type) => type is not (GgufType.MXFP4 or GgufType.NVFP4);
+
     /// <summary>
-    /// Executes Hosted MoE across <paramref name="chunkSize"/> tokens whose router TopK indices,
-    /// weights, and normalized activations have already been computed into batch buffers.
-    /// Leaves a newly opened command list with <c>_dMlpOutBatch</c> populated.
+    /// Executes Hosted MoE across <paramref name="chunkSize"/> tokens using chunk-level expert grouping:
+    /// deduplicates routed experts across all tokens in the chunk, runs batched GPU GEMM
+    /// (<see cref="DispatchGemmBatch"/>) per unique GPU expert and batched CPU SIMD
+    /// (<see cref="QuantKernels.MatMulBatch"/>) per unique CPU expert concurrently, synchronizing once per layer.
+    /// Leaves a newly opened command list with <c>_dMlpOutBatch</c> populated in <see cref="ResourceStates.UnorderedAccess"/>.
     /// </summary>
     private void ExecuteHostedMoeBatchChunk(
         D3D12LayerWeights lw,
@@ -1319,6 +1684,7 @@ public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenS
         bool hasShexp,
         bool hasShexpGate)
     {
+        EnsureHostedMoeBatchScratchBuffers(chunkSize);
         var lwHost = _weights.Layers[modelLayer];
         var cmd = _ctx.CommandList;
 
@@ -1348,43 +1714,727 @@ public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenS
 
         _ctx.EndCommandsAndExecute();
         _ctx.Synchronize();
+        Interlocked.Increment(ref _hostedMoeBatchSyncCount);
 
         int* allIndices = (int*)_pReadbackTopK;
         float* allWeights = (float*)(_pReadbackTopK + allIdxBytes);
-        ulong vecBytes = (ulong)_dim * sizeof(float);
+
+        // 2. Chunk-level expert deduplication & grouping across all chunkSize * topK routed slots
+        int[] expToGroup = _moeBatchExpToGroup!;
+        HostedMoeUniqueGroup[] groups = _moeBatchGroups!;
+        HostedMoeTokenWeight[] occPairs = _moeBatchOccPairs!;
+        int[] missOrder = _moeBatchMissGroupOrder!;
+        int[] protectedExperts = _moeBatchProtectedExperts!;
+
+        int uniqueCount = 0;
+        int totalPairs = 0;
 
         for (int t = 0; t < chunkSize; t++)
         {
-            ulong normSrcOff = (ulong)t * vecBytes;
-            ExecuteHostedMoeCoScheduledStep(
-                lw,
-                lwHost,
-                modelLayer,
-                expertFfnDim,
-                topK,
-                allIndices + (long)t * topK,
-                allWeights + (long)t * topK,
-                _pReadbackNormXBatch + (long)t * _dim,
-                ffnOutInitialized: false,
-                normBatchSourceOffsetBytes: normSrcOff,
-                deferredShexp: hasShexp,
-                deferredHasShexpGate: hasShexpGate);
+            int* tokIndices = allIndices + (long)t * topK;
+            float* tokWeights = allWeights + (long)t * topK;
+            _routingProfile?.RecordActivations(modelLayer, new ReadOnlySpan<int>(tokIndices, topK), new ReadOnlySpan<float>(tokWeights, topK));
 
-            cmd = _ctx.CommandList;
-            cmd.ResourceBarrierTransition(_dFfnOut!, ResourceStates.UnorderedAccess, ResourceStates.CopySource);
-            cmd.ResourceBarrierTransition(_dMlpOutBatch!, ResourceStates.Common, ResourceStates.CopyDest);
-            cmd.CopyBufferRegion(_dMlpOutBatch!, normSrcOff, _dFfnOut!, 0, vecBytes);
-            cmd.ResourceBarrierTransition(_dFfnOut!, ResourceStates.CopySource, ResourceStates.Common);
-
-            if (t == chunkSize - 1)
+            for (int k = 0; k < topK; k++)
             {
-                cmd.ResourceBarrierTransition(_dMlpOutBatch!, ResourceStates.CopyDest, ResourceStates.UnorderedAccess);
+                int expIdx = tokIndices[k];
+                float w = tokWeights[k];
+                if ((uint)expIdx >= (uint)numExperts || w == 0f)
+                    continue;
+
+                int g = expToGroup[expIdx];
+                if (g < 0)
+                {
+                    g = uniqueCount++;
+                    expToGroup[expIdx] = g;
+                    groups[g] = new HostedMoeUniqueGroup
+                    {
+                        ExpertIdx = expIdx,
+                        SlotIdx = -1,
+                        PairStart = 0,
+                        PairCount = 1,
+                        TotalWeight = w,
+                        ProfileScore = _routingProfile != null ? _routingProfile.GetScore(modelLayer, expIdx) : 0.0,
+                        Disposition = 2
+                    };
+                }
+                else
+                {
+                    groups[g].PairCount++;
+                    groups[g].TotalWeight += w;
+                }
+            }
+        }
+
+        // Compute prefix offsets and compact (tokenIdx, weight) pairs contiguously per unique expert
+        // (merging duplicate (expert, token) occurrences if any so GPU scatter-add is strictly race-free)
+        int runningStart = 0;
+        for (int g = 0; g < uniqueCount; g++)
+        {
+            groups[g].PairStart = runningStart;
+            runningStart += groups[g].PairCount;
+            groups[g].PairCount = 0; // Reuse as write cursor
+        }
+
+        for (int t = 0; t < chunkSize; t++)
+        {
+            int* tokIndices = allIndices + (long)t * topK;
+            float* tokWeights = allWeights + (long)t * topK;
+            for (int k = 0; k < topK; k++)
+            {
+                int expIdx = tokIndices[k];
+                float w = tokWeights[k];
+                if ((uint)expIdx >= (uint)numExperts || w == 0f)
+                    continue;
+
+                int g = expToGroup[expIdx];
+                int start = groups[g].PairStart;
+                int cnt = groups[g].PairCount;
+                bool merged = false;
+                for (int p = 0; p < cnt; p++)
+                {
+                    if (occPairs[start + p].TokenIdx == t)
+                    {
+                        occPairs[start + p].Weight += w;
+                        merged = true;
+                        break;
+                    }
+                }
+                if (!merged)
+                {
+                    occPairs[start + cnt] = new HostedMoeTokenWeight { TokenIdx = t, Weight = w };
+                    groups[g].PairCount = cnt + 1;
+                    totalPairs++;
+                }
+            }
+        }
+
+        // Reset expToGroup lookup table cleanly for next layer
+        for (int g = 0; g < uniqueCount; g++)
+        {
+            expToGroup[groups[g].ExpertIdx] = -1;
+        }
+
+        // 3. Probe resident slots once per unique expert & classify hits vs peer-owned vs misses
+        int protectedCount = 0;
+        int gpuHitUnique = 0;
+        int gpuHitSlots = 0;
+        int activeMissUnique = 0;
+        int peerSkippedUnique = 0;
+        int peerSkippedSlots = 0;
+
+        bool canPromote = _slotManager != null &&
+                          _hostedSlotCapacity > 0 &&
+                          !_layerHasExpertBiases![modelLayer] &&
+                          _pUploadExpertStaging != null;
+
+        for (int g = 0; g < uniqueCount; g++)
+        {
+            int expIdx = groups[g].ExpertIdx;
+            if (_slotManager != null && _hostedSlotCapacity > 0 && !_layerHasExpertBiases![modelLayer] &&
+                _slotManager.TryGetSlot(modelLayer, expIdx, out int slotIdx, out _))
+            {
+                groups[g].Disposition = 0;
+                groups[g].SlotIdx = slotIdx;
+                protectedExperts[protectedCount++] = expIdx;
+                gpuHitUnique++;
+                gpuHitSlots += groups[g].PairCount;
+            }
+            else if (_slotManager != null && _slotManager.IsPeerOwned(modelLayer, expIdx))
+            {
+                groups[g].Disposition = 2;
+                groups[g].SlotIdx = -1;
+                peerSkippedUnique++;
+                peerSkippedSlots += groups[g].PairCount;
             }
             else
             {
-                cmd.ResourceBarrierTransition(_dMlpOutBatch!, ResourceStates.CopyDest, ResourceStates.Common);
-                _ctx.EndCommandsAndExecute();
-                _ctx.Synchronize();
+                missOrder[activeMissUnique++] = g;
+            }
+        }
+
+        Interlocked.Add(ref _gpuExpertHitCount, gpuHitSlots);
+
+        // Sort active misses descending by ProfileScore, PairCount (chunk reuse), TotalWeight, ascending ExpertIdx
+        for (int i = 1; i < activeMissUnique; i++)
+        {
+            int keyG = missOrder[i];
+            ref readonly var key = ref groups[keyG];
+            int j = i - 1;
+            while (j >= 0)
+            {
+                ref readonly var prev = ref groups[missOrder[j]];
+                bool higher = key.ProfileScore > prev.ProfileScore + 1e-9 ||
+                              (Math.Abs(key.ProfileScore - prev.ProfileScore) <= 1e-9 &&
+                               (key.PairCount > prev.PairCount ||
+                                (key.PairCount == prev.PairCount &&
+                                 (key.TotalWeight > prev.TotalWeight + 1e-6f ||
+                                  (MathF.Abs(key.TotalWeight - prev.TotalWeight) <= 1e-6f && key.ExpertIdx < prev.ExpertIdx)))));
+                if (!higher) break;
+                missOrder[j + 1] = missOrder[j];
+                j--;
+            }
+            missOrder[j + 1] = keyG;
+        }
+
+        int qStar = 0;
+        if (canPromote && activeMissUnique > 0)
+        {
+            int optimalQ = _coScheduler!.CalculateOptimalGpuExpertCount(activeMissUnique, gpuHitUnique);
+            int availSlots = _slotManager!.GetAvailableTransferSlots(modelLayer, new ReadOnlySpan<int>(protectedExperts, 0, protectedCount));
+            qStar = Math.Min(optimalQ, Math.Min(availSlots, Math.Min(activeMissUnique, _stagingSlotCapacity)));
+        }
+
+        Span<int> xferSegIndices = qStar <= 64 ? stackalloc int[qStar] : new int[qStar];
+        Span<ulong> xferSegOffsets = qStar <= 64 ? stackalloc ulong[qStar] : new ulong[qStar];
+        Span<ulong> xferCopyBytes = qStar <= 64 ? stackalloc ulong[qStar] : new ulong[qStar];
+
+        var pcieSw = qStar > 0 ? Stopwatch.StartNew() : null;
+        int promotedActual = 0;
+        int promotedSlots = 0;
+        for (int m = 0; m < qStar; m++)
+        {
+            int g = missOrder[m];
+            int expIdx = groups[g].ExpertIdx;
+            _slotManager!.AllocateOrEvictSlot(
+                modelLayer,
+                expIdx,
+                new ReadOnlySpan<int>(protectedExperts, 0, protectedCount),
+                out int dstSlot,
+                out _,
+                out _,
+                out _);
+            if (dstSlot < 0)
+            {
+                groups[g].Disposition = 2;
+                continue;
+            }
+
+            protectedExperts[protectedCount++] = expIdx;
+            groups[g].Disposition = 1;
+            groups[g].SlotIdx = dstSlot;
+
+            ulong stagingOff = (ulong)promotedActual * _maxAlignedSlotBytes;
+            ulong slotBytes = StageExpertIntoHostBuffer(lwHost, modelLayer, expIdx, expertFfnDim, _pUploadExpertStaging + stagingOff);
+
+            xferSegIndices[promotedActual] = dstSlot / _slotsPerSegment;
+            xferSegOffsets[promotedActual] = (ulong)(dstSlot % _slotsPerSegment) * _maxAlignedSlotBytes;
+            xferCopyBytes[promotedActual] = slotBytes;
+            promotedActual++;
+            promotedSlots += groups[g].PairCount;
+            _hostedActiveSlots = Math.Max(_hostedActiveSlots, _slotManager.OccupiedSlotCount);
+        }
+        pcieSw?.Stop();
+        Interlocked.Add(ref _gpuExpertTransferCount, promotedSlots);
+
+        int cpuUniqueCount = 0;
+        int cpuRoutedSlots = 0;
+        for (int g = 0; g < uniqueCount; g++)
+        {
+            if (groups[g].Disposition == 2)
+            {
+                cpuUniqueCount++;
+                cpuRoutedSlots += groups[g].PairCount;
+            }
+        }
+        Interlocked.Add(ref _cpuExpertOverflowCount, cpuRoutedSlots);
+
+        // Pack GPU unique experts' (TokenIdx, Weight) pairs contiguously into _pUploadMoeTokenPairs
+        int gpuGroupCount = gpuHitUnique + promotedActual;
+        int gpuPairUploadCursor = 0;
+        Span<int> gpuGroupUploadStarts = gpuGroupCount <= 256 ? stackalloc int[gpuGroupCount] : new int[gpuGroupCount];
+        Span<int> gpuGroupIndices = gpuGroupCount <= 256 ? stackalloc int[gpuGroupCount] : new int[gpuGroupCount];
+        int gpuFill = 0;
+
+        for (int g = 0; g < uniqueCount; g++)
+        {
+            if (groups[g].Disposition <= 1)
+            {
+                int cnt = groups[g].PairCount;
+                int srcStart = groups[g].PairStart;
+                gpuGroupIndices[gpuFill] = g;
+                gpuGroupUploadStarts[gpuFill] = gpuPairUploadCursor;
+                for (int p = 0; p < cnt; p++)
+                {
+                    int off = (gpuPairUploadCursor + p) * 2;
+                    _pUploadMoeTokenPairs![off] = (uint)occPairs[srcStart + p].TokenIdx;
+                    _pUploadMoeTokenPairs![off + 1] = BitConverter.SingleToUInt32Bits(occPairs[srcStart + p].Weight);
+                }
+                gpuPairUploadCursor += cnt;
+                gpuFill++;
+            }
+        }
+
+        // 4. Submit single batched GPU command list BEFORE launching batched CPU SIMD overflow
+        bool needGpuCommand = hasShexp || gpuGroupCount > 0;
+        Stopwatch? gpuSw = null;
+        if (needGpuCommand)
+        {
+            gpuSw = Stopwatch.StartNew();
+            _ctx.BeginCommands();
+            cmd = _ctx.CommandList;
+
+            if (promotedActual > 0)
+            {
+                Span<bool> segTouched = _expertSegments.Count <= 256 ? stackalloc bool[_expertSegments.Count] : new bool[_expertSegments.Count];
+                for (int m = 0; m < promotedActual; m++)
+                {
+                    int seg = xferSegIndices[m];
+                    if (!segTouched[seg])
+                    {
+                        cmd.ResourceBarrierTransition(_expertSegments[seg], ResourceStates.Common, ResourceStates.CopyDest);
+                        segTouched[seg] = true;
+                    }
+                    cmd.CopyBufferRegion(
+                        _expertSegments[seg],
+                        xferSegOffsets[m],
+                        _uploadExpertStaging!,
+                        (ulong)m * _maxAlignedSlotBytes,
+                        xferCopyBytes[m]);
+                }
+                for (int s = 0; s < segTouched.Length; s++)
+                {
+                    if (segTouched[s])
+                    {
+                        cmd.ResourceBarrierTransition(_expertSegments[s], ResourceStates.CopyDest, ResourceStates.Common);
+                    }
+                }
+            }
+
+            if (gpuPairUploadCursor > 0)
+            {
+                ulong pairCopyBytes = (ulong)gpuPairUploadCursor * 2UL * sizeof(uint);
+                cmd.ResourceBarrierTransition(_dMoeTokenPairs!, ResourceStates.Common, ResourceStates.CopyDest);
+                cmd.CopyBufferRegion(_dMoeTokenPairs!, 0, _uploadMoeTokenPairs!, 0, pairCopyBytes);
+                cmd.ResourceBarrierTransition(_dMoeTokenPairs!, ResourceStates.CopyDest, ResourceStates.NonPixelShaderResource);
+            }
+
+            if (hasShexp)
+            {
+                int shexpFfnDim = ResolveSharedExpertFfnDim(modelLayer, expertFfnDim);
+                if (SupportsGemmBatch(lw.FfnGateShexpType) && SupportsGemmBatch(lw.FfnUpShexpType) && SupportsGemmBatch(lw.FfnDownShexpType))
+                {
+                    DispatchGemmBatch(cmd, lw.FfnGateShexpType, _dShexpGateBatch!, _dMlpNormBatch!, lw.FfnGateShexpWeight!.GPUVirtualAddress, _dim, shexpFfnDim, chunkSize);
+                    DispatchGemmBatch(cmd, lw.FfnUpShexpType, _dShexpUpBatch!, _dMlpNormBatch!, lw.FfnUpShexpWeight!.GPUVirtualAddress, _dim, shexpFfnDim, chunkSize);
+                    cmd.ResourceBarrierUnorderedAccessView(null!);
+
+                    DispatchSwiGLU(cmd, _dShexpGateBatch!, _dShexpUpBatch!, _dShexpActBatch!, chunkSize * shexpFfnDim);
+                    cmd.ResourceBarrierUnorderedAccessView(null!);
+
+                    DispatchGemmBatch(cmd, lw.FfnDownShexpType, _dMlpOutBatch!, _dShexpActBatch!, lw.FfnDownShexpWeight!.GPUVirtualAddress, shexpFfnDim, _dim, chunkSize);
+                    cmd.ResourceBarrierUnorderedAccessView(_dMlpOutBatch!);
+
+                    if (hasShexpGate)
+                    {
+                        var dShexpGateW = GetOrCreateShexpGateWeight(modelLayer, lwHost.FfnGateInpShexpWeight);
+                        cmd.SetComputeRootSignature(_sigMoeShexpGateScaleBatch!);
+                        cmd.SetPipelineState(_psoMoeShexpGateScaleBatch!);
+                        uint* sgConsts = stackalloc uint[2];
+                        sgConsts[0] = (uint)_dim;
+                        sgConsts[1] = (uint)chunkSize;
+                        cmd.SetComputeRoot32BitConstants(0, 2, (IntPtr)sgConsts, 0);
+                        cmd.SetComputeRootUnorderedAccessView(1, dShexpGateW.GPUVirtualAddress);
+                        cmd.SetComputeRootUnorderedAccessView(2, _dMlpNormBatch!.GPUVirtualAddress);
+                        cmd.SetComputeRootUnorderedAccessView(3, _dMlpOutBatch!.GPUVirtualAddress);
+                        cmd.Dispatch((uint)chunkSize, 1, 1);
+                        cmd.ResourceBarrierUnorderedAccessView(_dMlpOutBatch!);
+                    }
+                }
+                else
+                {
+                    // Fallback per-token shared expert for MXFP4 inside the same single command list
+                    ulong vecBytes = (ulong)_dim * sizeof(float);
+                    cmd.ResourceBarrierTransition(_dMlpOutBatch!, ResourceStates.Common, ResourceStates.CopyDest);
+                    for (int t = 0; t < chunkSize; t++)
+                    {
+                        ulong off = (ulong)t * vecBytes;
+                        cmd.ResourceBarrierTransition(_dMlpNorm, t == 0 ? ResourceStates.Common : ResourceStates.UnorderedAccess, ResourceStates.CopyDest);
+                        cmd.CopyBufferRegion(_dMlpNorm, 0, _dMlpNormBatch!, off, vecBytes);
+                        cmd.ResourceBarrierTransition(_dMlpNorm, ResourceStates.CopyDest, ResourceStates.UnorderedAccess);
+
+                        RecordSharedExpertIntoFfnOut(cmd, lw, lwHost, modelLayer, expertFfnDim, hasShexp: true, hasShexpGate);
+
+                        cmd.ResourceBarrierTransition(_dFfnOut!, ResourceStates.UnorderedAccess, ResourceStates.CopySource);
+                        cmd.CopyBufferRegion(_dMlpOutBatch!, off, _dFfnOut!, 0, vecBytes);
+                        cmd.ResourceBarrierTransition(_dFfnOut!, ResourceStates.CopySource, ResourceStates.UnorderedAccess);
+                    }
+                    cmd.ResourceBarrierTransition(_dMlpNorm, ResourceStates.UnorderedAccess, ResourceStates.Common);
+                    cmd.ResourceBarrierTransition(_dMlpOutBatch!, ResourceStates.CopyDest, ResourceStates.UnorderedAccess);
+                }
+            }
+            else
+            {
+                cmd.SetComputeRootSignature(_sigMoeZeroBuffer!);
+                cmd.SetPipelineState(_psoMoeZeroBuffer!);
+                uint totalZero = (uint)(chunkSize * _dim);
+                cmd.SetComputeRoot32BitConstants(0, 1, (IntPtr)(&totalZero), 0);
+                cmd.SetComputeRootUnorderedAccessView(1, _dMlpOutBatch!.GPUVirtualAddress);
+                cmd.Dispatch((totalZero + 255) / 256, 1, 1);
+                cmd.ResourceBarrierUnorderedAccessView(_dMlpOutBatch!);
+            }
+
+            if (gpuGroupCount > 0)
+            {
+                GgufType gateType = _layerGateGpuType![modelLayer];
+                GgufType upType = _layerUpGpuType![modelLayer];
+                GgufType downType = _layerDownGpuType![modelLayer];
+                ulong gateAligned = _layerGateAlignedBytes![modelLayer];
+                ulong upAligned = _layerUpAlignedBytes![modelLayer];
+                bool batchable = SupportsGemmBatch(gateType) && SupportsGemmBatch(upType) && SupportsGemmBatch(downType);
+
+                uint* gConsts = stackalloc uint[3];
+                for (int gi = 0; gi < gpuGroupCount; gi++)
+                {
+                    int g = gpuGroupIndices[gi];
+                    int pairStart = gpuGroupUploadStarts[gi];
+                    int mU = groups[g].PairCount;
+                    ulong slotVa = GetHostedSlotGpuAddress(groups[g].SlotIdx);
+
+                    // Gather mU token vectors from _dMlpNormBatch into _dExpertInBatch
+                    cmd.SetComputeRootSignature(_sigMoeGatherTokens!);
+                    cmd.SetPipelineState(_psoMoeGatherTokens!);
+                    gConsts[0] = (uint)pairStart;
+                    gConsts[1] = (uint)mU;
+                    gConsts[2] = (uint)_dim;
+                    cmd.SetComputeRoot32BitConstants(0, 3, (IntPtr)gConsts, 0);
+                    cmd.SetComputeRootShaderResourceView(1, _dMoeTokenPairs!.GPUVirtualAddress);
+                    cmd.SetComputeRootUnorderedAccessView(2, _dMlpNormBatch!.GPUVirtualAddress);
+                    cmd.SetComputeRootUnorderedAccessView(3, _dExpertInBatch!.GPUVirtualAddress);
+                    cmd.Dispatch(((uint)(mU * _dim) + 255) / 256, 1, 1);
+                    cmd.ResourceBarrierUnorderedAccessView(_dExpertInBatch!);
+
+                    if (mU == 1)
+                    {
+                        DispatchGemv(cmd, gateType, _dExpertGateBatch!, _dExpertInBatch!, slotVa, _dim, expertFfnDim);
+                        DispatchGemv(cmd, upType, _dExpertUpBatch!, _dExpertInBatch!, slotVa + gateAligned, _dim, expertFfnDim);
+                        cmd.ResourceBarrierUnorderedAccessView(null!);
+
+                        DispatchSwiGLU(cmd, _dExpertGateBatch!, _dExpertUpBatch!, _dExpertActBatch!, expertFfnDim);
+                        cmd.ResourceBarrierUnorderedAccessView(null!);
+
+                        DispatchGemv(cmd, downType, _dExpertDownOutBatch!, _dExpertActBatch!, slotVa + gateAligned + upAligned, expertFfnDim, _dim);
+                        cmd.ResourceBarrierUnorderedAccessView(null!);
+                    }
+                    else if (batchable)
+                    {
+                        DispatchGemmBatch(cmd, gateType, _dExpertGateBatch!, _dExpertInBatch!, slotVa, _dim, expertFfnDim, mU);
+                        DispatchGemmBatch(cmd, upType, _dExpertUpBatch!, _dExpertInBatch!, slotVa + gateAligned, _dim, expertFfnDim, mU);
+                        cmd.ResourceBarrierUnorderedAccessView(null!);
+
+                        DispatchSwiGLU(cmd, _dExpertGateBatch!, _dExpertUpBatch!, _dExpertActBatch!, mU * expertFfnDim);
+                        cmd.ResourceBarrierUnorderedAccessView(null!);
+
+                        DispatchGemmBatch(cmd, downType, _dExpertDownOutBatch!, _dExpertActBatch!, slotVa + gateAligned + upAligned, expertFfnDim, _dim, mU);
+                        cmd.ResourceBarrierUnorderedAccessView(null!);
+                    }
+                    else
+                    {
+                        // MXFP4/NVFP4 multi-token fallback via per-token GEMV inside the same command list
+                        ulong vecBytes = (ulong)_dim * sizeof(float);
+                        for (int j = 0; j < mU; j++)
+                        {
+                            cmd.ResourceBarrierTransition(_dMlpNorm, j == 0 ? ResourceStates.Common : ResourceStates.UnorderedAccess, ResourceStates.CopyDest);
+                            cmd.ResourceBarrierTransition(_dExpertInBatch!, ResourceStates.UnorderedAccess, ResourceStates.CopySource);
+                            cmd.CopyBufferRegion(_dMlpNorm, 0, _dExpertInBatch!, (ulong)j * vecBytes, vecBytes);
+                            cmd.ResourceBarrierTransition(_dExpertInBatch!, ResourceStates.CopySource, ResourceStates.UnorderedAccess);
+                            cmd.ResourceBarrierTransition(_dMlpNorm, ResourceStates.CopyDest, ResourceStates.UnorderedAccess);
+
+                            DispatchGemv(cmd, gateType, _dExpertGate!, _dMlpNorm, slotVa, _dim, expertFfnDim);
+                            DispatchGemv(cmd, upType, _dExpertUp!, _dMlpNorm, slotVa + gateAligned, _dim, expertFfnDim);
+                            cmd.ResourceBarrierUnorderedAccessView(null!);
+                            DispatchSwiGLU(cmd, _dExpertGate!, _dExpertUp!, _dExpertAct!, expertFfnDim);
+                            cmd.ResourceBarrierUnorderedAccessView(null!);
+                            DispatchGemv(cmd, downType, _dExpertDownOut!, _dExpertAct!, slotVa + gateAligned + upAligned, expertFfnDim, _dim);
+                            cmd.ResourceBarrierUnorderedAccessView(null!);
+
+                            cmd.ResourceBarrierTransition(_dExpertDownOut!, ResourceStates.UnorderedAccess, ResourceStates.CopySource);
+                            cmd.ResourceBarrierTransition(_dExpertDownOutBatch!, ResourceStates.UnorderedAccess, ResourceStates.CopyDest);
+                            cmd.CopyBufferRegion(_dExpertDownOutBatch!, (ulong)j * vecBytes, _dExpertDownOut!, 0, vecBytes);
+                            cmd.ResourceBarrierTransition(_dExpertDownOutBatch!, ResourceStates.CopyDest, ResourceStates.UnorderedAccess);
+                            cmd.ResourceBarrierTransition(_dExpertDownOut!, ResourceStates.CopySource, ResourceStates.UnorderedAccess);
+                        }
+                        cmd.ResourceBarrierTransition(_dMlpNorm, ResourceStates.UnorderedAccess, ResourceStates.Common);
+                    }
+
+                    // Weighted scatter-add into _dMlpOutBatch (race-free: token indices per group are unique + UAV barrier)
+                    cmd.SetComputeRootSignature(_sigMoeScatterAddTokens!);
+                    cmd.SetPipelineState(_psoMoeScatterAddTokens!);
+                    cmd.SetComputeRoot32BitConstants(0, 3, (IntPtr)gConsts, 0);
+                    cmd.SetComputeRootShaderResourceView(1, _dMoeTokenPairs!.GPUVirtualAddress);
+                    cmd.SetComputeRootUnorderedAccessView(2, _dExpertDownOutBatch!.GPUVirtualAddress);
+                    cmd.SetComputeRootUnorderedAccessView(3, _dMlpOutBatch!.GPUVirtualAddress);
+                    cmd.Dispatch(((uint)(mU * _dim) + 255) / 256, 1, 1);
+                    cmd.ResourceBarrierUnorderedAccessView(_dMlpOutBatch!);
+                }
+
+                cmd.ResourceBarrierTransition(_dExpertDownOutBatch!, ResourceStates.UnorderedAccess, ResourceStates.Common);
+            }
+
+            if (gpuPairUploadCursor > 0)
+            {
+                cmd.ResourceBarrierTransition(_dMoeTokenPairs!, ResourceStates.NonPixelShaderResource, ResourceStates.Common);
+            }
+
+            _ctx.EndCommandsAndExecute();
+        }
+
+        // 5. Concurrently execute remaining CPU unique experts using batched SIMD (MatMulBatch) + parallel single-token workers
+        Stopwatch? cpuSw = null;
+        if (cpuUniqueCount > 0)
+        {
+            cpuSw = Stopwatch.StartNew();
+            ExecuteHostedMoeCpuChunkGrouped(lwHost, modelLayer, expertFfnDim, chunkSize, groups, uniqueCount, occPairs);
+            cpuSw.Stop();
+        }
+
+        // 6. Single sync per layer joining GPU batch + CPU batch, then merge CPU output into _dMlpOutBatch
+        if (gpuSw != null)
+        {
+            _ctx.Synchronize();
+            Interlocked.Increment(ref _hostedMoeBatchSyncCount);
+            gpuSw.Stop();
+
+            long singleSlotBytes = checked((long)_maxAlignedSlotBytes);
+            if (promotedActual > 0 && pcieSw != null)
+            {
+                _coScheduler?.RecordPcieTransfer(promotedActual * singleSlotBytes, Math.Max(0.01, pcieSw.Elapsed.TotalMilliseconds));
+            }
+            if (gpuGroupCount > 0)
+            {
+                _coScheduler?.RecordGpuExecution(gpuGroupCount * singleSlotBytes, Math.Max(0.01, gpuSw.Elapsed.TotalMilliseconds));
+            }
+        }
+
+        if (cpuUniqueCount > 0 && cpuSw != null)
+        {
+            _coScheduler?.RecordCpuExecution(cpuUniqueCount * (long)_maxAlignedSlotBytes, Math.Max(0.01, cpuSw.Elapsed.TotalMilliseconds));
+        }
+
+        _ctx.BeginCommands();
+        var finalCmd = _ctx.CommandList;
+
+        if (cpuUniqueCount > 0)
+        {
+            ulong totalMlpBytes = (ulong)(chunkSize * _dim * sizeof(float));
+            finalCmd.ResourceBarrierTransition(_dExpertDownOutBatch!, ResourceStates.Common, ResourceStates.CopyDest);
+            finalCmd.CopyBufferRegion(_dExpertDownOutBatch!, 0, _uploadMlpOutBatch!, 0, totalMlpBytes);
+            finalCmd.ResourceBarrierTransition(_dExpertDownOutBatch!, ResourceStates.CopyDest, ResourceStates.UnorderedAccess);
+
+            if (needGpuCommand)
+            {
+                DispatchVecAdd(finalCmd, _dExpertDownOutBatch!, _dMlpOutBatch!, chunkSize * _dim);
+            }
+            else
+            {
+                DispatchVecAddWeighted(finalCmd, _dExpertDownOutBatch!, _dMlpOutBatch!, 1.0f, chunkSize * _dim, accumulate: 0);
+            }
+            finalCmd.ResourceBarrierUnorderedAccessView(_dMlpOutBatch!);
+            finalCmd.ResourceBarrierTransition(_dExpertDownOutBatch!, ResourceStates.UnorderedAccess, ResourceStates.Common);
+        }
+        else if (!needGpuCommand)
+        {
+            finalCmd.SetComputeRootSignature(_sigMoeZeroBuffer!);
+            finalCmd.SetPipelineState(_psoMoeZeroBuffer!);
+            uint totalZero = (uint)(chunkSize * _dim);
+            finalCmd.SetComputeRoot32BitConstants(0, 1, (IntPtr)(&totalZero), 0);
+            finalCmd.SetComputeRootUnorderedAccessView(1, _dMlpOutBatch!.GPUVirtualAddress);
+            finalCmd.Dispatch((totalZero + 255) / 256, 1, 1);
+            finalCmd.ResourceBarrierUnorderedAccessView(_dMlpOutBatch!);
+        }
+    }
+
+    private void ExecuteHostedMoeCpuChunkGrouped(
+        LayerWeights lwHost,
+        int modelLayer,
+        int expertFfnDim,
+        int chunkSize,
+        HostedMoeUniqueGroup[] groups,
+        int uniqueCount,
+        HostedMoeTokenWeight[] occPairs)
+    {
+        bool fused = _layerHasFusedExps![modelLayer];
+        GgufType gateType = fused ? lwHost.FfnGateUpExpsType : lwHost.FfnGateExpsType;
+        GgufType upType = fused ? lwHost.FfnGateUpExpsType : lwHost.FfnUpExpsType;
+        GgufType downType = lwHost.FfnDownExpsType;
+
+        long gateRowBytes = GgufTypes.GetRowBytes(gateType, _dim);
+        long halfFusedBytes = (long)expertFfnDim * gateRowBytes;
+        long fusedSliceBytes = halfFusedBytes * 2L;
+        long gateSliceBytes = (long)expertFfnDim * gateRowBytes;
+        long upSliceBytes = (long)expertFfnDim * GgufTypes.GetRowBytes(upType, _dim);
+        long downSliceBytes = (long)_dim * GgufTypes.GetRowBytes(downType, expertFfnDim);
+
+        int dim = _dim;
+        int normSumsStride = Math.Max(1, (dim + 31) / 32);
+        int actSumsStride = Math.Max(1, (expertFfnDim + 31) / 32);
+
+        new Span<float>(_pUploadMlpOutBatch, chunkSize * dim).Clear();
+
+        if (dim >= 32)
+        {
+            for (int t = 0; t < chunkSize; t++)
+            {
+                QuantKernels.ComputeBlockSums32(_pReadbackNormXBatch + (long)t * dim, _cpuMoeAllNormXSums + (long)t * normSumsStride, dim);
+            }
+        }
+
+        // Partition CPU unique experts into multi-token batched (m_u >= 2 -> QuantKernels.MatMulBatch)
+        // and single-token occurrences (m_u == 1 -> Parallel.For across experts)
+        int singleCount = 0;
+        Span<int> singleGroups = uniqueCount <= 256 ? stackalloc int[uniqueCount] : new int[uniqueCount];
+
+        for (int g = 0; g < uniqueCount; g++)
+        {
+            if (groups[g].Disposition != 2) continue;
+
+            int mU = groups[g].PairCount;
+            if (mU == 1)
+            {
+                singleGroups[singleCount++] = g;
+                continue;
+            }
+
+            int expIdx = groups[g].ExpertIdx;
+            int pairStart = groups[g].PairStart;
+            byte* expGate = fused
+                ? lwHost.FfnGateUpExpsWeight + (long)expIdx * fusedSliceBytes
+                : lwHost.FfnGateExpsWeight + (long)expIdx * gateSliceBytes;
+            byte* expUp = fused
+                ? expGate + halfFusedBytes
+                : lwHost.FfnUpExpsWeight + (long)expIdx * upSliceBytes;
+            byte* expDown = lwHost.FfnDownExpsWeight + (long)expIdx * downSliceBytes;
+
+            for (int j = 0; j < mU; j++)
+            {
+                int tok = occPairs[pairStart + j].TokenIdx;
+                Buffer.MemoryCopy(_pReadbackNormXBatch + (long)tok * dim, _cpuMoeXBatch + (long)j * dim, (ulong)dim * sizeof(float), (ulong)dim * sizeof(float));
+                if (dim >= 32)
+                {
+                    Buffer.MemoryCopy(_cpuMoeAllNormXSums + (long)tok * normSumsStride, _cpuMoeXSumsBatch + (long)j * normSumsStride, (ulong)normSumsStride * sizeof(float), (ulong)normSumsStride * sizeof(float));
+                }
+            }
+
+            float* gateSumsPtr = dim >= 32 ? _cpuMoeXSumsBatch : null;
+            QuantKernels.MatMulBatch(gateType, expGate, _cpuMoeXBatch, _cpuMoeGateBatch, dim, expertFfnDim, mU, gateSumsPtr);
+            if (lwHost.FfnGateExpsBias != null)
+            {
+                float* bGate = lwHost.FfnGateExpsBias + (long)expIdx * expertFfnDim;
+                for (int j = 0; j < mU; j++)
+                {
+                    QuantKernels.VecAdd(bGate, _cpuMoeGateBatch + (long)j * expertFfnDim, expertFfnDim);
+                }
+            }
+
+            QuantKernels.MatMulBatch(upType, expUp, _cpuMoeXBatch, _cpuMoeUpBatch, dim, expertFfnDim, mU, gateSumsPtr);
+            if (lwHost.FfnUpExpsBias != null)
+            {
+                float* bUp = lwHost.FfnUpExpsBias + (long)expIdx * expertFfnDim;
+                for (int j = 0; j < mU; j++)
+                {
+                    QuantKernels.VecAdd(bUp, _cpuMoeUpBatch + (long)j * expertFfnDim, expertFfnDim);
+                }
+            }
+
+            QuantKernels.SwiGLU(_cpuMoeGateBatch, _cpuMoeUpBatch, _cpuMoeActBatch, mU * expertFfnDim);
+
+            float* downSumsPtr = null;
+            if (downType == GgufType.Q4_K && expertFfnDim >= 32)
+            {
+                for (int j = 0; j < mU; j++)
+                {
+                    QuantKernels.ComputeBlockSums32(_cpuMoeActBatch + (long)j * expertFfnDim, _cpuMoeActSumsBatch + (long)j * actSumsStride, expertFfnDim);
+                }
+                downSumsPtr = _cpuMoeActSumsBatch;
+            }
+
+            QuantKernels.MatMulBatch(downType, expDown, _cpuMoeActBatch, _cpuMoeDownBatch, expertFfnDim, dim, mU, downSumsPtr);
+            if (lwHost.FfnDownExpsBias != null)
+            {
+                float* bDown = lwHost.FfnDownExpsBias + (long)expIdx * dim;
+                for (int j = 0; j < mU; j++)
+                {
+                    QuantKernels.VecAdd(bDown, _cpuMoeDownBatch + (long)j * dim, dim);
+                }
+            }
+
+            for (int j = 0; j < mU; j++)
+            {
+                int tok = occPairs[pairStart + j].TokenIdx;
+                float w = occPairs[pairStart + j].Weight;
+                QuantKernels.VecAddWeighted(_cpuMoeDownBatch + (long)j * dim, _pUploadMlpOutBatch + (long)tok * dim, w, dim);
+            }
+        }
+
+        if (singleCount > 0)
+        {
+            int[] sExpArr = new int[singleCount];
+            int[] sTokArr = new int[singleCount];
+            float[] sWtArr = new float[singleCount];
+            for (int i = 0; i < singleCount; i++)
+            {
+                int g = singleGroups[i];
+                sExpArr[i] = groups[g].ExpertIdx;
+                int pStart = groups[g].PairStart;
+                sTokArr[i] = occPairs[pStart].TokenIdx;
+                sWtArr[i] = occPairs[pStart].Weight;
+            }
+
+            nint normBasePtr = (nint)_pReadbackNormXBatch;
+            nint normSumsBasePtr = (nint)_cpuMoeAllNormXSums;
+            nint singleOutsBasePtr = (nint)_cpuMoeSingleOuts;
+            int workerCap = Math.Min(singleCount, _expertWorkspaces!.Length);
+
+            void RunWorker(int workerId)
+            {
+                var ws = _expertWorkspaces![workerId];
+                fixed (float* pGate = ws.Gate, pUp = ws.Up, pAct = ws.Act, pActSums = ws.ActSums)
+                {
+                    for (int i = workerId; i < singleCount; i += workerCap)
+                    {
+                        int expIdx = sExpArr[i];
+                        int tok = sTokArr[i];
+                        float* normX = (float*)normBasePtr + (long)tok * dim;
+                        float* normSums = dim >= 32 ? ((float*)normSumsBasePtr + (long)tok * normSumsStride) : null;
+                        float* dstDown = (float*)singleOutsBasePtr + (long)i * dim;
+
+                        byte* expGate = fused
+                            ? lwHost.FfnGateUpExpsWeight + (long)expIdx * fusedSliceBytes
+                            : lwHost.FfnGateExpsWeight + (long)expIdx * gateSliceBytes;
+                        byte* expUp = fused
+                            ? expGate + halfFusedBytes
+                            : lwHost.FfnUpExpsWeight + (long)expIdx * upSliceBytes;
+                        byte* expDown = lwHost.FfnDownExpsWeight + (long)expIdx * downSliceBytes;
+
+                        QuantKernels.MatVecMul(gateType, expGate, normX, pGate, dim, expertFfnDim, normSums);
+                        if (lwHost.FfnGateExpsBias != null)
+                            QuantKernels.VecAdd(lwHost.FfnGateExpsBias + (long)expIdx * expertFfnDim, pGate, expertFfnDim);
+
+                        QuantKernels.MatVecMul(upType, expUp, normX, pUp, dim, expertFfnDim, normSums);
+                        if (lwHost.FfnUpExpsBias != null)
+                            QuantKernels.VecAdd(lwHost.FfnUpExpsBias + (long)expIdx * expertFfnDim, pUp, expertFfnDim);
+
+                        QuantKernels.SwiGLU(pGate, pUp, pAct, expertFfnDim);
+                        QuantKernels.ComputeBlockSums32(pAct, pActSums, expertFfnDim);
+
+                        QuantKernels.MatVecMul(downType, expDown, pAct, dstDown, expertFfnDim, dim, pActSums);
+                        if (lwHost.FfnDownExpsBias != null)
+                            QuantKernels.VecAdd(lwHost.FfnDownExpsBias + (long)expIdx * dim, dstDown, dim);
+                    }
+                }
+            }
+
+            if (workerCap == 1)
+            {
+                RunWorker(0);
+            }
+            else
+            {
+                Parallel.For(0, workerCap, RunWorker);
+            }
+
+            for (int i = 0; i < singleCount; i++)
+            {
+                QuantKernels.VecAddWeighted(_cpuMoeSingleOuts + (long)i * dim, _pUploadMlpOutBatch + (long)sTokArr[i] * dim, sWtArr[i], dim);
             }
         }
     }
@@ -1428,6 +2478,13 @@ public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenS
                 protectedExperts[protectedCount++] = expIdx;
                 Interlocked.Increment(ref _gpuExpertHitCount);
             }
+            else if (_slotManager != null && _slotManager.IsPeerOwned(modelLayer, expIdx))
+            {
+                // Peer GPU owns this expert: keep on CPU overflow without duplicating local VRAM
+                missIndices[missCount] = expIdx;
+                missWeights[missCount] = w;
+                missCount++;
+            }
             else
             {
                 missIndices[missCount] = expIdx;
@@ -1440,9 +2497,34 @@ public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenS
         bool canPromote = _slotManager != null && _hostedSlotCapacity > 0 && !_layerHasExpertBiases![modelLayer] && _pUploadExpertStaging != null;
         if (canPromote && missCount > 0)
         {
-            int optimalQ = _coScheduler!.CalculateOptimalGpuExpertCount(missCount, gpuHitCount);
-            int availSlots = _slotManager!.GetAvailableTransferSlots(modelLayer, protectedExperts.Slice(0, protectedCount));
-            qStar = Math.Min(optimalQ, Math.Min(availSlots, Math.Min(missCount, _stagingSlotCapacity)));
+            int promotableCount = 0;
+            for (int m = 0; m < missCount; m++)
+            {
+                if (!_slotManager!.IsPeerOwned(modelLayer, missIndices[m]))
+                    promotableCount++;
+            }
+
+            if (promotableCount > 0)
+            {
+                // Move promotable misses to front of missIndices/missWeights so qStar slices cleanly
+                int writePos = 0;
+                for (int m = 0; m < missCount; m++)
+                {
+                    if (!_slotManager!.IsPeerOwned(modelLayer, missIndices[m]))
+                    {
+                        if (m != writePos)
+                        {
+                            (missIndices[writePos], missIndices[m]) = (missIndices[m], missIndices[writePos]);
+                            (missWeights[writePos], missWeights[m]) = (missWeights[m], missWeights[writePos]);
+                        }
+                        writePos++;
+                    }
+                }
+
+                int optimalQ = _coScheduler!.CalculateOptimalGpuExpertCount(promotableCount, gpuHitCount);
+                int availSlots = _slotManager!.GetAvailableTransferSlots(modelLayer, protectedExperts.Slice(0, protectedCount));
+                qStar = Math.Min(optimalQ, Math.Min(availSlots, Math.Min(promotableCount, _stagingSlotCapacity)));
+            }
         }
 
         Span<int> xferSlots = stackalloc int[qStar];
@@ -1954,6 +3036,7 @@ public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenS
     public void RestoreRecurrentState(ReadOnlySpan<byte> source)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        OnRecurrentStateRestored();
         long required = StateSnapshotBytes;
         if (required == 0) return;
         if (source.Length < required)
@@ -2182,6 +3265,16 @@ public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenS
         _sigHcWrite?.Dispose();
         _psoSparseAttn?.Dispose();
         _sigSparseAttn?.Dispose();
+
+        FreeHostedMoeBatchScratchBuffers();
+        _psoMoeZeroBuffer?.Dispose();
+        _sigMoeZeroBuffer?.Dispose();
+        _psoMoeGatherTokens?.Dispose();
+        _sigMoeGatherTokens?.Dispose();
+        _psoMoeScatterAddTokens?.Dispose();
+        _sigMoeScatterAddTokens?.Dispose();
+        _psoMoeShexpGateScaleBatch?.Dispose();
+        _sigMoeShexpGateScaleBatch?.Dispose();
     }
 }
 #endif

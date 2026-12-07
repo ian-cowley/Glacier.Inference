@@ -299,7 +299,6 @@ public sealed unsafe partial class Qwen3HybridD3D12Model
         uint* gsConsts = stackalloc uint[4];
         uint* qgConsts = stackalloc uint[2];
         uint* ropeConsts = stackalloc uint[7];
-        uint* kvConsts = stackalloc uint[4];
 
         // 1. Issue overlapped PLE N-gram lookups before embedding extraction
         PleLookupTicket[]? pleTickets = null;
@@ -744,39 +743,20 @@ public sealed unsafe partial class Qwen3HybridD3D12Model
                         cmd.Dispatch((totalPairs + 255) / 256, 1, 1);
                         cmd.ResourceBarrierUnorderedAccessView(_dKBatch!);
 
-                        cmd.SetComputeRootSignature(_sigKvStore);
-                        cmd.SetPipelineState(_psoKvStore);
-                        kvConsts[0] = (uint)_headsKv;
-                        kvConsts[1] = (uint)_headDim;
-                        kvConsts[2] = (uint)_maxSeqLen;
-                        kvConsts[3] = (uint)pos;
-                        cmd.SetComputeRoot32BitConstants(0, 4, (IntPtr)kvConsts, 0);
-                        cmd.SetComputeRootUnorderedAccessView(1, _dKBatch!.GPUVirtualAddress + kvOffset);
-                        cmd.SetComputeRootUnorderedAccessView(2, _dVBatch!.GPUVirtualAddress + kvOffset);
-                        cmd.SetComputeRootUnorderedAccessView(3, _dKeyCache[l].GPUVirtualAddress);
-                        cmd.SetComputeRootUnorderedAccessView(4, _dValCache[l].GPUVirtualAddress);
-                        if (KvPrecision == KvCachePrecision.Q4_0)
-                        {
-                            uint nb = (uint)((_headDim + 31) / 32);
-                            uint numPairs = (nb + 1) / 2;
-                            cmd.Dispatch((uint)_headsKv * numPairs, 1, 1);
-                        }
-                        else if (KvPrecision == KvCachePrecision.Fp16)
-                        {
-                            uint totalHalf = (uint)(_headsKv * ((_headDim + 1) / 2));
-                            cmd.Dispatch((totalHalf + 127) / 128, 1, 1);
-                        }
-                        else
-                        {
-                            cmd.Dispatch(((uint)kvDim + 255) / 256, 1, 1);
-                        }
-                        cmd.ResourceBarrierUnorderedAccessView(_dKeyCache[l]);
-                        cmd.ResourceBarrierUnorderedAccessView(_dValCache[l]);
+                        DispatchHybridKvStoreStep(
+                            ref cmd,
+                            l,
+                            pos,
+                            _dKBatch!.GPUVirtualAddress + kvOffset,
+                            _dVBatch!.GPUVirtualAddress + kvOffset,
+                            ref qsaIdsInSrv,
+                            ref xWrittenInCmd,
+                            ref rWrittenInCmd);
 
                         if (qsa != null && _pReadbackNormXBatch != null)
                         {
-                            DispatchSparseOrFlashAttention(
-                                cmd,
+                            DispatchHybridSparseOrFlashAttention(
+                                ref cmd,
                                 l,
                                 pos,
                                 _dQBatch!.GPUVirtualAddress + qOffset,
@@ -784,8 +764,9 @@ public sealed unsafe partial class Qwen3HybridD3D12Model
                                 qsa,
                                 _pReadbackNormXBatch + (long)t * _dim,
                                 in qsaWeights,
-                                syncSelectedIds: qsaIdsInSrv);
-                            qsaIdsInSrv = true;
+                                ref qsaIdsInSrv,
+                                ref xWrittenInCmd,
+                                ref rWrittenInCmd);
 
                             int snapIdx = _activeSnapshotOffset + t;
                             if (_activePerStepSnapshots != null && _qsaSnapshotOffsets != null && (uint)snapIdx < (uint)_activeSnapshotLimit)
@@ -795,7 +776,7 @@ public sealed unsafe partial class Qwen3HybridD3D12Model
                         }
                         else
                         {
-                            DispatchFlashAttentionKernel(cmd, l, pos, _dQBatch!.GPUVirtualAddress + qOffset, _dAttnOutBatch!.GPUVirtualAddress + qOffset);
+                            DispatchHybridFlashAttentionKernel(cmd, l, pos, _dQBatch!.GPUVirtualAddress + qOffset, _dAttnOutBatch!.GPUVirtualAddress + qOffset);
                         }
                         cmd.ResourceBarrierUnorderedAccessView(_dAttnOutBatch!);
 
@@ -811,6 +792,8 @@ public sealed unsafe partial class Qwen3HybridD3D12Model
                             cmd.ResourceBarrierUnorderedAccessView(_dAttnOutBatch!);
                         }
                     }
+
+                    FlushPendingRamTieredKvReadback(ref cmd, ref qsaIdsInSrv, ref xWrittenInCmd, ref rWrittenInCmd);
 
                     if (_hasHc && lw.HasHyperConnections)
                     {

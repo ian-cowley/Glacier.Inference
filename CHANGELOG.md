@@ -3,6 +3,17 @@
 All notable changes to Glacier.Inference are recorded here. Versions follow the package version in
 `src/Glacier.Inference/Glacier.Inference.csproj`.
 
+## [1.12.0] - 2026-12-07
+
+### Added
+- **Chunk-Grouped D3D12 Hosted MoE, `O(1)` Slot Tracking & Multi-GPU Disjoint Guard (`Qwen3HybridD3D12Model`, `GpuResidentSlotManager`, `TieredMoEMissSplitter`):**
+  - Replaced per-token sync serialization in `ExecuteHostedMoeBatchChunk` (`2*chunkSize` syncs/layer) with chunk-level `(expert, token)` grouping, batched shared-expert projections, and concurrent CPU SIMD overflow (`4.87x` isolated RTX 4060 speedup: `335.4 -> 1,633.9 tok/s`).
+  - Replaced `O(N)` linear slot scans in `GpuResidentSlotManager` with `O(1)` `_residentIndex` (`55.5 ns/probe` across 3,200 slots), added `.gmoe.profile` profile-guided prewarming (`WarmHostedMoeFromProfile`), and added lock-free `ConfigurePeerOwnershipGuard` / `IsPeerOwned` disjoint multi-GPU expert caching.
+- **RAM-Tiered `Q8_0` QSA KV Pool & Long-Context `Auto` Policy (`RamTieredQsaKvPool`, `Qwen3HybridD3D12Model`, `D3D12Shaders.Qwen4Exp`):**
+  - Added `RamTieredQsaKvPool` (`VirtualLock` pinned 1,024-token `Q8_0` host pages + `8,192`-token resident VRAM ring + `2,051`-cell sparse gather staging = constant **`87.13 MiB`** VRAM across `32K–1M`, saving `235.1x` VRAM vs `20.00 GiB` Full-VRAM FP16 at `1M`), `[branch] if (is_staged)` tiered QSA HLSL shaders, and VRAM/RAM-aware `ResolveAutoKvPrecision` (`Q8_0` above `16K` or tight RAM/VRAM). Verified `3/3` needles and `cos >= 0.999966` across `32K–1M` on RTX 4060 8 GB (`1.666–2.319 ms/layer`).
+- **Vulkan Tiered MoE VRAM Expert Slot Cache (`Qwen35VulkanModel.TieredMoe`):**
+  - Added segmented `DEVICE_LOCAL` VRAM expert slot caching, WDDM safety reserve via `WddmVramGuard`, cached per-`(slotIdx, quantKey)` descriptor sets (split & fused `FfnGateUpExps`), async `_tieredCmdBuf`/`_tieredFence` overlapped with `Parallel.For` CPU overflow, and chunk-batched prefill (`2.26x` prefill `180.09 -> 406.63 tok/s`, `1.95x` decode `108.60 -> 212.31 tok/s` at `90.9%` hit rate on RTX 4060, `cos=1.000000`).
+
 ## [1.11.0] - 2026-12-06
 
 ### Added

@@ -7,6 +7,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using Glacier.Inference.Engine;
 using Glacier.Inference.Gguf;
+using Glacier.Inference.Hardware;
 using Glacier.Inference.Memory;
 using Glacier.Inference.Model;
 using Glacier.Inference.Quant;
@@ -153,10 +154,34 @@ public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenS
     private readonly ID3D12Resource[] _dConvState;
     private readonly ID3D12Resource[] _dSsmState;
 
-    // Interleaved Full Attention per-layer KV cache
+    // Interleaved Full Attention & QSA RAM-Tiered KV cache
     private readonly ID3D12Resource[] _dKeyCache;
     private readonly ID3D12Resource[] _dValCache;
     private D3D12PrefixSlotCache? _prefixCache;
+
+    private readonly bool _isRamTieredQsa;
+    private readonly int _kvResidentTokens;
+    private readonly int _qsaLayerCount;
+    private readonly int[] _qsaLayerPoolSlot;
+    private readonly int _qsaMaxSelectionWidth;
+    private RamTieredQsaKvPool? _ramTieredKvPool;
+    private ID3D12RootSignature? _sigSparseAttnTiered;
+    private ID3D12PipelineState? _psoSparseAttnTiered;
+    private ID3D12Resource? _dQsaStageK;
+    private ID3D12Resource? _dQsaStageV;
+    private ID3D12Resource? _uploadQsaStageK;
+    private ID3D12Resource? _uploadQsaStageV;
+    private byte* _pUploadQsaStageK;
+    private byte* _pUploadQsaStageV;
+    private int _qsaStageCapacity;
+    private ID3D12Resource? _readbackQsaKvK;
+    private ID3D12Resource? _readbackQsaKvV;
+    private byte* _pReadbackQsaKvK;
+    private byte* _pReadbackQsaKvV;
+    private int _readbackQsaKvStrideTokens;
+    private int _pendingQsaReadbackLayer = -1;
+    private int _pendingQsaReadbackStartPos = -1;
+    private int _pendingQsaReadbackCount;
 
     // MLP Buffers
     private ID3D12Resource _dMlpNorm = null!;
@@ -245,10 +270,135 @@ public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenS
     public bool IsLastStage { get; }
     public bool TieredMoe => _tieredMoe;
     public KvCachePrecision KvPrecision { get; }
+    public bool IsRamTieredQsa => _isRamTieredQsa;
+    public int KvResidentTokens => _kvResidentTokens;
+    public RamTieredQsaKvPool? RamTieredKvPool => _ramTieredKvPool;
     public ulong EffectiveVramReserveBytes { get; }
     public ulong KvCacheBytesPerLayer { get; private set; }
     public long TotalKvCacheBytes { get; private set; }
+    public long TotalKvStagingVramBytes { get; private set; }
     private readonly ulong? _explicitVramReserveBytes;
+
+    internal readonly record struct HybridKvAutoPolicyContext(
+        int MaxSeqLen,
+        int AttentionLayerCount,
+        int HeadsKv,
+        int HeadDim,
+        bool IsMoe,
+        bool HasQsa,
+        ulong ModelAndPleBytes,
+        ulong TotalPhysicalRamBytes,
+        ulong AvailablePhysicalRamBytes,
+        ulong SafeVramAvailableBytes,
+        bool IsUnifiedMemoryArchitecture);
+
+    internal static ulong ComputeHybridKvLayerBytes(
+        int headsKv,
+        int headDim,
+        int seqLen,
+        KvCachePrecision precision)
+    {
+        if (precision == KvCachePrecision.Q8_0)
+        {
+            long nb = (headDim + 31L) / 32L;
+            long numPairs = (nb + 1L) / 2L;
+            long rowUints = nb * 8L + numPairs;
+            return (ulong)((long)headsKv * seqLen * rowUints * sizeof(uint));
+        }
+
+        return Qwen2D3D12Model.ComputeD3D12KvLayerBytes(headsKv, headDim, seqLen, precision);
+    }
+
+    internal static KvCachePrecision ResolveAutoKvPrecision(in HybridKvAutoPolicyContext ctx)
+    {
+        const ulong GiB = 1024UL * 1024 * 1024;
+        if (ctx.AttentionLayerCount <= 0 || ctx.HeadsKv <= 0 || ctx.HeadDim <= 0)
+            return KvCachePrecision.Fp16;
+
+        // Long contexts (> 16K) default to Q8_0 to halve KV footprint & PCIe bandwidth and prevent
+        // pushing MoE experts to disk on 32 GB RAM machines.
+        if (ctx.MaxSeqLen > 16_384)
+            return KvCachePrecision.Q8_0;
+
+        ulong fp16TotalKvBytes =
+            ComputeHybridKvLayerBytes(ctx.HeadsKv, ctx.HeadDim, ctx.MaxSeqLen, KvCachePrecision.Fp16) *
+            2UL *
+            (ulong)ctx.AttentionLayerCount;
+
+        if (ctx.TotalPhysicalRamBytes > 0)
+        {
+            ulong osMargin = Math.Max(4UL * GiB, ctx.TotalPhysicalRamBytes / 8UL);
+            if (ctx.TotalPhysicalRamBytes < 16UL * GiB)
+            {
+                osMargin = Math.Min(osMargin, Math.Max(1UL * GiB, ctx.AvailablePhysicalRamBytes / 2UL));
+            }
+
+            if (ctx.AvailablePhysicalRamBytes > 0 &&
+                ctx.AvailablePhysicalRamBytes <= osMargin + fp16TotalKvBytes)
+            {
+                return KvCachePrecision.Q8_0;
+            }
+
+            if (ctx.ModelAndPleBytes + fp16TotalKvBytes > (ctx.TotalPhysicalRamBytes * 3UL) / 4UL)
+            {
+                return KvCachePrecision.Q8_0;
+            }
+
+            if (ctx.IsMoe && ctx.TotalPhysicalRamBytes <= 36UL * GiB && ctx.MaxSeqLen >= 16_384)
+            {
+                return KvCachePrecision.Q8_0;
+            }
+        }
+
+        if (!ctx.IsUnifiedMemoryArchitecture &&
+            ctx.SafeVramAvailableBytes > 0 &&
+            fp16TotalKvBytes > ctx.SafeVramAvailableBytes / 4UL)
+        {
+            return KvCachePrecision.Q8_0;
+        }
+
+        return KvCachePrecision.Fp16;
+    }
+
+    internal static (bool IsRamTiered, int ResidentTokens) ResolveQsaResidentPolicy(
+        int maxSeqLen,
+        int qsaLayerCount,
+        int headsKv,
+        int headDim,
+        KvCachePrecision precision,
+        ulong safeVramAvailableBytes,
+        int? explicitKvResidentTokens)
+    {
+        if (qsaLayerCount <= 0 || maxSeqLen <= 0)
+            return (false, maxSeqLen);
+
+        if (explicitKvResidentTokens.HasValue)
+        {
+            if (explicitKvResidentTokens.Value < 0)
+                throw new ArgumentOutOfRangeException(nameof(explicitKvResidentTokens), explicitKvResidentTokens.Value, "kvResidentTokens must be non-negative.");
+
+            if (explicitKvResidentTokens.Value >= maxSeqLen)
+                return (false, maxSeqLen);
+
+            return (true, explicitKvResidentTokens.Value);
+        }
+
+        ulong perTokenAllQsaBytes = ComputeHybridKvLayerBytes(headsKv, headDim, 1, precision) * 2UL * (ulong)qsaLayerCount;
+        ulong fullQsaKvBytes = perTokenAllQsaBytes * (ulong)maxSeqLen;
+
+        if (maxSeqLen <= 8192 && (safeVramAvailableBytes == 0 || fullQsaKvBytes <= safeVramAvailableBytes / 4UL))
+            return (false, maxSeqLen);
+
+        // Keep resident QSA VRAM window compact (<= 128 MiB or 10% of safe VRAM) so MoE expert slots are not starved.
+        ulong targetVram = safeVramAvailableBytes > 0
+            ? Math.Min(128UL * 1024 * 1024, Math.Max(16UL * 1024 * 1024, safeVramAvailableBytes / 10UL))
+            : 64UL * 1024 * 1024;
+        int autoWindow = (int)Math.Clamp(targetVram / Math.Max(1UL, perTokenAllQsaBytes), 2048UL, 8192UL);
+        if (autoWindow >= maxSeqLen)
+            return (false, maxSeqLen);
+
+        return (true, autoWindow);
+    }
 
     public Qwen3HybridD3D12Model(
         D3D12Context ctx,
@@ -260,19 +410,13 @@ public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenS
         bool? tieredMoe = null,
         PleIoMode pleIoMode = PleIoMode.Auto,
         KvCachePrecision kvPrecision = KvCachePrecision.Auto,
-        ulong? explicitVramReserveBytes = null)
+        ulong? explicitVramReserveBytes = null,
+        int? kvResidentTokens = null)
     {
         _ctx = ctx;
         _weights = weights;
         _maxSeqLen = maxSeqLen;
         _explicitVramReserveBytes = explicitVramReserveBytes;
-        KvPrecision = kvPrecision switch
-        {
-            KvCachePrecision.Auto => KvCachePrecision.Fp16,
-            KvCachePrecision.Fp8 => KvCachePrecision.Fp16,
-            KvCachePrecision.Q8_0 => KvCachePrecision.Fp16,
-            _ => kvPrecision
-        };
         EffectiveVramReserveBytes = WddmVramGuard.ResolveModelSafetyReserveBytes(
             ctx.DedicatedVideoMemory,
             OperatingSystem.IsWindows(),
@@ -288,6 +432,61 @@ public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenS
         _headsKv = weights.HeadCountKv;
         _headDim = weights.HeadDim;
         _ropeDim = weights.RopeDimensionCount > 0 ? weights.RopeDimensionCount : _headDim;
+
+        _qsaLayerPoolSlot = new int[LayerCount];
+        Array.Fill(_qsaLayerPoolSlot, -1);
+        int attnLayers = 0;
+        int qsaLayers = 0;
+        int maxIdxBlock = 4;
+        for (int l = 0; l < LayerCount; l++)
+        {
+            var mlw = weights.Layers[StartLayer + l];
+            if (mlw == null || mlw.IsGdn) continue;
+            attnLayers++;
+            if (mlw.IsQsa)
+            {
+                _qsaLayerPoolSlot[l] = qsaLayers++;
+                if (mlw.IndexerCompressRatio > maxIdxBlock)
+                {
+                    maxIdxBlock = mlw.IndexerCompressRatio;
+                }
+            }
+        }
+        _qsaLayerCount = qsaLayers;
+        int idxTopK = weights.IndexerTopK > 0 ? weights.IndexerTopK : 2048;
+        _qsaMaxSelectionWidth = Math.Min(_maxSeqLen, idxTopK + maxIdxBlock - 1);
+
+        var initialVramSnap = ctx.QueryVramHeadroom(_explicitVramReserveBytes);
+        var hwSnap = HardwareRuntimeProfiler.CaptureSnapshot();
+        ulong modelAndPleBytes = HardwareRuntimeProfiler.EstimateTotalModelAndPleBytes(weights);
+
+        KvPrecision = kvPrecision switch
+        {
+            KvCachePrecision.Auto => ResolveAutoKvPrecision(new HybridKvAutoPolicyContext(
+                MaxSeqLen: _maxSeqLen,
+                AttentionLayerCount: attnLayers,
+                HeadsKv: _headsKv,
+                HeadDim: _headDim,
+                IsMoe: weights.IsMoe,
+                HasQsa: _qsaLayerCount > 0,
+                ModelAndPleBytes: modelAndPleBytes,
+                TotalPhysicalRamBytes: hwSnap.TotalPhysicalRamBytes,
+                AvailablePhysicalRamBytes: hwSnap.AvailablePhysicalRamBytes,
+                SafeVramAvailableBytes: initialVramSnap.SafeAvailableBytes,
+                IsUnifiedMemoryArchitecture: ctx.IsUnifiedMemoryArchitecture)),
+            KvCachePrecision.Fp8 => KvCachePrecision.Q8_0,
+            KvCachePrecision.Q8_0 => KvCachePrecision.Q8_0,
+            _ => kvPrecision
+        };
+
+        (_isRamTieredQsa, _kvResidentTokens) = ResolveQsaResidentPolicy(
+            _maxSeqLen,
+            _qsaLayerCount,
+            _headsKv,
+            _headDim,
+            KvPrecision,
+            initialVramSnap.SafeAvailableBytes,
+            kvResidentTokens);
 
         _ssmConvKernel = weights.SsmConvKernel > 0 ? weights.SsmConvKernel : 4;
         _ssmStateDim = weights.SsmStateSize > 0 ? weights.SsmStateSize : 128;
@@ -345,7 +544,7 @@ public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenS
         }
 
         string archLabel = !string.IsNullOrWhiteSpace(weights.Gguf.Architecture) ? weights.Gguf.Architecture : weights.ArchitectureFamily.ToString();
-        Glacier.Inference.Diagnostics.GlacierDiagnostics.LogInformation($"[Direct3D 12 {archLabel}] Arch: '{weights.Gguf.Architecture}', Layers: {StartLayer}..{StartLayer + LayerCount - 1}, Heads: {_nHeads}/{_headsKv}, HeadDim: {_headDim}, RopeDim: {_ropeDim}, SsmState: {_ssmStateDim}, SsmHeads: {_ssmHeads}, ConvChannels: {_gdnConvChannels}, HC: {weights.HyperConnectionCount}x{weights.HyperConnectionLowRank}, PLE: {(weights.PleHashConfig != null)}, IsMoe: {weights.IsMoe}, TieredMoe: {_tieredMoe}");
+        Glacier.Inference.Diagnostics.GlacierDiagnostics.LogInformation($"[Direct3D 12 {archLabel}] Arch: '{weights.Gguf.Architecture}', Layers: {StartLayer}..{StartLayer + LayerCount - 1}, Heads: {_nHeads}/{_headsKv}, HeadDim: {_headDim}, RopeDim: {_ropeDim}, SsmState: {_ssmStateDim}, SsmHeads: {_ssmHeads}, ConvChannels: {_gdnConvChannels}, HC: {weights.HyperConnectionCount}x{weights.HyperConnectionLowRank}, PLE: {(weights.PleHashConfig != null)}, IsMoe: {weights.IsMoe}, TieredMoe: {_tieredMoe}, KV: {KvPrecision}, RamTieredQSA: {_isRamTieredQsa} (resident={_kvResidentTokens}/{_maxSeqLen})");
 
         _dConvState = new ID3D12Resource[LayerCount];
         _dSsmState = new ID3D12Resource[LayerCount];
@@ -356,7 +555,7 @@ public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenS
         InitPipelines();
         AllocateBuffers();
         UploadWeights();
-        if (_pleProcessor == null && _qsaIndexers == null)
+        if (_pleProcessor == null && _qsaIndexers == null && !_isRamTieredQsa)
             _prefixCache = new D3D12PrefixSlotCache(_ctx, _maxSeqLen, _headsKv, _headDim, KvPrecision, _dKeyCache, _dValCache, _dConvState, _dSsmState);
     }
 
@@ -468,6 +667,7 @@ public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenS
         string kvShader = KvPrecision switch
         {
             KvCachePrecision.Q4_0 => D3D12Shaders.KvCacheStoreQ4_0,
+            KvCachePrecision.Q8_0 => D3D12Shaders.KvCacheStoreQ8_0,
             KvCachePrecision.Fp16 => D3D12Shaders.KvCacheStoreF16,
             _ => D3D12Shaders.KvCacheStore
         };
@@ -486,6 +686,7 @@ public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenS
         string attnShader = KvPrecision switch
         {
             KvCachePrecision.Q4_0 => D3D12Shaders.Qwen3AttentionQ4_0,
+            KvCachePrecision.Q8_0 => D3D12Shaders.Qwen3AttentionQ8_0,
             KvCachePrecision.Fp16 => D3D12Shaders.Qwen3AttentionF16,
             _ => D3D12Shaders.Qwen3Attention
         };
@@ -608,6 +809,7 @@ public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenS
         _psoRmsNormBatch = _ctx.CreatePipelineState(_sigRmsNormBatch, _ctx.CompileShader(D3D12Shaders.RmsNormBatch));
 
         InitQwen4ExpPipelines();
+        InitRamTieredQsaPipelines();
     }
 
     private void AllocateBuffers()
@@ -644,12 +846,50 @@ public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenS
             }
             else
             {
-                ulong kvLayerBytes = Qwen2D3D12Model.ComputeD3D12KvLayerBytes(_headsKv, _headDim, _maxSeqLen, KvPrecision);
+                bool isTieredQsaLayer = _isRamTieredQsa && _qsaLayerPoolSlot[l] >= 0;
+                int layerSeqCap = isTieredQsaLayer ? Math.Max(1, _kvResidentTokens) : _maxSeqLen;
+                ulong kvLayerBytes = ComputeHybridKvLayerBytes(_headsKv, _headDim, layerSeqCap, KvPrecision);
                 KvCacheBytesPerLayer = kvLayerBytes;
                 TotalKvCacheBytes += (long)kvLayerBytes * 2L;
                 _dKeyCache[l] = _ctx.CreateDeviceBuffer(kvLayerBytes);
                 _dValCache[l] = _ctx.CreateDeviceBuffer(kvLayerBytes);
             }
+        }
+
+        if (_isRamTieredQsa && _qsaLayerCount > 0)
+        {
+            _ramTieredKvPool = new RamTieredQsaKvPool(
+                _qsaLayerCount,
+                _headsKv,
+                _headDim,
+                _maxSeqLen,
+                _kvResidentTokens,
+                KvPrecision);
+
+            _qsaStageCapacity = Math.Max(1, _qsaMaxSelectionWidth);
+            ulong stageBytes = (ulong)_headsKv * (ulong)_qsaStageCapacity * (ulong)_ramTieredKvPool.RowBytes;
+            _dQsaStageK = _ctx.CreateDeviceBuffer(stageBytes);
+            _dQsaStageV = _ctx.CreateDeviceBuffer(stageBytes);
+            _uploadQsaStageK = _ctx.CreateUploadBuffer(stageBytes);
+            _uploadQsaStageV = _ctx.CreateUploadBuffer(stageBytes);
+            void* pStgK = null;
+            void* pStgV = null;
+            _uploadQsaStageK.Map(0, null, &pStgK);
+            _uploadQsaStageV.Map(0, null, &pStgV);
+            _pUploadQsaStageK = (byte*)pStgK;
+            _pUploadQsaStageV = (byte*)pStgV;
+            TotalKvStagingVramBytes = (long)stageBytes * 2L;
+
+            _readbackQsaKvStrideTokens = 32;
+            ulong rbBytes = (ulong)_headsKv * (ulong)_readbackQsaKvStrideTokens * (ulong)_ramTieredKvPool.RowBytes;
+            _readbackQsaKvK = _ctx.CreateReadbackBuffer(rbBytes);
+            _readbackQsaKvV = _ctx.CreateReadbackBuffer(rbBytes);
+            void* pRbK = null;
+            void* pRbV = null;
+            _readbackQsaKvK.Map(0, null, &pRbK);
+            _readbackQsaKvV.Map(0, null, &pRbV);
+            _pReadbackQsaKvK = (byte*)pRbK;
+            _pReadbackQsaKvV = (byte*)pRbV;
         }
 
         // MLP Buffers
@@ -1008,6 +1248,368 @@ public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenS
         InitHostedMoeSlotPool();
     }
 
+    private void InitRamTieredQsaPipelines()
+    {
+        if (_qsaIndexers != null && KvPrecision == KvCachePrecision.Q8_0 && _sigSparseAttn != null)
+        {
+            _psoSparseAttn?.Dispose();
+            _psoSparseAttn = _ctx.CreatePipelineState(_sigSparseAttn, _ctx.CompileShader(D3D12Shaders.Qwen3SparseAttentionQ8_0));
+        }
+
+        if (!_isRamTieredQsa || _qsaIndexers == null)
+            return;
+
+        // Tiered QSA Sparse Attention: b0(7 uints), t0(selected_ids), t1(k_stage), t2(v_stage), u0(q), u1(k_cache), u2(v_cache), u3(attn_out)
+        var tieredParams = new RootParameter[]
+        {
+            new(new RootConstants(0, 0, 7), ShaderVisibility.All),
+            new(RootParameterType.ShaderResourceView, new RootDescriptor(0, 0), ShaderVisibility.All),
+            new(RootParameterType.ShaderResourceView, new RootDescriptor(1, 0), ShaderVisibility.All),
+            new(RootParameterType.ShaderResourceView, new RootDescriptor(2, 0), ShaderVisibility.All),
+            new(RootParameterType.UnorderedAccessView, new RootDescriptor(0, 0), ShaderVisibility.All),
+            new(RootParameterType.UnorderedAccessView, new RootDescriptor(1, 0), ShaderVisibility.All),
+            new(RootParameterType.UnorderedAccessView, new RootDescriptor(2, 0), ShaderVisibility.All),
+            new(RootParameterType.UnorderedAccessView, new RootDescriptor(3, 0), ShaderVisibility.All)
+        };
+
+        string tieredShader = KvPrecision switch
+        {
+            KvCachePrecision.Q4_0 => D3D12Shaders.Qwen3SparseAttentionTieredQ4_0,
+            KvCachePrecision.Q8_0 => D3D12Shaders.Qwen3SparseAttentionTieredQ8_0,
+            KvCachePrecision.Fp16 => D3D12Shaders.Qwen3SparseAttentionTieredF16,
+            _ => D3D12Shaders.Qwen3SparseAttentionTieredFp32
+        };
+        _sigSparseAttnTiered = _ctx.CreateRootSignature(new RootSignatureDescription(RootSignatureFlags.None, tieredParams));
+        _psoSparseAttnTiered = _ctx.CreatePipelineState(_sigSparseAttnTiered, _ctx.CompileShader(tieredShader));
+    }
+
+    internal string GetHybridSparseAttentionShaderSource() => KvPrecision switch
+    {
+        KvCachePrecision.Q4_0 => D3D12Shaders.Qwen3SparseAttentionQ4_0,
+        KvCachePrecision.Q8_0 => D3D12Shaders.Qwen3SparseAttentionQ8_0,
+        KvCachePrecision.Fp16 => D3D12Shaders.Qwen3SparseAttentionF16,
+        _ => D3D12Shaders.Qwen3SparseAttention
+    };
+
+    internal void OnRecurrentStateRestored()
+    {
+        _pendingQsaReadbackCount = 0;
+        _pendingQsaReadbackLayer = -1;
+        _pendingQsaReadbackStartPos = -1;
+        _ramTieredKvPool?.InvalidateVramFromPosition(0);
+    }
+
+    internal void CommitPendingRamTieredKvReadback()
+    {
+        if (_pendingQsaReadbackCount <= 0 || _pendingQsaReadbackLayer < 0 || _ramTieredKvPool == null)
+        {
+            _pendingQsaReadbackCount = 0;
+            _pendingQsaReadbackLayer = -1;
+            _pendingQsaReadbackStartPos = -1;
+            return;
+        }
+
+        int qsaSlot = _qsaLayerPoolSlot[_pendingQsaReadbackLayer];
+        if (qsaSlot >= 0 && _pReadbackQsaKvK != null && _pReadbackQsaKvV != null)
+        {
+            long headStrideBytes = (long)_readbackQsaKvStrideTokens * _ramTieredKvPool.RowBytes;
+            _ramTieredKvPool.StoreEncodedBatch(
+                qsaSlot,
+                _pendingQsaReadbackStartPos,
+                _pendingQsaReadbackCount,
+                _pReadbackQsaKvK,
+                _pReadbackQsaKvV,
+                headStrideBytes);
+        }
+
+        _pendingQsaReadbackCount = 0;
+        _pendingQsaReadbackLayer = -1;
+        _pendingQsaReadbackStartPos = -1;
+    }
+
+    internal void FlushPendingRamTieredKvReadback(
+        ref ID3D12GraphicsCommandList cmd,
+        ref bool qsaIdsInSrv,
+        ref bool xWrittenInCmd,
+        ref bool rWrittenInCmd)
+    {
+        if (_pendingQsaReadbackCount <= 0)
+            return;
+
+        _ctx.EndCommandsAndExecute();
+        _ctx.Synchronize();
+        CommitPendingRamTieredKvReadback();
+        _ctx.BeginCommands();
+        cmd = _ctx.CommandList;
+        qsaIdsInSrv = false;
+        xWrittenInCmd = false;
+        rWrittenInCmd = false;
+    }
+
+    internal void DispatchHybridKvStoreStep(
+        ref ID3D12GraphicsCommandList cmd,
+        int stageLayer,
+        int pos,
+        ulong kSrcGpuVa,
+        ulong vSrcGpuVa,
+        ref bool qsaIdsInSrv,
+        ref bool xWrittenInCmd,
+        ref bool rWrittenInCmd)
+    {
+        int qsaPoolSlot = _qsaLayerPoolSlot[stageLayer];
+        bool isTiered = _isRamTieredQsa && qsaPoolSlot >= 0 && _ramTieredKvPool != null;
+
+        if (isTiered && _pendingQsaReadbackCount > 0 &&
+            (_pendingQsaReadbackLayer != stageLayer ||
+             _pendingQsaReadbackStartPos + _pendingQsaReadbackCount != pos ||
+             _pendingQsaReadbackCount >= _readbackQsaKvStrideTokens ||
+             _kvResidentTokens == 0 ||
+             _pendingQsaReadbackCount >= _kvResidentTokens))
+        {
+            _ctx.EndCommandsAndExecute();
+            _ctx.Synchronize();
+            CommitPendingRamTieredKvReadback();
+            _ctx.BeginCommands();
+            cmd = _ctx.CommandList;
+            qsaIdsInSrv = false;
+            xWrittenInCmd = false;
+            rWrittenInCmd = false;
+        }
+
+        int vramCap = isTiered ? Math.Max(1, _kvResidentTokens) : _maxSeqLen;
+        int vramSlot = isTiered ? (_kvResidentTokens > 0 ? pos % _kvResidentTokens : 0) : pos;
+
+        cmd.SetComputeRootSignature(_sigKvStore);
+        cmd.SetPipelineState(_psoKvStore);
+        uint* kvConsts = stackalloc uint[4];
+        kvConsts[0] = (uint)_headsKv;
+        kvConsts[1] = (uint)_headDim;
+        kvConsts[2] = (uint)vramCap;
+        kvConsts[3] = (uint)vramSlot;
+        cmd.SetComputeRoot32BitConstants(0, 4, (IntPtr)kvConsts, 0);
+        cmd.SetComputeRootUnorderedAccessView(1, kSrcGpuVa);
+        cmd.SetComputeRootUnorderedAccessView(2, vSrcGpuVa);
+        cmd.SetComputeRootUnorderedAccessView(3, _dKeyCache[stageLayer].GPUVirtualAddress);
+        cmd.SetComputeRootUnorderedAccessView(4, _dValCache[stageLayer].GPUVirtualAddress);
+
+        if (KvPrecision is KvCachePrecision.Q4_0 or KvCachePrecision.Q8_0)
+        {
+            uint nb = (uint)((_headDim + 31) / 32);
+            uint numPairs = (nb + 1) / 2;
+            cmd.Dispatch((uint)_headsKv * numPairs, 1, 1);
+        }
+        else if (KvPrecision == KvCachePrecision.Fp16)
+        {
+            uint totalHalf = (uint)(_headsKv * ((_headDim + 1) / 2));
+            cmd.Dispatch((totalHalf + 127) / 128, 1, 1);
+        }
+        else
+        {
+            cmd.Dispatch(((uint)(_headsKv * _headDim) + 255) / 256, 1, 1);
+        }
+
+        cmd.ResourceBarrierUnorderedAccessView(_dKeyCache[stageLayer]);
+        cmd.ResourceBarrierUnorderedAccessView(_dValCache[stageLayer]);
+
+        if (isTiered && _ramTieredKvPool != null && _readbackQsaKvK != null && _readbackQsaKvV != null)
+        {
+            if (_kvResidentTokens > 0)
+            {
+                _ramTieredKvPool.MarkVramSlot(qsaPoolSlot, pos);
+            }
+
+            int rbSlot = _pendingQsaReadbackCount;
+            if (rbSlot == 0)
+            {
+                _pendingQsaReadbackLayer = stageLayer;
+                _pendingQsaReadbackStartPos = pos;
+            }
+
+            ulong rowBytes = (ulong)_ramTieredKvPool.RowBytes;
+            ulong vramHeadStride = (ulong)vramCap * rowBytes;
+            ulong rbHeadStride = (ulong)_readbackQsaKvStrideTokens * rowBytes;
+            ulong srcSlotOff = (ulong)vramSlot * rowBytes;
+            ulong dstSlotOff = (ulong)rbSlot * rowBytes;
+
+            var dK = _dKeyCache[stageLayer];
+            var dV = _dValCache[stageLayer];
+            cmd.ResourceBarrierTransition(dK, ResourceStates.UnorderedAccess, ResourceStates.CopySource);
+            cmd.ResourceBarrierTransition(dV, ResourceStates.UnorderedAccess, ResourceStates.CopySource);
+            for (int h = 0; h < _headsKv; h++)
+            {
+                cmd.CopyBufferRegion(_readbackQsaKvK, (ulong)h * rbHeadStride + dstSlotOff, dK, (ulong)h * vramHeadStride + srcSlotOff, rowBytes);
+                cmd.CopyBufferRegion(_readbackQsaKvV, (ulong)h * rbHeadStride + dstSlotOff, dV, (ulong)h * vramHeadStride + srcSlotOff, rowBytes);
+            }
+            cmd.ResourceBarrierTransition(dK, ResourceStates.CopySource, ResourceStates.UnorderedAccess);
+            cmd.ResourceBarrierTransition(dV, ResourceStates.CopySource, ResourceStates.UnorderedAccess);
+
+            _pendingQsaReadbackCount++;
+        }
+    }
+
+    internal void DispatchHybridSparseOrFlashAttention(
+        ref ID3D12GraphicsCommandList cmd,
+        int stageLayer,
+        int pos,
+        ulong qGpuVa,
+        ulong outGpuVa,
+        QsaSparseAttentionIndexer? qsa,
+        float* normXHostPtr,
+        in QsaIndexerWeights qsaWeights,
+        ref bool qsaIdsInSrv,
+        ref bool xWrittenInCmd,
+        ref bool rWrittenInCmd)
+    {
+        if (qsa == null)
+        {
+            DispatchHybridFlashAttentionKernel(cmd, stageLayer, pos, qGpuVa, outGpuVa);
+            return;
+        }
+
+        qsa.RecordKeyAndSelect(pos, normXHostPtr, in qsaWeights, out int* selectedIds, out int kvCount);
+        if (kvCount <= 0)
+        {
+            DispatchVecAddWeighted(cmd, _dAttnOut, _dAttnOut, 0f, _nHeads * _headDim, accumulate: 0);
+            return;
+        }
+
+        int qsaPoolSlot = _qsaLayerPoolSlot[stageLayer];
+        bool isTiered = _isRamTieredQsa && qsaPoolSlot >= 0 && _ramTieredKvPool != null;
+
+        if (kvCount == pos + 1 && (!isTiered || (_kvResidentTokens > 0 && pos < _kvResidentTokens)))
+        {
+            DispatchHybridFlashAttentionKernel(cmd, stageLayer, pos, qGpuVa, outGpuVa);
+            return;
+        }
+
+        // Prevent overwriting mapped upload buffers while a previous sparse dispatch in the same command list has not executed yet.
+        if (qsaIdsInSrv)
+        {
+            _ctx.EndCommandsAndExecute();
+            _ctx.Synchronize();
+            CommitPendingRamTieredKvReadback();
+            _ctx.BeginCommands();
+            cmd = _ctx.CommandList;
+            qsaIdsInSrv = false;
+            xWrittenInCmd = false;
+            rWrittenInCmd = false;
+        }
+
+        int copyCount = Math.Min(kvCount, _selectedIdsCapacity);
+        if (isTiered && _ramTieredKvPool != null && _sigSparseAttnTiered != null && _psoSparseAttnTiered != null)
+        {
+            copyCount = Math.Min(copyCount, _qsaStageCapacity);
+            _ramTieredKvPool.GatherSparseSelection(
+                qsaPoolSlot,
+                new ReadOnlySpan<int>(selectedIds, copyCount),
+                new Span<uint>(_pUploadSelectedIds, copyCount),
+                _pUploadQsaStageK,
+                _pUploadQsaStageV,
+                _qsaStageCapacity,
+                out int spilledCount);
+
+            ulong idsCopyBytes = (ulong)copyCount * sizeof(uint);
+            cmd.ResourceBarrierTransition(_dSelectedIds!, ResourceStates.Common, ResourceStates.CopyDest);
+            cmd.CopyBufferRegion(_dSelectedIds!, 0, _uploadSelectedIds!, 0, idsCopyBytes);
+            cmd.ResourceBarrierTransition(_dSelectedIds!, ResourceStates.CopyDest, ResourceStates.NonPixelShaderResource);
+
+            if (spilledCount > 0)
+            {
+                ulong rowBytes = (ulong)_ramTieredKvPool.RowBytes;
+                ulong headStride = (ulong)_qsaStageCapacity * rowBytes;
+                ulong copyHeadBytes = (ulong)spilledCount * rowBytes;
+
+                cmd.ResourceBarrierTransition(_dQsaStageK!, ResourceStates.Common, ResourceStates.CopyDest);
+                cmd.ResourceBarrierTransition(_dQsaStageV!, ResourceStates.Common, ResourceStates.CopyDest);
+                for (int h = 0; h < _headsKv; h++)
+                {
+                    ulong off = (ulong)h * headStride;
+                    cmd.CopyBufferRegion(_dQsaStageK!, off, _uploadQsaStageK!, off, copyHeadBytes);
+                    cmd.CopyBufferRegion(_dQsaStageV!, off, _uploadQsaStageV!, off, copyHeadBytes);
+                }
+                cmd.ResourceBarrierTransition(_dQsaStageK!, ResourceStates.CopyDest, ResourceStates.NonPixelShaderResource);
+                cmd.ResourceBarrierTransition(_dQsaStageV!, ResourceStates.CopyDest, ResourceStates.NonPixelShaderResource);
+            }
+
+            cmd.SetComputeRootSignature(_sigSparseAttnTiered);
+            cmd.SetPipelineState(_psoSparseAttnTiered);
+            uint* saConsts = stackalloc uint[7];
+            saConsts[0] = (uint)_nHeads;
+            saConsts[1] = (uint)_headsKv;
+            saConsts[2] = (uint)_headDim;
+            saConsts[3] = (uint)Math.Max(1, _kvResidentTokens);
+            saConsts[4] = (uint)_qsaStageCapacity;
+            saConsts[5] = (uint)copyCount;
+            *(float*)&saConsts[6] = 1.0f / MathF.Sqrt(_headDim);
+            cmd.SetComputeRoot32BitConstants(0, 7, (IntPtr)saConsts, 0);
+            cmd.SetComputeRootShaderResourceView(1, _dSelectedIds!.GPUVirtualAddress);
+            cmd.SetComputeRootShaderResourceView(2, _dQsaStageK!.GPUVirtualAddress);
+            cmd.SetComputeRootShaderResourceView(3, _dQsaStageV!.GPUVirtualAddress);
+            cmd.SetComputeRootUnorderedAccessView(4, qGpuVa);
+            cmd.SetComputeRootUnorderedAccessView(5, _dKeyCache[stageLayer].GPUVirtualAddress);
+            cmd.SetComputeRootUnorderedAccessView(6, _dValCache[stageLayer].GPUVirtualAddress);
+            cmd.SetComputeRootUnorderedAccessView(7, outGpuVa);
+            cmd.Dispatch((uint)_nHeads, 1, 1);
+            qsaIdsInSrv = true;
+            return;
+        }
+
+        for (int i = 0; i < copyCount; i++)
+        {
+            _pUploadSelectedIds[i] = (uint)selectedIds[i];
+        }
+
+        ulong copyBytes = (ulong)copyCount * sizeof(uint);
+        cmd.ResourceBarrierTransition(_dSelectedIds!, ResourceStates.Common, ResourceStates.CopyDest);
+        cmd.CopyBufferRegion(_dSelectedIds!, 0, _uploadSelectedIds!, 0, copyBytes);
+        cmd.ResourceBarrierTransition(_dSelectedIds!, ResourceStates.CopyDest, ResourceStates.NonPixelShaderResource);
+
+        cmd.SetComputeRootSignature(_sigSparseAttn!);
+        cmd.SetPipelineState(_psoSparseAttn!);
+        uint* stdConsts = stackalloc uint[6];
+        stdConsts[0] = (uint)_nHeads;
+        stdConsts[1] = (uint)_headsKv;
+        stdConsts[2] = (uint)_headDim;
+        stdConsts[3] = (uint)_maxSeqLen;
+        stdConsts[4] = (uint)copyCount;
+        *(float*)&stdConsts[5] = 1.0f / MathF.Sqrt(_headDim);
+        cmd.SetComputeRoot32BitConstants(0, 6, (IntPtr)stdConsts, 0);
+        cmd.SetComputeRootShaderResourceView(1, _dSelectedIds!.GPUVirtualAddress);
+        cmd.SetComputeRootUnorderedAccessView(2, qGpuVa);
+        cmd.SetComputeRootUnorderedAccessView(3, _dKeyCache[stageLayer].GPUVirtualAddress);
+        cmd.SetComputeRootUnorderedAccessView(4, _dValCache[stageLayer].GPUVirtualAddress);
+        cmd.SetComputeRootUnorderedAccessView(5, outGpuVa);
+        cmd.Dispatch((uint)_nHeads, 1, 1);
+        qsaIdsInSrv = true;
+    }
+
+    internal void DispatchHybridFlashAttentionKernel(
+        ID3D12GraphicsCommandList cmd,
+        int stageLayer,
+        int pos,
+        ulong qGpuVa,
+        ulong outGpuVa)
+    {
+        bool isTiered = _isRamTieredQsa && _qsaLayerPoolSlot[stageLayer] >= 0;
+        int strideCap = isTiered ? Math.Max(1, _kvResidentTokens) : _maxSeqLen;
+
+        cmd.SetComputeRootSignature(_sigFlashAttn);
+        cmd.SetPipelineState(_psoFlashAttn);
+        uint* faConsts = stackalloc uint[6];
+        faConsts[0] = (uint)_nHeads;
+        faConsts[1] = (uint)_headsKv;
+        faConsts[2] = (uint)_headDim;
+        faConsts[3] = (uint)strideCap;
+        faConsts[4] = (uint)pos;
+        *(float*)&faConsts[5] = 1.0f / MathF.Sqrt(_headDim);
+        cmd.SetComputeRoot32BitConstants(0, 6, (IntPtr)faConsts, 0);
+        cmd.SetComputeRootUnorderedAccessView(1, qGpuVa);
+        cmd.SetComputeRootUnorderedAccessView(2, _dKeyCache[stageLayer].GPUVirtualAddress);
+        cmd.SetComputeRootUnorderedAccessView(3, _dValCache[stageLayer].GPUVirtualAddress);
+        cmd.SetComputeRootUnorderedAccessView(4, outGpuVa);
+        cmd.Dispatch((uint)_nHeads, 1, 1);
+    }
+
     public int MaxGpuPrefixSlots => _prefixCache?.MaxGpuPrefixSlots ?? 0;
     public bool TrySaveGpuPrefixSlot(int slotId, int tokenCount) => _prefixCache != null && _prefixCache.TrySaveGpuPrefixSlot(slotId, tokenCount);
     public bool TryRestoreGpuPrefixSlot(int slotId, int tokenCount) => _prefixCache != null && _prefixCache.TryRestoreGpuPrefixSlot(slotId, tokenCount);
@@ -1024,6 +1626,10 @@ public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenS
             if (_dValCache[l] != null) _ctx.ZeroDeviceBuffer(_dValCache[l]);
         }
         _pleProcessor?.Reset();
+        _ramTieredKvPool?.Reset(releaseHostPages: false);
+        _pendingQsaReadbackCount = 0;
+        _pendingQsaReadbackLayer = -1;
+        _pendingQsaReadbackStartPos = -1;
         if (_qsaIndexers != null)
         {
             for (int i = 0; i < _qsaIndexers.Length; i++)
@@ -1236,6 +1842,16 @@ public sealed unsafe partial class Qwen3HybridD3D12Model : ID3D12Model, IHiddenS
             _sigRmsNormBatch?.Dispose();
 
             DisposeQwen4Exp();
+            _ramTieredKvPool?.Dispose();
+            _ramTieredKvPool = null;
+            _dQsaStageK?.Dispose();
+            _dQsaStageV?.Dispose();
+            if (_uploadQsaStageK != null) { _uploadQsaStageK.Unmap(0); _uploadQsaStageK.Dispose(); }
+            if (_uploadQsaStageV != null) { _uploadQsaStageV.Unmap(0); _uploadQsaStageV.Dispose(); }
+            if (_readbackQsaKvK != null) { _readbackQsaKvK.Unmap(0); _readbackQsaKvK.Dispose(); }
+            if (_readbackQsaKvV != null) { _readbackQsaKvV.Unmap(0); _readbackQsaKvV.Dispose(); }
+            _psoSparseAttnTiered?.Dispose();
+            _sigSparseAttnTiered?.Dispose();
             _ctx.Dispose();
         }
     }

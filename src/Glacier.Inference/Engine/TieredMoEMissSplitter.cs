@@ -47,6 +47,7 @@ public readonly record struct BatchLayerMissSplitResult
     public int VramHitUniqueCount { get; init; }
     public int PcieTransferUniqueCount { get; init; }
     public int CpuExecuteUniqueCount { get; init; }
+    public int PeerOwnedSkippedUniqueCount { get; init; }
     public int VramHitRoutedSlots { get; init; }
     public int PcieTransferRoutedSlots { get; init; }
     public int CpuExecuteRoutedSlots { get; init; }
@@ -110,7 +111,8 @@ public sealed class TieredMoEMissSplitter
         BandwidthCoScheduler? coScheduler,
         HostRamExpertArena? hostArena,
         int maxPcieTransfers = int.MaxValue,
-        int minEffectiveVramSlots = 0)
+        int minEffectiveVramSlots = 0,
+        Func<int, int, bool>? peerHoldsExpert = null)
     {
         if (batchSize <= 0 || topK <= 0 || numExperts <= 0)
         {
@@ -206,12 +208,14 @@ public sealed class TieredMoEMissSplitter
 
             _lastUniqueCount = uniqueCount;
 
-            // 3. Probe GpuResidentSlotManager once per unique expert & apply opt-in RouteTailSkipMinRank
+            // 3. Probe GpuResidentSlotManager once per unique expert & apply opt-in RouteTailSkipMinRank / peer guard
             int protectedCount = 0;
             int vramHitUnique = 0;
             int vramHitSlots = 0;
             int activeMissCount = 0;
             int skippedSlots = 0;
+            int peerOwnedUnique = 0;
+            int peerOwnedCpuSlots = 0;
             bool tailSkipEnabled = isSpeculativeDraftBatch && routeTailSkipMinRank > 0 && routeTailSkipMinRank < topK;
 
             for (int u = 0; u < uniqueCount; u++)
@@ -236,6 +240,15 @@ public sealed class TieredMoEMissSplitter
                     ue.Disposition = ExpertExecutionDisposition.Skipped;
                     ue.VramSlotIndex = -1;
                     skippedSlots += ue.BatchOccurrenceCount;
+                }
+                else if ((peerHoldsExpert != null && peerHoldsExpert(layerIdx, ue.ExpertIndex)) ||
+                         (slotManager != null && slotManager.IsPeerOwned(layerIdx, ue.ExpertIndex)))
+                {
+                    // Expert is owned by a peer GPU: keep on CPU overflow and never duplicate in local VRAM
+                    ue.Disposition = ExpertExecutionDisposition.CpuExecute;
+                    ue.VramSlotIndex = -1;
+                    peerOwnedUnique++;
+                    peerOwnedCpuSlots += ue.BatchOccurrenceCount;
                 }
                 else
                 {
@@ -327,8 +340,8 @@ public sealed class TieredMoEMissSplitter
             // 7. Assign dispositions & promote qStar misses into VRAM slots (protecting intra-batch hits & promotions)
             int pcieUnique = 0;
             int pcieSlots = 0;
-            int cpuUnique = 0;
-            int cpuSlots = 0;
+            int cpuUnique = peerOwnedUnique;
+            int cpuSlots = peerOwnedCpuSlots;
 
             for (int i = 0; i < activeMissCount; i++)
             {
@@ -375,6 +388,7 @@ public sealed class TieredMoEMissSplitter
                 VramHitUniqueCount = vramHitUnique,
                 PcieTransferUniqueCount = pcieUnique,
                 CpuExecuteUniqueCount = cpuUnique,
+                PeerOwnedSkippedUniqueCount = peerOwnedUnique,
                 VramHitRoutedSlots = vramHitSlots,
                 PcieTransferRoutedSlots = pcieSlots,
                 CpuExecuteRoutedSlots = cpuSlots,

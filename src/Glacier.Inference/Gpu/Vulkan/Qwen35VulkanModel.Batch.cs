@@ -435,6 +435,15 @@ public sealed unsafe partial class Qwen35VulkanModel
                     _bMoeActQ8Set = _vk.MakeSet(_kQuantQ8_1, _bMoeAct, _bMoeActQ8Q, _bMoeActQ8D);
                 }
             }
+            else if (_tieredMoe && _kTopkB != null && _kCombB != null &&
+                     _moeE <= 1024 && _moeTopK <= 16 && _batchMax * _moeTopK <= 4096)
+            {
+                int maxP = _batchMax * _moeTopK;
+                _bMoeIdx = _vk.Alloc(maxP * 4L);
+                _bMoeTw = _vk.Alloc(maxP * 4L);
+                _bMoeDownOut = _vk.Alloc((long)maxP * dim * 4L);
+                InitTieredBatchResources();
+            }
         }
 
         _bAddProjSet = _vk.MakeSet(_kAdd, _bX, _bProj, _bProj);
@@ -543,6 +552,13 @@ public sealed unsafe partial class Qwen35VulkanModel
                         m.BMoeSwiQ8Set = _vk.MakeSet(_kSwiQ8, _bMoeGateOut!, _bMoeUpOut!, _bMoeActQ8Q, _bMoeActQ8D);
                     m.BMoeDownSet = MakeMoeGroupedSet(m.MoeDownExps.Type, _bMoeActQ8Q, _bMoeActQ8D, m.MoeDownExps.Buf, _bMoeAct!, _bMoeDownOut!,
                         _bMoeSortedPairs!, _bMoeSortedToks!, _bMoeGroupExpert!, _bMoeGroupStart!, _bMoeGroupCount!, _bMoeGroupMeta!);
+                    m.BMoeCombSet = _vk.MakeSet(_kCombB!, m.UseHc ? _bProj! : _bX!, _bNorm!, m.MoeShGate ?? _gDummy!,
+                        _bMoeDownOut!, _bMoeTw!, _bSd!);
+                }
+                else if (_tieredMoe && _bMoeIdx != null && _bMoeTw != null && _bMoeDownOut != null)
+                {
+                    m.CanTieredBatchMoe = true;
+                    m.BMoeTopkSet = _vk.MakeSet(_kTopkB!, _bRouterLogits!, _bMoeIdx!, _bMoeTw!);
                     m.BMoeCombSet = _vk.MakeSet(_kCombB!, m.UseHc ? _bProj! : _bX!, _bNorm!, m.MoeShGate ?? _gDummy!,
                         _bMoeDownOut!, _bMoeTw!, _bSd!);
                 }
@@ -1276,6 +1292,26 @@ public sealed unsafe partial class Qwen35VulkanModel
                         if (profLayer) pMoeDn = MarkProfile(ref pt0);
                         _vk.Dispatch(_kCombB!, m.BMoeCombSet, new uint[] { (uint)dim, (uint)_moeTopK, m.MoeHasShGate ? 1u : 0u, m.UseHc ? 1u : 0u }, gxDim, (uint)b);
                         if (profLayer) pMoeComb = MarkProfile(ref pt0);
+                    }
+                    else if (m.CanTieredBatchMoe)
+                    {
+                        _vk.Dispatch(_kTopkB!, m.BMoeTopkSet, new uint[] { (uint)_moeE, (uint)_moeTopK, w.NormTopK ? 1u : 0u }, (uint)b);
+                        DispatchMatBatch(m.MoeSgW!, m.BSgSet, m.BSgTrl, b);
+                        DispatchMatBatch(m.MoeSuW!, m.BSuSet, m.BSuTrl, b);
+                        if (m.BSwiShQ8Set != IntPtr.Zero && NeedsQ8Batch(m.MoeSdW, b))
+                        {
+                            _vk.Dispatch(_kSwiQ8!, m.BSwiShQ8Set, new uint[] { (uint)(b * m.MoeSharedFfnDim) }, (uint)(((b * (m.MoeSharedFfnDim >> 5)) + 31) / 32));
+                        }
+                        else
+                        {
+                            _vk.Dispatch(_kSwi, m.BSwiShSet, new uint[] { (uint)(b * m.MoeSharedFfnDim) }, (uint)((b * m.MoeSharedFfnDim + 255) / 256));
+                            if (NeedsQ8Batch(m.MoeSdW, b)) DispatchQuantQ8(_bSActQ8Set, m.MoeSharedFfnDim, b);
+                        }
+                        DispatchMatBatch(m.MoeSdW!, m.BSdSet, m.BSdTrl, b);
+                        _vk.SubmitAndWait();
+                        ExecuteTieredBatchMoeLayer(m.LayerIdx, b);
+                        _vk.Begin();
+                        _vk.Dispatch(_kCombB!, m.BMoeCombSet, new uint[] { (uint)dim, (uint)_moeTopK, m.MoeHasShGate ? 1u : 0u, m.UseHc ? 1u : 0u }, gxDim, (uint)b);
                     }
                     else
                     {

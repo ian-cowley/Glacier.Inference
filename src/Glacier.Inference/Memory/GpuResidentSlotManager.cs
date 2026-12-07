@@ -38,16 +38,21 @@ public sealed class GpuResidentSlotManager : IDisposable
     private readonly nuint _slotByteSize;
     private readonly bool _allocateVram;
     private readonly ExpertSlot[] _slots;
+    private readonly Dictionary<long, int> _residentIndex;
     private readonly Lock _lock = new();
 
     private int _activeSlotLimit;
+    private int _pinnedCount;
+    private int _nextEmptyHint;
     private SlotEvictionPolicy _evictionPolicy;
     private ExpertRoutingProfile? _routingProfile;
+    private Func<int, int, bool>? _peerHoldsExpert;
 
     private long _hitCount;
     private long _missCount;
     private long _evictionCount;
     private long _adaptiveSwapCount;
+    private long _peerSkippedAllocationCount;
     private bool _disposed;
 
     public int SlotCount => _slotCount;
@@ -87,6 +92,8 @@ public sealed class GpuResidentSlotManager : IDisposable
     public long MissCount => Volatile.Read(ref _missCount);
     public long EvictionCount => Volatile.Read(ref _evictionCount);
     public long AdaptiveSwapCount => Volatile.Read(ref _adaptiveSwapCount);
+    public long PeerSkippedAllocationCount => Volatile.Read(ref _peerSkippedAllocationCount);
+    public Func<int, int, bool>? PeerHoldsExpert => Volatile.Read(ref _peerHoldsExpert);
     public double HitRatio
     {
         get
@@ -103,12 +110,7 @@ public sealed class GpuResidentSlotManager : IDisposable
         {
             lock (_lock)
             {
-                int count = 0;
-                for (int i = 0; i < _activeSlotLimit; i++)
-                {
-                    if (_slots[i].IsOccupied) count++;
-                }
-                return count;
+                return _residentIndex.Count;
             }
         }
     }
@@ -122,18 +124,13 @@ public sealed class GpuResidentSlotManager : IDisposable
         {
             lock (_lock)
             {
-                int count = 0;
-                for (int i = 0; i < _activeSlotLimit; i++)
-                {
-                    if (!_slots[i].IsPinned) count++;
-                }
-                return count;
+                return Math.Max(0, _activeSlotLimit - _pinnedCount);
             }
         }
     }
 
     public GpuResidentSlotManager(int slotCount, nuint slotByteSize, bool allocateVram = true)
-        : this(slotCount, slotByteSize, allocateVram, SlotEvictionPolicy.Lru, routingProfile: null, initialActiveSlots: slotCount)
+        : this(slotCount, slotByteSize, allocateVram, SlotEvictionPolicy.Lru, routingProfile: null, initialActiveSlots: slotCount, peerHoldsExpert: null)
     {
     }
 
@@ -143,7 +140,8 @@ public sealed class GpuResidentSlotManager : IDisposable
         bool allocateVram,
         SlotEvictionPolicy evictionPolicy,
         ExpertRoutingProfile? routingProfile = null,
-        int initialActiveSlots = -1)
+        int initialActiveSlots = -1,
+        Func<int, int, bool>? peerHoldsExpert = null)
     {
         if (slotCount <= 0) throw new ArgumentOutOfRangeException(nameof(slotCount));
         if (slotByteSize == 0) throw new ArgumentOutOfRangeException(nameof(slotByteSize));
@@ -151,8 +149,10 @@ public sealed class GpuResidentSlotManager : IDisposable
         _slotCount = slotCount;
         _slotByteSize = slotByteSize;
         _slots = new ExpertSlot[slotCount];
+        _residentIndex = new Dictionary<long, int>(slotCount);
         _evictionPolicy = evictionPolicy;
         _routingProfile = routingProfile;
+        _peerHoldsExpert = peerHoldsExpert;
         _activeSlotLimit = initialActiveSlots >= 0
             ? Math.Clamp(initialActiveSlots, 0, slotCount)
             : slotCount;
@@ -181,6 +181,33 @@ public sealed class GpuResidentSlotManager : IDisposable
                 }
             }
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static long MakeKey(int layerIdx, int expertIdx)
+        => ((long)layerIdx << 32) | (uint)expertIdx;
+
+    /// <summary>
+    /// Configures the optional peer GPU ownership predicate so experts cached on a peer GPU
+    /// are excluded from duplicate local VRAM allocation.
+    /// </summary>
+    public void ConfigurePeerOwnershipGuard(Func<int, int, bool>? peerHoldsExpert)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        Volatile.Write(ref _peerHoldsExpert, peerHoldsExpert);
+    }
+
+    /// <summary>
+    /// Evaluates the configured peer ownership guard outside the slot-manager lock to avoid AB-BA deadlocks
+    /// when two GPUs cross-check each other's resident sets.
+    /// </summary>
+    public bool IsPeerOwned(int layerIdx, int expertIdx)
+    {
+        if (layerIdx < 0 || expertIdx < 0)
+            return false;
+
+        var guard = Volatile.Read(ref _peerHoldsExpert);
+        return guard != null && guard(layerIdx, expertIdx);
     }
 
     /// <summary>
@@ -220,17 +247,26 @@ public sealed class GpuResidentSlotManager : IDisposable
                     ref var slot = ref _slots[i];
                     if (slot.IsOccupied)
                     {
+                        _residentIndex.Remove(MakeKey(slot.LayerIndex, slot.ExpertIndex));
                         if (clearedCount < invalidatedSlots.Length)
                         {
                             invalidatedSlots[clearedCount] = i;
                         }
                         clearedCount++;
                     }
+                    if (slot.IsPinned)
+                    {
+                        _pinnedCount = Math.Max(0, _pinnedCount - 1);
+                    }
                     slot.LayerIndex = -1;
                     slot.ExpertIndex = -1;
                     slot.IsPinned = false;
                     slot.AccessCount = 0;
                     slot.LastAccessTimestamp = 0;
+                }
+                if (_nextEmptyHint >= clamped)
+                {
+                    _nextEmptyHint = 0;
                 }
             }
             _activeSlotLimit = clamped;
@@ -245,17 +281,14 @@ public sealed class GpuResidentSlotManager : IDisposable
     public bool ContainsSlot(int layerIdx, int expertIdx)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        if (layerIdx < 0 || expertIdx < 0)
+            return false;
 
         lock (_lock)
         {
-            for (int i = 0; i < _activeSlotLimit; i++)
-            {
-                ref readonly var slot = ref _slots[i];
-                if (slot.LayerIndex == layerIdx && slot.ExpertIndex == expertIdx)
-                    return true;
-            }
+            return _residentIndex.TryGetValue(MakeKey(layerIdx, expertIdx), out int idx) &&
+                   (uint)idx < (uint)_activeSlotLimit;
         }
-        return false;
     }
 
     /// <summary>
@@ -281,17 +314,18 @@ public sealed class GpuResidentSlotManager : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        lock (_lock)
+        if (layerIdx >= 0 && expertIdx >= 0)
         {
-            for (int i = 0; i < _activeSlotLimit; i++)
+            long key = MakeKey(layerIdx, expertIdx);
+            lock (_lock)
             {
-                ref var slot = ref _slots[i];
-                if (slot.LayerIndex == layerIdx && slot.ExpertIndex == expertIdx)
+                if (_residentIndex.TryGetValue(key, out int idx) && (uint)idx < (uint)_activeSlotLimit)
                 {
+                    ref var slot = ref _slots[idx];
                     slot.LastAccessTimestamp = Stopwatch.GetTimestamp();
                     slot.AccessCount++;
                     Interlocked.Increment(ref _hitCount);
-                    slotIdx = i;
+                    slotIdx = idx;
                     devicePtr = slot.DevicePointer;
                     return true;
                 }
@@ -314,29 +348,34 @@ public sealed class GpuResidentSlotManager : IDisposable
 
         lock (_lock)
         {
-            int available = 0;
-            for (int i = 0; i < _activeSlotLimit; i++)
+            int available = _activeSlotLimit - _pinnedCount;
+            if (layerIdx >= 0 && residentHits.Count > 0)
             {
-                ref readonly var slot = ref _slots[i];
-                if (slot.IsPinned) continue;
-
-                if (slot.LayerIndex == layerIdx)
+                for (int j = 0; j < residentHits.Count; j++)
                 {
-                    bool isResidentHit = false;
-                    for (int j = 0; j < residentHits.Count; j++)
+                    int exp = residentHits[j];
+                    if (exp < 0) continue;
+
+                    bool duplicate = false;
+                    for (int prev = 0; prev < j; prev++)
                     {
-                        if (slot.ExpertIndex == residentHits[j])
+                        if (residentHits[prev] == exp)
                         {
-                            isResidentHit = true;
+                            duplicate = true;
                             break;
                         }
                     }
-                    if (isResidentHit) continue;
-                }
+                    if (duplicate) continue;
 
-                available++;
+                    if (_residentIndex.TryGetValue(MakeKey(layerIdx, exp), out int idx) &&
+                        (uint)idx < (uint)_activeSlotLimit &&
+                        !_slots[idx].IsPinned)
+                    {
+                        available--;
+                    }
+                }
             }
-            return available;
+            return Math.Max(0, available);
         }
     }
 
@@ -349,29 +388,34 @@ public sealed class GpuResidentSlotManager : IDisposable
 
         lock (_lock)
         {
-            int available = 0;
-            for (int i = 0; i < _activeSlotLimit; i++)
+            int available = _activeSlotLimit - _pinnedCount;
+            if (layerIdx >= 0 && !residentHits.IsEmpty)
             {
-                ref readonly var slot = ref _slots[i];
-                if (slot.IsPinned) continue;
-
-                if (slot.LayerIndex == layerIdx)
+                for (int j = 0; j < residentHits.Length; j++)
                 {
-                    bool isResidentHit = false;
-                    for (int j = 0; j < residentHits.Length; j++)
+                    int exp = residentHits[j];
+                    if (exp < 0) continue;
+
+                    bool duplicate = false;
+                    for (int prev = 0; prev < j; prev++)
                     {
-                        if (slot.ExpertIndex == residentHits[j])
+                        if (residentHits[prev] == exp)
                         {
-                            isResidentHit = true;
+                            duplicate = true;
                             break;
                         }
                     }
-                    if (isResidentHit) continue;
-                }
+                    if (duplicate) continue;
 
-                available++;
+                    if (_residentIndex.TryGetValue(MakeKey(layerIdx, exp), out int idx) &&
+                        (uint)idx < (uint)_activeSlotLimit &&
+                        !_slots[idx].IsPinned)
+                    {
+                        available--;
+                    }
+                }
             }
-            return available;
+            return Math.Max(0, available);
         }
     }
 
@@ -384,6 +428,8 @@ public sealed class GpuResidentSlotManager : IDisposable
     /// <summary>
     /// Allocates an empty slot or evicts an unpinned slot, strictly preserving any experts in
     /// <paramref name="protectedLayerExperts"/> for <paramref name="layerIdx"/>.
+    /// When a configured <see cref="PeerHoldsExpert"/> predicate reports the expert is already cached
+    /// on a peer GPU and it is not resident locally, allocation is skipped (<c>slotIdx = -1</c>, returns <see langword="false"/>).
     /// </summary>
     public bool AllocateOrEvictSlot(
         int layerIdx,
@@ -395,6 +441,12 @@ public sealed class GpuResidentSlotManager : IDisposable
         out IntPtr devicePtr)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        if (layerIdx < 0) throw new ArgumentOutOfRangeException(nameof(layerIdx));
+        if (expertIdx < 0) throw new ArgumentOutOfRangeException(nameof(expertIdx));
+
+        var peerGuard = Volatile.Read(ref _peerHoldsExpert);
+        bool peerOwned = peerGuard != null && peerGuard(layerIdx, expertIdx);
+        long key = MakeKey(layerIdx, expertIdx);
 
         lock (_lock)
         {
@@ -403,38 +455,56 @@ public sealed class GpuResidentSlotManager : IDisposable
                 throw new InvalidOperationException("Active GPU resident slot limit is 0.");
             }
 
-            // 1. Check if already resident
-            for (int i = 0; i < _activeSlotLimit; i++)
+            // 1. Check if already resident in O(1)
+            if (_residentIndex.TryGetValue(key, out int existingIdx) && (uint)existingIdx < (uint)_activeSlotLimit)
             {
-                ref var slot = ref _slots[i];
-                if (slot.LayerIndex == layerIdx && slot.ExpertIndex == expertIdx)
-                {
-                    slot.LastAccessTimestamp = Stopwatch.GetTimestamp();
-                    slot.AccessCount++;
-                    slotIdx = i;
-                    evictedLayer = -1;
-                    evictedExpert = -1;
-                    devicePtr = slot.DevicePointer;
-                    return false; // Already existed
-                }
+                ref var slot = ref _slots[existingIdx];
+                slot.LastAccessTimestamp = Stopwatch.GetTimestamp();
+                slot.AccessCount++;
+                slotIdx = existingIdx;
+                evictedLayer = -1;
+                evictedExpert = -1;
+                devicePtr = slot.DevicePointer;
+                return false; // Already existed
             }
 
-            // 2. Search for empty slot
-            for (int i = 0; i < _activeSlotLimit; i++)
+            // Reject duplicate caching of peer-owned experts
+            if (peerOwned)
             {
-                ref var slot = ref _slots[i];
-                if (!slot.IsOccupied)
+                Interlocked.Increment(ref _peerSkippedAllocationCount);
+                slotIdx = -1;
+                evictedLayer = -1;
+                evictedExpert = -1;
+                devicePtr = IntPtr.Zero;
+                return false;
+            }
+
+            // 2. Search for empty slot (skipped in O(1) once all active slots are occupied)
+            if (_residentIndex.Count < _activeSlotLimit)
+            {
+                int start = _nextEmptyHint < _activeSlotLimit ? _nextEmptyHint : 0;
+                for (int offset = 0; offset < _activeSlotLimit; offset++)
                 {
-                    slot.LayerIndex = layerIdx;
-                    slot.ExpertIndex = expertIdx;
-                    slot.LastAccessTimestamp = Stopwatch.GetTimestamp();
-                    slot.AccessCount = 1;
-                    slot.IsPinned = false;
-                    slotIdx = i;
-                    evictedLayer = -1;
-                    evictedExpert = -1;
-                    devicePtr = slot.DevicePointer;
-                    return true;
+                    int i = start + offset;
+                    if (i >= _activeSlotLimit) i -= _activeSlotLimit;
+
+                    ref var slot = ref _slots[i];
+                    if (!slot.IsOccupied)
+                    {
+                        slot.LayerIndex = layerIdx;
+                        slot.ExpertIndex = expertIdx;
+                        slot.LastAccessTimestamp = Stopwatch.GetTimestamp();
+                        slot.AccessCount = 1;
+                        slot.IsPinned = false;
+                        _residentIndex[key] = i;
+                        _nextEmptyHint = (i + 1 < _activeSlotLimit) ? i + 1 : 0;
+
+                        slotIdx = i;
+                        evictedLayer = -1;
+                        evictedExpert = -1;
+                        devicePtr = slot.DevicePointer;
+                        return true;
+                    }
                 }
             }
 
@@ -449,12 +519,17 @@ public sealed class GpuResidentSlotManager : IDisposable
             ref var evictSlot = ref _slots[victimIdx];
             evictedLayer = evictSlot.LayerIndex;
             evictedExpert = evictSlot.ExpertIndex;
+            if (evictedLayer >= 0 && evictedExpert >= 0)
+            {
+                _residentIndex.Remove(MakeKey(evictedLayer, evictedExpert));
+            }
 
             evictSlot.LayerIndex = layerIdx;
             evictSlot.ExpertIndex = expertIdx;
             evictSlot.LastAccessTimestamp = Stopwatch.GetTimestamp();
             evictSlot.AccessCount = 1;
             evictSlot.IsPinned = false;
+            _residentIndex[key] = victimIdx;
 
             Interlocked.Increment(ref _evictionCount);
             slotIdx = victimIdx;
@@ -527,22 +602,44 @@ public sealed class GpuResidentSlotManager : IDisposable
         int limit = Math.Min(maxSwaps, swaps.Length);
         int swapsWritten = 0;
 
+        int activeLimitSnapshot = ActiveSlotCount;
+        if (activeLimitSnapshot <= 0)
+            return 0;
+
+        int candidateCapacity = Math.Min(profile.NumLayers * profile.NumExperts, activeLimitSnapshot + limit * 4);
+        if (candidateCapacity <= 0)
+            return 0;
+
+        var rentedCandidates = candidateCapacity > 128
+            ? new (int LayerIndex, int ExpertIndex, double Score)[candidateCapacity]
+            : null;
+        Span<(int LayerIndex, int ExpertIndex, double Score)> candidates = rentedCandidates ?? stackalloc (int, int, double)[candidateCapacity];
+
+        int candidateCount = profile.GetTopLayerExpertPairs(candidates, includeZeroScores: false);
+        if (candidateCount <= 0)
+            return 0;
+
+        // Filter out peer-owned experts outside _lock to preserve lock-free peer evaluation
+        var peerGuard = Volatile.Read(ref _peerHoldsExpert);
+        Span<bool> candidatePeerBlocked = candidateCount <= 256
+            ? stackalloc bool[candidateCount]
+            : new bool[candidateCount];
+        if (peerGuard != null)
+        {
+            for (int c = 0; c < candidateCount; c++)
+            {
+                var (cl, ce, sc) = candidates[c];
+                if (sc <= 0.0) break;
+                if (peerGuard(cl, ce))
+                {
+                    candidatePeerBlocked[c] = true;
+                }
+            }
+        }
+
         lock (_lock)
         {
             if (_activeSlotLimit <= 0)
-                return 0;
-
-            int candidateCapacity = Math.Min(profile.NumLayers * profile.NumExperts, _activeSlotLimit + limit * 4);
-            if (candidateCapacity <= 0)
-                return 0;
-
-            var rentedCandidates = candidateCapacity > 128
-                ? new (int LayerIndex, int ExpertIndex, double Score)[candidateCapacity]
-                : null;
-            Span<(int LayerIndex, int ExpertIndex, double Score)> candidates = rentedCandidates ?? stackalloc (int, int, double)[candidateCapacity];
-
-            int candidateCount = profile.GetTopLayerExpertPairs(candidates, includeZeroScores: false);
-            if (candidateCount <= 0)
                 return 0;
 
             Span<bool> slotTouched = _activeSlotLimit <= 512
@@ -556,25 +653,25 @@ public sealed class GpuResidentSlotManager : IDisposable
                 var (candLayer, candExp, candScore) = candidates[c];
                 if (candScore <= 0.0)
                     break;
+                if (candidatePeerBlocked[c])
+                    continue;
 
-                bool alreadyResident = false;
+                long candKey = MakeKey(candLayer, candExp);
+                if (_residentIndex.ContainsKey(candKey))
+                    continue;
+
                 int emptyIdx = -1;
-                for (int i = 0; i < _activeSlotLimit; i++)
+                if (_residentIndex.Count < _activeSlotLimit)
                 {
-                    ref readonly var slot = ref _slots[i];
-                    if (slot.LayerIndex == candLayer && slot.ExpertIndex == candExp)
+                    for (int i = 0; i < _activeSlotLimit; i++)
                     {
-                        alreadyResident = true;
-                        break;
-                    }
-                    if (!slot.IsOccupied && emptyIdx < 0 && !slotTouched[i])
-                    {
-                        emptyIdx = i;
+                        if (!_slots[i].IsOccupied && !slotTouched[i])
+                        {
+                            emptyIdx = i;
+                            break;
+                        }
                     }
                 }
-
-                if (alreadyResident)
-                    continue;
 
                 if (emptyIdx >= 0)
                 {
@@ -584,6 +681,7 @@ public sealed class GpuResidentSlotManager : IDisposable
                     targetSlot.LastAccessTimestamp = Stopwatch.GetTimestamp();
                     targetSlot.AccessCount = 1;
                     targetSlot.IsPinned = false;
+                    _residentIndex[candKey] = emptyIdx;
 
                     slotTouched[emptyIdx] = true;
                     swaps[swapsWritten++] = (emptyIdx, candLayer, candExp, -1, -1);
@@ -623,12 +721,17 @@ public sealed class GpuResidentSlotManager : IDisposable
                 ref var replaceSlot = ref _slots[coldestIdx];
                 int evLayer = replaceSlot.LayerIndex;
                 int evExp = replaceSlot.ExpertIndex;
+                if (evLayer >= 0 && evExp >= 0)
+                {
+                    _residentIndex.Remove(MakeKey(evLayer, evExp));
+                }
 
                 replaceSlot.LayerIndex = candLayer;
                 replaceSlot.ExpertIndex = candExp;
                 replaceSlot.LastAccessTimestamp = Stopwatch.GetTimestamp();
                 replaceSlot.AccessCount = 1;
                 replaceSlot.IsPinned = false;
+                _residentIndex[candKey] = coldestIdx;
 
                 slotTouched[coldestIdx] = true;
                 swaps[swapsWritten++] = (coldestIdx, candLayer, candExp, evLayer, evExp);
@@ -693,17 +796,21 @@ public sealed class GpuResidentSlotManager : IDisposable
     public bool PinExpert(int layerIdx, int expertIdx)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        if (layerIdx < 0 || expertIdx < 0)
+            return false;
 
+        long key = MakeKey(layerIdx, expertIdx);
         lock (_lock)
         {
-            for (int i = 0; i < _activeSlotLimit; i++)
+            if (_residentIndex.TryGetValue(key, out int idx) && (uint)idx < (uint)_activeSlotLimit)
             {
-                ref var slot = ref _slots[i];
-                if (slot.LayerIndex == layerIdx && slot.ExpertIndex == expertIdx)
+                ref var slot = ref _slots[idx];
+                if (!slot.IsPinned)
                 {
                     slot.IsPinned = true;
-                    return true;
+                    _pinnedCount++;
                 }
+                return true;
             }
         }
 
@@ -716,17 +823,21 @@ public sealed class GpuResidentSlotManager : IDisposable
     public bool UnpinExpert(int layerIdx, int expertIdx)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        if (layerIdx < 0 || expertIdx < 0)
+            return false;
 
+        long key = MakeKey(layerIdx, expertIdx);
         lock (_lock)
         {
-            for (int i = 0; i < _activeSlotLimit; i++)
+            if (_residentIndex.TryGetValue(key, out int idx) && (uint)idx < (uint)_activeSlotLimit)
             {
-                ref var slot = ref _slots[i];
-                if (slot.LayerIndex == layerIdx && slot.ExpertIndex == expertIdx)
+                ref var slot = ref _slots[idx];
+                if (slot.IsPinned)
                 {
                     slot.IsPinned = false;
-                    return true;
+                    _pinnedCount = Math.Max(0, _pinnedCount - 1);
                 }
+                return true;
             }
         }
 
@@ -747,11 +858,17 @@ public sealed class GpuResidentSlotManager : IDisposable
                 ref var slot = ref _slots[i];
                 if (!slot.IsPinned)
                 {
+                    if (slot.IsOccupied)
+                    {
+                        _residentIndex.Remove(MakeKey(slot.LayerIndex, slot.ExpertIndex));
+                    }
                     slot.LayerIndex = -1;
                     slot.ExpertIndex = -1;
                     slot.AccessCount = 0;
+                    slot.LastAccessTimestamp = 0;
                 }
             }
+            _nextEmptyHint = 0;
         }
     }
 

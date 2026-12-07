@@ -66,7 +66,8 @@ glacier-ai serve "models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf" --port 11434 --
 
 - Targets Windows, Linux, and Android on `.NET 10`, with Native AOT support and zero external C++ runtime installers.
 - Automatically selects NVIDIA CUDA (`nvcuda.dll` / `libcuda.so.1`), Direct3D 12 (Windows), Vulkan 1.1/1.3, AMD HIP (`amdhip64.dll` / `/dev/kfd`), multi-GPU `--split`, or AVX-512 / AVX2 / ARM64 NEON CPU SIMD.
-- On Linux, `Qwen35VulkanModel` accelerates hybrid Qwen 3.5/3.6/3.8 models (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, and NariQ `TRL1..TRL6`) with FP16 KV caching, batched cooperative-matrix (WMMA) and Wave32 Q8 MoE prefill, and GPU speculative MTP decoding; unsupported tensor formats such as `IQ4_XS` log a clear reason and fall back to CPU execution.
+- On Linux, `Qwen35VulkanModel` accelerates hybrid Qwen 3.5/3.6/3.8 models (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, and NariQ `TRL1..TRL6`) with FP16 KV caching, batched cooperative-matrix (WMMA) and Wave32 Q8 MoE prefill, GPU speculative MTP decoding, and segmented `DEVICE_LOCAL` VRAM expert slot caching (`TieredMoe`) with concurrent CPU SIMD overflow; unsupported tensor formats such as `IQ4_XS` log a clear reason and fall back to CPU execution.
+- On Windows Direct3D 12, `Qwen3HybridD3D12Model` pairs chunk-grouped Hosted MoE execution, `O(1)` `GpuResidentSlotManager` tracking, and RAM-tiered `Q8_0` QSA KV pooling (`RamTieredQsaKvPool` + VRAM/RAM-aware `KvCachePrecision.Auto`) to run `524K–1M` contexts inside `8 GB` VRAM GPUs.
 
 ## Benchmarks
 
@@ -91,6 +92,10 @@ Every number below comes from executed runs on physical machines using greedy de
 Runtime highlights (`Machine B` RTX 4060 + Radeon 890M, [benchmarks.md](docs/benchmarks.md)):
 - **Multi-slot D2D GPU prefix cache** (Vulkan `vkCmdCopyBuffer`, CUDA `cuMemcpyDtoDAsync`, D3D12 `CopyBufferRegion`, 4 LRU slots): cuts side-request prefix resume (`L=256 + 16` after 32-tok interruption on synthetic 8-layer Qwen3.5) from `6.53 -> 2.47 ms` on RTX 4060 Vulkan (**2.65x**), `22.67 -> 5.27 ms` on Radeon 890M (**4.30x**), and `10.04 -> 3.61 ms` on CUDA (**2.78x**) with `0.00` D2D restore diff.
 - **Vulkan runtime & QSA FlashAttention**: `VkMegaArena` 16 MiB slab allocator (`101.3x` faster `AllocStorm` on RTX 4060, `12.0x` on Radeon 890M), Wave32 `qsa_flash_attn` (`0.195 ms` vs `1.789 ms` = **9.17x** on RTX 4060; `0.244 ms` vs `1.493 ms` = **6.12x** on Radeon 890M, `maxDiff <= 4.31e-9`), pre-recorded secondary command buffers (`1.13x` single-token `ForwardDeviceOnly` on RTX 4060), and auto-gated zero-copy `TreeWY` DeltaNet verify (`-87.4%` snapshot VRAM).
+- **Tiered MoE & Long-Context `Q8_0` QSA KV (`v1.12.0`, RTX 4060 8 GB)**:
+  - **D3D12 Chunk-Grouped Hosted MoE** (`Qwen3HybridD3D12Model`): `4.87x` prefill speedup (`335.4 -> 1,633.9 tok/s`, reducing per-token syncs from `2*chunkSize` to `2`/layer), `O(1)` 3,200-slot lookup (`55.5 ns/probe`), `.gmoe.profile` prewarming, and lock-free multi-GPU disjoint peer guard.
+  - **RAM-Tiered `Q8_0` QSA KV Pool (`RamTieredQsaKvPool`)**: Pins QSA VRAM to **`87.13 MiB`** across `32K–1M` context (`235.1x` savings vs `20.00 GiB` FP16 at `1M`), passing `3/3` needles at `524K` (`1.666 ms/layer`) and `1M` (`1.720 ms/layer`, `cos >= 0.999966`) on 8 GB VRAM where Full-VRAM FP16 OOMs.
+  - **Vulkan VRAM Expert Slot Cache (`Qwen35VulkanModel.TieredMoe`)**: Async `_tieredCmdBuf`/`_tieredFence` + `Parallel.For` CPU overflow delivers **`2.26x` prefill** (`180.09 -> 406.63 tok/s`) and **`1.95x` decode** (`108.60 -> 212.31 tok/s`) at `90.9%` hit rate (`cos=1.000000`).
 
 ### CPU Microbenchmarks (Ryzen AI 9 HX 370, .NET 10.0.15, Dim = 3584)
 

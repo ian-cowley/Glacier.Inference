@@ -47,7 +47,7 @@ public sealed unsafe partial class Qwen35VulkanModel
         var gAttnOut = _vk.AllocDeviceOnly(qDim * 4L); _gAttnOut = gAttnOut;
         var gScores = _vk.AllocDeviceOnly((long)nH * _maxSeq * 4); _gScores = gScores;
         var gIdx = _tieredMoe ? _vk.Alloc(topK * 4L) : _vk.AllocDeviceOnly(topK * 4L); _gIdx = gIdx;
-        var gTw = _vk.AllocDeviceOnly(topK * 4L); _gTw = gTw;
+        var gTw = _tieredMoe ? _vk.Alloc(topK * 4L) : _vk.AllocDeviceOnly(topK * 4L); _gTw = gTw;
         var gGateOut = _vk.AllocDeviceOnly(maxF * 4L); _gGateOut = gGateOut;
         var gUpOut = _vk.AllocDeviceOnly(maxF * 4L); _gUpOut = gUpOut;
         var gAct = _vk.AllocDeviceOnly(maxF * 4L); _gAct = gAct;
@@ -61,11 +61,6 @@ public sealed unsafe partial class Qwen35VulkanModel
             _tieredExpertFfnDim = F;
             _tieredNormX = new float[dim];
             _tieredNormXSums = new float[Math.Max(1, (dim + 31) / 32)];
-            _tieredGateBuf = new float[F];
-            _tieredUpBuf = new float[F];
-            _tieredActBuf = new float[F];
-            _tieredActSums = new float[Math.Max(1, (F + 31) / 32)];
-            _tieredDownOutSingle = new float[dim];
             _tieredDownOutBatch = new float[topK * dim];
             _tieredTopKIdx = new int[topK];
         }
@@ -392,15 +387,44 @@ public sealed unsafe partial class Qwen35VulkanModel
                 bool ffnNormQ8Ready = ffnNormQuantized;
                 if (_tieredMoe)
                 {
+                    if (!ffnNormQ8Ready && _kQuantQ8_1 != null && _gQ8Q != null && _gQ8D != null && (dim & 31) == 0)
+                    {
+                        AddQuantQ8(_layerOps, gNorm, dim);
+                        ffnNormQ8Ready = true;
+                    }
                     _layerOps.Add(new Op { Name = "moe_host_cpu", TieredMoeLayer = l });
                 }
                 else
                 {
-                    long gateSlice = (long)F * GgufTypes.GetRowBytes(L.FfnGateExpsType, dim);
-                    long upSlice = (long)F * GgufTypes.GetRowBytes(L.FfnUpExpsType, dim);
+                    bool fusedGateUp = L.FfnGateUpExpsWeight != null && L.FfnGateExpsWeight == null;
+                    GgufType gateExpsT = fusedGateUp ? L.FfnGateUpExpsType : L.FfnGateExpsType;
+                    GgufType upExpsT = fusedGateUp ? L.FfnGateUpExpsType : L.FfnUpExpsType;
+                    long gateSlice = (long)F * GgufTypes.GetRowBytes(gateExpsT, dim);
+                    long upSlice = (long)F * GgufTypes.GetRowBytes(upExpsT, dim);
                     long downSlice = (long)dim * GgufTypes.GetRowBytes(L.FfnDownExpsType, F);
-                    var gateE = UploadMat(L.FfnGateExpsWeight, L.FfnGateExpsType, dim, E * F);
-                    var upE = UploadMat(L.FfnUpExpsWeight, L.FfnUpExpsType, dim, E * F);
+                    Mat gateE, upE;
+                    if (fusedGateUp)
+                    {
+                        byte[] gateSplit = new byte[(long)E * gateSlice];
+                        byte[] upSplit = new byte[(long)E * upSlice];
+                        long fusedStride = gateSlice + upSlice;
+                        fixed (byte* pG = gateSplit, pU = upSplit)
+                        {
+                            for (int ei = 0; ei < E; ei++)
+                            {
+                                byte* src = L.FfnGateUpExpsWeight + (long)ei * fusedStride;
+                                Buffer.MemoryCopy(src, pG + (long)ei * gateSlice, gateSlice, gateSlice);
+                                Buffer.MemoryCopy(src + gateSlice, pU + (long)ei * upSlice, upSlice, upSlice);
+                            }
+                            gateE = UploadMat(pG, gateExpsT, dim, E * F);
+                            upE = UploadMat(pU, upExpsT, dim, E * F);
+                        }
+                    }
+                    else
+                    {
+                        gateE = UploadMat(L.FfnGateExpsWeight, L.FfnGateExpsType, dim, E * F);
+                        upE = UploadMat(L.FfnUpExpsWeight, L.FfnUpExpsType, dim, E * F);
+                    }
                     var downE = UploadMat(L.FfnDownExpsWeight, L.FfnDownExpsType, F, E * dim);
                     meta.MoeGateExps = gateE;
                     meta.MoeUpExps = upE;
@@ -408,10 +432,10 @@ public sealed unsafe partial class Qwen35VulkanModel
                     meta.MoeGateSlice = gateSlice;
                     meta.MoeUpSlice = upSlice;
                     meta.MoeDownSlice = downSlice;
-                    bool useMoeQ8In = CanUseMoeQ8GuSwigluQ8Single(L.FfnGateExpsType, L.FfnUpExpsType, dim, F) ||
-                                      CanUseMoeQ8GateUpSwigluSingle(L.FfnGateExpsType, L.FfnUpExpsType, dim) ||
-                                      CanUseMoeQ8Single(L.FfnGateExpsType, dim) ||
-                                      CanUseMoeQ8Single(L.FfnUpExpsType, dim);
+                    bool useMoeQ8In = CanUseMoeQ8GuSwigluQ8Single(gateExpsT, upExpsT, dim, F) ||
+                                      CanUseMoeQ8GateUpSwigluSingle(gateExpsT, upExpsT, dim) ||
+                                      CanUseMoeQ8Single(gateExpsT, dim) ||
+                                      CanUseMoeQ8Single(upExpsT, dim);
                     if (!ffnNormQ8Ready && useMoeQ8In)
                     {
                         AddQuantQ8(_layerOps, gNorm, dim);
@@ -419,18 +443,18 @@ public sealed unsafe partial class Qwen35VulkanModel
                     }
 
                     bool moeActQuantized = false;
-                    var fusedGuQ8K = CanUseMoeQ8GuSwigluQ8Single(L.FfnGateExpsType, L.FfnUpExpsType, dim, F) && CanUseMoeQ8Single(downE.Type, F)
-                        ? _kMoeQ8GuSwigluQ8[QIdx(L.FfnGateExpsType)]
+                    var fusedGuQ8K = CanUseMoeQ8GuSwigluQ8Single(gateExpsT, upExpsT, dim, F) && CanUseMoeQ8Single(downE.Type, F)
+                        ? _kMoeQ8GuSwigluQ8[QIdx(gateExpsT)]
                         : null;
-                    var fusedQ8GuK = CanUseMoeQ8GateUpSwigluSingle(L.FfnGateExpsType, L.FfnUpExpsType, dim)
-                        ? _kMoeQ8GateUpSwiglu[QIdx(L.FfnGateExpsType)]
+                    var fusedQ8GuK = CanUseMoeQ8GateUpSwigluSingle(gateExpsT, upExpsT, dim)
+                        ? _kMoeQ8GateUpSwiglu[QIdx(gateExpsT)]
                         : null;
-                    var fusedGuK = (L.FfnGateExpsType == L.FfnUpExpsType) ? _kMoeGateUpSwiglu[QIdx(L.FfnGateExpsType)] : null;
+                    var fusedGuK = (gateExpsT == upExpsT) ? _kMoeGateUpSwiglu[QIdx(gateExpsT)] : null;
                     if (fusedGuQ8K != null && gateE.Buf != null && upE.Buf != null && _gMoeQ8Q != null && _gMoeQ8D != null)
                     {
                         _layerOps.Add(new Op
                         {
-                            Name = $"moe_q8_gu_swiglu_q8_{L.FfnGateExpsType} K{dim} N{F}",
+                            Name = $"moe_q8_gu_swiglu_q8_{gateExpsT} K{dim} N{F}",
                             K = fusedGuQ8K,
                             Set = _vk.MakeSet(fusedGuQ8K, gateE.Buf, upE.Buf, _gQ8Q!, _gQ8D!, _gMoeQ8Q, _gMoeQ8D, gIdx),
                             Push = new uint[] { (uint)dim, (uint)F, (uint)gateSlice },
@@ -444,7 +468,7 @@ public sealed unsafe partial class Qwen35VulkanModel
                         int rowGroups = (F + 3) / 4;
                         _layerOps.Add(new Op
                         {
-                            Name = $"moe_q8_gate_up_swiglu_{L.FfnGateExpsType} K{dim} N{F}",
+                            Name = $"moe_q8_gate_up_swiglu_{gateExpsT} K{dim} N{F}",
                             K = fusedQ8GuK,
                             Set = _vk.MakeSet(fusedQ8GuK, gateE.Buf, upE.Buf, _gQ8Q!, _gQ8D!, gAct, gIdx),
                             Push = new uint[] { (uint)dim, (uint)F, (uint)gateSlice },
@@ -457,7 +481,7 @@ public sealed unsafe partial class Qwen35VulkanModel
                         int rowGroups = (F + 3) / 4;
                         _layerOps.Add(new Op
                         {
-                            Name = $"moe_gate_up_swiglu_{L.FfnGateExpsType} K{dim} N{F}",
+                            Name = $"moe_gate_up_swiglu_{gateExpsT} K{dim} N{F}",
                             K = fusedGuK,
                             Set = _vk.MakeSet(fusedGuK, gateE.Buf, upE.Buf, gNorm, gAct, gIdx),
                             Push = new uint[] { (uint)dim, (uint)F, (uint)gateSlice },
@@ -725,6 +749,7 @@ public sealed unsafe partial class Qwen35VulkanModel
         {
             AddHcBroadcast(_embedOps, gX);
         }
+        InitTieredMoeResources();
         GlacierDiagnostics.LogInformation($"[Vulkan GPU] Model ready on {_ctx.DeviceName}: {_embedOps.Count + _layerOps.Count + _finalOps.Count} dispatches per token (staging={_ctx.PreferDeviceLocalStaging}, dp4a={_ctx.SupportsIntegerDotProduct}, sgShfl={_ctx.SupportsSubgroupShuffle}).");
         if (Environment.GetEnvironmentVariable("GLACIER_VK_PROFILE") == "1")
         {
@@ -745,58 +770,10 @@ public sealed unsafe partial class Qwen35VulkanModel
         {
             var lw = weights.Layers[l];
             if (lw == null || !lw.IsMoe) continue;
-            ulong perExp = (ulong)((long)F * GgufTypes.GetRowBytes(lw.FfnGateExpsType, dim) +
-                                   (long)F * GgufTypes.GetRowBytes(lw.FfnUpExpsType, dim) +
-                                   (long)dim * GgufTypes.GetRowBytes(lw.FfnDownExpsType, F));
+            ulong perExp = (ulong)TieredMoEMissSplitter.EstimateExpertByteSize(lw, dim, F);
             total += (ulong)E * perExp;
         }
         return total;
-    }
-
-    private void ExecuteTieredCpuMoe(int layerIdx)
-    {
-        var lw = _w.Layers[layerIdx];
-        int dim = _dim;
-        int topK = _tieredTopK;
-        int expertFfnDim = _tieredExpertFfnDim;
-        int numExperts = _w.ExpertCount;
-
-        fixed (float* pNormX = _tieredNormX!, pNormXSums = _tieredNormXSums!,
-               pGate = _tieredGateBuf!, pUp = _tieredUpBuf!, pAct = _tieredActBuf!,
-               pActSums = _tieredActSums!, pDownSingle = _tieredDownOutSingle!, pDownBatch = _tieredDownOutBatch!)
-        fixed (int* pIdx = _tieredTopKIdx!)
-        {
-            _gNormHost!.DownloadTo(pNormX, (long)dim * sizeof(float));
-            _gIdxHost!.DownloadTo(pIdx, (long)topK * sizeof(int));
-
-            if (lw.FfnGateExpsType == GgufType.Q4_K || lw.FfnUpExpsType == GgufType.Q4_K)
-                QuantKernels.ComputeBlockSums32(pNormX, pNormXSums, dim);
-
-            for (int k = 0; k < topK; k++)
-            {
-                float* dstK = pDownBatch + (long)k * dim;
-                new Span<float>(dstK, dim).Clear();
-                int expIdx = pIdx[k];
-                if ((uint)expIdx >= (uint)numExperts) continue;
-
-                Glacier.Inference.Engine.TieredMoEMissSplitter.ExecuteCpuSingleExpert(
-                    lw,
-                    expIdx,
-                    weight: 1.0f,
-                    pNormX,
-                    pNormXSums,
-                    dstK,
-                    dim,
-                    expertFfnDim,
-                    pGate,
-                    pUp,
-                    pAct,
-                    pActSums,
-                    pDownSingle);
-            }
-
-            _gDownOutHost!.UploadFrom(pDownBatch, (long)topK * dim * sizeof(float));
-        }
     }
 
     private void DispatchOp(Op op, int pos)
