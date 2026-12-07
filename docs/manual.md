@@ -87,6 +87,35 @@ await session.GenerateAsync("Summarize quicksort.", options, formatChat: true, a
 - Encoder-only `gemma-embedding2` models throw `NotSupportedException` in `InferenceSession` and should be loaded directly via `Glacier.Inference.Embedding.EmbeddingGemma2Model`.
 - Inspect detected hardware programmatically via `DeviceManager.GetDevices()`, `DeviceManager.GetNpuDevices()`, `DeviceManager.GetOptimalDevice()`, and `DeviceManager.ResolveDevice(query)`.
 
+### Decode-Time KV Eviction (`TriAttentionSidecar` & `TriAttentionEvictor`)
+
+Attach a calibrated pre-RoPE query center (`q_center`) and frequency-wise Mean Resultant Length (`r_freq`) sidecar (`GLTRIA01` v1 binary, JSON, or `triattention.*` GGUF metadata) to `KVCache` for decode-time slot eviction across `Fp32`, `Fp16`, `Fp8`, `Q8_0`, and `Q4_0`:
+
+```csharp
+var sidecar = TriAttentionSidecar.Load("model.triattention.bin"); // or FromGguf(gguf)
+var evictor = new TriAttentionEvictor(sidecar, new TriAttentionEvictionOptions
+{
+    SinkTokenCount = 4,
+    RecentWindowSize = 64,
+    ProtectedPrefixLength = 256, // Keeps PromptPrefixCache checkpoints intact
+    KeysArePostRope = true,
+    HeadAggregation = TriAttentionHeadAggregation.Max,
+    AutoEvictTargetSlots = 2048
+});
+kvCache.AttachTriAttention(evictor);
+```
+
+Supports full RoPE, partial RoPE (Qwen 3.5/3.6), decoupled MLA (DeepSeek), and pure NoPE norm-only layers (`RopeDim = 0`).
+
+### `O(1)` PromptLookup, Hybrid Drafting & `CsvSvdLmHead`
+
+- **`PromptLookupDraftProvider` & `HybridLookupMtpDraftProvider`:** `PromptLookupDraftProvider` maintains 4/3/2-gram LZ77 backward-linked hash chains (`15.50 ns` incremental lookup) with `SetStopTokens(...)` boundary guards. `HybridLookupMtpDraftProvider` (`HybridDraftRoute.PromptLookup` / `FallbackModel`) enforces a strict 4-gram cold-probe guard, unlocks 3-gram fallback on `LookupHitStreak >= 1`, and falls back to MTP, DFlash, or a detached draft model (`DraftVocabularySubset` `GDVB`/`STXSL16K` `O(1)` shortlist).
+- **`CsvSvdLmHead` (`STXCSV64` v1):** Exact Cauchy-Schwarz branch-and-bound output projection (`CsvSvdEvalResult`, `CsvSvdSelectionResult`) combining low-rank SVD projection (`_vr`, INT8 `W_tilde`) with FP16 orthogonal centroids, ceiling-rounded FP16 residual bounds (`FloatToHalfCeil`), a 256-bin histogram filter, and sparse exact refinement (`0.0` argmax error at `248K` vocab, `1.50x` faster than full `Q8_0` scan).
+
+### Native Strix Bridge (`Qwen4StrixNativeModel`)
+
+On Linux AMD Strix Point APUs, `Qwen4StrixNativeModel` (`Glacier.Inference.Gpu.Strix`) wraps `libglacier_strix.so` (`strix_load`, `strix_prefill`, `strix_step`, `strix_generate`) through NativeAOT `[LibraryImport]` P/Invoke configured by `StrixLoadOptions` (`ModelGgufPath`, `EngramGgufPath`, `MtpGgufPath`, `ShortlistPath`, `CsvSvdPath`, `UseMtp`, `UseCsvSvd`) and returning `StrixGenerationMetrics`.
+
 ---
 
 ## 3. CLI Command Reference
@@ -116,15 +145,17 @@ Usage: glacier-ai <command> [options]
 | :--- | :--- | :--- | :--- |
 | `--device, -d` | `nvidia-rtx-4060`, `amd-890m`, `cpu`, `0`, `auto` | `auto` | Target compute device |
 | `--engine` | `baremetal`, `directml`, `vulkan`, `cpu`, `auto` | `auto` | Compute backend selection |
-| `--kv-precision` | `auto`, `fp16`, `fp8`, `q8_0`, `q4_0`, `fp32` | `auto` | KV cache storage precision (`fp8` halves KV memory vs `fp16`) |
-| `--ctx, -c` | Integer (`2048`, `4096`, `8192`, ...) | `2048` | Maximum sequence length |
+| `--kv-precision` | `auto`, `fp16`, `fp8`, `q8_0`, `q4_0`, `fp32` | `auto` | KV cache storage precision (`KvCachePrecision.Auto` selects `Q8_0` above `16K` or tight RAM/VRAM on D3D12 hybrid QSA via `RamTieredQsaKvPool`; `fp8` halves KV memory vs `fp16`) |
+| `--ctx, -c` | Integer (`2048`, `4096`, `8192`, ...) | `2048` | Maximum sequence length (up to `524K–1M` on D3D12 QSA with `RamTieredQsaKvPool`) |
 | `--tokens, -n` | Integer | `512` (`run`) | Maximum generated tokens per turn |
 | `--split` | `<dev1>:<layers>,<dev2>:<layers>` or `auto` | None | Splits layers across accelerators |
 | `--lora` | `<[name=]path>` (repeatable on `serve`) | None | Attaches a LoRA adapter binary or adapter directory |
 | `--ple-io` | `auto`, `direct`, `mmap` | `auto` | Per-layer embedding transport mode |
 | `--host-arena-gib` | Float (`0` disables) | `auto` | Host-RAM expert arena cap in GiB |
-| `--tiered-moe` | Flag | Off | Forces D3D12 GPU + CPU host-RAM expert slot pooling |
-| `--speculative` | `off`, `lookup`, `mtp`, `dflash`, `adaptive` | `off` | Speculative draft verification mode ([topic manual](manual/speculative-decoding.md)) |
+| `--tiered-moe` | Flag (`--no-tiered-moe` disables) | Auto | Enables GPU VRAM expert slot caching + CPU overflow (`Qwen3HybridD3D12Model` on D3D12; `Qwen35VulkanModel.TieredMoe` on Vulkan) |
+| `--speculative` | `off`, `lookup`, `npu`, `mtp`, `dflash`, `adaptive` | Auto MTP if embedded | Speculative draft verification mode ([topic manual](manual/speculative-decoding.md)) |
+| `--draft-vocab` | `full`, `lang`, or `path.gdvb` | `full` | Draft vocabulary shortlist filter (`DraftVocabularySubset`) |
+| `--moe-tail-skip` | Integer | `0` (`exact`) | Minimum MoE expert rank for speculative tail skipping |
 | `--blocks` / `--batch-size, -b` | Integers (`serve`) | `-` / `16` | PagedAttention KV block count and continuous batch limit |
 | `--reasoning` | `auto`, `on`, `off` (`serve`) | `auto` | Sets default thinking/reasoning mode (`on`/`off` can also be overridden per request) |
 | `--max-think-tokens` | `auto`, `off`, `0`, `N` (`serve`) | `auto` | Caps `<think>` tokens and auto-closes reasoning tags |
@@ -221,13 +252,21 @@ print(llm.invoke("Summarize Amdahl's Law.").content)
 | `BlockTernary256` | 2.125 | 256 | 68 | 1.58-bit ternary weights (`-1, 0, +1`) |
 | `TRL1..TRL6` (`NariQ`) | 2.5–3.0 | Tile | — | Supported on `Qwen3.8` / `Qwen3.5` CUDA & Vulkan paths |
 
-### Estimating Required VRAM
+### Estimating Required VRAM & Long-Context `RamTieredQsaKvPool`
 
 Total device memory combines the weight footprint and the KV cache:
 
 $$\text{VRAM}_{\text{total}} = \text{FileSize}_{\text{weights}} + \left( 2 \times L \times H_{\text{kv}} \times D_{\text{head}} \times C \times B_{\text{prec}} \right)$$
 
 where $L$ is transformer layer count, $H_{\text{kv}}$ is KV head count, $D_{\text{head}}$ is head dimension, $C$ is context length (`--ctx`), and $B_{\text{prec}}$ is `2.0` bytes for `fp16` or `1.0` byte for `fp8`.
+
+For Qwen Sparse Attention (QSA) models on Direct3D 12 (`Qwen3HybridD3D12Model`), `--kv-precision auto` (`KvCachePrecision.Auto` -> `ResolveAutoKvPrecision`) switches to `Q8_0` above `16,384` tokens or under tight RAM/VRAM budgets, and `RamTieredQsaKvPool` pins QSA KV VRAM at a fixed footprint (`87.13 MiB` across `32K–1M` on RTX 4060 8 GB) by holding an `8,192`-token resident VRAM ring, `VirtualLock`-pinned `1,024`-token `Q8_0` host pages, and a `2,051`-cell sparse gather staging buffer.
+
+### Hosted MoE Slot Prewarming (`.gmoe.profile`), Chunk Grouping & Multi-GPU Guard
+
+- **D3D12 Chunk-Grouped Hosted MoE (`Qwen3HybridD3D12Model`):** `ExecuteHostedMoeBatchChunk` deduplicates routed experts per chunk across `(expert, token)` pairs, runs batched GPU GEMM and shared-expert projections alongside `QuantKernels.MatMulBatch` CPU SIMD overflow, and synchronizes twice per layer instead of `2 * chunkSize` times (`4.87x` isolated speedup on RTX 4060).
+- **`O(1)` `GpuResidentSlotManager` & `.gmoe.profile` Prewarming:** `_residentIndex` resolves expert slot lookups in `O(1)` (`55.5 ns/probe` across `3,200` slots), `WarmHostedMoeFromProfile` loads `<model>.gguf.gmoe.profile` via `ExpertRoutingProfile.TryLoad` at startup, and `ConfigurePeerOwnershipGuard` skips allocating peer-owned experts across `--split` GPUs.
+- **CPU SIMD Quant & Batched OS Prefetch:** `QuantKernels` uses branchless AVX-512/AVX2 widening (`VecDotF16`), bit-exact ternary dot (`VecDotTernary256`), `PackTMac2Bit`/`TMacVbmiGemv2Bit`, `VecDotQ2_K`, and 4-row `MatVecMulQ2_K`, while `MmapWeightBank.PrefetchRange` / `PrefetchBatch` prefetches up to 64 speculative experts in one `PrefetchVirtualMemory` / `madvise(MADV_WILLNEED)` syscall.
 
 ---
 
@@ -252,7 +291,12 @@ On Linux with Mesa RADV or proprietary Vulkan drivers (verify with `vulkaninfo -
 glacier-ai run "Qwen3.6-35B-A3B-UD-Q4_K_M.gguf" "Hello" --device amd-890m --engine vulkan --ctx 2048
 ```
 
-If a model contains tensor formats the Vulkan runner does not implement (such as `IQ4_XS`), Glacier logs the reason and runs on CPU SIMD. See [Vulkan Backend Notes](VULKAN_BACKEND.md) for weight conversion and BIOS UMA carve-out details.
+If a model contains tensor formats the Vulkan runner does not implement (such as `IQ4_XS`), Glacier logs the reason and runs on CPU SIMD. Key Vulkan runtime features and environment overrides include:
+
+- **`Qwen35VulkanModel.TieredMoe`:** Segments `DEVICE_LOCAL` VRAM expert slots (`256 MiB` slabs, `--tiered-moe`, `GLACIER_VK_TIERED_SLOTS`, `GLACIER_VK_TIERED_SLOT_BUDGET_MB`) via `WddmVramGuard` and `GpuResidentSlotManager`, overlapping async `_tieredCmdBuf`/`_tieredFence` GPU work with `Parallel.For` CPU overflow (`TieredMoEMissSplitter.ExecuteCpuSingleExpert`).
+- **`VkMegaArena`, `TreeWY` & `PrefixCache`:** `VulkanCompute` sub-allocates `<= 2 MiB` buffers from 16 MiB `VkMegaArena` slabs (`GLACIER_NO_VK_MEGA_ARENA=1` disables); `gdn_conv_tree_snap` / `gdn_tree_wy_verify` / `gdn_tree_wy_commit` provide zero-copy DeltaNet verify (`GLACIER_VK_TREE_WY=1` / `GLACIER_NO_VK_TREE_WY=1`); and `VulkanKvPrefixSlotCache` / `Qwen35VulkanModel.PrefixCache` (`IGpuPrefixCacheCapable`) preserve 4 LRU D2D prefix slots across side-requests.
+
+See [Vulkan Backend Notes](VULKAN_BACKEND.md) for weight conversion, shader pipeline details, and BIOS UMA carve-out measurements.
 
 ---
 

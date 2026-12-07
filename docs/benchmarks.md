@@ -117,19 +117,19 @@ Measured on Machine B (`NVIDIA GeForce RTX 4060 Laptop GPU` + `AMD Radeon(TM) 89
 - **Kept**: `VkMegaArena` 16 MiB slab sub-allocator (`<= 2 MiB` non-evictable allocations; dedicated allocations for LRU prefix slots to avoid slab leaks), Wave32 `qsa_flash_attn` + `qsa_flash_attn_f16`, pre-recorded secondary command buffers (`StepSegment` in `ForwardDeviceOnly` & `ForwardAndSampleDevice`), multi-slot D2D GPU prefix cache (`IGpuPrefixCacheCapable` across Vulkan/CUDA/D3D12 with 4 LRU slots), and auto-gated zero-copy `TreeWY` DeltaNet verify/commit.
 - **Dropped / Reverted**: Unused Vulkan `VK_KHR_buffer_device_address` (BDA) device/buffer address plumbing (`0` BDA shader callers in `Glacier.Inference`; reverted from `VulkanContext`, `VulkanDriver`, and `VulkanCompute`).
 
-### Tiered MoE & Long-Context `Q8_0` QSA KV Upgrades (`v1.12.0`, RTX 4060 Laptop 8 GB)
+### Tiered MoE (`Qwen35VulkanModel.TieredMoe`) & Long-Context `Q8_0` QSA KV (`RamTieredQsaKvPool`) Upgrades (`v1.12.0`, RTX 4060 Laptop 8 GB)
 
-Measured cleanly in isolation on Machine B (`NVIDIA GeForce RTX 4060 Laptop GPU`, `7.77 GiB` usable VRAM, `32 GB` system RAM, `.NET 10`):
+Measured cleanly in isolation on Machine B (`NVIDIA GeForce RTX 4060 Laptop GPU`, `7.77 GiB` usable VRAM, `32 GB` system RAM, `.NET 10`) covering `Qwen3HybridD3D12Model` chunk-grouped Hosted MoE, `O(1)` `GpuResidentSlotManager`, `Qwen35VulkanModel.TieredMoe` segmented VRAM expert slot caching, and `RamTieredQsaKvPool` (`VirtualLock` pinned `Q8_0` host pages + `8,192`-token resident VRAM ring + `2,051`-cell sparse gather staging):
 
 | Track & Benchmark | Before / Baseline | After / Tiered | Speedup / Outcome |
 | :--- | :---: | :---: | :---: |
 | **D3D12 Chunk-Grouped Hosted MoE** (`4L`, `dim=1024, F=512, E=64, topK=4, 64 slots, 64 tok`) | `190.84 ms` (`335.4 tok/s`, per-token syncs) | **`39.17 ms` (`1,633.9 tok/s`, `16` syncs)** | **`4.87x`** *(`maxDiff < 1e-2f`)* |
 | **O(1) `GpuResidentSlotManager` Probe** (`3,200` slots, `100k` probes) | Linear `O(N)` scan | **`5.55 ms` (`55.5 ns/probe`)** | `O(1)` `_residentIndex` |
-| **Vulkan `Qwen35VulkanModel` Tiered MoE** (`6L`, `dim=2048, F=512, Q4_K+Q6_K, E=64, topK=8`) | `slots=0` (`0%` hit): `180.09 pp / 108.60 tg` | `slots=320` (`90.9%` hit): **`406.63 pp / 212.31 tg`** | **`2.26x pp` / `1.95x tg`** *(`cos=1.000000`)* |
-| **RAM-Tiered `Q8_0` QSA KV (`32K`)** (`32Q x 2KV x 256`, `2,051` sel, `res=8192`) | Full-VRAM `Fp16`: `1.741 ms/L` | Tiered `Q8_0`: `2.319 ms/L` (`87.13 MiB` VRAM, `32.9 MiB` RAM) | **`3/3` needles**, `cos=0.999968` |
-| **RAM-Tiered `Q8_0` QSA KV (`128K`)** | Full-VRAM `Fp16`: `1.279 ms/L` | Tiered `Q8_0`: `1.980 ms/L` (`87.13 MiB` VRAM, `130.7 MiB` RAM) | **`3/3` needles**, `cos=0.999975` |
-| **RAM-Tiered `Q8_0` QSA KV (`524K`)** | Full-VRAM `Fp16`: **`OOM (>8 GB)`** | Tiered `Q8_0`: **`1.666 ms/L`** (`87.13 MiB` VRAM, `525.9 MiB` RAM) | **`3/3` needles**, `cos=0.999975` |
-| **RAM-Tiered `Q8_0` QSA KV (`1M`)** | Full-VRAM `Fp16`: **`OOM (>8 GB)`** | Tiered `Q8_0`: **`1.720 ms/L`** (`87.13 MiB` VRAM, `1,051.9 MiB` RAM) | **`3/3` needles**, `cos=0.999966` (`235.1x` VRAM saved) |
+| **Vulkan `Qwen35VulkanModel.TieredMoe`** (`6L`, `dim=2048, F=512, Q4_K+Q6_K, E=64, topK=8`) | `slots=0` (`0%` hit): `180.09 pp / 108.60 tg` | `slots=320` (`90.9%` hit): **`406.63 pp / 212.31 tg`** | **`2.26x pp` / `1.95x tg`** *(`cos=1.000000`)* |
+| **`RamTieredQsaKvPool` `Q8_0` QSA KV (`32K`)** (`32Q x 2KV x 256`, `2,051` sel, `res=8192`) | Full-VRAM `Fp16`: `1.741 ms/L` | Tiered `Q8_0`: `2.319 ms/L` (`87.13 MiB` VRAM, `32.9 MiB` RAM) | **`3/3` needles**, `cos=0.999968` |
+| **`RamTieredQsaKvPool` `Q8_0` QSA KV (`128K`)** | Full-VRAM `Fp16`: `1.279 ms/L` | Tiered `Q8_0`: `1.980 ms/L` (`87.13 MiB` VRAM, `130.7 MiB` RAM) | **`3/3` needles**, `cos=0.999975` |
+| **`RamTieredQsaKvPool` `Q8_0` QSA KV (`524K`)** | Full-VRAM `Fp16`: **`OOM (>8 GB)`** | Tiered `Q8_0`: **`1.666 ms/L`** (`87.13 MiB` VRAM, `525.9 MiB` RAM) | **`3/3` needles**, `cos=0.999975` |
+| **`RamTieredQsaKvPool` `Q8_0` QSA KV (`1M`)** | Full-VRAM `Fp16`: **`OOM (>8 GB)`** | Tiered `Q8_0`: **`1.720 ms/L`** (`87.13 MiB` VRAM, `1,051.9 MiB` RAM) | **`3/3` needles**, `cos=0.999966` (`235.1x` VRAM saved) |
 
 ---
 

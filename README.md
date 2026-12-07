@@ -66,8 +66,9 @@ glacier-ai serve "models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf" --port 11434 --
 
 - Targets Windows, Linux, and Android on `.NET 10`, with Native AOT support and zero external C++ runtime installers.
 - Automatically selects NVIDIA CUDA (`nvcuda.dll` / `libcuda.so.1`), Direct3D 12 (Windows), Vulkan 1.1/1.3, AMD HIP (`amdhip64.dll` / `/dev/kfd`), multi-GPU `--split`, or AVX-512 / AVX2 / ARM64 NEON CPU SIMD.
-- On Linux, `Qwen35VulkanModel` accelerates hybrid Qwen 3.5/3.6/3.8 models (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, and NariQ `TRL1..TRL6`) with FP16 KV caching, batched cooperative-matrix (WMMA) and Wave32 Q8 MoE prefill, GPU speculative MTP decoding, and segmented `DEVICE_LOCAL` VRAM expert slot caching (`TieredMoe`) with concurrent CPU SIMD overflow; unsupported tensor formats such as `IQ4_XS` log a clear reason and fall back to CPU execution.
+- On Linux, `Qwen35VulkanModel` accelerates hybrid Qwen 3.5/3.6/3.8 models (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, and NariQ `TRL1..TRL6`) with FP16 KV caching, batched cooperative-matrix (WMMA) and Wave32 Q8 MoE prefill, GPU speculative MTP decoding, and segmented `DEVICE_LOCAL` VRAM expert slot caching (`Qwen35VulkanModel.TieredMoe`) with concurrent CPU SIMD overflow; unsupported tensor formats such as `IQ4_XS` log a clear reason and fall back to CPU execution. For `Qwen4-35B-A3B` on AMD Strix Point APUs, `Qwen4StrixNativeModel` provides a NativeAOT `[LibraryImport]` P/Invoke bridge (`StrixLoadOptions`) to `libglacier_strix`.
 - On Windows Direct3D 12, `Qwen3HybridD3D12Model` pairs chunk-grouped Hosted MoE execution, `O(1)` `GpuResidentSlotManager` tracking, and RAM-tiered `Q8_0` QSA KV pooling (`RamTieredQsaKvPool` + VRAM/RAM-aware `KvCachePrecision.Auto`) to run `524K–1M` contexts inside `8 GB` VRAM GPUs.
+- On CPU and unmanaged KV caches, `TriAttentionSidecar` (`GLTRIA01` v1 / `triattention.*` GGUF metadata) and `TriAttentionEvictor` support cosine/pre-RoPE decode-time KV cache eviction across `Fp32`/`Fp16`/`Fp8`/`Q8_0`/`Q4_0`, alongside `CsvSvdLmHead` (`STXCSV64`) and `O(1)` `PromptLookupDraftProvider` + `HybridLookupMtpDraftProvider`.
 
 ## Benchmarks
 

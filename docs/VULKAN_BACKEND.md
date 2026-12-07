@@ -7,7 +7,7 @@ It is the primary GPU path on **Linux**, where Direct3D 12 does not exist, and a
 | | |
 | :--- | :--- |
 | Entry point | `InferenceSession` selects it automatically (non-Windows, hardware Vulkan device, hybrid-SSM model); `--engine vulkan` forces the engine choice |
-| Source | `src/Glacier.Inference/Gpu/Vulkan/` (`VulkanDriver.cs`, `VulkanContext.cs`, `VulkanRunnerBase.cs`, `TrellisVulkanRunner.cs`, `Qwen35VulkanModel.cs` + `.SingleToken.cs` / `.Batch.cs` / `.Verify.cs` / `.Mtp.cs` / `.Qwen4Exp.cs`) and `Shaders/*.spv` |
+| Source | `src/Glacier.Inference/Gpu/Vulkan/` (`VulkanDriver.cs`, `VulkanContext.cs`, `VulkanCompute.cs`, `VulkanKvPrefixSlotCache.cs`, `VulkanRunnerBase.cs`, `TrellisVulkanRunner.cs`, `Qwen35VulkanModel.cs` + `.SingleToken.cs` / `.Batch.cs` / `.Verify.cs` / `.Mtp.cs` / `.Qwen4Exp.cs` / `.PrefixCache.cs` / `.TieredMoe.cs`), `src/Glacier.Inference/Gpu/Strix/Qwen4StrixNativeModel.cs`, and `Shaders/*.spv` |
 | Tests | `tests/Glacier.Inference.Tests/VulkanKernelTests.cs` & `NariQGpuParityTests.cs` (skipped when no hardware Vulkan device is present) |
 | Windows | Windows keeps using Direct3D 12 or bare-metal CUDA by default; `--engine vulkan` runs the Vulkan runner on Windows GPUs too |
 
@@ -22,7 +22,14 @@ It is the primary GPU path on **Linux**, where Direct3D 12 does not exist, and a
   * Standard GGUF quants: `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0` across matrix projections, token embedding, and output head.
   * **NariQ Trellis (`TRL1..TRL6`)**: `Qwen3.8-27B-NariQ` (`2.5bpw` / `3.0bpw`) with `trellis_s16` folded into weight scaling, pre/post Sylvester (`H * H = I`) and Paley/Kronecker (`m in {1, 12, 20, 68}`) Hadamard rotations, `trellis_pin` / `trellis_pout` permutations, and 16-band mixed-bitrate LM heads (`output.band00..15` + `vocab_gather`). Token embeddings decode row-by-row on the CPU to save ~0.8 GB of VRAM.
   * Unsupported tensors (`IQ4_XS`, `Q2_K`, `Q3_K`, `F16`) are rejected **before GPU allocation**; the reason is logged and execution falls back to CPU.
-* **Implemented & tuned:** batched WMMA cooperative-matrix prefill (`Q8Wmma=6`, `MoeQ8Wmma=3` Wave32 Q8 MoE on RADV `STRIX1`), Prism Q8 WMMA/DP4A (`Q8_1` activation quantized `qmatvec_q8` / `qmatmat_wmma_q8` / `qmatmat_moe_wmma_q8`), `ShouldUseMoeQ8Dp4a` (`pCount >= 64u`), `HasCooperativeMatrixInt8Rdna3` RDNA2 guard on `trellis_gemm_cm`, WDDM flush cadence hardening and `_deviceLost` fail-fast on Vulkan `-4`, FP16 KV caching (with `GLACIER_FP32_KV=1` fallback override), GPU-side argmax/shortlist sampling (`VulkanDeviceSampler`), and multi-token GPU speculative verification (`VerifyBatch` + `Mtp`).
+* **Implemented & tuned (`v1.10.3` – `v1.12.0`):**
+  * **Batched prefill & Q8/WMMA kernels:** cooperative-matrix prefill (`Q8Wmma=6`, `MoeQ8Wmma=3` Wave32 Q8 MoE on RADV `STRIX1`), Prism Q8 WMMA/DP4A (`qmatvec_q8`, `qmatmat_wmma_q8`, `qmatmat_moe_wmma_q8`), `ShouldUseMoeQ8Dp4a` (`pCount >= 64u`), `HasCooperativeMatrixInt8Rdna3` RDNA2 guard on `trellis_gemm_cm`, Wave32 `qsa_flash_attn` / `qsa_flash_attn_f16` (`GLACIER_NO_VK_QSA_FLASH=1`), and WDDM flush cadence + `_deviceLost` fail-fast on Vulkan `-4`.
+  * **`VkMegaArena` 16 MiB slab sub-allocator (`VulkanCompute`):** Sub-allocates `<= 2 MiB` non-evictable buffers out of 16 MiB slabs (`GLACIER_NO_VK_MEGA_ARENA=1` disables), cutting `AllocStorm` latency `101.3x` on RTX 4060 and `12.0x` on Radeon 890M while keeping LRU prefix cache slots on dedicated allocations.
+  * **Pre-recorded secondary command buffers & `TreeWY` DeltaNet verify:** Pre-records layer segments (`GLACIER_NO_VK_PRERECORD=1` disables) for `1.13x` single-token `ForwardDeviceOnly` speedup on RTX 4060, and uses zero-copy `gdn_conv_tree_snap` / `gdn_tree_wy_verify` / `gdn_tree_wy_commit` (`GLACIER_VK_TREE_WY=1` / `GLACIER_NO_VK_TREE_WY=1`) to cut verify snapshot VRAM by `87.4%` (`6.28 -> 0.79 MiB`).
+  * **Multi-slot D2D GPU `PrefixCache` (`IGpuPrefixCacheCapable`):** `VulkanKvPrefixSlotCache` (on `Qwen2VulkanModel` / `Gemma4VulkanModel`) and `Qwen35VulkanModel.PrefixCache` maintain 4 LRU device-to-device (`vkCmdCopyBuffer`) KV + DeltaNet state slots (`2.65x`–`4.30x` faster prefix switching).
+  * **Tiered MoE VRAM expert slot cache (`Qwen35VulkanModel.TieredMoe`):** Pins attention, router, and shared experts on GPU while caching hot routed experts in `256 MiB` segmented `DEVICE_LOCAL` slabs sized via `WddmVramGuard` and `GpuResidentSlotManager` (`GLACIER_VK_TIERED_SLOTS`, `GLACIER_VK_TIERED_SLOT_BUDGET_MB`, `--tiered-moe`). Overlaps async `_tieredCmdBuf`/`_tieredFence` GPU dispatches with `Parallel.For` CPU SIMD overflow (`TieredMoEMissSplitter.ExecuteCpuSingleExpert`), achieving `2.26x` prefill (`180.09 -> 406.63 tok/s`) and `1.95x` decode (`108.60 -> 212.31 tok/s`) at `90.9%` hit rate on RTX 4060 (`cos=1.000000`).
+  * **Strix native C ABI bridge (`Qwen4StrixNativeModel`):** On Linux AMD Strix Point (`gfx1150`), `Qwen4StrixNativeModel` (`StrixLoadOptions`, `StrixGenerationMetrics`) wraps `libglacier_strix.so` (`strix_load`, `strix_prefill`, `strix_step`, `strix_generate`) via NativeAOT `[LibraryImport]` P/Invoke for `Qwen4-35B-A3B`.
+  * **Sampling & KV precision:** FP16 KV caching (`GLACIER_FP32_KV=1` override), GPU-side argmax/shortlist sampling (`VulkanDeviceSampler`), and multi-token GPU speculative verification (`VerifyBatch` + `Mtp`).
 * **Still unimplemented in `Qwen35VulkanModel`:** multi-GPU pipeline splitting across separate Vulkan devices.
 
 ## 2. How it works
@@ -49,7 +56,7 @@ flowchart LR
 | `trellis_gemv_splitk_dp4a.spv` / `trellis_gemv_splitk.spv` | 4-warp contiguous Split-K NariQ GEMV dispatched for `N <= 6144 && kt >= 64` |
 | `trellis_pre_rht_128.spv` / `trellis_post_rht_128.spv` / `trellis_pre_rht.spv` / `trellis_post_rht.spv` | Forward & inverse Hadamard rotations (`pre_128` and `post_128` use zero-barrier `GL_KHR_shader_subgroup_shuffle` intra-wave butterflies + 512 B shared memory; `pre` fuses `s16` scaling) |
 | `embed.comp`, `f32_matvec.comp`, `rmsnorm.comp`, `elementwise.comp` | Embedding gather, F32 mat-vec, RMSNorm, SwiGLU, residual add |
-| `gdn_conv.comp`, `gdn_l2.comp`, `gdn_rec.comp`, `attn_prep.comp`, `attn_decode.comp` | Gated DeltaNet state update + full softmax attention |
+| `gdn_conv.comp`, `gdn_l2.comp`, `gdn_rec.comp`, `gdn_conv_tree_snap.spv`, `gdn_tree_wy_verify.spv`, `gdn_tree_wy_commit.spv`, `attn_prep.comp`, `attn_decode.comp`, `qsa_flash_attn.spv`, `qsa_flash_attn_f16.spv` | Gated DeltaNet state update, zero-copy TreeWY speculative verify/commit, full attention, and Wave32 QSA FlashAttention |
 | `moe_topk.comp`, `moe_combine.comp`, `trellis_vocab_gather.spv` | Top-K MoE routing/combine and banded LM-head scatter |
 
 Notes that matter when changing kernels:
@@ -103,7 +110,7 @@ Isolated NariQ FFN microbenchmark (`5120 x 17408` / `17408 x 5120`, measured via
 * **AMD Radeon 890M Laptop:** `TRL2` **783.5 &mu;s** (`27.1 GB/s`) / Split-K `17408x5120` **689.3 &mu;s** (`30.8 GB/s`), `TRL3` **857.9 &mu;s** (`37.2 GB/s`)
 * **NVIDIA RTX 4060 Laptop (Vulkan):** `TRL2` **1,011.8 &mu;s** (`21.0 GB/s`), `TRL3` **1,020.4 &mu;s** (`31.2 GB/s`)
 
-Prompt processing is token-at-a-time (no batched prefill); llama.cpp reaches about 169 tok/s on `pp128`.
+On NariQ `TrellisVulkanRunner`, prompt processing is token-at-a-time (no batched prefill); `llama.cpp` reaches about `169 tok/s` on `pp128`. Standard `Qwen35VulkanModel` / `Qwen2VulkanModel` / `Gemma4VulkanModel` workloads use batched WMMA/DP4A prefill (`Section 4`).
 
 Isolated mat-vec bandwidth after tuning (K=2048, N=32768, random weights, correctness-checked against the CPU):
 Q4_K 78 GB/s, Q5_K 90 GB/s, Q6_K 81 GB/s, Q8_0 87 GB/s.
