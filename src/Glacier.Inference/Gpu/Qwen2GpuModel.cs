@@ -180,6 +180,10 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     private IntPtr _eventKDone;
     private IntPtr _eventVDone;
     private IntPtr _dPos;
+    private IntPtr _hPosPinned;
+    private IntPtr _hBestTokenPinned;
+    private bool _fusedArgmaxReady;
+    private CudaDeviceSampler? _deviceSampler;
     private IntPtr _graphExecLogits;
     private IntPtr _graphExecNoLogits;
     private bool _graphDisabled;
@@ -626,6 +630,8 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
                 }
                 CuDriver.MemHostAlloc(out _hXPinned, (nuint)(_dim * sizeof(float)), 0);
             }
+            CuDriver.MemHostAlloc(out _hPosPinned, (nuint)sizeof(int), 0);
+            CuDriver.MemHostAlloc(out _hBestTokenPinned, (nuint)sizeof(int), 0);
 
             // 5. Upload model weights into GPU VRAM
             double modelGb = (double)new FileInfo(weights.Gguf.FilePath).Length / (1024 * 1024 * 1024);
@@ -795,6 +801,7 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     {
         if (_disposed) return;
         if (_gpu != null || _module != IntPtr.Zero || _hXPinned != IntPtr.Zero ||
+            _hPosPinned != IntPtr.Zero || _hBestTokenPinned != IntPtr.Zero || _deviceSampler != null ||
             _eventNormDone != IntPtr.Zero || _eventKDone != IntPtr.Zero || _eventVDone != IntPtr.Zero ||
             _streamMain != IntPtr.Zero || _streamK != IntPtr.Zero || _streamV != IntPtr.Zero ||
             _graphExecLogits != IntPtr.Zero || _graphExecNoLogits != IntPtr.Zero)
@@ -913,6 +920,18 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
                 CuDriver.MemFreeHost(_hXPinned);
                 _hXPinned = IntPtr.Zero;
             }
+            if (_hPosPinned != IntPtr.Zero)
+            {
+                CuDriver.MemFreeHost(_hPosPinned);
+                _hPosPinned = IntPtr.Zero;
+            }
+            if (_hBestTokenPinned != IntPtr.Zero)
+            {
+                CuDriver.MemFreeHost(_hBestTokenPinned);
+                _hBestTokenPinned = IntPtr.Zero;
+            }
+            _deviceSampler?.Dispose();
+            _deviceSampler = null;
 
             if (_module != IntPtr.Zero)
             {

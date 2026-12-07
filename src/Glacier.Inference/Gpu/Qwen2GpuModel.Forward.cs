@@ -350,6 +350,7 @@ public sealed unsafe partial class Qwen2GpuModel
 
     private void LaunchLmHeadAndScale(IntPtr dXSrc, IntPtr stream = default)
     {
+        _fusedArgmaxReady = false;
         if (CanUseQ8Gemv(_weights.OutType, _dim))
         {
             LaunchRmsNormQ8_1(dXSrc, _dOutNormWeight, _dNormX, _dim, _weights.RmsNormEps, stream);
@@ -394,6 +395,7 @@ public sealed unsafe partial class Qwen2GpuModel
             ValidateTokenId(token, nameof(token));
 
         _gpu.MakeCurrent();
+        _fusedArgmaxReady = false;
 
         // 1. Input activation: either extract embedding or copy incoming hidden vector onto _streamMain
         if (StartLayer == 0)
@@ -406,10 +408,19 @@ public sealed unsafe partial class Qwen2GpuModel
             }
             else
             {
-                fixed (float* pX = _hX)
+                if (_hXPinned != IntPtr.Zero)
                 {
+                    float* pX = (float*)_hXPinned;
                     ExtractScaledEmbedding(token, pX);
-                    CuDriver.Check(CuDriver.MemcpyHtoDAsync(_dX, (IntPtr)pX, (nuint)(_dim * sizeof(float)), _streamMain), "MemcpyHtoDAsync(emb)");
+                    CuDriver.Check(CuDriver.MemcpyHtoDAsync(_dX, _hXPinned, (nuint)(_dim * sizeof(float)), _streamMain), "MemcpyHtoDAsync(emb)");
+                }
+                else
+                {
+                    fixed (float* pX = _hX)
+                    {
+                        ExtractScaledEmbedding(token, pX);
+                        CuDriver.Check(CuDriver.MemcpyHtoDAsync(_dX, (IntPtr)pX, (nuint)(_dim * sizeof(float)), _streamMain), "MemcpyHtoDAsync(emb)");
+                    }
                 }
 
                 if (_dEmbdCache != IntPtr.Zero && _embdTokenToSlot != null && _embdCacheTokens != null)
@@ -440,15 +451,31 @@ public sealed unsafe partial class Qwen2GpuModel
         }
 
         // Upload 4-byte decode position into device _dPos so the captured CUDA Graph replays identically for every pos!
-        int posLocal = pos;
-        CuDriver.Check(CuDriver.MemcpyHtoDAsync(_dPos, (IntPtr)(&posLocal), sizeof(int), _streamMain), "MemcpyHtoDAsync(pos)");
+        if (_hPosPinned != IntPtr.Zero)
+        {
+            *(int*)_hPosPinned = pos;
+            CuDriver.Check(CuDriver.MemcpyHtoDAsync(_dPos, _hPosPinned, sizeof(int), _streamMain), "MemcpyHtoDAsync(pos)");
+        }
+        else
+        {
+            int posLocal = pos;
+            CuDriver.Check(CuDriver.MemcpyHtoDAsync(_dPos, (IntPtr)(&posLocal), sizeof(int), _streamMain), "MemcpyHtoDAsync(pos)");
+        }
 
-        // 2. Execute all transformer layers (+ optional LM head) via single CUDA Graph replay (or direct fallback)
+        // 2. Execute all transformer layers (+ optional LM head + fused greedy argmax) via single CUDA Graph replay
         bool wantHead = IsLastStage && computeLogits;
         IntPtr graphExec = EnsureDecodeGraph(wantHead);
         if (graphExec != IntPtr.Zero)
         {
             CuDriver.Check(CuDriver.GraphLaunch(graphExec, _streamMain), "cuGraphLaunch(qwen2)");
+            if (wantHead)
+            {
+                _fusedArgmaxReady = true;
+                if (logits.IsEmpty && _hBestTokenPinned != IntPtr.Zero && !_graphCapturesArgmaxDtoH)
+                {
+                    CuDriver.Check(CuDriver.MemcpyDtoHAsync(_hBestTokenPinned, _dBestToken, (nuint)sizeof(int), _streamMain), "MemcpyDtoHAsync(bestToken)");
+                }
+            }
         }
         else
         {
@@ -524,6 +551,8 @@ public sealed unsafe partial class Qwen2GpuModel
         }
     }
 
+    private bool _graphCapturesArgmaxDtoH;
+
     private IntPtr EnsureDecodeGraph(bool wantHead)
     {
         if (_graphDisabled) return IntPtr.Zero;
@@ -539,6 +568,28 @@ public sealed unsafe partial class Qwen2GpuModel
             CuDriver.Check(CuDriver.StreamBeginCapture(_streamMain, 0), "cuStreamBeginCapture(qwen2)");
             capturing = true;
             EnqueueDecodeForward(wantHead, _streamMain);
+            if (wantHead)
+            {
+                IntPtr dLogits = _dLogits, dBestToken = _dBestToken, dBestLogit = _dBestLogit;
+                int vocabSize = _weights.VocabSize;
+                void** pArgs = stackalloc void*[4];
+                pArgs[0] = &dLogits;
+                pArgs[1] = &vocabSize;
+                pArgs[2] = &dBestToken;
+                pArgs[3] = &dBestLogit;
+                CuDriver.Check(CuDriver.LaunchKernel(
+                    _fnArgmax,
+                    1, 1, 1,
+                    512, 1, 1,
+                    0, _streamMain,
+                    (IntPtr)pArgs,
+                    IntPtr.Zero), "LaunchKernel(argmax_graph)");
+                if (_hBestTokenPinned != IntPtr.Zero)
+                {
+                    CuDriver.Check(CuDriver.MemcpyDtoHAsync(_hBestTokenPinned, _dBestToken, (nuint)sizeof(int), _streamMain), "MemcpyDtoHAsync(bestToken_graph)");
+                    _graphCapturesArgmaxDtoH = true;
+                }
+            }
             CuDriver.Check(CuDriver.StreamEndCapture(_streamMain, out IntPtr graph), "cuStreamEndCapture(qwen2)");
             capturing = false;
             try
@@ -709,6 +760,16 @@ public sealed unsafe partial class Qwen2GpuModel
     {
         _gpu.MakeCurrent();
 
+        if ((repetitionPenalty == 1.0f || recentTokens.IsEmpty) && _fusedArgmaxReady && _hBestTokenPinned != IntPtr.Zero)
+        {
+            if (!_graphCapturesArgmaxDtoH)
+            {
+                CuDriver.Check(CuDriver.MemcpyDtoHAsync(_hBestTokenPinned, _dBestToken, (nuint)sizeof(int), _streamMain), "MemcpyDtoHAsync(bestToken)");
+            }
+            CuDriver.Check(CuDriver.StreamSynchronize(_streamMain), "StreamSynchronize(SampleGreedyFused)");
+            return *(int*)_hBestTokenPinned;
+        }
+
         IntPtr dLogits = _dLogits;
         IntPtr dBestToken = _dBestToken;
         IntPtr dBestLogit = _dBestLogit;
@@ -778,6 +839,12 @@ public sealed unsafe partial class Qwen2GpuModel
             (IntPtr)pArgs,
             IntPtr.Zero), "LaunchKernel(argmax)");
 
+        if (_hBestTokenPinned != IntPtr.Zero)
+        {
+            CuDriver.Check(CuDriver.MemcpyDtoHAsync(_hBestTokenPinned, dBestToken, (nuint)sizeof(int), _streamMain), "MemcpyDtoHAsync(bestToken)");
+            CuDriver.Check(CuDriver.StreamSynchronize(_streamMain), "StreamSynchronize(SampleGreedy)");
+            return *(int*)_hBestTokenPinned;
+        }
         int bestToken = 0;
         CuDriver.Check(CuDriver.MemcpyDtoHAsync((IntPtr)(&bestToken), dBestToken, (nuint)sizeof(int), _streamMain), "MemcpyDtoHAsync(bestToken)");
         CuDriver.Check(CuDriver.StreamSynchronize(_streamMain), "StreamSynchronize(SampleGreedy)");
@@ -785,7 +852,7 @@ public sealed unsafe partial class Qwen2GpuModel
     }
 
     /// <summary>
-    /// Samples next token with support for greedy GPU reduction and CPU temperature / top-P sampling.
+    /// Samples next token with support for greedy GPU reduction and GPU shortlist / CPU sampling.
     /// </summary>
     public int SampleToken(Sampling.SamplingOptions options, ReadOnlySpan<int> recentTokens = default)
     {
@@ -794,6 +861,12 @@ public sealed unsafe partial class Qwen2GpuModel
         if (options.Temperature <= 0.001f || options.TopK == 1)
         {
             return SampleGreedy(recentTokens, options.RepetitionPenalty);
+        }
+
+        if (Environment.GetEnvironmentVariable("GLACIER_NO_DEVICE_SAMPLING") != "1")
+        {
+            _deviceSampler ??= new CudaDeviceSampler(_gpu, _module, _streamMain);
+            return _deviceSampler.SampleToken(_dLogits, _weights.VocabSize, options, recentTokens, _sampler);
         }
 
         _hostLogits ??= new float[_weights.VocabSize];
@@ -813,6 +886,7 @@ public sealed unsafe partial class Qwen2GpuModel
         Span<float> logits,
         bool computeLogits)
     {
+        _fusedArgmaxReady = false;
         int batchSize = !chunkTokens.IsEmpty ? chunkTokens.Length : (inputXBatch.Length / _dim);
         int qDim = _nHeads * _headDim;
         int kvDim = _nHeadsKv * _headDim;

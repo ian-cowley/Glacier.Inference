@@ -36,6 +36,11 @@ public static unsafe partial class QuantKernels
             TrellisKernels.MatVecMul(trellis, x, y);
             return;
         }
+        if (RepackedWeightRegistry.HasEntries && RepackedWeightRegistry.TryGet(weightData, out var repacked) && repacked != null)
+        {
+            RepackedWeightKernels.MatVecMul(repacked, x, y);
+            return;
+        }
 
         Debug.Assert(nCols > 0 && (type is GgufType.F32 or GgufType.F16 or GgufType.BF16 || nCols % 32 == 0), $"Matrix columns ({nCols}) must be a positive multiple of 32 for quantized SIMD dispatch.");
         int rowBytes = (int)GgufTypes.GetRowBytes(type, nCols);
@@ -175,6 +180,11 @@ public static unsafe partial class QuantKernels
             if (!TrellisWeightRegistry.TryGet(weightData, out var trellis) || trellis == null)
                 throw new InvalidOperationException($"NariQ trellis weight ({type}) was not registered in TrellisWeightRegistry.");
             TrellisKernels.MatMulBatch(trellis, xBatch, yBatch, batchSize);
+            return;
+        }
+        if (RepackedWeightRegistry.HasEntries && RepackedWeightRegistry.TryGet(weightData, out var repacked) && repacked != null)
+        {
+            RepackedWeightKernels.MatMulBatch(repacked, xBatch, yBatch, batchSize);
             return;
         }
 

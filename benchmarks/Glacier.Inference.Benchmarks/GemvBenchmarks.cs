@@ -17,7 +17,10 @@ public unsafe class GemvBenchmarks : IDisposable
     public int Dim { get; set; }
 
     private byte[] _weightQ4K = null!;
+    private byte[] _weightQ6K = null!;
     private byte[] _weightQ80 = null!;
+    private RepackedWeightBuffer? _repackedQ80;
+    private RepackedWeightBuffer? _repackedQ4K;
     private byte[] _weightTrl2 = null!;
     private byte[] _weightTrl3 = null!;
     private Half[] _trlS16 = null!;
@@ -49,9 +52,19 @@ public unsafe class GemvBenchmarks : IDisposable
         _weightQ4K = new byte[Dim * rowBytesQ4K];
         for (int i = 0; i < _weightQ4K.Length; i++) _weightQ4K[i] = (byte)(i & 0xFF);
 
+        int rowBytesQ6K = (int)GgufTypes.GetRowBytes(GgufType.Q6_K, Dim);
+        _weightQ6K = new byte[Dim * rowBytesQ6K];
+        for (int i = 0; i < _weightQ6K.Length; i++) _weightQ6K[i] = (byte)((i * 31) & 0xFF);
+
         int rowBytesQ80 = (int)GgufTypes.GetRowBytes(GgufType.Q8_0, Dim);
         _weightQ80 = new byte[Dim * rowBytesQ80];
         for (int i = 0; i < _weightQ80.Length; i++) _weightQ80[i] = (byte)(i & 0x7F);
+
+        fixed (byte* pQ80 = _weightQ80, pQ4K = _weightQ4K)
+        {
+            _repackedQ80 = RepackedWeightKernels.TryRepack(GgufType.Q8_0, pQ80, Dim, Dim, register: false);
+            _repackedQ4K = RepackedWeightKernels.TryRepack(GgufType.Q4_K, pQ4K, Dim, Dim, register: false);
+        }
 
         int kTiles = Dim / 16;
         int nTiles = Dim / 16;
@@ -136,12 +149,42 @@ public unsafe class GemvBenchmarks : IDisposable
     }
 
     [Benchmark]
+    public void MatVecMul_Q6_K()
+    {
+        fixed (byte* pW = _weightQ6K)
+        fixed (float* pX = _x, pY = _y)
+        {
+            QuantKernels.MatVecMul(GgufType.Q6_K, pW, pX, pY, Dim, Dim);
+        }
+    }
+
+    [Benchmark]
     public void MatVecMul_Q8_0()
     {
         fixed (byte* pW = _weightQ80)
         fixed (float* pX = _x, pY = _y)
         {
             QuantKernels.MatVecMul(GgufType.Q8_0, pW, pX, pY, Dim, Dim);
+        }
+    }
+
+    [Benchmark]
+    public void MatVecMul_Q8_0_R4()
+    {
+        if (_repackedQ80 is null) return;
+        fixed (float* pX = _x, pY = _y)
+        {
+            RepackedWeightKernels.MatVecMul(_repackedQ80, pX, pY);
+        }
+    }
+
+    [Benchmark]
+    public void MatVecMul_Q4_K_R4()
+    {
+        if (_repackedQ4K is null) return;
+        fixed (float* pX = _x, pY = _y)
+        {
+            RepackedWeightKernels.MatVecMul(_repackedQ4K, pX, pY);
         }
     }
 
@@ -167,6 +210,8 @@ public unsafe class GemvBenchmarks : IDisposable
 
     public void Dispose()
     {
+        _repackedQ80?.Dispose();
+        _repackedQ4K?.Dispose();
         if (_trl2Handle.IsAllocated) _trl2Handle.Free();
         if (_trl3Handle.IsAllocated) _trl3Handle.Free();
         if (_trlS16Handle.IsAllocated) _trlS16Handle.Free();

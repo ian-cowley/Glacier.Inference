@@ -482,6 +482,13 @@ public static unsafe partial class QuantKernels
 
             for (int i = 0; i < nb; i++)
             {
+                if (Sse.IsSupported && i + 2 < nb)
+                {
+                    Sse.Prefetch0(r0 + i + 2);
+                    Sse.Prefetch0(r1 + i + 2);
+                    Sse.Prefetch0(r2 + i + 2);
+                    Sse.Prefetch0(r3 + i + 2);
+                }
                 float d0 = (float)r0[i].Delta, dn0 = (float)r0[i].DeltaMin;
                 float d1 = (float)r1[i].Delta, dn1 = (float)r1[i].DeltaMin;
                 float d2 = (float)r2[i].Delta, dn2 = (float)r2[i].DeltaMin;
@@ -795,6 +802,13 @@ public static unsafe partial class QuantKernels
 
         for (int i = 0; i < nb; i++)
         {
+            if (Sse.IsSupported && i + 1 < nb)
+            {
+                byte* p0n = (byte*)(r0 + i + 1); Sse.Prefetch0(p0n); Sse.Prefetch0(p0n + 64); Sse.Prefetch0(p0n + 128);
+                byte* p1n = (byte*)(r1 + i + 1); Sse.Prefetch0(p1n); Sse.Prefetch0(p1n + 64); Sse.Prefetch0(p1n + 128);
+                byte* p2n = (byte*)(r2 + i + 1); Sse.Prefetch0(p2n); Sse.Prefetch0(p2n + 64); Sse.Prefetch0(p2n + 128);
+                byte* p3n = (byte*)(r3 + i + 1); Sse.Prefetch0(p3n); Sse.Prefetch0(p3n + 64); Sse.Prefetch0(p3n + 128);
+            }
             float d0 = (float)r0[i].Delta, d1 = (float)r1[i].Delta, d2 = (float)r2[i].Delta, d3 = (float)r3[i].Delta;
             BlockQ8Act64* qBlk = qx + (i << 2);
 

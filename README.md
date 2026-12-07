@@ -97,6 +97,7 @@ Runtime highlights (`Machine B` RTX 4060 + Radeon 890M, [benchmarks.md](docs/ben
   - **D3D12 Chunk-Grouped Hosted MoE** (`Qwen3HybridD3D12Model`): `4.87x` prefill speedup (`335.4 -> 1,633.9 tok/s`, reducing per-token syncs from `2*chunkSize` to `2`/layer), `O(1)` 3,200-slot lookup (`55.5 ns/probe`), `.gmoe.profile` prewarming, and lock-free multi-GPU disjoint peer guard.
   - **RAM-Tiered `Q8_0` QSA KV Pool (`RamTieredQsaKvPool`)**: Pins QSA VRAM to **`87.13 MiB`** across `32K–1M` context (`235.1x` savings vs `20.00 GiB` FP16 at `1M`), passing `3/3` needles at `524K` (`1.666 ms/layer`) and `1M` (`1.720 ms/layer`, `cos >= 0.999966`) on 8 GB VRAM where Full-VRAM FP16 OOMs.
   - **Vulkan VRAM Expert Slot Cache (`Qwen35VulkanModel.TieredMoe`)**: Async `_tieredCmdBuf`/`_tieredFence` + `Parallel.For` CPU overflow delivers **`2.26x` prefill** (`180.09 -> 406.63 tok/s`) and **`1.95x` decode** (`108.60 -> 212.31 tok/s`) at `90.9%` hit rate (`cos=1.000000`).
+- **CPU `R4` Repacking, Streaming Prefetch & CUDA Host-Loop Fusion**: Opt-in `GLACIER_CPU_REPACK=1` (`RepackedWeightKernels`) converts `Q8_0` (`0%` size overhead) and `Q4_K` (`+2.7%` size overhead) dense CPU matrices into 64B-aligned 4-row-interleaved strips (`+18.7%–35.2%` on `Q8_0`, `+11.9%–23.5%` on `Q4_K` Cold-DRAM), paired with `Sse.Prefetch0` in `VecDot4RowsQ4_K_Q8`/`VecDot4RowsQ6_K_Q8` (`+14%–25%` Cold-DRAM on `Q6_K`). On CUDA, `Qwen2GpuModel` captures `argmax_kernel` + pinned 4B D2H inside `_graphExecLogits` (`0.0003 ms/call` greedy) and pairs with pinned async `CudaDeviceSampler` shortlist transfers (`-16% to -28%` vs 608 KB logits copy+sample on `151,936` vocab), alongside pinned host staging in `Qwen35CudaModel.ForwardCore`.
 
 ### CPU Microbenchmarks (Ryzen AI 9 HX 370, .NET 10.0.15, Dim = 3584)
 
@@ -106,8 +107,11 @@ Runtime highlights (`Machine B` RTX 4060 + Radeon 890M, [benchmarks.md](docs/ben
 | `VecDotQ8_0` | `353.6 ns` | `0 B` | Quantized `Q8_0` dot product |
 | `VecDotQ4_K` | `425.2 ns` | `0 B` | Quantized `Q4_K` dot product |
 | `VecDotF16` | `505.1 ns` | `0 B` | **9.3x** faster via bit-exact AVX-512 widening |
-| `MatVecMul_Q8_0` | `245.5 us` | `5.32 KB` | `3584×3584` multithreaded CPU GEMV |
-| `MatVecMul_Q4_K` | `284.3 us` | `5.54 KB` | `3584×3584` multithreaded CPU GEMV |
+| `MatVecMul_Q8_0` | `194.3 us` | `0 B` | `3584×3584` multithreaded CPU GEMV (stock layout) |
+| `MatVecMul_Q8_0_R4` | `124.4 us` | `0 B` | `3584×3584` 64B-aligned 4-row-interleaved (`GLACIER_CPU_REPACK=1`, **1.56x**) |
+| `MatVecMul_Q4_K` | `121.6 us` | `0 B` | `3584×3584` multithreaded CPU GEMV (with `Sse.Prefetch0`) |
+| `MatVecMul_Q4_K_R4` | `101.5 us` | `0 B` | `3584×3584` 64B-aligned 4-row-interleaved (`GLACIER_CPU_REPACK=1`, **1.20x**) |
+| `MatVecMul_Q6_K` | `164.5 us` | `0 B` | `3584×3584` multithreaded CPU GEMV (`Sse.Prefetch0` `+14%–25%` Cold-DRAM) |
 | `VecDot_Ternary256_3584` | `224.1 ns` | `0 B` | **9.3x** faster via AVX-512 bit-exact ternary dot (`2.093 us -> 224.1 ns`) |
 | `MatVecMul_Q2_K_New_512x3072` | `68.50 us` | `0 B` | 4-row parallel AVX-512 Q2_K (`MatVecMul_Q2_K_512x3584`: `263.25 -> 93.18 us`, **2.83x**) |
 | `PromptLookup_128K_IncrementalO1` | `15.50 ns` | `0 B` | O(1) LZ77 hash-chain lookup (128K history miss: `590.62 -> 7.075 us`, **83.5x**) |

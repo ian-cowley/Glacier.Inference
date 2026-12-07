@@ -21,6 +21,7 @@ internal sealed unsafe class CudaDeviceSampler : IDisposable
     private readonly List<IntPtr> _allocs = new();
     private readonly int[] _uniqueBuf = new int[MaxRecent];
     private readonly IntPtr _dRecent, _dBestIds, _dBestVals, _dHdr, _dCandIds, _dCandVals;
+    private readonly IntPtr _hRecentPinned, _hBestIdsPinned, _hHdrPinned;
     private bool _disposed;
 
     public CudaDeviceSampler(GpuContext ctx, IntPtr module, IntPtr stream)
@@ -43,6 +44,13 @@ internal sealed unsafe class CudaDeviceSampler : IDisposable
         _dHdr = Alloc(2 * sizeof(uint));
         _dCandIds = Alloc(MaxCand * sizeof(int));
         _dCandVals = Alloc(MaxCand * sizeof(float));
+
+        if (_ctx.MemHostAlloc(out _hRecentPinned, (nuint)(MaxRecent * sizeof(int)), 0) != 0)
+            _hRecentPinned = IntPtr.Zero;
+        if (_ctx.MemHostAlloc(out _hBestIdsPinned, (nuint)(MaxSlots * sizeof(int)), 0) != 0)
+            _hBestIdsPinned = IntPtr.Zero;
+        if (_ctx.MemHostAlloc(out _hHdrPinned, (nuint)(2 * sizeof(uint)), 0) != 0)
+            _hHdrPinned = IntPtr.Zero;
     }
 
     private IntPtr Alloc(long bytes)
@@ -76,9 +84,17 @@ internal sealed unsafe class CudaDeviceSampler : IDisposable
         IntPtr* a = stackalloc IntPtr[8];
         if (effectivePenalty != 1.0f && repCount > 0)
         {
-            fixed (int* pUnique = _uniqueBuf)
+            if (_hRecentPinned != IntPtr.Zero)
             {
-                _ctx.Check(_ctx.MemcpyHtoDAsync(_dRecent, (IntPtr)pUnique, (nuint)(repCount * sizeof(int)), _stream), "HtoD(rep_recent)");
+                _uniqueBuf.AsSpan(0, repCount).CopyTo(new Span<int>((int*)_hRecentPinned, repCount));
+                _ctx.Check(_ctx.MemcpyHtoDAsync(_dRecent, _hRecentPinned, (nuint)(repCount * sizeof(int)), _stream), "HtoD(rep_recent)");
+            }
+            else
+            {
+                fixed (int* pUnique = _uniqueBuf)
+                {
+                    _ctx.Check(_ctx.MemcpyHtoDAsync(_dRecent, (IntPtr)pUnique, (nuint)(repCount * sizeof(int)), _stream), "HtoD(rep_recent)");
+                }
             }
             IntPtr logitsP = dLogits, recP = _dRecent;
             int cnt = repCount, vs = vocabSize;
@@ -97,6 +113,12 @@ internal sealed unsafe class CudaDeviceSampler : IDisposable
         bool isGreedy = options.Temperature <= Sampler.GreedyTemperatureThreshold || options.TopK == 1;
         if (isGreedy)
         {
+            if (_hBestIdsPinned != IntPtr.Zero)
+            {
+                _ctx.Check(_ctx.MemcpyDtoHAsync(_hBestIdsPinned, _dBestIds, sizeof(int), _stream), "DtoHAsync(best_tok)");
+                _ctx.Check(_ctx.StreamSynchronize(_stream), "sync(argmax)");
+                return *(int*)_hBestIdsPinned;
+            }
             int bestToken = 0;
             _ctx.Check(_ctx.StreamSynchronize(_stream), "sync(argmax)");
             _ctx.Check(_ctx.MemcpyDtoH((IntPtr)(&bestToken), _dBestIds, sizeof(int)), "DtoH(best_tok)");
@@ -104,7 +126,15 @@ internal sealed unsafe class CudaDeviceSampler : IDisposable
         }
 
         ulong zeroHdr = 0UL;
-        _ctx.Check(_ctx.MemcpyHtoDAsync(_dHdr, (IntPtr)(&zeroHdr), 2 * sizeof(uint), _stream), "HtoD(shortlist_hdr_zero)");
+        if (_hHdrPinned != IntPtr.Zero)
+        {
+            *(ulong*)_hHdrPinned = 0UL;
+            _ctx.Check(_ctx.MemcpyHtoDAsync(_dHdr, _hHdrPinned, 2 * sizeof(uint), _stream), "HtoD(shortlist_hdr_zero)");
+        }
+        else
+        {
+            _ctx.Check(_ctx.MemcpyHtoDAsync(_dHdr, (IntPtr)(&zeroHdr), 2 * sizeof(uint), _stream), "HtoD(shortlist_hdr_zero)");
+        }
         {
             IntPtr logitsP = dLogits, maxP = _dBestVals, hdrP = _dHdr, idsP = _dCandIds, valsP = _dCandVals;
             int vs = vocabSize, maxC = MaxCand;
@@ -115,11 +145,24 @@ internal sealed unsafe class CudaDeviceSampler : IDisposable
             _ctx.Check(_ctx.LaunchKernel(_fnShortlist, grid, 1, 1, 256, 1, 1, 0, _stream, (IntPtr)a, IntPtr.Zero), "launch(shortlist)");
         }
 
-        uint* hdr = stackalloc uint[2];
-        _ctx.Check(_ctx.StreamSynchronize(_stream), "sync(shortlist)");
-        _ctx.Check(_ctx.MemcpyDtoH((IntPtr)hdr, _dHdr, 2 * sizeof(uint)), "DtoH(shortlist_hdr)");
-        int candCount = (int)hdr[0];
-        uint overflow = hdr[1];
+        int candCount;
+        uint overflow;
+        if (_hHdrPinned != IntPtr.Zero)
+        {
+            _ctx.Check(_ctx.MemcpyDtoHAsync(_hHdrPinned, _dHdr, 2 * sizeof(uint), _stream), "DtoHAsync(shortlist_hdr)");
+            _ctx.Check(_ctx.StreamSynchronize(_stream), "sync(shortlist)");
+            uint* pHdr = (uint*)_hHdrPinned;
+            candCount = (int)pHdr[0];
+            overflow = pHdr[1];
+        }
+        else
+        {
+            uint* hdr = stackalloc uint[2];
+            _ctx.Check(_ctx.StreamSynchronize(_stream), "sync(shortlist)");
+            _ctx.Check(_ctx.MemcpyDtoH((IntPtr)hdr, _dHdr, 2 * sizeof(uint)), "DtoH(shortlist_hdr)");
+            candCount = (int)hdr[0];
+            overflow = hdr[1];
+        }
 
         if (overflow == 0 && candCount > 0 && candCount <= MaxCand)
         {
@@ -176,6 +219,12 @@ internal sealed unsafe class CudaDeviceSampler : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         _ctx.MakeCurrent();
+        if (_hBestIdsPinned != IntPtr.Zero)
+        {
+            _ctx.Check(_ctx.MemcpyDtoHAsync(_hBestIdsPinned, _dBestIds, sizeof(int), _stream), "DtoHAsync(best_tok_fused)");
+            _ctx.Check(_ctx.StreamSynchronize(_stream), "sync(argmax_fused)");
+            return *(int*)_hBestIdsPinned;
+        }
         int bestToken = 0;
         _ctx.Check(_ctx.StreamSynchronize(_stream), "sync(argmax_fused)");
         _ctx.Check(_ctx.MemcpyDtoH((IntPtr)(&bestToken), _dBestIds, sizeof(int)), "DtoH(best_tok_fused)");
@@ -209,6 +258,15 @@ internal sealed unsafe class CudaDeviceSampler : IDisposable
             throw new ArgumentException("predictedTokens span is smaller than batchCount.", nameof(predictedTokens));
 
         _ctx.MakeCurrent();
+        if (_hBestIdsPinned != IntPtr.Zero)
+        {
+            _ctx.Check(_ctx.MemcpyDtoHAsync(_hBestIdsPinned, _dBestIds, (nuint)(batchCount * sizeof(int)), _stream), "DtoHAsync(argmax_batch_fused)");
+            _ctx.Check(_ctx.StreamSynchronize(_stream), "sync(argmax_batch_fused)");
+            int* pinnedIds = (int*)_hBestIdsPinned;
+            for (int t = 0; t < batchCount; t++)
+                predictedTokens[t] = pinnedIds[t];
+            return;
+        }
         int* hostIds = stackalloc int[MaxSlots];
         _ctx.Check(_ctx.StreamSynchronize(_stream), "sync(argmax_batch_fused)");
         _ctx.Check(_ctx.MemcpyDtoH((IntPtr)hostIds, _dBestIds, (nuint)(batchCount * sizeof(int))), "DtoH(argmax_batch_fused)");
@@ -261,6 +319,9 @@ internal sealed unsafe class CudaDeviceSampler : IDisposable
             {
                 if (p != IntPtr.Zero) _ctx.FreeDevice(p);
             }
+            if (_hRecentPinned != IntPtr.Zero) _ctx.MemFreeHost(_hRecentPinned);
+            if (_hBestIdsPinned != IntPtr.Zero) _ctx.MemFreeHost(_hBestIdsPinned);
+            if (_hHdrPinned != IntPtr.Zero) _ctx.MemFreeHost(_hHdrPinned);
         }
         catch
         {

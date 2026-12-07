@@ -77,6 +77,7 @@ public abstract unsafe class CpuModelBase : ICpuModel, IHiddenStateSource
     private float* _verifyLogitsBatch;
     private int _verifyLogitsBatchCapacity;
     private int _moeTailSkipMinRank;
+    private System.Collections.Generic.List<RepackedWeightBuffer>? _repackedWeights;
 
     protected bool _disposed;
 
@@ -235,6 +236,44 @@ public abstract unsafe class CpuModelBase : ICpuModel, IHiddenStateSource
             _moeSlotInputSums = (float*)NativeMemory.AllocZeroed((nuint)(moeSlots * normChunks * sizeof(float)));
             _moeSlotOutputs = (float*)NativeMemory.AllocZeroed((nuint)(moeSlots * _dim * sizeof(float)));
         }
+
+        if (Environment.GetEnvironmentVariable("GLACIER_CPU_REPACK") == "1")
+        {
+            TryEnableCpuWeightRepacking();
+        }
+    }
+
+    private void TryEnableCpuWeightRepacking()
+    {
+        var list = new System.Collections.Generic.List<RepackedWeightBuffer>();
+        void TryAdd(GgufType type, byte* ptr, int k, int n)
+        {
+            if (ptr == null || !RepackedWeightKernels.IsSupported(type, k)) return;
+            var buf = RepackedWeightKernels.TryRepack(type, ptr, k, n, register: true);
+            if (buf != null) list.Add(buf);
+        }
+
+        for (int l = 0; l < LayerCount; l++)
+        {
+            var layer = _weights.Layers[StartLayer + l];
+            if (this is Qwen2Model && !layer.IsGdn && !layer.IsMla && !layer.HasFusedQkv)
+            {
+                if (layer.QWeight != null) TryAdd(layer.QType, layer.QWeight, _dim, _nHeads * _headDim);
+                if (layer.KWeight != null) TryAdd(layer.KType, layer.KWeight, _dim, _nHeadsKv * _headDim);
+                if (layer.VWeight != null) TryAdd(layer.VType, layer.VWeight, _dim, _nHeadsKv * _vHeadDim);
+                if (layer.AttnOutWeight != null && !layer.IsDsa)
+                    TryAdd(layer.AttnOutType, layer.AttnOutWeight, _nHeads * _vHeadDim, _dim);
+            }
+            if (layer.FfnGateWeight != null) TryAdd(layer.FfnGateType, layer.FfnGateWeight, _dim, _ffnDim);
+            if (layer.FfnUpWeight != null) TryAdd(layer.FfnUpType, layer.FfnUpWeight, _dim, _ffnDim);
+            if (layer.FfnDownWeight != null) TryAdd(layer.FfnDownType, layer.FfnDownWeight, _ffnDim, _dim);
+        }
+
+        if (IsLastStage && _weights.OutWeight != null && !GgufTypes.IsTrellis(_weights.OutType))
+            TryAdd(_weights.OutType, _weights.OutWeight, _dim, _weights.VocabSize);
+
+        if (list.Count > 0)
+            _repackedWeights = list;
     }
 
     /// <summary>
@@ -1412,6 +1451,13 @@ public abstract unsafe class CpuModelBase : ICpuModel, IHiddenStateSource
             FreeIfAllocated(ref _moeSlotOutputs);
             FreeIfAllocated(ref _verifyLogitsBatch);
             _verifyLogitsBatchCapacity = 0;
+
+            if (_repackedWeights != null)
+            {
+                foreach (var buf in _repackedWeights)
+                    buf.Dispose();
+                _repackedWeights = null;
+            }
 
             _disposed = true;
         }

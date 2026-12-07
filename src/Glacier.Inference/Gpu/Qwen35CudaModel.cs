@@ -110,6 +110,7 @@ public sealed unsafe partial class Qwen35CudaModel : ID3D12Model, IHiddenStateSo
     private readonly IntPtr _q81Q, _q81DS, _q81Q2, _q81DS2, _q81Q3, _q81DS3;
     private readonly TrellisCudaRunner.MmaWorkspace? _ws1, _ws2, _ws3;
     private readonly float[] _hostEmb;
+    private IntPtr _hEmbPinned, _hPosPinned;
 
     // Lazy batched prefill & speculative verification scratch buffers
     private const int MaxVerifySlots = 8;
@@ -445,6 +446,8 @@ public sealed unsafe partial class Qwen35CudaModel : ID3D12Model, IHiddenStateSo
             }
             _dLogits = Alloc((long)_vocab * 4);
             _dPos = AllocZero(16);
+            if (_ctx.MemHostAlloc(out _hEmbPinned, (nuint)((long)_dim * 4), 0) != 0) _hEmbPinned = IntPtr.Zero;
+            if (_ctx.MemHostAlloc(out _hPosPinned, (nuint)sizeof(int), 0) != 0) _hPosPinned = IntPtr.Zero;
 
             // Output head
             _dOutNorm = UploadF32(weights.OutNormWeight, _dim);
@@ -891,6 +894,8 @@ public sealed unsafe partial class Qwen35CudaModel : ID3D12Model, IHiddenStateSo
             _trlMats.Clear();
             DisposeGpuMtp();
             _deviceSampler?.Dispose();
+            if (_hEmbPinned != IntPtr.Zero) { _ctx.MemFreeHost(_hEmbPinned); _hEmbPinned = IntPtr.Zero; }
+            if (_hPosPinned != IntPtr.Zero) { _ctx.MemFreeHost(_hPosPinned); _hPosPinned = IntPtr.Zero; }
             foreach (var p in _allocs) _ctx.FreeDevice(p);
             _allocs.Clear();
             DisposeGpuPrefixSlots();

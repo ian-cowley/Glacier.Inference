@@ -3,6 +3,13 @@
 All notable changes to Glacier.Inference are recorded here. Versions follow the package version in
 `src/Glacier.Inference/Glacier.Inference.csproj`.
 
+## [Unreleased]
+
+### Added & Changed
+- **CPU `Sse.Prefetch0` in `Q4_K` & `Q6_K` GEMV (`QuantKernels.Vnni.cs`):** Added surgical software prefetch (`i + 2` in `VecDot4RowsQ4_K_Q8`, `i + 1` in `VecDot4RowsQ6_K_Q8`). Measured on Ryzen AI 9 HX 370 Cold-DRAM sweeps (`144–272 MiB`): `Q6_K` improves `+14% to +25%` (`314.4–359.9 -> 261.4–270.7 us`, Warm-L3 unchanged) and `Q4_K` improves `+5% to +7%` (`236.0–243.3 -> 223.9–225.9 us`). (`Q8_0`, `Q4_0`, and row-quad worker prefetch regressed or measured neutral and were left out.)
+- **64B-Aligned 4-Row-Interleaved CPU Weight Repacking (`RepackedWeightKernels`, `RepackedWeightRegistry`, `QuantKernels.MatMul.cs`, `CpuModelBase`, `RepackedWeightKernelsTests`):** Added `Q8_0_R4` (`AvxVnni`, `0%` bloat) and `Q4_K_R4` (`Avx512BW`, `+2.7%` size) native 64B-aligned repacked buffers gated behind `GLACIER_CPU_REPACK=1`, dispatched via `RepackedWeightRegistry` and freed cleanly on model disposal (`MatVecMul_Q8_0_R4` `194.3 -> 124.4 us` / `1.56x`, `MatVecMul_Q4_K_R4` `121.6 -> 101.5 us` / `1.20x` at `dim=3584`; Cold-DRAM `+18.7%–21.6%` on `Q8_0_R4` and `+23.5%` on `Q4_K_R4`).
+- **CUDA Graph-Fused Greedy Argmax, Pinned Staging & GPU Shortlist Sampling (`Qwen2GpuModel`, `CudaDeviceSampler`, `Qwen35CudaModel`):** Captured `argmax_kernel` + pinned 4B `MemcpyDtoHAsync` directly inside `_graphExecLogits` (`0.0003 ms/call` `SampleToken(Greedy)`, `16/16` token-exact vs `GLACIER_CUDA_NO_GRAPH=1`), activated pinned `_hXPinned`/`_hPosPinned` in `ForwardStage`, wired `CudaDeviceSampler` with pinned async shortlist/penalty buffers for non-greedy sampling (`-16% to -28%` vs 608 KB logits copy+sample on `151,936` vocab), and added pinned `_hEmbPinned`/`_hPosPinned` in `Qwen35CudaModel.ForwardCore`.
+
 ## [1.12.0] - 2026-12-07
 
 ### Added

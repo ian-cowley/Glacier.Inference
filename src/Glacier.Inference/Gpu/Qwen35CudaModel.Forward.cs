@@ -267,11 +267,27 @@ public sealed unsafe partial class Qwen35CudaModel
         _ctx.MakeCurrent();
 
         // 1. Decode 1 embedding row on CPU (<0.05 ms) and async-upload 20 KB + 4-byte pos
-        ExtractAndRotateEmbedding(_w.EmbdType, _w.EmbdWeight, token, _hostEmb.AsSpan(0, _dim), checkInverse: true);
-        fixed (float* pEmb = _hostEmb)
-            _ctx.Check(_ctx.MemcpyHtoDAsync(_dX, (IntPtr)pEmb, (nuint)((long)_dim * 4), _stream), "HtoD(emb)");
-        int posLocal = pos;
-        _ctx.Check(_ctx.MemcpyHtoDAsync(_dPos, (IntPtr)(&posLocal), 4, _stream), "HtoD(pos)");
+        if (_hEmbPinned != IntPtr.Zero)
+        {
+            ExtractAndRotateEmbedding(_w.EmbdType, _w.EmbdWeight, token, new Span<float>((float*)_hEmbPinned, _dim), checkInverse: true);
+            _ctx.Check(_ctx.MemcpyHtoDAsync(_dX, _hEmbPinned, (nuint)((long)_dim * 4), _stream), "HtoD(emb)");
+        }
+        else
+        {
+            ExtractAndRotateEmbedding(_w.EmbdType, _w.EmbdWeight, token, _hostEmb.AsSpan(0, _dim), checkInverse: true);
+            fixed (float* pEmb = _hostEmb)
+                _ctx.Check(_ctx.MemcpyHtoDAsync(_dX, (IntPtr)pEmb, (nuint)((long)_dim * 4), _stream), "HtoD(emb)");
+        }
+        if (_hPosPinned != IntPtr.Zero)
+        {
+            *(int*)_hPosPinned = pos;
+            _ctx.Check(_ctx.MemcpyHtoDAsync(_dPos, _hPosPinned, 4, _stream), "HtoD(pos)");
+        }
+        else
+        {
+            int posLocal = pos;
+            _ctx.Check(_ctx.MemcpyHtoDAsync(_dPos, (IntPtr)(&posLocal), 4, _stream), "HtoD(pos)");
+        }
 
         // 2. Execute all layers (+ LM head) in ONE single CUDA Graph launch (zero WDDM launch overhead!)
         IntPtr graphExec = EnsureGraph(computeLogits);

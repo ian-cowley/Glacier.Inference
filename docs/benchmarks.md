@@ -46,18 +46,39 @@ dotnet run --project benchmarks/Glacier.Inference.Benchmarks/Glacier.Inference.B
 
 | Method | Dim | Mean | StdDev | Allocated |
 | :--- | ---: | ---: | ---: | ---: |
-| `MatVecMul_Q8_0` | 3584 | 245.5 us | 2.70 us | 5.32 KB |
-| `MatVecMul_Q4_K` | 3584 | 284.3 us | 3.15 us | 5.54 KB |
-| `MatMulBatch_Q4_K_Batch8` | 3584 | 1,164.4 us | 11.91 us | 6.59 KB |
-| `MatMulBatch_Q4_K_Batch32` | 3584 | 4,498.4 us | 165.77 us | 6.55 KB |
-| `MatVecMul_TRL2` | 3584 | 7,088.6 us | 274.38 us | 6.61 KB |
-| `MatVecMul_TRL3` | 3584 | 7,024.7 us | 154.92 us | 6.50 KB |
-| `MatVecMul_Q8_0` | 4096 | 324.3 us | 5.25 us | 5.70 KB |
-| `MatVecMul_Q4_K` | 4096 | 358.5 us | 4.10 us | 5.88 KB |
-| `MatMulBatch_Q4_K_Batch8` | 4096 | 1,528.0 us | 12.73 us | 6.41 KB |
-| `MatMulBatch_Q4_K_Batch32` | 4096 | 5,781.9 us | 161.49 us | 6.74 KB |
-| `MatVecMul_TRL2` | 4096 | 8,897.7 us | 206.16 us | 6.83 KB |
-| `MatVecMul_TRL3` | 4096 | 8,540.9 us | 23.23 us | 6.84 KB |
+| `MatVecMul_Q8_0` | 3584 | 194.3 us | 4.91 us | 0 B |
+| `MatVecMul_Q8_0_R4` | 3584 | **124.4 us** | 1.98 us | 0 B |
+| `MatVecMul_Q4_K` | 3584 | 121.6 us | 1.29 us | 0 B |
+| `MatVecMul_Q4_K_R4` | 3584 | **101.5 us** | 1.49 us | 0 B |
+| `MatVecMul_Q6_K` | 3584 | 164.5 us | 2.54 us | 0 B |
+| `MatMulBatch_Q4_K_Batch8` | 3584 | 578.1 us | 11.29 us | 0 B |
+| `MatMulBatch_Q4_K_Batch32` | 3584 | 2,202.3 us | 31.79 us | 0 B |
+| `MatVecMul_TRL2` | 3584 | 654.5 us | 6.65 us | 0 B |
+| `MatVecMul_TRL3` | 3584 | 696.3 us | 18.68 us | 0 B |
+| `MatVecMul_Q8_0` | 4096 | 249.7 us | 8.80 us | 0 B |
+| `MatVecMul_Q8_0_R4` | 4096 | **162.9 us** | 2.41 us | 0 B |
+| `MatVecMul_Q4_K` | 4096 | 169.0 us | 5.85 us | 0 B |
+| `MatVecMul_Q4_K_R4` | 4096 | **143.8 us** | 5.75 us | 0 B |
+| `MatVecMul_Q6_K` | 4096 | 225.2 us | 2.87 us | 0 B |
+| `MatMulBatch_Q4_K_Batch8` | 4096 | 749.2 us | 32.27 us | 0 B |
+| `MatMulBatch_Q4_K_Batch32` | 4096 | 2,613.1 us | 53.63 us | 0 B |
+| `MatVecMul_TRL2` | 4096 | 954.9 us | 14.75 us | 0 B |
+| `MatVecMul_TRL3` | 4096 | 999.0 us | 12.66 us | 0 B |
+
+### Cold-DRAM CPU Prefetch, `R4` Repacking & CUDA Host-Loop Measurements (Machine B)
+
+Measured on Machine B (`AMD Ryzen AI 9 HX 370` across `16 × 4096×4096` matrices totaling `144–272 MiB` to defeat the 24 MiB L3 cache, and `NVIDIA RTX 4060 Laptop` `sm_89` on a `151,936`-vocab peaked synthetic `Qwen2GpuModel`):
+
+| Kernel / Path | Baseline | Optimized | Delta / Notes |
+| :--- | :---: | :---: | :--- |
+| `VecDot4RowsQ6_K_Q8` (`Sse.Prefetch0(i + 1)`) | `314.4–359.9 us` (`38.2–43.8 GB/s`) | **`261.4–270.7 us` (`50.8–52.6 GB/s`)** | **`+14% to +25%`** Cold-DRAM (`Warm-L3` unchanged: `206.7–208.3 us`) |
+| `VecDot4RowsQ4_K_Q8` (`Sse.Prefetch0(i + 2)`) | `236.0–243.3 us` (`38.8–40.0 GB/s`) | **`223.9–225.9 us` (`41.8–42.1 GB/s`)** | **`+5% to +7%`** Cold-DRAM (`Warm-L3`: `151.3–151.4 us`) |
+| `Q8_0_R4` (`GLACIER_CPU_REPACK=1`) | Warm `280.9 us` / Cold `279.7 us` | **Warm `182.1 us` / Cold `227.4 us`** | **`+35.2%`** Warm-L3, **`+18.7%–21.6%`** Cold-DRAM (`0%` size overhead, `8.7 ms` repack, `maxDiff=9.92e-5`) |
+| `Q4_K_R4` (`GLACIER_CPU_REPACK=1`) | Warm `155.9 us` / Cold `222.8 us` | **Warm `137.4 us` / Cold `170.5 us`** | **`+11.9%`** Warm-L3, **`+23.5%`** Cold-DRAM on top of prefetch (`+2.7%` size overhead, `4.4 ms` repack, `maxDiff=0.0`) |
+| `Qwen2GpuModel` Graph-Fused Greedy Argmax (`RTX 4060`) | Full logits copy / host argmax | **`0.0003 ms/call`** (`SampleToken`) | `argmax_kernel` + pinned 4B async D2H inside `_graphExecLogits`; `16/16` token-exact vs `GLACIER_CUDA_NO_GRAPH=1` |
+| `Qwen2GpuModel` + `CudaDeviceSampler` (`151,936` vocab, `RTX 4060`) | `0.1548–0.1712 ms/call` (`608 KB` host copy) | **`0.1226–0.1299 ms/call`** | **`-16% to -28%`** (`0` full-logits D2H copy; pinned async shortlist/penalty buffers) |
+
+Rejected after testing: `Sse.Prefetch0` in `VecDot4RowsQ8_0_Q8` (`-2.5%` Warm-L3 regression), `Q4_0` prefetch (neutral), `MatVecQ8Worker` next-row-quad prefetch (regressed `Q4_K` Warm-L3 `146 -> 167.8 us`), and `Q4_0_R4` repacking (`+1.4%` Warm-L3, `-3.2%` Cold-DRAM).
 
 ### Token Sampler (`SamplerBenchmarks`)
 
@@ -202,7 +223,8 @@ All production optimizations in `Gpu/` and `Gpu/Vulkan/` default to enabled unle
 | `GLACIER_NO_VK_Q8_GEMM` | off (`Q8_1` ON) | Falls back to FP32 activation `qmatmat` in Vulkan |
 | `GLACIER_NO_VK_WMMA_I8` | off (`i8` ON) | Disables integer cooperative-matrix Vulkan shaders |
 | `GLACIER_NO_QMM_B4` | off (`b4` ON) | Disables `qmatmat_b4` Vulkan shader path |
-| `GLACIER_NO_DEVICE_SAMPLING` | off (GPU argmax ON) | Downloads full logits and samples on host CPU |
+| `GLACIER_NO_DEVICE_SAMPLING` | off (GPU argmax + sampler ON) | Disables graph-fused greedy argmax and `CudaDeviceSampler` GPU shortlist sampling on `Qwen2GpuModel` / `Qwen35CudaModel`, downloading full logits to host CPU |
+| `GLACIER_CPU_REPACK` | off (opt-in) | `"1"` repacks eligible `Q8_0` (`AvxVnni`) and `Q4_K` (`Avx512BW`) CPU dense weights into 64B-aligned 4-row-interleaved (`R4`) buffers at model load |
 | `GLACIER_NO_HIP_GRAPH` | off (HIP Graph ON) | Disables HIP graph capture on AMD ROCm |
 | `GLACIER_FP32_KV` | off (`FP16`/`Auto`) | Forces `FP32` KV cache instead of `FP16` |
 | `GLACIER_CUDA_PROFILE` | off | Prints per-layer / per-kernel CUDA micro-timings during model warmup |
