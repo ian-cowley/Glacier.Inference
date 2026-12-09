@@ -584,8 +584,7 @@ public sealed unsafe class PackedDraftOutputHead : IDisposable
         Sampler sampler,
         ReadOnlySpan<int> recentTokens,
         Span<float> fullVocabProbsOut,
-        int maxTokenIdExclusive = 0,
-        int slotOffset = 0)
+        int maxTokenIdExclusive = 0)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(sampling);
@@ -670,15 +669,6 @@ public sealed unsafe class PackedDraftOutputHead : IDisposable
             {
                 fullVocabProbsOut[subsetIds[i]] = p;
             }
-        }
-
-        if (sampler.HasGumbelContext)
-        {
-            return Sampler.SampleGumbelMaxFromShortlist(
-                subsetIds.Slice(0, allowedCount),
-                allowedProbs,
-                sampler.GumbelSeed,
-                sampler.GumbelBasePos + slotOffset);
         }
 
         int chosenSub = Sampler.SampleFromDistribution(allowedProbs, sampler.Rng);

@@ -57,80 +57,12 @@ public sealed class Sampler
     public const float GreedyTemperatureThreshold = 0.001f;
 
     private readonly Random _random;
-    private bool _hasGumbelContext;
-    private int _gumbelSeed;
-    private int _gumbelBasePos;
 
     public Random Rng => _random;
-    public bool HasGumbelContext => _hasGumbelContext;
-    public int GumbelSeed => _gumbelSeed;
-    public int GumbelBasePos => _gumbelBasePos;
 
     public Sampler(int? seed = null)
     {
         _random = seed.HasValue ? new Random(seed.Value) : new Random();
-    }
-
-    public void SetGumbelContext(int seed, int basePos)
-    {
-        _hasGumbelContext = true;
-        _gumbelSeed = seed;
-        _gumbelBasePos = basePos;
-    }
-
-    public void ClearGumbelContext()
-    {
-        _hasGumbelContext = false;
-    }
-
-    /// <summary>
-    /// Samples a token index from a normalized probability distribution, using deterministic coupled Gumbel-max
-    /// when a Gumbel context is active on this sampler, or standard RNG otherwise.
-    /// </summary>
-    public int SampleDistribution(ReadOnlySpan<float> probs, int slotOffset = 0)
-    {
-        if (_hasGumbelContext)
-            return SampleGumbelMaxFromDistribution(probs, _gumbelSeed, _gumbelBasePos + slotOffset);
-        return SampleFromDistribution(probs, _random);
-    }
-
-    /// <summary>
-    /// Computes a deterministic uniform draw strictly in (0, 1) using 23 hash bits keyed by (seed, pos, tokenId).
-    /// </summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static float DeterministicUniform23(int seed, int pos, int tokenId)
-    {
-        unchecked
-        {
-            ulong h = ((ulong)(uint)seed << 32) | (uint)pos;
-            h ^= (ulong)(uint)tokenId * 0x9E3779B97F4A7C15UL;
-            h += 0x9E3779B97F4A7C15UL;
-            h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9UL;
-            h = (h ^ (h >> 27)) * 0x94D049BB133111EBUL;
-            h ^= h >> 31;
-            uint mant23 = (uint)(h >> 41);
-            return BitConverter.UInt32BitsToSingle(0x3F800000u | mant23) - (1.0f - (0.5f / 8388608.0f));
-        }
-    }
-
-    /// <summary>
-    /// Computes a deterministic standard Gumbel(0, 1) variate keyed by (seed, pos, tokenId) using 23 hash bits.
-    /// </summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static float DeterministicGumbel(int seed, int pos, int tokenId)
-    {
-        unchecked
-        {
-            ulong h = ((ulong)(uint)seed << 32) | (uint)pos;
-            h ^= (ulong)(uint)tokenId * 0x9E3779B97F4A7C15UL;
-            h += 0x9E3779B97F4A7C15UL;
-            h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9UL;
-            h = (h ^ (h >> 27)) * 0x94D049BB133111EBUL;
-            h ^= h >> 31;
-            uint mant23 = (uint)(h >> 41);
-            double u = (mant23 + 0.5) / 8388608.0;
-            return (float)(-Math.Log(-Math.Log(u)));
-        }
     }
 
     /// <summary>
@@ -786,87 +718,5 @@ public sealed class Sampler
             }
         }
         return lastNonZero;
-    }
-
-    /// <summary>
-    /// Order-invariant Gumbel-max sampling over a probability distribution keyed deterministically by (seed, pos, tokenId).
-    /// </summary>
-    public static int SampleGumbelMaxFromDistribution(ReadOnlySpan<float> probs, int seed, int pos)
-    {
-        if (probs.IsEmpty) throw new ArgumentException("Distribution must not be empty.", nameof(probs));
-
-        int bestId = -1;
-        float bestScore = float.NegativeInfinity;
-        for (int i = 0; i < probs.Length; i++)
-        {
-            float p = probs[i];
-            if (p <= 0f || !float.IsFinite(p)) continue;
-            float score = MathF.Log(p) + DeterministicGumbel(seed, pos, i);
-            if (score > bestScore || (score == bestScore && (bestId < 0 || i < bestId)))
-            {
-                bestScore = score;
-                bestId = i;
-            }
-        }
-        return bestId >= 0 ? bestId : 0;
-    }
-
-    /// <summary>
-    /// Order-invariant Gumbel-max sampling over a sparse shortlist of (tokenId, prob) pairs keyed by (seed, pos, tokenId).
-    /// </summary>
-    public static int SampleGumbelMaxFromShortlist(
-        ReadOnlySpan<int> candidateIds,
-        ReadOnlySpan<float> candidateProbs,
-        int seed,
-        int pos)
-    {
-        int count = Math.Min(candidateIds.Length, candidateProbs.Length);
-        if (count <= 0) throw new ArgumentException("Shortlist must not be empty.", nameof(candidateIds));
-
-        int bestId = -1;
-        float bestScore = float.NegativeInfinity;
-        for (int i = 0; i < count; i++)
-        {
-            int id = candidateIds[i];
-            float p = candidateProbs[i];
-            if (id < 0 || p <= 0f || !float.IsFinite(p)) continue;
-            float score = MathF.Log(p) + DeterministicGumbel(seed, pos, id);
-            if (score > bestScore || (score == bestScore && (bestId < 0 || id < bestId)))
-            {
-                bestScore = score;
-                bestId = id;
-            }
-        }
-        return bestId >= 0 ? bestId : Math.Max(0, candidateIds[0]);
-    }
-
-    /// <summary>
-    /// Samples directly from raw logits using exact TopK/TopP/RepetitionPenalty filtering followed by
-    /// order-invariant deterministic Gumbel-max keyed by (seed, pos, tokenId).
-    /// </summary>
-    public static int SampleGumbelMax(
-        ReadOnlySpan<float> rawLogits,
-        SamplingOptions options,
-        ReadOnlySpan<int> recentTokens,
-        int seed,
-        int pos)
-    {
-        ValidateOptions(options);
-        if (rawLogits.IsEmpty) throw new ArgumentException("Logits must not be empty.", nameof(rawLogits));
-
-        int vocabSize = rawLogits.Length;
-        float[]? rentedProbs = null;
-        Span<float> probs = vocabSize <= 1024
-            ? stackalloc float[vocabSize]
-            : (rentedProbs = ArrayPool<float>.Shared.Rent(vocabSize)).AsSpan(0, vocabSize);
-        try
-        {
-            ComputeFilteredDistribution(rawLogits, options, recentTokens, probs);
-            return SampleGumbelMaxFromDistribution(probs, seed, pos);
-        }
-        finally
-        {
-            if (rentedProbs != null) ArrayPool<float>.Shared.Return(rentedProbs);
-        }
     }
 }

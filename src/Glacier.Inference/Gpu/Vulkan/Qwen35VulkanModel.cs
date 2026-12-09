@@ -146,9 +146,9 @@ public sealed unsafe partial class Qwen35VulkanModel : ID3D12Model, IHiddenState
     private readonly int _dp4a64x128MinN = int.TryParse(Environment.GetEnvironmentVariable("GLACIER_VK_DP4A_64X128_MIN_N"), out int mn) && mn > 0 ? mn : 128;
     private readonly bool _enableVkDp4aGuSwigluQ8 = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_NO_VK_DP4A_GU_Q8"), "1", StringComparison.Ordinal);
     private readonly bool _enableVkMoeGu32 = string.Equals(Environment.GetEnvironmentVariable("GLACIER_VK_MOE_GU32"), "1", StringComparison.Ordinal);
-    private readonly bool _enableVkMvAdapt = string.Equals(Environment.GetEnvironmentVariable("GLACIER_VK_MV_ADAPT"), "1", StringComparison.Ordinal);
+    private readonly bool _enableVkMvAdapt = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_VK_MV_ADAPT"), "0", StringComparison.Ordinal);
     private readonly int _vkMvWgTarget = VulkanRunnerBase.ParseWgTarget();
-    private readonly bool _enableVkSharedOverlap = string.Equals(Environment.GetEnvironmentVariable("GLACIER_VK_SHARED_OVERLAP"), "1", StringComparison.Ordinal);
+    private readonly bool _enableVkSharedOverlap = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_VK_SHARED_OVERLAP"), "0", StringComparison.Ordinal);
     private readonly VulkanCompute.Kernel?[] _kMvR2 = new VulkanCompute.Kernel?[14], _kMvR1 = new VulkanCompute.Kernel?[14];
     private readonly VulkanCompute.Kernel?[] _kMvQ8Y2 = new VulkanCompute.Kernel?[14], _kMvQ8Y1 = new VulkanCompute.Kernel?[14];
     private readonly VulkanCompute.Kernel?[] _kMvQ8R2_Y2 = new VulkanCompute.Kernel?[14], _kMvQ8R2_Y1 = new VulkanCompute.Kernel?[14], _kMvQ8R1 = new VulkanCompute.Kernel?[14];

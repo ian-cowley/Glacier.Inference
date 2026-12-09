@@ -3,38 +3,18 @@ namespace Glacier.Inference.Tests;
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Threading.Tasks;
 using Glacier.Inference.Engine;
 using Glacier.Inference.Gguf;
 using Glacier.Inference.Gpu;
 using Glacier.Inference.Model;
 using Glacier.Inference.Quant;
-using Glacier.Inference.Sampling;
-using Glacier.Inference.Tokenizer;
 using Xunit;
 
 public class LoomUpgradesTests
 {
-    // ==================== 1. Fence Spin-Wait ====================
-
-    [Fact]
-    public void ParseFenceSpinUs_ParsesDefaultsBoundsAndInvalidInputs()
-    {
-        Assert.Equal(1500L, VulkanCompute.ParseFenceSpinUs(null));
-        Assert.Equal(1500L, VulkanCompute.ParseFenceSpinUs(""));
-        Assert.Equal(1500L, VulkanCompute.ParseFenceSpinUs("   "));
-        Assert.Equal(1500L, VulkanCompute.ParseFenceSpinUs("not-a-number"));
-        Assert.Equal(0L, VulkanCompute.ParseFenceSpinUs("-10"));
-        Assert.Equal(0L, VulkanCompute.ParseFenceSpinUs("0"));
-        Assert.Equal(1500L, VulkanCompute.ParseFenceSpinUs("1500"));
-        Assert.Equal(2500L, VulkanCompute.ParseFenceSpinUs(" 2500 "));
-        Assert.Equal(60_000_000L, VulkanCompute.ParseFenceSpinUs("999999999"));
-    }
-
-    // ==================== 2. Adaptive Rows-Per-Workgroup ====================
+    // ==================== 1. Adaptive Rows-Per-Workgroup ====================
 
     [Fact]
     public void ParseWgTarget_DefaultsTo1024AndRespectsOverrides()
@@ -117,187 +97,7 @@ public class LoomUpgradesTests
         }
     }
 
-    // ==================== 3. Gumbel-Max Speculative Sampling + Hybrid DFlash/MTP ====================
-
-    [Fact]
-    public void DeterministicGumbel_Uses23BitsStrictlyInUnitIntervalAndIsDeterministic()
-    {
-        float minU = 1.0f;
-        float maxU = 0.0f;
-        for (int i = 0; i < 100_000; i++)
-        {
-            float u = Sampler.DeterministicUniform23(seed: 42 + (i & 31), pos: i >> 5, tokenId: i * 17);
-            Assert.True(u > 0.0f && u < 1.0f, $"u={u} out of (0,1)");
-            float g = Sampler.DeterministicGumbel(seed: 42 + (i & 31), pos: i >> 5, tokenId: i * 17);
-            Assert.True(float.IsFinite(g), $"Non-finite Gumbel at {i}: {g}");
-            minU = Math.Min(minU, u);
-            maxU = Math.Max(maxU, u);
-        }
-
-        Assert.True(minU < 0.01f && maxU > 0.99f && maxU < 1.0f);
-        Assert.Equal(
-            Sampler.DeterministicGumbel(12345, 77, 999),
-            Sampler.DeterministicGumbel(12345, 77, 999));
-        Assert.NotEqual(
-            Sampler.DeterministicGumbel(12345, 77, 999),
-            Sampler.DeterministicGumbel(12345, 78, 999));
-    }
-
-    [Fact]
-    public void SampleGumbelMax_IsOrderInvariantUnderVocabularyPermutation()
-    {
-        float[] probs = [0.05f, 0.25f, 0.15f, 0.40f, 0.02f, 0.13f];
-        int[] perm = [3, 0, 5, 1, 4, 2];
-
-        float[] permutedProbs = new float[probs.Length];
-        for (int i = 0; i < probs.Length; i++)
-            permutedProbs[i] = probs[perm[i]];
-
-        for (int pos = 0; pos < 500; pos++)
-        {
-            int selectedOrig = Sampler.SampleGumbelMaxFromDistribution(probs, seed: 2026, pos: pos);
-            int selectedShortlist = Sampler.SampleGumbelMaxFromShortlist(perm, permutedProbs, seed: 2026, pos: pos);
-            Assert.Equal(selectedOrig, selectedShortlist);
-        }
-    }
-
-    [Fact]
-    public void SampleGumbelMax_ExactDistributionEquivalence_DirectSampling()
-    {
-        float[] baseLogits = [1.2f, -0.4f, 0.7f, 2.0f, -1.1f, 0.1f];
-        const int trials = 25_000;
-
-        foreach (float temp in new[] { 0.7f, 1.0f })
-        {
-            double[] exactProbs = SoftmaxExact(baseLogits, temp);
-            int[] counts = new int[baseLogits.Length];
-            var opts = new SamplingOptions { Temperature = temp, TopK = 0, TopP = 1.0f, RepetitionPenalty = 1.0f };
-
-            for (int t = 0; t < trials; t++)
-            {
-                int tok = Sampler.SampleGumbelMax(baseLogits, opts, ReadOnlySpan<int>.Empty, seed: 7001, pos: t);
-                counts[tok]++;
-            }
-
-            double maxAbsDelta = 0.0;
-            double chi2 = 0.0;
-            for (int k = 0; k < baseLogits.Length; k++)
-            {
-                double emp = (double)counts[k] / trials;
-                maxAbsDelta = Math.Max(maxAbsDelta, Math.Abs(emp - exactProbs[k]));
-                double expected = exactProbs[k] * trials;
-                double diff = counts[k] - expected;
-                chi2 += (diff * diff) / expected;
-            }
-
-            // 5 df chi-square 0.999 threshold = 20.515; maxAbsDelta should easily be < 0.012.
-            Assert.True(maxAbsDelta < 0.012, $"T={temp}: maxAbsDelta={maxAbsDelta:F4}");
-            Assert.True(chi2 < 24.0, $"T={temp}: chi2={chi2:F2} exceeded goodness-of-fit bound.");
-        }
-    }
-
-    [Fact]
-    public async Task SpeculativeEngine_GumbelCoupledSampling_PreservesExactTargetDistributionWithSkewedDrafterAndRollback()
-    {
-        var vocab = new[] { "<|im_start|>", "<|im_end|>", "<|endoftext|>", "A", "B", "C", "D", "E" };
-        var tokenizer = new BpeTokenizer(vocab, eosTokenId: 2);
-
-        // Target logits over tokens 3..7 depend on recurrent SSM state hash (proving per-step snapshot rollback invariance).
-        float[] targetBaseLogits = [-30f, -30f, -30f, 1.5f, 0.6f, 2.1f, -0.3f, 0.9f];
-        // Adversarial heavily skewed drafter that favors token 6 (the least likely non-EOS token in target).
-        float[] skewedDraftLogits = [-30f, -30f, -30f, -1.0f, -1.5f, 0.1f, 3.0f, -0.8f];
-
-        foreach (float temp in new[] { 0.7f, 1.0f })
-        {
-            double[] exactStep0 = SoftmaxExact(targetBaseLogits, temp);
-            int[] step0Counts = new int[vocab.Length];
-            const int numTurns = 12_000;
-
-            using var target = new DistributionMockTarget(tokenizer, targetBaseLogits);
-            using var draftProvider = new LogitDraftProvider(skewedDraftLogits, draftLen: 3);
-            var sampling = new SamplingOptions { Temperature = temp, TopK = 0, TopP = 1.0f, RepetitionPenalty = 1.0f };
-
-            for (int turn = 0; turn < numTurns; turn++)
-            {
-                using var engine = new SpeculativeEngine(target, draftProvider, seed: 10_000 + turn);
-                var opts = new SpeculativeOptions
-                {
-                    MaxDraftTokens = 3,
-                    MaxTokens = 4,
-                    Sampling = sampling,
-                    UseGumbelCoupledSampling = true,
-                    DraftTemperatureScale = 0.55f
-                };
-
-                var res = await engine.GenerateAsync("A", opts, formatChat: false);
-                Assert.True(res.Text.Length >= 2);
-                int tok = 3 + (res.Text[1] - 'A');
-                step0Counts[tok]++;
-            }
-
-            double tvd = 0.0;
-            double chi2 = 0.0;
-            for (int k = 3; k < vocab.Length; k++)
-            {
-                double emp = (double)step0Counts[k] / numTurns;
-                tvd += 0.5 * Math.Abs(emp - exactStep0[k]);
-                double exp = exactStep0[k] * numTurns;
-                chi2 += ((step0Counts[k] - exp) * (step0Counts[k] - exp)) / exp;
-            }
-
-            Assert.True(tvd < 0.015, $"T={temp}: Coupled speculative TVD={tvd:F4} too large.");
-            Assert.True(chi2 < 22.0, $"T={temp}: Coupled speculative chi2={chi2:F2} failed.");
-        }
-    }
-
-    [Fact]
-    public async Task SpeculativeEngine_GumbelCoupledSampling_RetainsAcceptanceAndDeterminismAt055DraftScale()
-    {
-        var vocab = new[] { "<|im_start|>", "<|im_end|>", "<|endoftext|>", "A", "B", "C", "D", "E" };
-        var tokenizer = new BpeTokenizer(vocab, eosTokenId: 2);
-
-        float[] targetLogits = [-30f, -30f, -30f, 3.0f, 1.1f, 0.1f, -0.8f, -1.5f];
-        float[] alignedDraftLogits = [-30f, -30f, -30f, 2.95f, 1.05f, 0.15f, -0.75f, -1.4f];
-        var sampling = new SamplingOptions { Temperature = 0.7f, TopK = 0, TopP = 1.0f, RepetitionPenalty = 1.0f };
-
-        async Task<(double acceptRate, string text)> RunBatch(bool useGumbel, int seedOffset)
-        {
-            long accepted = 0;
-            long proposed = 0;
-            string firstText = "";
-            using var target = new DistributionMockTarget(tokenizer, targetLogits);
-            using var draftProvider = new LogitDraftProvider(alignedDraftLogits, draftLen: 4);
-
-            for (int t = 0; t < 200; t++)
-            {
-                using var engine = new SpeculativeEngine(target, draftProvider, seed: 500 + t + seedOffset);
-                var opts = new SpeculativeOptions
-                {
-                    MaxDraftTokens = 4,
-                    MaxTokens = 16,
-                    Sampling = sampling,
-                    UseGumbelCoupledSampling = useGumbel,
-                    DraftTemperatureScale = 0.55f
-                };
-                var res = await engine.GenerateAsync("A", opts, formatChat: false);
-                if (t == 0) firstText = res.Text;
-                accepted += res.SpeculativeMetrics.DraftTokensAccepted;
-                proposed += res.SpeculativeMetrics.DraftTokensProposed;
-            }
-            return (proposed > 0 ? (double)accepted / proposed : 0.0, firstText);
-        }
-
-        var (uncoupledRate, _) = await RunBatch(useGumbel: false, seedOffset: 0);
-        var (coupledRate, coupledText1) = await RunBatch(useGumbel: true, seedOffset: 0);
-        var (_, coupledText2) = await RunBatch(useGumbel: true, seedOffset: 0);
-
-        // Coupled Gumbel-max with 0.55*T draft scaling should match or beat uncoupled Leviathan acceptance
-        // and be bit-deterministic across identical seeds.
-        Assert.Equal(coupledText1, coupledText2);
-        Assert.True(coupledRate >= uncoupledRate - 0.03,
-            $"Expected coupled acceptance ({coupledRate:P1}) to retain uncoupled ({uncoupledRate:P1}).");
-        Assert.True(coupledRate > 0.50, $"Unexpectedly low coupled acceptance rate {coupledRate:P1}.");
-    }
+    // ==================== 2. CostGatedDraftPolicy Context Gate & 8-Pass Probation ====================
 
     [Fact]
     public void CostGatedDraftPolicy_EnforcesKvPosGateAnd8PassDFlashProbation()
@@ -374,26 +174,6 @@ public class LoomUpgradesTests
         Assert.Equal(0, policy.DFlashProbationPassCount);
     }
 
-    // ==================== Test Helpers ====================
-
-    private static double[] SoftmaxExact(ReadOnlySpan<float> logits, float temp)
-    {
-        double max = double.NegativeInfinity;
-        for (int i = 0; i < logits.Length; i++)
-            if (logits[i] > max) max = logits[i];
-
-        double[] probs = new double[logits.Length];
-        double sum = 0.0;
-        for (int i = 0; i < logits.Length; i++)
-        {
-            double v = logits[i] <= -20f ? 0.0 : Math.Exp((logits[i] - max) / temp);
-            probs[i] = v;
-            sum += v;
-        }
-        for (int i = 0; i < logits.Length; i++) probs[i] /= sum;
-        return probs;
-    }
-
     private sealed class StubDraftProvider : IDraftProvider
     {
         private readonly int[] _tokens;
@@ -406,164 +186,11 @@ public class LoomUpgradesTests
         }
         public void Dispose() { }
     }
-
-    private sealed class LogitDraftProvider : IDraftProvider
-    {
-        private readonly float[] _logits;
-        private readonly int _draftLen;
-
-        public LogitDraftProvider(float[] logits, int draftLen)
-        {
-            _logits = logits;
-            _draftLen = draftLen;
-        }
-
-        public int Draft(ReadOnlySpan<int> tokens, int maxDraftTokens, Span<int> draftTokens)
-        {
-            // Legacy fallback (unused when DraftWithProbabilities is supported).
-            int n = Math.Min(_draftLen, Math.Min(maxDraftTokens, draftTokens.Length));
-            draftTokens[..n].Fill(3);
-            return n;
-        }
-
-        public int DraftWithProbabilities(
-            ReadOnlySpan<int> tokens,
-            int maxDraftTokens,
-            Span<int> draftTokens,
-            Span<float> draftTokenProbs,
-            Sampler sampler,
-            SamplingOptions samplingOptions)
-        {
-            int n = Math.Min(_draftLen, Math.Min(maxDraftTokens, draftTokens.Length));
-            Span<float> probs = stackalloc float[_logits.Length];
-            double[] pExact = SoftmaxExact(_logits, Math.Max(1e-5f, samplingOptions.Temperature));
-            for (int k = 0; k < _logits.Length; k++) probs[k] = (float)pExact[k];
-
-            for (int i = 0; i < n; i++)
-            {
-                int tok = sampler.HasGumbelContext
-                    ? sampler.SampleDistribution(probs, slotOffset: i)
-                    : sampler.Sample(_logits, samplingOptions, tokens);
-                draftTokens[i] = tok;
-                draftTokenProbs[i] = probs[tok];
-            }
-            return n;
-        }
-
-        public void Dispose() { }
-    }
-
-    private sealed class DistributionMockTarget : ISpeculativeTarget
-    {
-        private readonly float[] _baseLogits;
-        private readonly float[] _curLogits;
-        private int _recurrentStep;
-
-        public int MaxSeqLen => 2048;
-        public BpeTokenizer Tokenizer { get; }
-        public bool SupportsLogitVerification => true;
-        public bool SupportsPerStepVerificationSnapshots => true;
-        public long StateSnapshotBytes => 4;
-
-        public DistributionMockTarget(BpeTokenizer tokenizer, float[] baseLogits)
-        {
-            Tokenizer = tokenizer;
-            _baseLogits = baseLogits;
-            _curLogits = (float[])baseLogits.Clone();
-        }
-
-        public void ResetKvCache()
-        {
-            _recurrentStep = 0;
-            Array.Copy(_baseLogits, _curLogits, _baseLogits.Length);
-        }
-
-        public void Prefill(ReadOnlySpan<int> promptTokens)
-        {
-            _recurrentStep = promptTokens.Length;
-            Array.Copy(_baseLogits, _curLogits, _baseLogits.Length);
-        }
-
-        public int SampleNextToken(SamplingOptions options, ReadOnlySpan<int> recentTokens = default)
-        {
-            return 3; // deterministic prefill token 'A'; subsequent speculative steps use VerifyBatchLogits + Gumbel
-        }
-
-        public void VerifyBatch(ReadOnlySpan<int> tokens, int startPos, Span<int> predictedTokens)
-            => predictedTokens.Fill(3);
-
-        public void VerifyBatchLogits(ReadOnlySpan<int> tokens, int startPos, Span<float> batchLogitsOut, byte[][]? perStepSnapshots)
-        {
-            int vocab = Tokenizer.VocabSize;
-            for (int step = 0; step < tokens.Length; step++)
-            {
-                int rowOffset = step * vocab;
-                // Step 0 emits exact _baseLogits; subsequent steps vary slightly with _recurrentStep
-                // so any missing snapshot restore would corrupt follow-up state.
-                for (int k = 0; k < vocab; k++)
-                    batchLogitsOut[rowOffset + k] = _baseLogits[k] + (step == 0 ? 0.0f : 0.02f * ((_recurrentStep + step + k) % 3 - 1));
-
-                _recurrentStep++;
-                if (perStepSnapshots != null && step < perStepSnapshots.Length && perStepSnapshots[step] != null)
-                    BitConverter.TryWriteBytes(perStepSnapshots[step].AsSpan(0, 4), _recurrentStep);
-            }
-        }
-
-        public void SaveRecurrentState(Span<byte> destination)
-            => BitConverter.TryWriteBytes(destination[..4], _recurrentStep);
-
-        public void RestoreRecurrentState(ReadOnlySpan<byte> source)
-            => _recurrentStep = BitConverter.ToInt32(source[..4]);
-
-        public void ForwardToken(int token, int pos, bool computeLogits)
-        {
-            _recurrentStep++;
-            if (computeLogits) Array.Copy(_baseLogits, _curLogits, _baseLogits.Length);
-        }
-
-        public void CopyCurrentLogits(Span<float> destination) => _curLogits.AsSpan().CopyTo(destination);
-        public void Dispose() { }
-    }
 }
 
 [Collection("SequentialGpu")]
 public unsafe class LoomUpgradesGpuTests
 {
-    [VulkanFact]
-    [Trait("Hardware", "Gpu")]
-    public void FenceSpinWait_HonorsEnvVarAndExecutesHybridSubmitCleanly()
-    {
-        string? prev = Environment.GetEnvironmentVariable("GLACIER_VK_FENCE_SPIN_US");
-        try
-        {
-            Environment.SetEnvironmentVariable("GLACIER_VK_FENCE_SPIN_US", "0");
-            using (var ctx = new VulkanContext(VulkanFactAttribute.DeviceOrdinal))
-            using (var vk = new VulkanCompute(ctx))
-            {
-                Assert.Equal(0L, vk.FenceSpinMicroseconds);
-                var buf = vk.Alloc(64);
-                _ = buf;
-                vk.Begin();
-                vk.SubmitAndWait();
-            }
-
-            Environment.SetEnvironmentVariable("GLACIER_VK_FENCE_SPIN_US", "2000");
-            using (var ctx = new VulkanContext(VulkanFactAttribute.DeviceOrdinal))
-            using (var vk = new VulkanCompute(ctx))
-            {
-                Assert.Equal(2000L, vk.FenceSpinMicroseconds);
-                var buf = vk.Alloc(64);
-                _ = buf;
-                vk.Begin();
-                vk.SubmitAndWait();
-            }
-        }
-        finally
-        {
-            Environment.SetEnvironmentVariable("GLACIER_VK_FENCE_SPIN_US", prev);
-        }
-    }
-
     [VulkanFact]
     [Trait("Hardware", "Gpu")]
     public void AdaptiveMatVecAndMatMat_R4R2R1Variants_MatchExactOutput()
@@ -678,7 +305,7 @@ public unsafe class LoomUpgradesGpuTests
 
     [VulkanFact]
     [Trait("Hardware", "Gpu")]
-    public void Qwen35VulkanModel_SharedExpertOverlapAndAdaptiveR_MatchBaselineLogits()
+    public void Qwen35VulkanModel_SharedExpertOverlapAndAdaptiveR_DefaultOnMatchesBaselineLogits()
     {
         string path = Path.Combine(Path.GetTempPath(), $"glacier_loom_overlap_{Guid.NewGuid():N}.gguf");
         string? prevOverlap = Environment.GetEnvironmentVariable("GLACIER_VK_SHARED_OVERLAP");
@@ -701,7 +328,7 @@ public unsafe class LoomUpgradesGpuTests
             float[] refPrefill = new float[vocab];
             float[][] refDecode = new float[decode.Length][];
 
-            // Baseline: shared overlap OFF, adaptive R OFF.
+            // Explicit opt-out baseline: shared overlap OFF, adaptive R OFF.
             Environment.SetEnvironmentVariable("GLACIER_VK_SHARED_OVERLAP", "0");
             Environment.SetEnvironmentVariable("GLACIER_VK_MV_ADAPT", "0");
             using (var baseline = new Qwen35VulkanModel(weights, maxSeqLen: 64, deviceOrdinal: VulkanFactAttribute.DeviceOrdinal, tieredMoe: false))
@@ -714,21 +341,21 @@ public unsafe class LoomUpgradesGpuTests
                 }
             }
 
-            // Shared-expert overlap ON + adaptive R ON.
-            Environment.SetEnvironmentVariable("GLACIER_VK_SHARED_OVERLAP", "1");
-            Environment.SetEnvironmentVariable("GLACIER_VK_MV_ADAPT", "1");
-            Environment.SetEnvironmentVariable("GLACIER_VK_MV_WG_TARGET", "1024");
+            // Default ON (unset env vars): Shared-expert overlap ON + adaptive R ON.
+            Environment.SetEnvironmentVariable("GLACIER_VK_SHARED_OVERLAP", null);
+            Environment.SetEnvironmentVariable("GLACIER_VK_MV_ADAPT", null);
+            Environment.SetEnvironmentVariable("GLACIER_VK_MV_WG_TARGET", null);
             using (var upgraded = new Qwen35VulkanModel(weights, maxSeqLen: 64, deviceOrdinal: VulkanFactAttribute.DeviceOrdinal, tieredMoe: false))
             {
                 float[] gotPrefill = new float[vocab];
                 upgraded.ForwardBatch(prefill, 0, gotPrefill);
-                AssertLogitParity("Qwen35 Overlap+Adapt Prefill", refPrefill, gotPrefill, minCosine: 0.9999f, maxAbs: 5e-3f);
+                AssertLogitParity("Qwen35 Default-ON Overlap+Adapt Prefill", refPrefill, gotPrefill, minCosine: 0.9999f, maxAbs: 5e-3f);
 
                 for (int i = 0; i < decode.Length; i++)
                 {
                     float[] gotDecode = new float[vocab];
                     upgraded.Forward(decode[i], prefill.Length + i, gotDecode);
-                    AssertLogitParity($"Qwen35 Overlap+Adapt Decode[{i}]", refDecode[i], gotDecode, minCosine: 0.9999f, maxAbs: 5e-3f);
+                    AssertLogitParity($"Qwen35 Default-ON Overlap+Adapt Decode[{i}]", refDecode[i], gotDecode, minCosine: 0.9999f, maxAbs: 5e-3f);
                 }
             }
         }

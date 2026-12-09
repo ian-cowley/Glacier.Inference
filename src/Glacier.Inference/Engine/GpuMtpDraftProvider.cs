@@ -192,7 +192,7 @@ public sealed class GpuMtpDraftProvider : IDraftProvider
             _syncedTokens.Add(tokens[pairPos + 1]);
             _syncedPairs = pairPos + 1;
         }
-        int tok0 = SampleHead(withProbs, sampling, sampler, recentTokens, targetVocabSize, draftProbs, slotOffset: 0);
+        int tok0 = SampleHead(withProbs, sampling, sampler, recentTokens, targetVocabSize, draftProbs);
         draftTokens[0] = tok0;
 
         // Autoregressive roll-forward at positions pairPos + 1 .. pairPos + count - 1
@@ -200,7 +200,7 @@ public sealed class GpuMtpDraftProvider : IDraftProvider
         {
             _backend.DraftMtpStep(pairPos + d, draftTokens[d - 1], usePrevDraftHidden: true, computeLogits: true);
             Span<float> rowProbs = withProbs ? draftProbs.Slice(d * targetVocabSize, targetVocabSize) : Span<float>.Empty;
-            draftTokens[d] = SampleHead(withProbs, sampling, sampler, recentTokens, targetVocabSize, rowProbs, slotOffset: d);
+            draftTokens[d] = SampleHead(withProbs, sampling, sampler, recentTokens, targetVocabSize, rowProbs);
         }
 
         return count;
@@ -249,8 +249,7 @@ public sealed class GpuMtpDraftProvider : IDraftProvider
         Sampler? sampler,
         ReadOnlySpan<int> recentTokens,
         int targetVocabSize,
-        Span<float> draftProbsRow,
-        int slotOffset = 0)
+        Span<float> draftProbsRow)
     {
         if (!withProbs)
             return _backend.SampleGpuMtpGreedyToken();
@@ -263,7 +262,7 @@ public sealed class GpuMtpDraftProvider : IDraftProvider
         draftProbsRow.Clear();
         int copyLen = Math.Min(targetVocabSize, _vocabSize);
         _fullProbsScratch.AsSpan(0, copyLen).CopyTo(draftProbsRow);
-        return sampler!.SampleDistribution(_fullProbsScratch, slotOffset);
+        return Sampler.SampleFromDistribution(_fullProbsScratch, sampler!.Rng);
     }
 
     public void Dispose()

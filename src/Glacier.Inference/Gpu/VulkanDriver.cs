@@ -13,7 +13,6 @@ public static unsafe partial class VulkanDriver
     private const string VulkanLib = "vulkan-1.dll";
 
     public const int VK_SUCCESS = 0;
-    public const int VK_NOT_READY = 1;
     public const int VK_STRUCTURE_TYPE_APPLICATION_INFO = 0;
     public const int VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO = 1;
     public const int VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO = 2;
@@ -847,9 +846,6 @@ public static unsafe partial class VulkanDriver
 
     [LibraryImport(VulkanLib, EntryPoint = "vkWaitForFences")]
     public static partial int WaitForFences(IntPtr device, uint fenceCount, IntPtr* pFences, uint waitAll, ulong timeout);
-
-    [LibraryImport(VulkanLib, EntryPoint = "vkGetFenceStatus")]
-    public static partial int GetFenceStatus(IntPtr device, IntPtr fence);
 
     [LibraryImport(VulkanLib, EntryPoint = "vkEnumerateDeviceExtensionProperties")]
     public static partial int EnumerateDeviceExtensionProperties(IntPtr physicalDevice, IntPtr pLayerName, ref uint pPropertyCount, VkExtensionProperties* pProperties);

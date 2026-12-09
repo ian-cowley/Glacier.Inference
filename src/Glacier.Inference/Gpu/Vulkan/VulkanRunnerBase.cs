@@ -72,7 +72,7 @@ public abstract unsafe class VulkanRunnerBase : ID3D12Model
     private protected readonly bool _enableVkDp4aGuSwigluQ8 = string.Equals(Environment.GetEnvironmentVariable("GLACIER_VK_DP4A_GU_Q8"), "1", StringComparison.Ordinal);
     private protected readonly bool _enableVkMoeGuSwigluQ8 = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_NO_VK_MOE_GU_Q8"), "1", StringComparison.Ordinal);
     private protected readonly bool _enableVkMoeGu32 = string.Equals(Environment.GetEnvironmentVariable("GLACIER_VK_MOE_GU32"), "1", StringComparison.Ordinal);
-    private protected readonly bool _enableVkMvAdapt = string.Equals(Environment.GetEnvironmentVariable("GLACIER_VK_MV_ADAPT"), "1", StringComparison.Ordinal);
+    private protected readonly bool _enableVkMvAdapt = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_VK_MV_ADAPT"), "0", StringComparison.Ordinal);
     private protected readonly int _vkMvWgTarget = ParseWgTarget();
     private protected readonly VulkanCompute.Kernel?[] _pQmvR2 = new VulkanCompute.Kernel?[15];
     private protected readonly VulkanCompute.Kernel?[] _pQmvR1 = new VulkanCompute.Kernel?[15];

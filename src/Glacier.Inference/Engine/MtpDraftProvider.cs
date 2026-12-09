@@ -882,7 +882,7 @@ public sealed unsafe class MtpDraftProvider : IDraftProvider
             CopyTokenEmbeddingForDraft(tokens[pairPos + 1], new Span<float>(_embBuf, _dim));
             ForwardMtpStep(pairPos, _embBuf, _hidBuf);
 
-            int tok0 = SampleHead(withProbs, sampling, sampler, recentTokens, targetVocabSize, draftProbs, slotOffset: 0);
+            int tok0 = SampleHead(withProbs, sampling, sampler, recentTokens, targetVocabSize, draftProbs);
             draftTokens[0] = tok0;
 
             // Autoregressive multi-step roll-forward at positions pairPos + 1 .. pairPos + count - 1
@@ -895,7 +895,7 @@ public sealed unsafe class MtpDraftProvider : IDraftProvider
                 ForwardMtpStep(pairPos + d, _embBuf, _prevHiddenBuf);
 
                 Span<float> rowProbs = withProbs ? draftProbs.Slice(d * targetVocabSize, targetVocabSize) : Span<float>.Empty;
-                draftTokens[d] = SampleHead(withProbs, sampling, sampler, recentTokens, targetVocabSize, rowProbs, slotOffset: d);
+                draftTokens[d] = SampleHead(withProbs, sampling, sampler, recentTokens, targetVocabSize, rowProbs);
             }
 
             return count;
@@ -1375,8 +1375,7 @@ public sealed unsafe class MtpDraftProvider : IDraftProvider
         Sampler? sampler,
         ReadOnlySpan<int> recentTokens,
         int targetVocabSize,
-        Span<float> draftProbsRow,
-        int slotOffset = 0)
+        Span<float> draftProbsRow)
     {
         if (_weights.SharedHeadNormWeight != null)
         {
@@ -1401,13 +1400,13 @@ public sealed unsafe class MtpDraftProvider : IDraftProvider
                 {
                     _fullProbsScratch = new float[_vocabSize];
                 }
-                int tok = _packedHead.SampleWithProbabilities(_normX, sampling!, sampler!, recentTokens, _fullProbsScratch, slotOffset: slotOffset);
+                int tok = _packedHead.SampleWithProbabilities(_normX, sampling!, sampler!, recentTokens, _fullProbsScratch);
                 int copyLen = Math.Min(targetVocabSize, _vocabSize);
                 _fullProbsScratch.AsSpan(0, copyLen).CopyTo(draftProbsRow);
                 return tok;
             }
 
-            return _packedHead.SampleWithProbabilities(_normX, sampling!, sampler!, recentTokens, draftProbsRow, slotOffset: slotOffset);
+            return _packedHead.SampleWithProbabilities(_normX, sampling!, sampler!, recentTokens, draftProbsRow);
         }
 
         float* normSums = ComputeSumsIfAligned(_normX);
@@ -1437,7 +1436,7 @@ public sealed unsafe class MtpDraftProvider : IDraftProvider
         draftProbsRow.Clear();
         int len = Math.Min(targetVocabSize, _vocabSize);
         _fullProbsScratch.AsSpan(0, len).CopyTo(draftProbsRow);
-        return sampler!.SampleDistribution(_fullProbsScratch.AsSpan(0, _vocabSize), slotOffset);
+        return Sampler.SampleFromDistribution(_fullProbsScratch.AsSpan(0, _vocabSize), sampler!.Rng);
     }
 
     public void Dispose()

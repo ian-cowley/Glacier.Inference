@@ -36,16 +36,4 @@ public sealed record SpeculativeOptions
     /// Number of iterative parallel mask-refinement steps for DFlash block-diffusion drafting (default: 3).
     /// </summary>
     public int DFlashDiffusionSteps { get; init; } = 3;
-
-    /// <summary>
-    /// Enables deterministic order-invariant Gumbel-max coupled speculative sampling keyed by (seed, pos, tokenId).
-    /// </summary>
-    public bool UseGumbelCoupledSampling { get; init; } =
-        string.Equals(System.Environment.GetEnvironmentVariable("GLACIER_GUMBEL_SPEC"), "1", System.StringComparison.Ordinal);
-
-    /// <summary>
-    /// Drafter temperature multiplier used under coupled Gumbel-max speculative sampling (default: 0.55).
-    /// </summary>
-    public float DraftTemperatureScale { get; init; } =
-        float.TryParse(System.Environment.GetEnvironmentVariable("GLACIER_GUMBEL_DRAFT_TEMP_SCALE"), System.Globalization.CultureInfo.InvariantCulture, out float s) && s > 0f ? s : 0.55f;
 }
