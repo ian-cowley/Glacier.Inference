@@ -6,7 +6,10 @@
 // Tuned layout: every thread owns 4 consecutive weights per block (one 32-bit load of quants), scales are decoded
 // once per block per thread, and x is read as vec4. Block/weight alignment: Q4_K/Q5_K blocks are 4-byte aligned;
 // Q6_K (210 B) and Q8_0 (34 B) are only 2-byte aligned and use funnel-shifted 32-bit loads.
-layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
+#ifndef R
+#define R 4
+#endif
+layout(local_size_x = 64, local_size_y = R, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer W { uint w[]; };
 layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
@@ -20,7 +23,7 @@ layout(push_constant) uniform PC { uint K; uint N; uint sliceBytes; uint xStride
 layout(push_constant) uniform PC { uint K; uint N; } pc;
 #endif
 
-shared float partial[4][64];
+shared float partial[R][64];
 
 // 32-bit load at an arbitrary byte offset (little endian).
 uint u32at(uint o) {
@@ -51,13 +54,13 @@ void main() {
     uint ly = gl_LocalInvocationID.y;
     uint t = gl_LocalInvocationID.x;
 #ifdef MOE
-    uint row = gl_WorkGroupID.x * 4u + ly;
+    uint row = gl_WorkGroupID.x * uint(R) + ly;
     uint slot = gl_WorkGroupID.y;
     uint wbase = idx[slot] * pc.sliceBytes;
     uint xo4 = (slot * pc.xStride) >> 2;
     uint yo = slot * pc.N;
 #else
-    uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * 32768u) * 4u + ly;
+    uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * 32768u) * uint(R) + ly;
     uint wbase = 0u, xo4 = 0u, yo = 0u;
 #endif
     float acc = 0.0;

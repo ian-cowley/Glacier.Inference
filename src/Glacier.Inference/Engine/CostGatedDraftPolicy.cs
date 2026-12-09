@@ -37,9 +37,19 @@ public sealed class CostGatedDraftPolicy
         public double Trials;
     }
 
+    private enum DFlashTurnState
+    {
+        Probation = 0,
+        LockedDFlash = 1,
+        SwitchedToMtp = 2
+    }
+
     private RouteStats _mtpStats;
     private RouteStats _dflashStats;
     private readonly RouteStats[] _lookupBuckets = new RouteStats[MaxLookupBuckets + 1];
+    private int _dflashProbationPasses;
+    private int _dflashProbationEmittedTokens;
+    private DFlashTurnState _dflashTurnState = DFlashTurnState.Probation;
 
     public double BaseVerifyMs { get; set; }
     public double PerDraftVerifyMs { get; set; }
@@ -53,6 +63,24 @@ public sealed class CostGatedDraftPolicy
     public int MaxMtpDraftTokens { get; set; }
     public int MaxLookupDraftTokens { get; set; }
     public int MaxDFlashDraftTokens { get; set; } = 8;
+    /// <summary>
+    /// Maximum KV position (<c>kv_pos</c>) at which DFlash is eligible. Positions at or above this threshold
+    /// route directly to MTP (default: 8192).
+    /// </summary>
+    public int MaxContextForDFlash { get; set; } = int.TryParse(Environment.GetEnvironmentVariable("GLACIER_DFLASH_MAX_CONTEXT"), out int mc) && mc >= 0 ? mc : 8192;
+    /// <summary>
+    /// Number of DFlash verify passes evaluated in a turn before committing or switching to MTP (default: 8; 0 disables probation).
+    /// </summary>
+    public int DFlashProbationPasses { get; set; } = int.TryParse(Environment.GetEnvironmentVariable("GLACIER_DFLASH_PROBATION_PASSES"), out int pp) && pp >= 0 ? pp : 8;
+    /// <summary>
+    /// Minimum average emitted tokens per pass across <see cref="DFlashProbationPasses"/> to keep DFlash active (default: 2.50).
+    /// </summary>
+    public double DFlashProbationMinTokensPerPass { get; set; } = double.TryParse(Environment.GetEnvironmentVariable("GLACIER_DFLASH_PROBATION_MIN_TPP"), System.Globalization.CultureInfo.InvariantCulture, out double tpp) && tpp > 0.0 ? tpp : 2.50;
+    public int DFlashProbationPassCount => _dflashProbationPasses;
+    public int DFlashProbationEmittedTokens => _dflashProbationEmittedTokens;
+    public double DFlashProbationAverageTokensPerPass => _dflashProbationPasses > 0 ? (double)_dflashProbationEmittedTokens / _dflashProbationPasses : 0.0;
+    public bool IsDFlashProbationLocked => _dflashTurnState == DFlashTurnState.LockedDFlash;
+    public bool IsDFlashProbationSwitchedToMtp => _dflashTurnState == DFlashTurnState.SwitchedToMtp;
     public bool EnableLatencyAdaptation { get; set; }
     /// <summary>
     /// Automatically suspends speculative drafting when the target is an offloaded MoE model whose
@@ -161,12 +189,19 @@ public sealed class CostGatedDraftPolicy
     /// Falls back to <see cref="DraftRoute.Serial"/> (<c>DraftCount = 0</c>) if neither speculative path
     /// strictly beats unassisted single-token decoding <c>1.0 / BaseVerifyMs</c>.
     /// </summary>
+    public void ResetTurnState()
+    {
+        _dflashProbationPasses = 0;
+        _dflashProbationEmittedTokens = 0;
+        _dflashTurnState = DFlashTurnState.Probation;
+    }
+
     public DraftDecision SelectRoute(
         int maxDraftTokens,
         bool hasMtp,
         int lookupCandidateCount,
         int matchedNgramLength)
-        => SelectRoute(maxDraftTokens, hasMtp, lookupCandidateCount, matchedNgramLength, hasDFlash: false, dflashCandidateCount: 0);
+        => SelectRoute(maxDraftTokens, hasMtp, lookupCandidateCount, matchedNgramLength, hasDFlash: false, dflashCandidateCount: 0, kvPos: 0);
 
     public DraftDecision SelectRoute(
         int maxDraftTokens,
@@ -175,6 +210,16 @@ public sealed class CostGatedDraftPolicy
         int matchedNgramLength,
         bool hasDFlash,
         int dflashCandidateCount = 0)
+        => SelectRoute(maxDraftTokens, hasMtp, lookupCandidateCount, matchedNgramLength, hasDFlash, dflashCandidateCount, kvPos: 0);
+
+    public DraftDecision SelectRoute(
+        int maxDraftTokens,
+        bool hasMtp,
+        int lookupCandidateCount,
+        int matchedNgramLength,
+        bool hasDFlash,
+        int dflashCandidateCount,
+        int kvPos)
     {
         double serialRate = 1.0 / Math.Max(0.001, BaseVerifyMs);
         DraftRoute bestRoute = DraftRoute.Serial;
@@ -220,7 +265,17 @@ public sealed class CostGatedDraftPolicy
             }
         }
 
-        if (hasDFlash && MaxDFlashDraftTokens > 0)
+        bool allowDFlash = hasDFlash &&
+                           MaxDFlashDraftTokens > 0 &&
+                           kvPos < MaxContextForDFlash &&
+                           !(hasMtp && _dflashTurnState == DFlashTurnState.SwitchedToMtp);
+        bool inDFlashProbation = allowDFlash &&
+                                 hasMtp &&
+                                 DFlashProbationPasses > 0 &&
+                                 _dflashTurnState == DFlashTurnState.Probation &&
+                                 PriorDFlashAcceptRate > 0.0;
+
+        if (allowDFlash)
         {
             double qDFlash = GetAcceptanceEstimate(DraftRoute.DFlash);
             int maxKDFlash = Math.Min(maxDraftTokens, MaxDFlashDraftTokens);
@@ -228,16 +283,24 @@ public sealed class CostGatedDraftPolicy
             {
                 maxKDFlash = Math.Min(maxKDFlash, dflashCandidateCount);
             }
+            int bestDFlashK = 0;
+            double bestDFlashRate = double.NegativeInfinity;
             for (int k = 1; k <= maxKDFlash; k++)
             {
                 double cost = BaseVerifyMs + DFlashDraftMs + (k * PerDraftVerifyMs);
                 double rate = ComputeExpectedCommittedTokens(qDFlash, k) / Math.Max(0.001, cost);
-                if (rate > bestRate)
+                if (rate > bestDFlashRate)
                 {
-                    bestRate = rate;
-                    bestRoute = DraftRoute.DFlash;
-                    bestK = k;
+                    bestDFlashRate = rate;
+                    bestDFlashK = k;
                 }
+            }
+            if (bestDFlashK > 0 &&
+                (bestDFlashRate > bestRate || (inDFlashProbation && bestRoute != DraftRoute.PromptLookup)))
+            {
+                bestRate = bestDFlashRate;
+                bestRoute = DraftRoute.DFlash;
+                bestK = bestDFlashK;
             }
         }
 
@@ -280,6 +343,18 @@ public sealed class CostGatedDraftPolicy
         {
             _dflashStats.Successes = (_dflashStats.Successes * DecayFactor) + clampedAccepted;
             _dflashStats.Trials = (_dflashStats.Trials * DecayFactor) + tested;
+            if (DFlashProbationPasses > 0 && _dflashTurnState == DFlashTurnState.Probation)
+            {
+                _dflashProbationPasses++;
+                _dflashProbationEmittedTokens += clampedAccepted + 1;
+                if (_dflashProbationPasses >= DFlashProbationPasses)
+                {
+                    double tokPerPass = (double)_dflashProbationEmittedTokens / _dflashProbationPasses;
+                    _dflashTurnState = tokPerPass < DFlashProbationMinTokensPerPass
+                        ? DFlashTurnState.SwitchedToMtp
+                        : DFlashTurnState.LockedDFlash;
+                }
+            }
         }
 
         if (EnableLatencyAdaptation && roundElapsedMs > 0.0)
@@ -348,6 +423,7 @@ public sealed class AdaptiveCompositeDraftProvider : IDraftProvider
         _dflashProvider?.Reset();
         _lastMatchedNgramLength = 0;
         _lastDecision = default;
+        Policy.ResetTurnState();
     }
 
     public int Draft(ReadOnlySpan<int> tokens, int maxDraftTokens, Span<int> draftTokens)
@@ -374,7 +450,7 @@ public sealed class AdaptiveCompositeDraftProvider : IDraftProvider
             SerialBypassRounds++;
             return 0;
         }
-        _lastDecision = Policy.SelectRoute(maxOut, _mtpProvider != null, lookupCount, matchLen, hasDFlash: _dflashProvider != null, dflashCandidateCount: _dflashProvider?.EffectiveBlockSize ?? 0);
+        _lastDecision = Policy.SelectRoute(maxOut, _mtpProvider != null, lookupCount, matchLen, hasDFlash: _dflashProvider != null, dflashCandidateCount: _dflashProvider?.EffectiveBlockSize ?? 0, kvPos: Math.Max(0, tokens.Length - 1));
 
         switch (_lastDecision.Route)
         {
@@ -473,7 +549,7 @@ public sealed class AdaptiveCompositeDraftProvider : IDraftProvider
             SerialBypassRounds++;
             return 0;
         }
-        _lastDecision = Policy.SelectRoute(maxOut, _mtpProvider != null, lookupCount, matchLen, hasDFlash: _dflashProvider != null, dflashCandidateCount: _dflashProvider?.EffectiveBlockSize ?? 0);
+        _lastDecision = Policy.SelectRoute(maxOut, _mtpProvider != null, lookupCount, matchLen, hasDFlash: _dflashProvider != null, dflashCandidateCount: _dflashProvider?.EffectiveBlockSize ?? 0, kvPos: Math.Max(0, tokens.Length - 1));
 
         switch (_lastDecision.Route)
         {

@@ -12,7 +12,13 @@
 //   - Q6_K: 2 coalesced uint loads per superblock + subgroupShuffleDown byte realignment in registers.
 // Compile with -DQTYPE=0,1,2,3,9,12 via vulkan1.3 (requiredSubgroupSize: 32); add -DMOE for indexed-expert variant.
 // Dispatch: gx = min((N + 7) / 8, 32768), gy = ((N + 7) / 8 + 32767) / 32768 (or topK for MOE), gz = 1.
-layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+#ifndef WG_Y
+#define WG_Y 4
+#endif
+#ifndef RPW
+#define RPW 2
+#endif
+layout(local_size_x = 32, local_size_y = WG_Y, local_size_z = 1) in;
 
 #if QTYPE == 0 || QTYPE == 1
 layout(std430, binding = 0) readonly buffer W   { uvec4 w4[]; };
@@ -93,7 +99,7 @@ void main() {
     uint ly = gl_LocalInvocationID.y;
     uint t = gl_LocalInvocationID.x;
 #ifdef MOE
-    uint rBase = gl_WorkGroupID.x * 8u + ly * 2u;
+    uint rBase = gl_WorkGroupID.x * uint(WG_Y * RPW) + ly * uint(RPW);
     if (rBase >= pc.N) return;
     uint slot = gl_WorkGroupID.y;
     uint wbase = idx[slot] * pc.sliceBytes;
@@ -101,11 +107,11 @@ void main() {
     uint xDSOff = (slot * pc.xStride) >> 5;
     uint yOff = slot * pc.N;
 #else
-    uint rBase = (gl_WorkGroupID.x + gl_WorkGroupID.y * 32768u) * 8u + ly * 2u;
+    uint rBase = (gl_WorkGroupID.x + gl_WorkGroupID.y * 32768u) * uint(WG_Y * RPW) + ly * uint(RPW);
     if (rBase >= pc.N) return;
     uint wbase = 0u, xQOff = 0u, xDSOff = 0u, yOff = 0u;
 #endif
-    bool v1 = (rBase + 1u) < pc.N;
+    bool v1 = (RPW > 1) && ((rBase + 1u) < pc.N);
     float acc0 = 0.0, acc1 = 0.0;
 
 #if QTYPE == 0

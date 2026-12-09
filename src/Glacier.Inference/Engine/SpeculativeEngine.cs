@@ -21,6 +21,7 @@ public sealed class SpeculativeEngine : IDisposable
     private readonly IDraftProvider _draftProvider;
     private readonly bool _ownsDraftProvider;
     private readonly Sampler _sampler;
+    private readonly int _gumbelSeed;
     private bool _disposed;
 
     public ISpeculativeTarget TargetSession => _targetSession;
@@ -30,6 +31,7 @@ public sealed class SpeculativeEngine : IDisposable
     {
         _targetSession = targetSession ?? throw new ArgumentNullException(nameof(targetSession));
         _sampler = new Sampler(seed);
+        _gumbelSeed = seed ?? _sampler.Rng.Next();
         if (draftProvider != null)
         {
             _draftProvider = draftProvider;
@@ -177,6 +179,28 @@ public sealed class SpeculativeEngine : IDisposable
 
         bool isGreedy = sampling.Temperature <= Sampler.GreedyTemperatureThreshold || sampling.TopK == 1;
         bool useLeviathanRejection = !isGreedy && _targetSession.SupportsLogitVerification;
+        bool useGumbelCoupled = useLeviathanRejection && options.UseGumbelCoupledSampling;
+        SamplingOptions draftSampling = sampling;
+        if (useGumbelCoupled)
+        {
+            float draftTemp = MathF.Max(
+                Sampler.GreedyTemperatureThreshold + 1e-4f,
+                sampling.Temperature * Math.Clamp(options.DraftTemperatureScale, 0.05f, 2.0f));
+            draftSampling = new SamplingOptions
+            {
+                Temperature = draftTemp,
+                TopP = sampling.TopP,
+                TopK = sampling.TopK,
+                RepetitionPenalty = sampling.RepetitionPenalty,
+                MaxTokens = sampling.MaxTokens,
+                EnableReasoningLoopGuard = sampling.EnableReasoningLoopGuard,
+                LoopRecoveryRepetitionPenalty = sampling.LoopRecoveryRepetitionPenalty,
+                MaxReasoningTokens = sampling.MaxReasoningTokens,
+                ThinkTokenId = sampling.ThinkTokenId,
+                EndThinkTokenId = sampling.EndThinkTokenId,
+                ReasoningLoopMinPeriod = sampling.ReasoningLoopMinPeriod
+            };
+        }
         int vocabSize = useLeviathanRejection ? _targetSession.VocabSize : 0;
 
         int maxDraftCfg = Math.Max(0, options.MaxDraftTokens);
@@ -271,15 +295,25 @@ public sealed class SpeculativeEngine : IDisposable
 
                 if (useLeviathanRejection)
                 {
-                    draftedCount = _draftProvider.DraftWithProbabilities(
-                        CollectionsMarshal.AsSpan(allTokens),
-                        CollectionsMarshal.AsSpan(generatedTokens),
-                        maxDraftThisStep,
-                        sampling,
-                        _sampler,
-                        vocabSize,
-                        draftBuf.AsSpan(0, maxDraftThisStep),
-                        draftProbs.AsSpan(0, draftProbsLen));
+                    if (useGumbelCoupled)
+                        _sampler.SetGumbelContext(_gumbelSeed, currentPos + 1);
+                    try
+                    {
+                        draftedCount = _draftProvider.DraftWithProbabilities(
+                            CollectionsMarshal.AsSpan(allTokens),
+                            CollectionsMarshal.AsSpan(generatedTokens),
+                            maxDraftThisStep,
+                            draftSampling,
+                            _sampler,
+                            vocabSize,
+                            draftBuf.AsSpan(0, maxDraftThisStep),
+                            draftProbs.AsSpan(0, draftProbsLen));
+                    }
+                    finally
+                    {
+                        if (useGumbelCoupled)
+                            _sampler.ClearGumbelContext();
+                    }
                 }
                 else
                 {
@@ -355,21 +389,32 @@ public sealed class SpeculativeEngine : IDisposable
                             targetProbs.AsSpan(0, vocabSize));
 
                         ReadOnlySpan<float> qRow = draftProbs.AsSpan(i * vocabSize, vocabSize);
-                        float pCandidate = (uint)candidate < (uint)vocabSize ? targetProbs![candidate] : 0f;
-                        float qCandidate = (uint)candidate < (uint)vocabSize ? qRow[candidate] : 0f;
-
                         bool accept;
-                        if (qCandidate <= 0f)
+                        int gumbelTargetToken = -1;
+                        if (useGumbelCoupled)
                         {
-                            accept = false;
-                        }
-                        else if (pCandidate >= qCandidate)
-                        {
-                            accept = true;
+                            gumbelTargetToken = Sampler.SampleGumbelMaxFromDistribution(
+                                targetProbs.AsSpan(0, vocabSize),
+                                _gumbelSeed,
+                                currentPos + 1 + i);
+                            accept = candidate == gumbelTargetToken;
                         }
                         else
                         {
-                            accept = _sampler.Rng.NextDouble() < (pCandidate / qCandidate);
+                            float pCandidate = (uint)candidate < (uint)vocabSize ? targetProbs![candidate] : 0f;
+                            float qCandidate = (uint)candidate < (uint)vocabSize ? qRow[candidate] : 0f;
+                            if (qCandidate <= 0f)
+                            {
+                                accept = false;
+                            }
+                            else if (pCandidate >= qCandidate)
+                            {
+                                accept = true;
+                            }
+                            else
+                            {
+                                accept = _sampler.Rng.NextDouble() < (pCandidate / qCandidate);
+                            }
                         }
 
                         if (accept)
@@ -401,7 +446,9 @@ public sealed class SpeculativeEngine : IDisposable
                         }
                         else
                         {
-                            int correctionToken = SampleResidualDistribution(targetProbs.AsSpan(0, vocabSize), qRow, residualProbs.AsSpan(0, vocabSize), _sampler.Rng);
+                            int correctionToken = useGumbelCoupled
+                                ? gumbelTargetToken
+                                : SampleResidualDistribution(targetProbs.AsSpan(0, vocabSize), qRow, residualProbs.AsSpan(0, vocabSize), _sampler.Rng);
                             allTokens.Add(correctionToken);
                             generatedTokens.Add(correctionToken);
 
@@ -450,7 +497,9 @@ public sealed class SpeculativeEngine : IDisposable
                             sampling,
                             CollectionsMarshal.AsSpan(generatedTokens),
                             targetProbs.AsSpan(0, vocabSize));
-                        int bonusToken = Sampler.SampleFromDistribution(targetProbs.AsSpan(0, vocabSize), _sampler.Rng);
+                        int bonusToken = useGumbelCoupled
+                            ? Sampler.SampleGumbelMaxFromDistribution(targetProbs.AsSpan(0, vocabSize), _gumbelSeed, currentPos + 1 + draftedCount)
+                            : Sampler.SampleFromDistribution(targetProbs.AsSpan(0, vocabSize), _sampler.Rng);
 
                         allTokens.Add(bonusToken);
                         generatedTokens.Add(bonusToken);

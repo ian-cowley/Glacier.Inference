@@ -377,14 +377,57 @@ public sealed unsafe partial class Qwen35VulkanModel
                 meta.MoeSdW = sdW;
                 meta.MoeSharedFfnDim = sF;
 
-                _layerOps.Add(MvF32(router, dim, E, gNorm, gRouterLogits));
+                bool ffnNormQ8Ready = ffnNormQuantized;
+                bool useSharedGuQ8 = CanUseQ8GuSwigluQ8(sgW, suW) && NeedsNonPrismQ8Mv(sdW);
+                bool needSharedQ8In = useSharedGuQ8 || CanUseQ8Mv(sgW) || CanUseQ8Mv(suW);
+                bool sharedGuDispatched = false;
+
+                if (_enableVkSharedOverlap && !_tieredMoe)
+                {
+                    bool fusedGateUpPreview = L.FfnGateUpExpsWeight != null && L.FfnGateExpsWeight == null;
+                    GgufType gExpsPreview = fusedGateUpPreview ? L.FfnGateUpExpsType : L.FfnGateExpsType;
+                    GgufType uExpsPreview = fusedGateUpPreview ? L.FfnGateUpExpsType : L.FfnUpExpsType;
+                    bool needRoutedQ8In = CanUseMoeQ8GuSwigluQ8Single(gExpsPreview, uExpsPreview, dim, F) ||
+                                          CanUseMoeQ8GateUpSwigluSingle(gExpsPreview, uExpsPreview, dim) ||
+                                          CanUseMoeQ8Single(gExpsPreview, dim) ||
+                                          CanUseMoeQ8Single(uExpsPreview, dim);
+                    if (!ffnNormQ8Ready && (needRoutedQ8In || needSharedQ8In))
+                    {
+                        AddQuantQ8(_layerOps, gNorm, dim);
+                        ffnNormQ8Ready = true;
+                    }
+
+                    _layerOps.Add(MvF32(router, dim, E, gNorm, gRouterLogits));
+                    if (useSharedGuQ8)
+                    {
+                        var kShGuQ8 = _kMvQ8GuSwigluQ8[QIdx(sgW.Type)]!;
+                        _layerOps.Add(new Op
+                        {
+                            Name = $"mv_q8_gu_swiglu_q8_{sgW.Type} K{dim} N{sF}",
+                            K = kShGuQ8,
+                            Set = _vk.MakeSet(kShGuQ8, RequireBuf(sgW, nameof(sgW)), RequireBuf(suW, nameof(suW)), _gQ8Q!, _gQ8D!, _gActQ8Q!, _gActQ8D!),
+                            Push = new uint[] { (uint)dim, (uint)sF },
+                            Gx = (uint)(sF >> 5)
+                        });
+                    }
+                    else
+                    {
+                        AddMv(_layerOps, sgW, gNorm, gSg, useQ8: true);
+                        AddMv(_layerOps, suW, gNorm, gSu, useQ8: true, reusePrism: CanReusePrismSingle(sgW, suW));
+                    }
+                    sharedGuDispatched = true;
+                }
+                else
+                {
+                    _layerOps.Add(MvF32(router, dim, E, gNorm, gRouterLogits));
+                }
+
                 meta.MoeRoutedStart = _layerOps.Count;
                 _layerOps.Add(new Op
                 {
                     Name = "moe_topk", K = _kTopk, Set = _vk.MakeSet(_kTopk, gRouterLogits, gIdx, gTw),
                     Push = new uint[] { (uint)E, (uint)topK, w.NormTopK ? 1u : 0u }, Gx = 1
                 });
-                bool ffnNormQ8Ready = ffnNormQuantized;
                 if (_tieredMoe)
                 {
                     if (!ffnNormQ8Ready && _kQuantQ8_1 != null && _gQ8Q != null && _gQ8D != null && (dim & 31) == 0)
@@ -518,26 +561,31 @@ public sealed unsafe partial class Qwen35VulkanModel
                     }
                 }
                 meta.MoeRoutedCount = _layerOps.Count - meta.MoeRoutedStart;
-                bool useSharedGuQ8 = CanUseQ8GuSwigluQ8(sgW, suW) && NeedsNonPrismQ8Mv(sdW);
-                if (!ffnNormQ8Ready && (useSharedGuQ8 || CanUseQ8Mv(sgW) || CanUseQ8Mv(suW)))
+                if (!sharedGuDispatched && !ffnNormQ8Ready && needSharedQ8In)
                     AddQuantQ8(_layerOps, gNorm, dim);
                 if (useSharedGuQ8)
                 {
-                    var kShGuQ8 = _kMvQ8GuSwigluQ8[QIdx(sgW.Type)]!;
-                    _layerOps.Add(new Op
+                    if (!sharedGuDispatched)
                     {
-                        Name = $"mv_q8_gu_swiglu_q8_{sgW.Type} K{dim} N{sF}",
-                        K = kShGuQ8,
-                        Set = _vk.MakeSet(kShGuQ8, RequireBuf(sgW, nameof(sgW)), RequireBuf(suW, nameof(suW)), _gQ8Q!, _gQ8D!, _gActQ8Q!, _gActQ8D!),
-                        Push = new uint[] { (uint)dim, (uint)sF },
-                        Gx = (uint)(sF >> 5)
-                    });
+                        var kShGuQ8 = _kMvQ8GuSwigluQ8[QIdx(sgW.Type)]!;
+                        _layerOps.Add(new Op
+                        {
+                            Name = $"mv_q8_gu_swiglu_q8_{sgW.Type} K{dim} N{sF}",
+                            K = kShGuQ8,
+                            Set = _vk.MakeSet(kShGuQ8, RequireBuf(sgW, nameof(sgW)), RequireBuf(suW, nameof(suW)), _gQ8Q!, _gQ8D!, _gActQ8Q!, _gActQ8D!),
+                            Push = new uint[] { (uint)dim, (uint)sF },
+                            Gx = (uint)(sF >> 5)
+                        });
+                    }
                     _layerOps.Add(Mv(sdW, gSAct, gSd, useQ8: true, q8Q: _gActQ8Q, q8D: _gActQ8D));
                 }
                 else
                 {
-                    _layerOps.Add(Mv(sgW, gNorm, gSg, useQ8: true));
-                    _layerOps.Add(Mv(suW, gNorm, gSu, useQ8: true));
+                    if (!sharedGuDispatched)
+                    {
+                        AddMv(_layerOps, sgW, gNorm, gSg, useQ8: true);
+                        AddMv(_layerOps, suW, gNorm, gSu, useQ8: true, reusePrism: CanReusePrismSingle(sgW, suW));
+                    }
                     if (_kSwiQ8 != null && (sF & 31) == 0 && _gActQ8Q != null && _gActQ8D != null && NeedsNonPrismQ8Mv(sdW))
                     {
                         _layerOps.Add(new Op { Name = "swiglu_q8", K = _kSwiQ8, Set = _vk.MakeSet(_kSwiQ8, gSg, gSu, _gActQ8Q, _gActQ8D), Push = new uint[] { (uint)sF }, Gx = (uint)(((sF >> 5) + 31) / 32) });
@@ -548,7 +596,7 @@ public sealed unsafe partial class Qwen35VulkanModel
                         _layerOps.Add(Swiglu(gSg, gSu, gSAct, sF));
                         if (NeedsNonPrismQ8Mv(sdW))
                             AddQuantQ8(_layerOps, gSAct, sF);
-                        _layerOps.Add(Mv(sdW, gSAct, gSd, useQ8: true));
+                        AddMv(_layerOps, sdW, gSAct, gSd, useQ8: true);
                     }
                 }
                 uint combGx = hasShGate ? 1u : (uint)((dim + 255) / 256);

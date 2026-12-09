@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
+using System.Threading;
 
 /// <summary>
 /// Thin helper over <see cref="VulkanContext"/>/<see cref="VulkanDriver"/> for compute-kernel based inference runners:
@@ -49,6 +50,8 @@ internal sealed unsafe class VulkanCompute : IDisposable
     private readonly List<IntPtr> _secondaryCommandBuffers = new();
     private volatile bool _deviceLost;
     private bool _disposed;
+    private readonly long _fenceSpinTicks;
+    internal long FenceSpinMicroseconds { get; }
 
     public bool IsDeviceLost => _deviceLost;
 
@@ -99,9 +102,49 @@ internal sealed unsafe class VulkanCompute : IDisposable
     public VulkanCompute(VulkanContext ctx)
     {
         Ctx = ctx;
+        long spinUs = ParseFenceSpinUs(Environment.GetEnvironmentVariable("GLACIER_VK_FENCE_SPIN_US"));
+        FenceSpinMicroseconds = spinUs;
+        _fenceSpinTicks = spinUs > 0
+            ? Math.Max(1L, (long)Math.Round(spinUs * (Stopwatch.Frequency / 1_000_000.0)))
+            : 0L;
         CreateDescriptorPool();
         var fenceInfo = new VulkanDriver.VkFenceCreateInfo { sType = VulkanDriver.VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
         Check(VulkanDriver.CreateFence(Ctx.DeviceHandle, ref fenceInfo, IntPtr.Zero, out _submitFence), "vkCreateFence");
+    }
+
+    internal static long ParseFenceSpinUs(string? val)
+    {
+        const long defaultSpinUs = 1500L;
+        const long maxSpinUs = 60_000_000L;
+        if (string.IsNullOrWhiteSpace(val))
+            return defaultSpinUs;
+        val = val.Trim();
+        if (val.StartsWith('-'))
+            return 0L;
+        if (!long.TryParse(val, out long parsed))
+            return defaultSpinUs;
+        return Math.Clamp(parsed, 0L, maxSpinUs);
+    }
+
+    private int WaitFenceHybrid(IntPtr fence)
+    {
+        if (_fenceSpinTicks <= 0L)
+            return VulkanDriver.WaitForFences(Ctx.DeviceHandle, 1, &fence, 1u, ulong.MaxValue);
+
+        int st = VulkanDriver.GetFenceStatus(Ctx.DeviceHandle, fence);
+        if (st == VulkanDriver.VK_SUCCESS || st != VulkanDriver.VK_NOT_READY)
+            return st;
+
+        long deadline = Stopwatch.GetTimestamp() + _fenceSpinTicks;
+        while (true)
+        {
+            Thread.SpinWait(4);
+            st = VulkanDriver.GetFenceStatus(Ctx.DeviceHandle, fence);
+            if (st == VulkanDriver.VK_SUCCESS || st != VulkanDriver.VK_NOT_READY)
+                return st;
+            if (Stopwatch.GetTimestamp() >= deadline)
+                return VulkanDriver.WaitForFences(Ctx.DeviceHandle, 1, &fence, 1u, ulong.MaxValue);
+        }
     }
 
     private void SubmitCbAndWaitFence(IntPtr cb)
@@ -121,7 +164,7 @@ internal sealed unsafe class VulkanCompute : IDisposable
         int rSub = VulkanDriver.QueueSubmit(Ctx.ComputeQueueHandle, 1, ref submit, fence);
         if (rSub == -4) _deviceLost = true;
         Check(rSub, "vkQueueSubmit");
-        int rWait = VulkanDriver.WaitForFences(Ctx.DeviceHandle, 1, &fence, 1u, ulong.MaxValue);
+        int rWait = WaitFenceHybrid(fence);
         if (rWait == -4) _deviceLost = true;
         Check(rWait, "vkWaitForFences");
     }

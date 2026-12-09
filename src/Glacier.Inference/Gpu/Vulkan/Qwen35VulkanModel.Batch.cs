@@ -64,6 +64,21 @@ public sealed unsafe partial class Qwen35VulkanModel
         }
         if (b >= 2 && b <= 5 && CanUseQ8B5(m) && _qmmB5Q8Sets.TryGetValue(set, out IntPtr b5Q8Set))
         {
+            int rB5 = VulkanRunnerBase.SelectAdaptiveRows(m.N, 4, _vkMvWgTarget, _enableVkMvAdapt);
+            if (rB5 == 1 && _kMmB5Q8Y1[qi] != null && _qmmB5Q8Y1Sets.TryGetValue(set, out IntPtr b5Y1Set))
+            {
+                int g1 = m.N;
+                _vk.Dispatch(_kMmB5Q8Y1[qi]!, b5Y1Set, new uint[] { (uint)m.K, (uint)m.N, (uint)b },
+                    (uint)Math.Min(g1, 32768), 1u, (uint)((g1 + 32767) / 32768));
+                return;
+            }
+            if (rB5 <= 2 && _kMmB5Q8Y2[qi] != null && _qmmB5Q8Y2Sets.TryGetValue(set, out IntPtr b5Y2Set))
+            {
+                int g2 = (m.N + 1) / 2;
+                _vk.Dispatch(_kMmB5Q8Y2[qi]!, b5Y2Set, new uint[] { (uint)m.K, (uint)m.N, (uint)b },
+                    (uint)Math.Min(g2, 32768), 1u, (uint)((g2 + 32767) / 32768));
+                return;
+            }
             int g = (m.N + 3) / 4;
             _vk.Dispatch(_kMmB5Q8[qi]!, b5Q8Set, new uint[] { (uint)m.K, (uint)m.N, (uint)b },
                 (uint)Math.Min(g, 32768), 1u, (uint)((g + 32767) / 32768));
@@ -74,6 +89,20 @@ public sealed unsafe partial class Qwen35VulkanModel
             int g = (m.N + 3) / 4;
             _vk.Dispatch(_kMmB4[qi]!, b4Set, new uint[] { (uint)m.K, (uint)m.N, (uint)b },
                 (uint)Math.Min(g, 32768), 1u, (uint)((g + 32767) / 32768));
+            return;
+        }
+        int rQmm = VulkanRunnerBase.SelectAdaptiveRows(m.N, 4, _vkMvWgTarget, _enableVkMvAdapt);
+        if (rQmm == 1 && _kMmR1[qi] != null && _qmmR1Sets.TryGetValue(set, out IntPtr r1Set))
+        {
+            _vk.Dispatch(_kMmR1[qi]!, r1Set, new uint[] { (uint)m.K, (uint)m.N, (uint)b },
+                (uint)Math.Min(m.N, 32768), (uint)((b + 7) / 8), (uint)((m.N + 32767) / 32768));
+            return;
+        }
+        if (rQmm <= 2 && _kMmR2[qi] != null && _qmmR2Sets.TryGetValue(set, out IntPtr r2Set))
+        {
+            int g2 = (m.N + 1) / 2;
+            _vk.Dispatch(_kMmR2[qi]!, r2Set, new uint[] { (uint)m.K, (uint)m.N, (uint)b },
+                (uint)Math.Min(g2, 32768), (uint)((b + 7) / 8), (uint)((g2 + 32767) / 32768));
             return;
         }
         var kern = _kMm[qi];
@@ -125,6 +154,11 @@ public sealed unsafe partial class Qwen35VulkanModel
         int qi = QIdx(m.Type);
         VulkanCompute.GBuf qmmX = m.PrismHadamard ? _bPrismRot! : x;
         qmmSet = _vk.MakeSet(_kMm[qi], buf, qmmX, y);
+        if (_enableVkMvAdapt)
+        {
+            if (_kMmR2[qi] != null) _qmmR2Sets[qmmSet] = _vk.MakeSet(_kMmR2[qi]!, buf, qmmX, y);
+            if (_kMmR1[qi] != null) _qmmR1Sets[qmmSet] = _vk.MakeSet(_kMmR1[qi]!, buf, qmmX, y);
+        }
         if (m.PrismHadamard)
         {
             var (signsBuf, _, _) = GetPrismParams(m, 1);
@@ -141,7 +175,14 @@ public sealed unsafe partial class Qwen35VulkanModel
         if (q8Q != null && q8DS != null)
         {
             if (_kMmB5Q8[qi] != null)
+            {
                 _qmmB5Q8Sets[qmmSet] = _vk.MakeSet(_kMmB5Q8[qi]!, buf, q8Q, q8DS, y);
+                if (_enableVkMvAdapt)
+                {
+                    if (_kMmB5Q8Y2[qi] != null) _qmmB5Q8Y2Sets[qmmSet] = _vk.MakeSet(_kMmB5Q8Y2[qi]!, buf, q8Q, q8DS, y);
+                    if (_kMmB5Q8Y1[qi] != null) _qmmB5Q8Y1Sets[qmmSet] = _vk.MakeSet(_kMmB5Q8Y1[qi]!, buf, q8Q, q8DS, y);
+                }
+            }
             if (_kMmCmQ8_128[qi] != null)
                 _qmmCmQ8_128Sets[qmmSet] = _vk.MakeSet(_kMmCmQ8_128[qi]!, buf, q8Q, q8DS, y);
             if (_kMmCmQ8_64[qi] != null)
@@ -1207,24 +1248,49 @@ public sealed unsafe partial class Qwen35VulkanModel
 
                 if (m.IsMoe)
                 {
-                    _vk.Dispatch(_kF32Mm, m.BRouterSet, new uint[] { (uint)dim, (uint)_moeE, (uint)b }, (uint)((_moeE + 3) / 4), gyB16);
-                    if (profLayer) pRouter = MarkProfile(ref pt0);
                     bool useBatchedMoe = m.CanBatchMoe && (b * _moeTopK) <= 4096;
                     uint pCount = (uint)(b * _moeTopK);
                     bool needNormQ8 = NeedsQ8Batch(m.MoeSgW, b) || NeedsQ8Batch(m.MoeSuW, b) ||
                         (useBatchedMoe && (CanUseMoeQ8(m.MoeGateExps!.Type, dim, pCount) || CanUseMoeQ8(m.MoeUpExps!.Type, dim, pCount)));
-                    if (needNormQ8) DispatchQuantQ8(_bNormQ8Set, dim, b);
+                    if (_enableVkSharedOverlap && needNormQ8)
+                        DispatchQuantQ8(_bNormQ8Set, dim, b);
+
+                    _vk.Dispatch(_kF32Mm, m.BRouterSet, new uint[] { (uint)dim, (uint)_moeE, (uint)b }, (uint)((_moeE + 3) / 4), gyB16);
+                    if (profLayer) pRouter = MarkProfile(ref pt0);
+                    if (!_enableVkSharedOverlap && needNormQ8)
+                        DispatchQuantQ8(_bNormQ8Set, dim, b);
 
                     if (useBatchedMoe)
                     {
                         uint maxGroups = (uint)Math.Min((int)pCount, Math.Max(1, _moeE));
+                        bool shInNeedsQ8 = NeedsQ8Batch(m.MoeSgW, b) || NeedsQ8Batch(m.MoeSuW, b) ||
+                            (m.MoeSgW?.PrismHadamard == true && ShouldUsePrismQ8Batch(m.MoeSgW, b)) ||
+                            (m.MoeSuW?.PrismHadamard == true && ShouldUsePrismQ8Batch(m.MoeSuW, b)) ||
+                            m.MoeSgW?.Trellis != null || m.MoeSuW?.Trellis != null;
+                        bool shGuDispatched = false;
+                        if (_enableVkSharedOverlap && !shInNeedsQ8)
+                        {
+                            DispatchMatBatch(m.MoeSgW!, m.BSgSet, m.BSgTrl, b);
+                            DispatchMatBatch(m.MoeSuW!, m.BSuSet, m.BSuTrl, b, reusePrism: CanReusePrismBatch(m.MoeSgW, m.MoeSuW, b));
+                            shGuDispatched = true;
+                        }
+
                         _vk.Dispatch(_kTopkB!, m.BMoeTopkSet, new uint[] { (uint)_moeE, (uint)_moeTopK, w.NormTopK ? 1u : 0u }, (uint)b);
+                        if (_enableVkSharedOverlap && !shGuDispatched)
+                        {
+                            DispatchMatBatch(m.MoeSgW!, m.BSgSet, m.BSgTrl, b);
+                            DispatchMatBatch(m.MoeSuW!, m.BSuSet, m.BSuTrl, b, reusePrism: CanReusePrismBatch(m.MoeSgW, m.MoeSuW, b));
+                            shGuDispatched = true;
+                        }
                         _vk.Dispatch(_kMoeGroup!, m.BMoeGroupSet, new uint[] { pCount, (uint)_moeTopK }, 1u);
                         if (profLayer) pTopkGrp = MarkProfile(ref pt0);
 
                         // Consume _bNormQ8 across both shared and routed gate/up projections before _bSAct overwrites _bQ8Q/_bQ8D.
-                        DispatchMatBatch(m.MoeSgW!, m.BSgSet, m.BSgTrl, b);
-                        DispatchMatBatch(m.MoeSuW!, m.BSuSet, m.BSuTrl, b);
+                        if (!shGuDispatched)
+                        {
+                            DispatchMatBatch(m.MoeSgW!, m.BSgSet, m.BSgTrl, b);
+                            DispatchMatBatch(m.MoeSuW!, m.BSuSet, m.BSuTrl, b);
+                        }
                         if (profLayer) pSh = MarkProfile(ref pt0);
                         bool moeActQuantized = false;
                         if (m.BMoeGuSwiQ8Set != IntPtr.Zero &&

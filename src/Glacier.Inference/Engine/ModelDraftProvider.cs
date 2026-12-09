@@ -226,7 +226,7 @@ public sealed class ModelDraftProvider : IDraftProvider
                         sampling,
                         recentBuf.Slice(0, recentLen),
                         qTargetRow);
-                    nextToken = Sampler.SampleFromDistribution(qTargetRow, sampler.Rng);
+                    nextToken = sampler.SampleDistribution(qTargetRow, i);
                 }
                 else
                 {
@@ -240,7 +240,7 @@ public sealed class ModelDraftProvider : IDraftProvider
                         sampling,
                         recentBuf.Slice(0, recentLen),
                         qDraft);
-                    nextToken = Sampler.SampleFromDistribution(qDraft, sampler.Rng);
+                    nextToken = sampler.SampleDistribution(qDraft, i);
                     if ((uint)nextToken >= (uint)targetVocabSize)
                     {
                         if (i > 0) finalAlreadyForwarded = true;

@@ -11,10 +11,13 @@
 // Uses scalar accumulators a0..a4 + Wave32/Wave64 subgroupAdd, unpacking W once per block across up to 5 tokens.
 // Compile with -DQTYPE=0 (Q4_K), 1 (Q5_K), 2 (Q6_K), 3 (Q8_0), 9 (Q4_0), 12 (Q2_0) via vulkan1.3 (Q12 uses Wave32).
 // Dispatch: gx = min((N + 3) / 4, 32768), gy = 1, gz = ((N + 3) / 4 + 32767) / 32768.
+#ifndef R
+#define R 4
+#endif
 #if QTYPE == 12
-layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+layout(local_size_x = 32, local_size_y = R, local_size_z = 1) in;
 #else
-layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
+layout(local_size_x = 64, local_size_y = R, local_size_z = 1) in;
 #endif
 
 layout(std430, binding = 0) readonly buffer W { uint w[]; };
@@ -28,7 +31,7 @@ layout(std430, binding = 3) writeonly buffer Y { float y[]; };
 layout(push_constant) uniform PC { uint K; uint N; uint B; } pc;
 
 #if QTYPE != 12
-shared float partial[4][10];
+shared float partial[R][10];
 #endif
 
 uint u32at(uint o) {
@@ -80,7 +83,7 @@ uint unpackQ2Byte(uint qb) {
 void main() {
     uint ly = gl_LocalInvocationID.y;
     uint t = gl_LocalInvocationID.x;
-    uint row = (gl_WorkGroupID.x + gl_WorkGroupID.z * 32768u) * 4u + ly;
+    uint row = (gl_WorkGroupID.x + gl_WorkGroupID.z * 32768u) * uint(R) + ly;
     uint k4 = pc.K >> 2;
     uint nb32 = pc.K >> 5;
 

@@ -72,6 +72,30 @@ public abstract unsafe class VulkanRunnerBase : ID3D12Model
     private protected readonly bool _enableVkDp4aGuSwigluQ8 = string.Equals(Environment.GetEnvironmentVariable("GLACIER_VK_DP4A_GU_Q8"), "1", StringComparison.Ordinal);
     private protected readonly bool _enableVkMoeGuSwigluQ8 = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_NO_VK_MOE_GU_Q8"), "1", StringComparison.Ordinal);
     private protected readonly bool _enableVkMoeGu32 = string.Equals(Environment.GetEnvironmentVariable("GLACIER_VK_MOE_GU32"), "1", StringComparison.Ordinal);
+    private protected readonly bool _enableVkMvAdapt = string.Equals(Environment.GetEnvironmentVariable("GLACIER_VK_MV_ADAPT"), "1", StringComparison.Ordinal);
+    private protected readonly int _vkMvWgTarget = ParseWgTarget();
+    private protected readonly VulkanCompute.Kernel?[] _pQmvR2 = new VulkanCompute.Kernel?[15];
+    private protected readonly VulkanCompute.Kernel?[] _pQmvR1 = new VulkanCompute.Kernel?[15];
+    private protected readonly VulkanCompute.Kernel?[] _pQmvQ8Y2 = new VulkanCompute.Kernel?[15];
+    private protected readonly VulkanCompute.Kernel?[] _pQmvQ8Y1 = new VulkanCompute.Kernel?[15];
+    private protected readonly VulkanCompute.Kernel?[] _pQmvQ8R2_Y2 = new VulkanCompute.Kernel?[15];
+    private protected readonly VulkanCompute.Kernel?[] _pQmvQ8R2_Y1 = new VulkanCompute.Kernel?[15];
+    private protected readonly VulkanCompute.Kernel?[] _pQmvQ8R1 = new VulkanCompute.Kernel?[15];
+    private protected readonly VulkanCompute.Kernel?[] _pMoeR2 = new VulkanCompute.Kernel?[15];
+    private protected readonly VulkanCompute.Kernel?[] _pMoeR1 = new VulkanCompute.Kernel?[15];
+    private protected readonly VulkanCompute.Kernel?[] _pMoeQ8Y2 = new VulkanCompute.Kernel?[15];
+    private protected readonly VulkanCompute.Kernel?[] _pMoeQ8Y1 = new VulkanCompute.Kernel?[15];
+    private protected readonly VulkanCompute.Kernel?[] _pMoeQ8R2_Y2 = new VulkanCompute.Kernel?[15];
+    private protected readonly VulkanCompute.Kernel?[] _pMoeQ8R2_Y1 = new VulkanCompute.Kernel?[15];
+    private protected readonly VulkanCompute.Kernel?[] _pMoeQ8R1 = new VulkanCompute.Kernel?[15];
+    private protected readonly VulkanCompute.Kernel?[] _pQmmR2 = new VulkanCompute.Kernel?[15];
+    private protected readonly VulkanCompute.Kernel?[] _pQmmR1 = new VulkanCompute.Kernel?[15];
+    private protected readonly VulkanCompute.Kernel?[] _pQmmB5Q8Y2 = new VulkanCompute.Kernel?[15];
+    private protected readonly VulkanCompute.Kernel?[] _pQmmB5Q8Y1 = new VulkanCompute.Kernel?[15];
+    private protected readonly Dictionary<IntPtr, IntPtr> _qmmR2Sets = new();
+    private protected readonly Dictionary<IntPtr, IntPtr> _qmmR1Sets = new();
+    private protected readonly Dictionary<IntPtr, IntPtr> _qmmB5Q8Y2Sets = new();
+    private protected readonly Dictionary<IntPtr, IntPtr> _qmmB5Q8Y1Sets = new();
     private protected readonly bool _vkProfile = string.Equals(Environment.GetEnvironmentVariable("GLACIER_VK_PROFILE"), "1", StringComparison.Ordinal);
     private protected readonly bool _vkBatchProfile = string.Equals(Environment.GetEnvironmentVariable("GLACIER_VK_BATCH_PROFILE"), "1", StringComparison.Ordinal);
     private protected bool _vkProfileDone, _vkBatchProfileDone;
@@ -102,6 +126,24 @@ public abstract unsafe class VulkanRunnerBase : ID3D12Model
     public int MaxSeqLen => _maxSeqLen;
     public virtual Glacier.Inference.Memory.KvCachePrecision KvPrecision => Glacier.Inference.Memory.KvCachePrecision.Fp32;
     public bool SupportsDeviceSampling => Environment.GetEnvironmentVariable("GLACIER_NO_DEVICE_SAMPLING") != "1";
+
+    internal static int ParseWgTarget(string? rawPrimary = null, string? rawFallback = null)
+    {
+        string? raw = rawPrimary ?? Environment.GetEnvironmentVariable("GLACIER_VK_MV_WG_TARGET");
+        if (string.IsNullOrWhiteSpace(raw))
+            raw = rawFallback ?? Environment.GetEnvironmentVariable("WG_TARGET");
+        return int.TryParse(raw, out int v) && v > 0 ? v : 1024;
+    }
+
+    internal static int SelectAdaptiveRows(int n, int baseRows, int wgTarget, bool adaptEnabled)
+    {
+        if (!adaptEnabled || wgTarget <= 0 || baseRows <= 1 || n <= 0)
+            return baseRows;
+        int r = baseRows;
+        while (r > 1 && (n / r) < wgTarget)
+            r >>= 1;
+        return r;
+    }
 
     protected VulkanRunnerBase(ModelWeights weights, int maxSeqLen, int deviceOrdinal)
     {
@@ -181,6 +223,53 @@ public abstract unsafe class VulkanRunnerBase : ID3D12Model
                 try { _pMoeQ8GuSwigluQ8[q] = _vk.LoadEmbedded($"qmatvec_moe_q8_gu_swiglu_q8_q{q}", 7, 12, writeBindingMask: (1u << 4) | (1u << 5), requiredSubgroupSize: 32); }
                 catch { _pMoeQ8GuSwigluQ8[q] = null; }
             }
+            if (_enableVkMvAdapt)
+            {
+                if (HasEmbeddedShader($"qmatvec_r2_q{q}")) _pQmvR2[q] = _vk.LoadEmbedded($"qmatvec_r2_q{q}", 3, 8, writeBindingMask: 1u << 2);
+                if (HasEmbeddedShader($"qmatvec_r1_q{q}")) _pQmvR1[q] = _vk.LoadEmbedded($"qmatvec_r1_q{q}", 3, 8, writeBindingMask: 1u << 2);
+                if (loadQ8Gemv && HasEmbeddedShader($"qmatvec_q8_y2_q{q}"))
+                {
+                    try { _pQmvQ8Y2[q] = _vk.LoadEmbedded($"qmatvec_q8_y2_q{q}", 4, 8, writeBindingMask: 1u << 3); } catch { _pQmvQ8Y2[q] = null; }
+                }
+                if (loadQ8Gemv && HasEmbeddedShader($"qmatvec_q8_y1_q{q}"))
+                {
+                    try { _pQmvQ8Y1[q] = _vk.LoadEmbedded($"qmatvec_q8_y1_q{q}", 4, 8, writeBindingMask: 1u << 3); } catch { _pQmvQ8Y1[q] = null; }
+                }
+                if (loadQ8R2 && HasEmbeddedShader($"qmatvec_q8_r2_y2_q{q}"))
+                {
+                    try { _pQmvQ8R2_Y2[q] = _vk.LoadEmbedded($"qmatvec_q8_r2_y2_q{q}", 4, 8, writeBindingMask: 1u << 3, requiredSubgroupSize: 32); } catch { _pQmvQ8R2_Y2[q] = null; }
+                }
+                if (loadQ8R2 && HasEmbeddedShader($"qmatvec_q8_r2_y1_q{q}"))
+                {
+                    try { _pQmvQ8R2_Y1[q] = _vk.LoadEmbedded($"qmatvec_q8_r2_y1_q{q}", 4, 8, writeBindingMask: 1u << 3, requiredSubgroupSize: 32); } catch { _pQmvQ8R2_Y1[q] = null; }
+                }
+                if (loadQ8R2 && HasEmbeddedShader($"qmatvec_q8_r1_q{q}"))
+                {
+                    try { _pQmvQ8R1[q] = _vk.LoadEmbedded($"qmatvec_q8_r1_q{q}", 4, 8, writeBindingMask: 1u << 3, requiredSubgroupSize: 32); } catch { _pQmvQ8R1[q] = null; }
+                }
+                if (loadMoe && HasEmbeddedShader($"qmatvec_moe_r2_q{q}")) _pMoeR2[q] = _vk.LoadEmbedded($"qmatvec_moe_r2_q{q}", 4, 16, writeBindingMask: 1u << 2);
+                if (loadMoe && HasEmbeddedShader($"qmatvec_moe_r1_q{q}")) _pMoeR1[q] = _vk.LoadEmbedded($"qmatvec_moe_r1_q{q}", 4, 16, writeBindingMask: 1u << 2);
+                if (loadMoe && loadQ8Gemv && HasEmbeddedShader($"qmatvec_moe_q8_y2_q{q}"))
+                {
+                    try { _pMoeQ8Y2[q] = _vk.LoadEmbedded($"qmatvec_moe_q8_y2_q{q}", 5, 16, writeBindingMask: 1u << 3); } catch { _pMoeQ8Y2[q] = null; }
+                }
+                if (loadMoe && loadQ8Gemv && HasEmbeddedShader($"qmatvec_moe_q8_y1_q{q}"))
+                {
+                    try { _pMoeQ8Y1[q] = _vk.LoadEmbedded($"qmatvec_moe_q8_y1_q{q}", 5, 16, writeBindingMask: 1u << 3); } catch { _pMoeQ8Y1[q] = null; }
+                }
+                if (loadMoe && loadQ8R2 && HasEmbeddedShader($"qmatvec_moe_q8_r2_y2_q{q}"))
+                {
+                    try { _pMoeQ8R2_Y2[q] = _vk.LoadEmbedded($"qmatvec_moe_q8_r2_y2_q{q}", 5, 16, writeBindingMask: 1u << 3, requiredSubgroupSize: 32); } catch { _pMoeQ8R2_Y2[q] = null; }
+                }
+                if (loadMoe && loadQ8R2 && HasEmbeddedShader($"qmatvec_moe_q8_r2_y1_q{q}"))
+                {
+                    try { _pMoeQ8R2_Y1[q] = _vk.LoadEmbedded($"qmatvec_moe_q8_r2_y1_q{q}", 5, 16, writeBindingMask: 1u << 3, requiredSubgroupSize: 32); } catch { _pMoeQ8R2_Y1[q] = null; }
+                }
+                if (loadMoe && loadQ8R2 && HasEmbeddedShader($"qmatvec_moe_q8_r1_q{q}"))
+                {
+                    try { _pMoeQ8R1[q] = _vk.LoadEmbedded($"qmatvec_moe_q8_r1_q{q}", 5, 16, writeBindingMask: 1u << 3, requiredSubgroupSize: 32); } catch { _pMoeQ8R1[q] = null; }
+                }
+            }
         }
     }
 
@@ -209,11 +298,29 @@ public abstract unsafe class VulkanRunnerBase : ID3D12Model
                 _pEmbedBatch[q] = _vk.LoadEmbedded($"embed_batch_q{q}", 3, 8, writeBindingMask: 1u << 1);
             if (_pQmm[q] == null && HasEmbeddedShader($"qmatmat_q{q}"))
                 _pQmm[q] = _vk.LoadEmbedded($"qmatmat_q{q}", 3, 12, writeBindingMask: 1u << 2);
+            if (_enableVkMvAdapt)
+            {
+                if (_pQmmR2[q] == null && HasEmbeddedShader($"qmatmat_r2_q{q}"))
+                    _pQmmR2[q] = _vk.LoadEmbedded($"qmatmat_r2_q{q}", 3, 12, writeBindingMask: 1u << 2);
+                if (_pQmmR1[q] == null && HasEmbeddedShader($"qmatmat_r1_q{q}"))
+                    _pQmmR1[q] = _vk.LoadEmbedded($"qmatmat_r1_q{q}", 3, 12, writeBindingMask: 1u << 2);
+            }
             if (enableB5Q8 && _pQmmB5Q8[q] == null && HasEmbeddedShader($"qmatmat_b5_q8_q{q}") &&
                 (q != 12 || _ctx.SupportsRequiredSubgroupSize32))
             {
                 try { _pQmmB5Q8[q] = _vk.LoadEmbedded($"qmatmat_b5_q8_q{q}", 4, 12, writeBindingMask: 1u << 3, requiredSubgroupSize: q == 12 ? 32u : 0u); }
                 catch { _pQmmB5Q8[q] = null; }
+                if (_enableVkMvAdapt && _pQmmB5Q8[q] != null)
+                {
+                    if (_pQmmB5Q8Y2[q] == null && HasEmbeddedShader($"qmatmat_b5_q8_y2_q{q}"))
+                    {
+                        try { _pQmmB5Q8Y2[q] = _vk.LoadEmbedded($"qmatmat_b5_q8_y2_q{q}", 4, 12, writeBindingMask: 1u << 3, requiredSubgroupSize: q == 12 ? 32u : 0u); } catch { _pQmmB5Q8Y2[q] = null; }
+                    }
+                    if (_pQmmB5Q8Y1[q] == null && HasEmbeddedShader($"qmatmat_b5_q8_y1_q{q}"))
+                    {
+                        try { _pQmmB5Q8Y1[q] = _vk.LoadEmbedded($"qmatmat_b5_q8_y1_q{q}", 4, 12, writeBindingMask: 1u << 3, requiredSubgroupSize: q == 12 ? 32u : 0u); } catch { _pQmmB5Q8Y1[q] = null; }
+                    }
+                }
             }
             if (enableDp4aGemm && _enableVkDp4a128 && _pQmmDp4a_128[q] == null && HasEmbeddedShader($"qmatmat_dp4a_128_q{q}"))
             {
@@ -558,17 +665,37 @@ public abstract unsafe class VulkanRunnerBase : ID3D12Model
         {
             if (_pQmvQ8R2[qi] is { } kernR2)
             {
-                int groupsR2 = (m + 7) / 8;
-                list.Add(new Op { K = kernR2, Set = _vk.MakeSet(kernR2, w, xQ, xDS, y), Push = [(uint)k, (uint)m], Gx = (uint)Math.Min(groupsR2, 32768), Gy = (uint)((groupsR2 + 32767) / 32768) });
+                int r = SelectAdaptiveRows(m, 8, _vkMvWgTarget, _enableVkMvAdapt);
+                var (effK, effR) = r switch
+                {
+                    1 when _pQmvQ8R1[qi] != null => (_pQmvQ8R1[qi]!, 1),
+                    <= 2 when _pQmvQ8R2_Y1[qi] != null => (_pQmvQ8R2_Y1[qi]!, 2),
+                    <= 4 when _pQmvQ8R2_Y2[qi] != null => (_pQmvQ8R2_Y2[qi]!, 4),
+                    _ => (kernR2, 8)
+                };
+                int groupsR2 = (m + effR - 1) / effR;
+                list.Add(new Op { K = effK, Set = _vk.MakeSet(effK, w, xQ, xDS, y), Push = [(uint)k, (uint)m], Gx = (uint)Math.Min(groupsR2, 32768), Gy = (uint)((groupsR2 + 32767) / 32768) });
                 return;
             }
-            int groupsQ8 = (m + 3) / 4;
-            var kernQ8 = _pQmvQ8[qi]!;
+            int rq8 = SelectAdaptiveRows(m, 4, _vkMvWgTarget, _enableVkMvAdapt);
+            var (kernQ8, effRq8) = rq8 switch
+            {
+                1 when _pQmvQ8Y1[qi] != null => (_pQmvQ8Y1[qi]!, 1),
+                <= 2 when _pQmvQ8Y2[qi] != null => (_pQmvQ8Y2[qi]!, 2),
+                _ => (_pQmvQ8[qi]!, 4)
+            };
+            int groupsQ8 = (m + effRq8 - 1) / effRq8;
             list.Add(new Op { K = kernQ8, Set = _vk.MakeSet(kernQ8, w, xQ, xDS, y), Push = [(uint)k, (uint)m], Gx = (uint)Math.Min(groupsQ8, 32768), Gy = (uint)((groupsQ8 + 32767) / 32768) });
             return;
         }
-        int groups = (m + 3) / 4;
-        var kern = _pQmv[qi];
+        int rF32 = SelectAdaptiveRows(m, 4, _vkMvWgTarget, _enableVkMvAdapt);
+        var (kern, effRF32) = rF32 switch
+        {
+            1 when _pQmvR1[qi] != null => (_pQmvR1[qi]!, 1),
+            <= 2 when _pQmvR2[qi] != null => (_pQmvR2[qi]!, 2),
+            _ => (_pQmv[qi], 4)
+        };
+        int groups = (m + effRF32 - 1) / effRF32;
         list.Add(new Op { K = kern, Set = _vk.MakeSet(kern, w, x, y), Push = [(uint)k, (uint)m], Gx = (uint)Math.Min(groups, 32768), Gy = (uint)((groups + 32767) / 32768) });
     }
 
@@ -583,17 +710,37 @@ public abstract unsafe class VulkanRunnerBase : ID3D12Model
         {
             if (_pMoeQ8R2[qi] is { } kernMoeR2)
             {
-                int groupsR2 = (m + 7) / 8;
-                list.Add(new Op { K = kernMoeR2, Set = _vk.MakeSet(kernMoeR2, w, xQ, xDS, y, idx), Push = [(uint)k, (uint)m, (uint)sliceBytes, (uint)xStride], Gx = (uint)Math.Min(groupsR2, 32768), Gy = (uint)topK });
+                int r = SelectAdaptiveRows(m, 8, _vkMvWgTarget, _enableVkMvAdapt);
+                var (effK, effR) = r switch
+                {
+                    1 when _pMoeQ8R1[qi] != null => (_pMoeQ8R1[qi]!, 1),
+                    <= 2 when _pMoeQ8R2_Y1[qi] != null => (_pMoeQ8R2_Y1[qi]!, 2),
+                    <= 4 when _pMoeQ8R2_Y2[qi] != null => (_pMoeQ8R2_Y2[qi]!, 4),
+                    _ => (kernMoeR2, 8)
+                };
+                int groupsR2 = (m + effR - 1) / effR;
+                list.Add(new Op { K = effK, Set = _vk.MakeSet(effK, w, xQ, xDS, y, idx), Push = [(uint)k, (uint)m, (uint)sliceBytes, (uint)xStride], Gx = (uint)Math.Min(groupsR2, 32768), Gy = (uint)topK });
                 return;
             }
-            int groupsQ8 = (m + 3) / 4;
-            var kernQ8 = _pMoeQ8[qi]!;
+            int rq8 = SelectAdaptiveRows(m, 4, _vkMvWgTarget, _enableVkMvAdapt);
+            var (kernQ8, effRq8) = rq8 switch
+            {
+                1 when _pMoeQ8Y1[qi] != null => (_pMoeQ8Y1[qi]!, 1),
+                <= 2 when _pMoeQ8Y2[qi] != null => (_pMoeQ8Y2[qi]!, 2),
+                _ => (_pMoeQ8[qi]!, 4)
+            };
+            int groupsQ8 = (m + effRq8 - 1) / effRq8;
             list.Add(new Op { K = kernQ8, Set = _vk.MakeSet(kernQ8, w, xQ, xDS, y, idx), Push = [(uint)k, (uint)m, (uint)sliceBytes, (uint)xStride], Gx = (uint)Math.Min(groupsQ8, 32768), Gy = (uint)topK });
             return;
         }
-        int groups = (m + 3) / 4;
-        var kern = _pMoe[qi];
+        int rF32 = SelectAdaptiveRows(m, 4, _vkMvWgTarget, _enableVkMvAdapt);
+        var (kern, effRF32) = rF32 switch
+        {
+            1 when _pMoeR1[qi] != null => (_pMoeR1[qi]!, 1),
+            <= 2 when _pMoeR2[qi] != null => (_pMoeR2[qi]!, 2),
+            _ => (_pMoe[qi], 4)
+        };
+        int groups = (m + effRF32 - 1) / effRF32;
         list.Add(new Op { K = kern, Set = _vk.MakeSet(kern, w, x, y, idx), Push = [(uint)k, (uint)m, (uint)sliceBytes, (uint)xStride], Gx = (uint)Math.Min(groups, 32768), Gy = (uint)topK });
     }
 
@@ -608,6 +755,11 @@ public abstract unsafe class VulkanRunnerBase : ID3D12Model
     {
         int qi = QIdx(t);
         IntPtr set = _vk.MakeSet(_pQmm[qi]!, w, x, y);
+        if (_enableVkMvAdapt)
+        {
+            if (_pQmmR2[qi] != null) _qmmR2Sets[set] = _vk.MakeSet(_pQmmR2[qi]!, w, x, y);
+            if (_pQmmR1[qi] != null) _qmmR1Sets[set] = _vk.MakeSet(_pQmmR1[qi]!, w, x, y);
+        }
         if (_pQmmWmma[qi] != null)
             _qmmWmmaSets[set] = _vk.MakeSet(_pQmmWmma[qi]!, w, x, y);
         if (xQ != null && xDS != null)
@@ -623,7 +775,14 @@ public abstract unsafe class VulkanRunnerBase : ID3D12Model
             if (_pQmmDp4a_64[qi] != null)
                 _qmmDp4a_64Sets[set] = _vk.MakeSet(_pQmmDp4a_64[qi]!, w, xQ, xDS, y);
             if (_pQmmB5Q8[qi] != null)
+            {
                 _qmmB5Q8Sets[set] = _vk.MakeSet(_pQmmB5Q8[qi]!, w, xQ, xDS, y);
+                if (_enableVkMvAdapt)
+                {
+                    if (_pQmmB5Q8Y2[qi] != null) _qmmB5Q8Y2Sets[set] = _vk.MakeSet(_pQmmB5Q8Y2[qi]!, w, xQ, xDS, y);
+                    if (_pQmmB5Q8Y1[qi] != null) _qmmB5Q8Y1Sets[set] = _vk.MakeSet(_pQmmB5Q8Y1[qi]!, w, xQ, xDS, y);
+                }
+            }
         }
         return set;
     }
@@ -633,6 +792,19 @@ public abstract unsafe class VulkanRunnerBase : ID3D12Model
         int qi = QIdx(t);
         if (b >= 2 && b <= 5 && CanUseQ8B5(t, k) && _qmmB5Q8Sets.TryGetValue(set, out IntPtr b5Set))
         {
+            int r = SelectAdaptiveRows(n, 4, _vkMvWgTarget, _enableVkMvAdapt);
+            if (r == 1 && _pQmmB5Q8Y1[qi] != null && _qmmB5Q8Y1Sets.TryGetValue(set, out IntPtr b5Y1Set))
+            {
+                int g1 = n;
+                _vk.Dispatch(_pQmmB5Q8Y1[qi]!, b5Y1Set, [(uint)k, (uint)n, (uint)b], (uint)Math.Min(g1, 32768), 1u, (uint)((g1 + 32767) / 32768));
+                return;
+            }
+            if (r <= 2 && _pQmmB5Q8Y2[qi] != null && _qmmB5Q8Y2Sets.TryGetValue(set, out IntPtr b5Y2Set))
+            {
+                int g2 = (n + 1) / 2;
+                _vk.Dispatch(_pQmmB5Q8Y2[qi]!, b5Y2Set, [(uint)k, (uint)n, (uint)b], (uint)Math.Min(g2, 32768), 1u, (uint)((g2 + 32767) / 32768));
+                return;
+            }
             int g = (n + 3) / 4;
             _vk.Dispatch(_pQmmB5Q8[qi]!, b5Set, [(uint)k, (uint)n, (uint)b], (uint)Math.Min(g, 32768), 1u, (uint)((g + 32767) / 32768));
             return;
@@ -672,6 +844,18 @@ public abstract unsafe class VulkanRunnerBase : ID3D12Model
         if (b >= 16 && (k & kAlignMask) == 0 && _pQmmWmma[qi] != null && _qmmWmmaSets.TryGetValue(set, out IntPtr wmmaSet))
         {
             _vk.Dispatch(_pQmmWmma[qi]!, wmmaSet, [(uint)k, (uint)n, (uint)b], (uint)((b + 63) / 64), (uint)((n + 63) / 64), 1u);
+            return;
+        }
+        int rQmm = SelectAdaptiveRows(n, 4, _vkMvWgTarget, _enableVkMvAdapt);
+        if (rQmm == 1 && _pQmmR1[qi] != null && _qmmR1Sets.TryGetValue(set, out IntPtr r1Set))
+        {
+            _vk.Dispatch(_pQmmR1[qi]!, r1Set, [(uint)k, (uint)n, (uint)b], (uint)Math.Min(n, 32768), (uint)((b + 7) / 8), (uint)((n + 32767) / 32768));
+            return;
+        }
+        if (rQmm <= 2 && _pQmmR2[qi] != null && _qmmR2Sets.TryGetValue(set, out IntPtr r2Set))
+        {
+            int g2 = (n + 1) / 2;
+            _vk.Dispatch(_pQmmR2[qi]!, r2Set, [(uint)k, (uint)n, (uint)b], (uint)Math.Min(g2, 32768), (uint)((b + 7) / 8), (uint)((g2 + 32767) / 32768));
             return;
         }
         var kern = _pQmm[qi]!;

@@ -5,8 +5,14 @@ set -e
 G="glslc --target-env=vulkan1.1 -O -I."
 for t in 0 1 2 3 4 5 6 7 8 9 10 11 12 13; do
   $G -DQTYPE=$t qmatvec.comp -o qmatvec_q$t.spv
+  $G -DR=2 -DQTYPE=$t qmatvec.comp -o qmatvec_r2_q$t.spv
+  $G -DR=1 -DQTYPE=$t qmatvec.comp -o qmatvec_r1_q$t.spv
   $G -DMOE -DQTYPE=$t qmatvec.comp -o qmatvec_moe_q$t.spv
+  $G -DMOE -DR=2 -DQTYPE=$t qmatvec.comp -o qmatvec_moe_r2_q$t.spv
+  $G -DMOE -DR=1 -DQTYPE=$t qmatvec.comp -o qmatvec_moe_r1_q$t.spv
   $G -DQTYPE=$t qmatmat.comp -o qmatmat_q$t.spv
+  $G -DR=2 -DQTYPE=$t qmatmat.comp -o qmatmat_r2_q$t.spv
+  $G -DR=1 -DQTYPE=$t qmatmat.comp -o qmatmat_r1_q$t.spv
   $G -DQTYPE=$t embed.comp -o embed_q$t.spv
   $G -DBATCH -DQTYPE=$t embed.comp -o embed_batch_q$t.spv
 done
@@ -43,6 +49,8 @@ for t in 0 2 3 12; do
   $G13 -DBMOE=16 -DQTYPE=$t qmatmat_moe_wmma_q8.comp -o qmatmat_moe_wmma_q8_16_q$t.spv
   $G13 -DQTYPE=$t qmatmat_moe_sparse_q8.comp -o qmatmat_moe_sparse_q8_q$t.spv
   $G13 -DMOE -DQTYPE=$t qmatvec_q8.comp -o qmatvec_moe_q8_q$t.spv
+  $G13 -DMOE -DR=2 -DQTYPE=$t qmatvec_q8.comp -o qmatvec_moe_q8_y2_q$t.spv
+  $G13 -DMOE -DR=1 -DQTYPE=$t qmatvec_q8.comp -o qmatvec_moe_q8_y1_q$t.spv
   $G13 -DQTYPE=$t qmatvec_moe_q8_gate_up_swiglu.comp -o qmatvec_moe_q8_gate_up_swiglu_q$t.spv
 done
 for t in 0 2 3; do
@@ -51,6 +59,9 @@ for t in 0 2 3; do
   $G13 -DBMOE=16 -DQTYPE=$t qmatmat_moe_dp4a_gu_swiglu.comp -o qmatmat_moe_dp4a_gu_swiglu_q$t.spv
   $G13 -DBMOE=32 -DQTYPE=$t qmatmat_moe_dp4a_gu_swiglu.comp -o qmatmat_moe_dp4a_gu_swiglu_32_q$t.spv
   $G13 -DMOE -DQTYPE=$t qmatvec_q8_r2.comp -o qmatvec_moe_q8_r2_q$t.spv
+  $G13 -DMOE -DWG_Y=2 -DRPW=2 -DQTYPE=$t qmatvec_q8_r2.comp -o qmatvec_moe_q8_r2_y2_q$t.spv
+  $G13 -DMOE -DWG_Y=1 -DRPW=2 -DQTYPE=$t qmatvec_q8_r2.comp -o qmatvec_moe_q8_r2_y1_q$t.spv
+  $G13 -DMOE -DWG_Y=1 -DRPW=1 -DQTYPE=$t qmatvec_q8_r2.comp -o qmatvec_moe_q8_r1_q$t.spv
   $G13 -DMOE -DQTYPE=$t qmatvec_q8_gu_swiglu_q8.comp -o qmatvec_moe_q8_gu_swiglu_q8_q$t.spv
 done
 for t in 0 1 2 3; do
@@ -58,8 +69,15 @@ for t in 0 1 2 3; do
 done
 for t in 0 1 2 3 9 12; do
   $G13 -DQTYPE=$t qmatvec_q8.comp -o qmatvec_q8_q$t.spv
+  $G13 -DR=2 -DQTYPE=$t qmatvec_q8.comp -o qmatvec_q8_y2_q$t.spv
+  $G13 -DR=1 -DQTYPE=$t qmatvec_q8.comp -o qmatvec_q8_y1_q$t.spv
   $G13 -DQTYPE=$t qmatvec_q8_r2.comp -o qmatvec_q8_r2_q$t.spv
+  $G13 -DWG_Y=2 -DRPW=2 -DQTYPE=$t qmatvec_q8_r2.comp -o qmatvec_q8_r2_y2_q$t.spv
+  $G13 -DWG_Y=1 -DRPW=2 -DQTYPE=$t qmatvec_q8_r2.comp -o qmatvec_q8_r2_y1_q$t.spv
+  $G13 -DWG_Y=1 -DRPW=1 -DQTYPE=$t qmatvec_q8_r2.comp -o qmatvec_q8_r1_q$t.spv
   $G13 -DQTYPE=$t qmatmat_b5_q8.comp -o qmatmat_b5_q8_q$t.spv
+  $G13 -DR=2 -DQTYPE=$t qmatmat_b5_q8.comp -o qmatmat_b5_q8_y2_q$t.spv
+  $G13 -DR=1 -DQTYPE=$t qmatmat_b5_q8.comp -o qmatmat_b5_q8_y1_q$t.spv
 done
 for t in 0 2 3 11; do
   $G -DQTYPE=$t qmatmat_b4.comp -o qmatmat_b4_q$t.spv

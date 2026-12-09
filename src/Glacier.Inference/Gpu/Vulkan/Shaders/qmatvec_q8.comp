@@ -7,7 +7,10 @@
 // Four output rows per workgroup (64x4 threads). Eliminates FP32 weight dequantization ALU!
 // Compile with -DQTYPE=0 (Q4_K), 1 (Q5_K), 2 (Q6_K), 3 (Q8_0), 9 (Q4_0) via vulkan1.3; add -DMOE for indexed-expert variant.
 // Dispatch: gx = min((N + 3) / 4, 32768), gy = ((N + 3) / 4 + 32767) / 32768 (or topK for MOE), gz = 1, local_size_x = 64, local_size_y = 4.
-layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
+#ifndef R
+#define R 4
+#endif
+layout(local_size_x = 64, local_size_y = R, local_size_z = 1) in;
 
 layout(std430, binding = 0) readonly buffer W { uint w[]; };
 layout(std430, binding = 1) readonly buffer XQ { uint xQ[]; };
@@ -20,7 +23,7 @@ layout(push_constant) uniform PC { uint K; uint N; uint sliceBytes; uint xStride
 layout(push_constant) uniform PC { uint K; uint N; } pc;
 #endif
 
-shared float partial[4][64];
+shared float partial[R][64];
 
 uint u32at(uint o) {
     uint i = o >> 2, s = (o & 3u) * 8u;
@@ -64,14 +67,14 @@ void main() {
     uint ly = gl_LocalInvocationID.y;
     uint t = gl_LocalInvocationID.x;
 #ifdef MOE
-    uint row = gl_WorkGroupID.x * 4u + ly;
+    uint row = gl_WorkGroupID.x * uint(R) + ly;
     uint slot = gl_WorkGroupID.y;
     uint wbase = idx[slot] * pc.sliceBytes;
     uint xQOff = (slot * pc.xStride) >> 2;
     uint xDSOff = (slot * pc.xStride) >> 5;
     uint yOff = slot * pc.N;
 #else
-    uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * 32768u) * 4u + ly;
+    uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * 32768u) * uint(R) + ly;
     uint wbase = 0u, xQOff = 0u, xDSOff = 0u, yOff = 0u;
 #endif
     float acc = 0.0;

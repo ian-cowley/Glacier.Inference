@@ -1009,10 +1009,12 @@ public sealed unsafe class DFlashDraftProvider : IDraftProvider
             }
 
             float invTrunc = cumProb > 0f && float.IsFinite(cumProb) ? 1f / cumProb : 1f;
-            double draw = sampler!.Rng.NextDouble();
+            bool useGumbel = sampler!.HasGumbelContext;
+            double draw = useGumbel ? 0.0 : sampler.Rng.NextDouble();
             double acc = 0.0;
             int sampledTok = _slotCandIds[slotBase + _slotOrder[0]];
             bool picked = false;
+            float bestGumbelScore = float.NegativeInfinity;
 
             for (int r = 0; r < activeCount; r++)
             {
@@ -1022,11 +1024,27 @@ public sealed unsafe class DFlashDraftProvider : IDraftProvider
                 if ((uint)tok < (uint)targetVocabSize)
                 {
                     qRow[tok] = p;
-                    acc += p;
-                    if (!picked && draw <= acc)
+                    if (useGumbel)
                     {
-                        sampledTok = tok;
-                        picked = true;
+                        if (p > 0f && float.IsFinite(p))
+                        {
+                            float gScore = MathF.Log(p) + Sampler.DeterministicGumbel(sampler.GumbelSeed, sampler.GumbelBasePos + i, tok);
+                            if (!picked || gScore > bestGumbelScore || (gScore == bestGumbelScore && tok < sampledTok))
+                            {
+                                bestGumbelScore = gScore;
+                                sampledTok = tok;
+                                picked = true;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        acc += p;
+                        if (!picked && draw <= acc)
+                        {
+                            sampledTok = tok;
+                            picked = true;
+                        }
                     }
                 }
             }
@@ -1214,7 +1232,7 @@ public sealed unsafe class DFlashDraftProvider : IDraftProvider
                 {
                     if (withProbs && step == steps - 1)
                     {
-                        _slotBest[j] = _packedHead.SampleWithProbabilities(_nNormX, sampling!, sampler!, recentTokens, slotProbs, effectiveVocab);
+                        _slotBest[j] = _packedHead.SampleWithProbabilities(_nNormX, sampling!, sampler!, recentTokens, slotProbs, effectiveVocab, slotOffset: j);
                         _slotConf[j] = slotProbs[_slotBest[j]];
                     }
                     else
@@ -1261,7 +1279,7 @@ public sealed unsafe class DFlashDraftProvider : IDraftProvider
                             sampling!,
                             recentTokens,
                             slotProbs.Slice(0, effectiveVocab));
-                        _slotBest[j] = Sampler.SampleFromDistribution(slotProbs.Slice(0, effectiveVocab), sampler!.Rng);
+                        _slotBest[j] = sampler!.SampleDistribution(slotProbs.Slice(0, effectiveVocab), slotOffset: j);
                         _slotConf[j] = slotProbs[_slotBest[j]];
                     }
                 }
