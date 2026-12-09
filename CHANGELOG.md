@@ -3,7 +3,7 @@
 All notable changes to Glacier.Inference are recorded here. Versions follow the package version in
 `src/Glacier.Inference/Glacier.Inference.csproj`.
 
-## [Unreleased]
+## [1.13.1] - 2026-12-09
 
 ### Added & Changed
 - **Vulkan Adaptive Rows-Per-Workgroup & Shared-Expert Overlap (`VulkanRunnerBase`, `Qwen35VulkanModel`, `qmatvec*`/`qmatmat*` SPIR-V Shaders):** Default-enabled adaptive row reduction (`GLACIER_VK_MV_ADAPT`, opt-out `=0`; `GLACIER_VK_MV_WG_TARGET=1024`) halving `R` when `N / R < wgTarget` identically across 1-token and multi-token dispatches, plus shared-expert gate/up/down overlap beside MoE router (`GLACIER_VK_SHARED_OVERLAP`, opt-out `=0`). Measured on Fedora RADV 890M: **+3.30%** on `Qwen3.6-35B-A3B` MoE (`28.32 -> 29.26 tok/s`, `GreedyExact=True`) and **+0.74%** on `Qwen3.5-4B` (`27.55 -> 27.76 tok/s`, `GreedyExact=True`); Windows RTX 4060 `Qwen3.5-4B` neutral (`69.10 -> 69.17 tok/s`, `GreedyExact=True`).

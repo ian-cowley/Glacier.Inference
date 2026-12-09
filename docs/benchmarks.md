@@ -229,6 +229,8 @@ All production optimizations in `Gpu/` and `Gpu/Vulkan/` default to enabled unle
 | `GLACIER_FP32_KV` | off (`FP16`/`Auto`) | Forces `FP32` KV cache instead of `FP16` |
 | `GLACIER_CUDA_PROFILE` | off | Prints per-layer / per-kernel CUDA micro-timings during model warmup |
 | `GLACIER_VK_PROFILE` | off | Prints per-dispatch Vulkan timing breakdown |
+| `GLACIER_VK_MV_ADAPT` | on (`1`) | Adaptive `R`/WG (`WG_TARGET=1024`, identical `R` across `1`/`B`-token dispatches; `"0"` disables) |
+| `GLACIER_VK_SHARED_OVERLAP` | on (`1`) | Overlaps shared-expert gate/up/down beside MoE router/routed experts (`"0"` disables) |
 
 ### Measured End-to-End Runs vs `llama.cpp`
 
@@ -272,6 +274,7 @@ All Machine C measurements below come from direct paired runs against `llama.cpp
 | **`Qwen3.6-35B-A3B` — `Code256`** | **`Glacier` Vulkan Plain** | `222.9 ms` | **`300.52 tok/s`** | **`33.39 tok/s`** | `llama.cpp` plain: `152.6 pp / 14.7 tg` (**`+96.9%` pp, `+127.1%` tg**) |
 | **`Qwen3.6-35B-A3B` — `Code256`** | **`Glacier` Vulkan + MTP-3** | `239.1 ms` | **`280.24 tok/s`** | **`43.38 tok/s`** | `78.9%` accept (`3.37x`, `0` fallbacks); `2.95x` `llama.cpp` plain and beats V2 MTP (`40.6 tg`) |
 | **`Qwen3.6-35B-A3B` — `Debug256`** | **`Glacier` Vulkan Plain** | `668.5 ms` | **`622.32 tok/s`** | **`32.96 tok/s`** | `llama.cpp` plain: `452.1 pp / 14.6 tg` (**`+37.6%` pp, `+125.8%` tg**) |
+| **`Qwen3.6-35B-A3B` (`v1.13.1`, Adaptive `R` + Shared Overlap)** | **`Glacier` Vulkan (`1.13.1` vs `1.13.0`)** | — | — | **`29.26 tok/s`** | **`+3.30%`** (`28.32 -> 29.26`, `GreedyExact=True`); `Qwen3.5-4B` `27.55 -> 27.76` (**`+0.74%`**) |
 | **`Gemma-4-26B-A4B-it` (`UD-Q4_K_M`) — `QA200`** | **`Glacier` Vulkan** | `190.7 ms` | **`178.27 tok/s`** | **`21.87 tok/s`** | `llama.cpp` Vulkan: `69.2 pp / 10.1 tg` (**`2.58x` pp, `2.17x` tg**) |
 | **`Gemma-4-26B-A4B-it` (`UD-Q4_K_M`) — `Code256`** | **`Glacier` Vulkan** | `230.6 ms` | **`247.13 tok/s`** | **`21.03 tok/s`** | `llama.cpp` Vulkan: `85.5 pp / 10.1 tg` (**`2.89x` pp, `2.08x` tg**) |
 | **`Gemma-4-26B-A4B-it` (`UD-Q4_K_M`) — `Debug256`** | **`Glacier` Vulkan** | `1,183.0 ms` | **`367.72 tok/s`** | **`16.85 tok/s`** | `llama.cpp` Vulkan: `154.3 pp / 10.0 tg` (**`2.38x` pp, `1.69x` tg**) |

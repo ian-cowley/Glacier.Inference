@@ -14,8 +14,8 @@
 
     <!-- NuGet Package Properties -->
     <PackageId>Glacier.Inference</PackageId>
-    <Version>1.13.0</Version>
-    <PackageReleaseNotes>v1.13.0: Added NeuralZip lossless neural compression library (DeterministicCdfQuantizer, NeuralProbabilityProvider, TokenSurprisalScorer, OnlineLogitAdapter) and first-class glacier-ai CLI commands (zip, unzip, surprisal) with GNZ1 BLAKE3 integrity and optional GlacierEnvelope (.gpqc) sealing via Glacier.Codec 1.7.0.</PackageReleaseNotes>
+    <Version>1.13.1</Version>
+    <PackageReleaseNotes>v1.13.1: Added default-ON Vulkan adaptive rows-per-workgroup (GLACIER_VK_MV_ADAPT, WG_TARGET=1024), concurrent shared-expert overlap beside MoE router (GLACIER_VK_SHARED_OVERLAP), and CostGatedDraftPolicy 8K context gate + 8-pass DFlash probation (+3.30% Qwen3.6-35B-A3B MoE decode on Fedora RADV 890M, GreedyExact=True).</PackageReleaseNotes>
 
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>
