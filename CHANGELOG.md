@@ -5,6 +5,10 @@ All notable changes to Glacier.Inference are recorded here. Versions follow the 
 
 ## [Unreleased]
 
+### Added & Changed
+- **Vulkan Adaptive Rows-Per-Workgroup & Shared-Expert Overlap (`VulkanRunnerBase`, `Qwen35VulkanModel`, `qmatvec*`/`qmatmat*` SPIR-V Shaders):** Default-enabled adaptive row reduction (`GLACIER_VK_MV_ADAPT`, opt-out `=0`; `GLACIER_VK_MV_WG_TARGET=1024`) halving `R` when `N / R < wgTarget` identically across 1-token and multi-token dispatches, plus shared-expert gate/up/down overlap beside MoE router (`GLACIER_VK_SHARED_OVERLAP`, opt-out `=0`). Measured on Fedora RADV 890M: **+3.30%** on `Qwen3.6-35B-A3B` MoE (`28.32 -> 29.26 tok/s`, `GreedyExact=True`) and **+0.74%** on `Qwen3.5-4B` (`27.55 -> 27.76 tok/s`, `GreedyExact=True`); Windows RTX 4060 `Qwen3.5-4B` neutral (`69.10 -> 69.17 tok/s`, `GreedyExact=True`).
+- **Context-Gated & Probationary DFlash/MTP Draft Policy (`CostGatedDraftPolicy`, `AdaptiveCompositeDraftProvider`):** Added `MaxContextForDFlash = 8192` (`GLACIER_DFLASH_MAX_CONTEXT`, routing `kv_pos >= 8192` directly to MTP) and 8-pass DFlash probation (`GLACIER_DFLASH_PROBATION_PASSES=8`, `GLACIER_DFLASH_PROBATION_MIN_TPP=2.50`) switching the remainder of a turn to MTP when average emitted tokens/pass falls below `2.50`.
+
 ## [1.13.0] - 2026-12-09
 
 ### Added
