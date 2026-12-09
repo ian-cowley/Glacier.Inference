@@ -72,6 +72,9 @@ public static partial class Program
                 "video" => RunVideo(cmdArgs),
                 "image" => RunImage(cmdArgs),
                 "kronos" => await RunKronosAsync(cmdArgs),
+                "zip" => RunZip(cmdArgs),
+                "unzip" => RunUnzip(cmdArgs),
+                "surprisal" => RunSurprisal(cmdArgs),
                 _ => HandleUnknownCommand(command)
             };
         }
@@ -126,6 +129,9 @@ public static partial class Program
         Console.WriteLine("  vision  <demo|query> [options]       [Experimental] Synthetic VisionPipeline patchification & analysis");
         Console.WriteLine("  video   <generate|demo|query>        Generative video production (DiT+VAE) & temporal reasoning");
         Console.WriteLine("  image   <demo|generate> [options]    Text-to-Image production (Flow Matching DiT + VAE)");
+        Console.WriteLine("  zip     <in> <out.gnz> -m <gguf>     Lossless NeuralZip compression (optional --seal <env> .gpqc)");
+        Console.WriteLine("  unzip   <in.gnz> <out> -m <gguf>     Lossless NeuralZip decompression + BLAKE3 verification");
+        Console.WriteLine("  surprisal <input> -m <gguf>          Compute bits-per-byte & rank top anomalous high-surprisal lines");
         Console.WriteLine();
         Console.WriteLine("Global Hardware & Engine Options (bench, run, serve):");
         Console.WriteLine("  --device <id|name>                   Target GPU/CPU (e.g. nvidia-rtx-4060, amd-890m, cpu, 0)");
@@ -157,6 +163,15 @@ public static partial class Program
                 break;
             case "bench":
                 PrintBenchHelp();
+                break;
+            case "zip":
+                PrintZipHelp();
+                break;
+            case "unzip":
+                PrintUnzipHelp();
+                break;
+            case "surprisal":
+                PrintSurprisalHelp();
                 break;
             case "run":
                 PrintRunHelp();

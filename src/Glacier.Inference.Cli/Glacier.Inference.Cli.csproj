@@ -16,7 +16,7 @@
     <PackAsTool>true</PackAsTool>
     <ToolCommandName>glacier-ai</ToolCommandName>
     <PackageId>Glacier.Inference.Cli</PackageId>
-    <Version>1.12.0</Version>
+    <Version>1.13.0</Version>
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>
     <Description>High-performance pure C# .NET 10 Multimodal LLM, Generative Video &amp; Image (Flow-Matching DiT + 3D VAE), KittenTTS Neural Speech Synthesis &amp; Formant TTS, Whisper STT, and [Experimental] synthetic Vision CLI application (glacier-ai). Features interactive chat REPL, side-by-side comparative benchmarking against Ollama GPU, model inspection, APNG/GIF/AVI video generation, and Ollama/OpenAI-compatible HTTP serving. Zero Python, zero C++ runtime dependencies.</Description>
@@ -42,6 +42,9 @@
 
     <ProjectReference Include="../../../Glacier.MemEx/src/Glacier.MemEx/Glacier.MemEx.csproj" Condition="Exists('../../../Glacier.MemEx/src/Glacier.MemEx/Glacier.MemEx.csproj') and '$(UseLocalProjectReferences)' != 'false'" />
     <PackageReference Include="Glacier.MemEx" Condition="!Exists('../../../Glacier.MemEx/src/Glacier.MemEx/Glacier.MemEx.csproj') or '$(UseLocalProjectReferences)' == 'false'" />
+
+    <ProjectReference Include="../../../Glacier.Codec/src/Glacier.Codec/Glacier.Codec.csproj" Condition="Exists('../../../Glacier.Codec/src/Glacier.Codec/Glacier.Codec.csproj') and '$(UseLocalProjectReferences)' != 'false'" />
+    <PackageReference Include="Glacier.Codec" Condition="!Exists('../../../Glacier.Codec/src/Glacier.Codec/Glacier.Codec.csproj') or '$(UseLocalProjectReferences)' == 'false'" />
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Glacier.Inference.Tests" />

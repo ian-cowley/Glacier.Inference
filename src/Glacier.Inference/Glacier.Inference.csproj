@@ -14,8 +14,8 @@
 
     <!-- NuGet Package Properties -->
     <PackageId>Glacier.Inference</PackageId>
-    <Version>1.12.0</Version>
-    <PackageReleaseNotes>v1.12.0: Chunk-grouped D3D12 Hosted MoE prefill (4.87x) + O(1) GpuResidentSlotManager + profile-guided prewarming + lock-free multi-GPU disjoint peer guard, RAM-tiered Q8_0 QSA KV pool (87.13 MiB VRAM across 32K-1M context) + long-context Auto policy, and segmented DEVICE_LOCAL Vulkan TieredMoE VRAM slot caching (2.26x prefill / 1.95x decode).</PackageReleaseNotes>
+    <Version>1.13.0</Version>
+    <PackageReleaseNotes>v1.13.0: Added NeuralZip lossless neural compression library (DeterministicCdfQuantizer, NeuralProbabilityProvider, TokenSurprisalScorer, OnlineLogitAdapter) and first-class glacier-ai CLI commands (zip, unzip, surprisal) with GNZ1 BLAKE3 integrity and optional GlacierEnvelope (.gpqc) sealing via Glacier.Codec 1.7.0.</PackageReleaseNotes>
 
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>
