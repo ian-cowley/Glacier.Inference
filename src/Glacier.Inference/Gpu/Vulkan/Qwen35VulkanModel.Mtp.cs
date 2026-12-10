@@ -642,6 +642,7 @@ public sealed unsafe partial class Qwen35VulkanModel
             _deviceSampler.EnqueueGreedyArgMax(_gLogits, _vocab);
         }
         _vk.SubmitAndWait();
+        if (computeLogits) _logitsBufferStale = false;
         _mtpFusedGreedyReady = fuseGreedy;
     }
 

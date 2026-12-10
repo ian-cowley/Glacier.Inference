@@ -974,12 +974,18 @@ public sealed unsafe partial class Qwen35VulkanModel
 
         uint* tokUpload = stackalloc uint[MaxBatchCap];
         int offset = 0;
+        BeginPleBatchPrefill();
+        try
+        {
         while (offset < tokens.Length)
         {
             int b = Math.Min(_batchMax, tokens.Length - offset);
             int chunkPos = startPos + offset;
             bool isLastChunk = offset + b == tokens.Length;
             ReadOnlySpan<int> chunkTokens = tokens.Slice(offset, b);
+            ReadOnlySpan<int> nextChunkTokens = !isLastChunk
+                ? tokens.Slice(offset + b, Math.Min(_batchMax, tokens.Length - (offset + b)))
+                : ReadOnlySpan<int>.Empty;
             bool pleEmbsPrepared = false;
             _pendingBatchQsaSlots.Clear();
 
@@ -1002,7 +1008,7 @@ public sealed unsafe partial class Qwen35VulkanModel
                 for (int i = 0; i < b; i++) tokUpload[i] = (uint)chunkTokens[i];
                 _bTokens!.UploadFrom(tokUpload, b * 4L);
             }
-            PreparePleGpuBatchEmbeddings(chunkTokens);
+            PreparePleGpuBatchEmbeddings(chunkTokens, nextChunkTokens);
 
             _vk.Begin();
             if (_pendingTreeWyCommitSteps > 0)
@@ -1521,6 +1527,11 @@ public sealed unsafe partial class Qwen35VulkanModel
             FlushDeferredBatchQsaKeys(captureSnaps, captureLastSlot);
             CapturePlePrevTokenSnapshotsAndPush(chunkTokens, captureSnaps, captureLastSlot);
             offset += b;
+        }
+        }
+        finally
+        {
+            EndPleBatchPrefill();
         }
 
         if (captureSnaps)
