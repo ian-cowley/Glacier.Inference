@@ -389,6 +389,58 @@ public sealed unsafe class DiskPrefixCacheAndAsyncPleTests : IDisposable
     }
 
     [Fact]
+    public void PromptPrefixCache_ShorterGpuSlotAndLongerDiskCheckpoint_PromotesLongerDiskMatch()
+    {
+        string cacheDir = Path.Combine(_tempDir, "shorter_gpu_longer_disk");
+        byte[] compat = MakeTestCompat();
+
+        int[] shortPrefix = [10, 20, 30, 40];
+        int[] longPrefix = [10, 20, 30, 40, 50, 60, 70, 80];
+        int[] otherPrefix = [91, 92, 93, 94];
+
+        byte[] shortKv = MakeDeterministicBytes(256, 11);
+        byte[] longKv = MakeDeterministicBytes(512, 22);
+        byte[] longGdn = MakeDeterministicBytes(128, 33);
+        byte[] longPle = MakeDeterministicBytes(64, 44);
+        byte[] longQsa = MakeDeterministicBytes(32, 55);
+
+        // With 1 GPU slot, saving longPrefix then shortPrefix evicts longPrefix from GPU slot while keeping it on disk.
+        var disk = new DiskPrefixCacheStore(cacheDir, maxBytes: 16L * 1024 * 1024, compat, maxSeqLen: 4096);
+        var gpu = new MockDiskCapableGpuPrefixCache(maxSlots: 1);
+        var cache = new PromptPrefixCache();
+        cache.AttachGpuPrefixCache(gpu);
+        cache.AttachDiskStore(disk);
+
+        gpu.LiveKv = longKv;
+        gpu.LiveGdn = longGdn;
+        gpu.LivePle = longPle;
+        gpu.LiveQsa = longQsa;
+        cache.RecordLiveTokens(0, longPrefix);
+        Assert.True(cache.SaveGpuCheckpoint(gpu, longPrefix.Length));
+
+        // Rotate GPU slot with shortPrefix (so GPU slot now holds shortPrefix, live tokens hold otherPrefix).
+        gpu.LiveKv = shortKv;
+        cache.RecordLiveTokens(0, shortPrefix);
+        Assert.True(cache.SaveGpuCheckpoint(gpu, shortPrefix.Length));
+        cache.RecordLiveTokens(0, otherPrefix); // live tokens don't match either prefix
+
+        // Query matching longPrefix: must NOT stop early at shorter GPU slot [10,20,30,40]; must promote 8-token disk match!
+        int[] query = [10, 20, 30, 40, 50, 60, 70, 80, 90];
+        int reuseLen = cache.ComputeReusePlan(query, stateSnapshotBytes: 128, out var ckpt, out bool restoreGpuSlot);
+        Assert.Equal(longPrefix.Length, reuseLen);
+        Assert.True(restoreGpuSlot);
+        Assert.NotNull(ckpt);
+        Assert.True(ckpt!.GpuSlotId >= 0);
+        Assert.Equal(1, gpu.ImportCalls);
+
+        Assert.True(gpu.TryRestoreGpuPrefixSlot(ckpt.GpuSlotId, reuseLen));
+        Assert.Equal(longKv, gpu.LiveKv);
+        Assert.Equal(longGdn, gpu.LiveGdn);
+        Assert.Equal(longPle, gpu.LivePle);
+        Assert.Equal(longQsa, gpu.LiveQsa);
+    }
+
+    [Fact]
     public async Task CliServeOptions_RejectInvalidCacheDiskFlags()
     {
         string dummyGguf = Path.Combine(_tempDir, "dummy.gguf");

@@ -198,14 +198,6 @@ internal sealed class PromptPrefixCache
             }
         }
 
-        if (bestGpuCkpt != null && bestGpuLen > liveReuseLen)
-        {
-            bestGpuCkpt.LastUsedTick = ++_tick;
-            matchedCheckpoint = bestGpuCkpt;
-            requiresGpuSlotRestore = true;
-            return bestGpuLen;
-        }
-
         int bestRamLen = Math.Max(liveReuseLen, bestGpuLen);
         if (_diskStore != null)
         {
@@ -284,6 +276,14 @@ internal sealed class PromptPrefixCache
                     }
                 }
             }
+        }
+
+        if (bestGpuCkpt != null && bestGpuCkpt.GpuSlotId >= 0 && bestGpuLen > liveReuseLen)
+        {
+            bestGpuCkpt.LastUsedTick = ++_tick;
+            matchedCheckpoint = bestGpuCkpt;
+            requiresGpuSlotRestore = true;
+            return bestGpuLen;
         }
 
         if (liveReuseLen > 0)
@@ -403,13 +403,10 @@ internal sealed class PromptPrefixCache
         if (victimIdx < 0) return -1;
         int reusedSlot = _checkpoints[victimIdx].GpuSlotId;
         gpuCache.ReleaseGpuPrefixSlot(reusedSlot);
+        _checkpoints[victimIdx].GpuSlotId = -1;
         if (_checkpoints[victimIdx].RecurrentState.Length == 0)
         {
             _checkpoints.RemoveAt(victimIdx);
-        }
-        else
-        {
-            _checkpoints[victimIdx].GpuSlotId = -1;
         }
         return reusedSlot;
     }
