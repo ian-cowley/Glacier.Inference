@@ -80,7 +80,7 @@ public sealed unsafe partial class Qwen35VulkanModel : ID3D12Model, IHiddenState
         public IntPtr BHcAttnRmsSet, BHcAttnDownSet, BHcAttnUpSet, BHcAttnInjSet;
         public IntPtr BHcFfnRmsSet, BHcFfnDownSet, BHcFfnUpSet, BHcFfnInjSet;
         public TrellisBatchSets? BHcAttnDownTrl, BHcAttnUpTrl, BHcAttnInjTrl, BHcFfnDownTrl, BHcFfnUpTrl, BHcFfnInjTrl;
-        public IntPtr BQkvSet, BQkvBiasSet, BGateSet, BAlphaSet, BBetaSet, BConvSet, BConvChunkSet, BConvChunkSnapSet, BConvTreeSnapSet, BL2Set, BRecSet, BRecChunkSet, BRecChunkSnapSet, BRecRestoreF16Set, BTreeWyVerifySet, BTreeWyCommitSet, BSsmNormSet, BSwiGdnSet, BOutSet;
+        public IntPtr BQkvSet, BQkvBiasSet, BGateSet, BAlphaSet, BBetaSet, BConvSet, BConvChunkSet, BConvChunkSnapSet, BConvTreeSnapSet, BL2Set, BRecSet, BRecChunkSet, BRecChunkWy16Set, BRecChunkSnapSet, BRecRestoreF16Set, BTreeWyVerifySet, BTreeWyCommitSet, BSsmNormSet, BSwiGdnSet, BOutSet;
         public TrellisBatchSets? BQkvTrl, BGateTrl, BOutTrl;
         public IntPtr BQSet, BKSet, BVSet, BQBiasSet, BKBiasSet, BVBiasSet, BPrepSet, BDecSet, BDecFlashSet, BOSet, BOBiasSet;
         public TrellisBatchSets? BQTrl, BKTrl, BVTrl, BOTrl;
@@ -103,10 +103,10 @@ public sealed unsafe partial class Qwen35VulkanModel : ID3D12Model, IHiddenState
     private readonly VulkanContext _ctx;
     private readonly VulkanCompute _vk;
     private readonly int _maxSeq, _dim, _vocab;
-    private readonly List<Op> _embedOps = new(), _layerOps = new(), _finalOps = new();
+    private readonly List<Op> _embedOps = new(), _layerOps = new(), _finalOps = new(), _finalHeadPrepOps = new(), _finalLmHeadOps = new();
     private readonly bool _enableVkPreRecord = Environment.GetEnvironmentVariable("GLACIER_NO_VK_PRERECORD") != "1";
     private bool _singleSegmentsCompiled;
-    private StepSegment[]? _compiledEmbedSegments, _compiledLayerSegments, _compiledFinalSegments;
+    private StepSegment[]? _compiledEmbedSegments, _compiledLayerSegments, _compiledFinalSegments, _compiledFinalHeadPrepSegments, _compiledFinalLmHeadSegments;
     private readonly List<BatchLayerMeta> _batchMeta = new();
     private readonly List<(VulkanCompute.GBuf Conv, VulkanCompute.GBuf Rec)> _states = new();
     private readonly VulkanCompute.GBuf _gLogits;
@@ -121,12 +121,18 @@ public sealed unsafe partial class Qwen35VulkanModel : ID3D12Model, IHiddenState
     private bool _lastHiddenDirty;
     private VulkanDeviceSampler? _deviceSampler;
     private static readonly Sampler s_greedyFallbackSampler = new(0);
+    private VulkanCompute.GBuf? _gLmExtremaVals, _gLmExtremaIds, _gLmExtremaResult;
+    private IntPtr _lmHeadExtremaS1Set, _lmHeadExtremaS2Set;
+    private int[]? _extremaRepScratch;
+    private bool _canUseLmHeadExtrema, _logitsBufferStale;
     private bool _disposed;
 
     // Kernels
     private readonly VulkanCompute.Kernel[] _kMv = new VulkanCompute.Kernel[14], _kMoe = new VulkanCompute.Kernel[14], _kEmbed = new VulkanCompute.Kernel[14];
     private readonly VulkanCompute.Kernel?[] _kMvQ8 = new VulkanCompute.Kernel?[14], _kMvQ8R2 = new VulkanCompute.Kernel?[14], _kMvQ8GuSwigluQ8 = new VulkanCompute.Kernel?[14], _kMmB5Q8 = new VulkanCompute.Kernel?[14];
-    private readonly VulkanCompute.Kernel?[] _kMoeQ8 = new VulkanCompute.Kernel?[14], _kMoeQ8R2 = new VulkanCompute.Kernel?[14], _kMoeQ8GateUpSwiglu = new VulkanCompute.Kernel?[14], _kMoeQ8GuSwigluQ8 = new VulkanCompute.Kernel?[14];
+    private readonly VulkanCompute.Kernel?[] _kMoeQ8 = new VulkanCompute.Kernel?[14], _kMoeQ8R2 = new VulkanCompute.Kernel?[14], _kMoeQ8GateUpSwiglu = new VulkanCompute.Kernel?[14], _kMoeQ8GuSwigluQ8 = new VulkanCompute.Kernel?[14], _kMoeQ8GateUpSwigluQ8 = new VulkanCompute.Kernel?[14];
+    private readonly VulkanCompute.Kernel?[] _kLmHeadExtremaS1 = new VulkanCompute.Kernel?[14];
+    private readonly VulkanCompute.Kernel? _kLmHeadExtremaS2;
     private readonly VulkanCompute.Kernel?[] _kQmmMoe = new VulkanCompute.Kernel?[14], _kMoeGateUpSwiglu = new VulkanCompute.Kernel?[14], _kQmmMoeWmma = new VulkanCompute.Kernel?[14], _kQmmMoeWmmaQ8 = new VulkanCompute.Kernel?[14], _kQmmMoeWmmaQ8_16 = new VulkanCompute.Kernel?[14], _kQmmMoeDp4a = new VulkanCompute.Kernel?[14], _kQmmMoeDp4a_16 = new VulkanCompute.Kernel?[14], _kQmmMoeDp4aGuSwiglu = new VulkanCompute.Kernel?[14], _kQmmMoeDp4aGuSwigluQ8 = new VulkanCompute.Kernel?[14], _kQmmMoeDp4aGuSwigluQ8_32 = new VulkanCompute.Kernel?[14], _kQmmMoeDp4aGuSwiglu32 = new VulkanCompute.Kernel?[14], _kQmmMoeSparseQ8 = new VulkanCompute.Kernel?[14];
     private readonly Dictionary<IntPtr, IntPtr> _qmmMoeWmmaSets = new(), _qmmMoeWmmaQ8Sets = new(), _qmmMoeWmmaQ8_16Sets = new(), _qmmMoeDp4aSets = new(), _qmmMoeDp4a_16Sets = new(), _qmmMoeSparseQ8Sets = new();
     private readonly VulkanCompute.Kernel _kF32, _kRms, _kSwi, _kAdd, _kConv, _kL2, _kRec, _kTopk, _kComb, _kPrep, _kDec;
@@ -149,6 +155,9 @@ public sealed unsafe partial class Qwen35VulkanModel : ID3D12Model, IHiddenState
     private readonly bool _enableVkMvAdapt = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_VK_MV_ADAPT"), "0", StringComparison.Ordinal);
     private readonly int _vkMvWgTarget = VulkanRunnerBase.ParseWgTarget();
     private readonly bool _enableVkSharedOverlap = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_VK_SHARED_OVERLAP"), "0", StringComparison.Ordinal);
+    private readonly bool _enableVkGdnC16 = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_VK_GDN_C16"), "0", StringComparison.Ordinal);
+    private readonly bool _enableVkMoeB1Fused = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_VK_MOE_B1_FUSED"), "0", StringComparison.Ordinal);
+    private readonly bool _enableVkLmHeadExtrema = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_VK_LMHEAD_EXTREMA"), "0", StringComparison.Ordinal);
     private readonly VulkanCompute.Kernel?[] _kMvR2 = new VulkanCompute.Kernel?[14], _kMvR1 = new VulkanCompute.Kernel?[14];
     private readonly VulkanCompute.Kernel?[] _kMvQ8Y2 = new VulkanCompute.Kernel?[14], _kMvQ8Y1 = new VulkanCompute.Kernel?[14];
     private readonly VulkanCompute.Kernel?[] _kMvQ8R2_Y2 = new VulkanCompute.Kernel?[14], _kMvQ8R2_Y1 = new VulkanCompute.Kernel?[14], _kMvQ8R1 = new VulkanCompute.Kernel?[14];
@@ -164,7 +173,7 @@ public sealed unsafe partial class Qwen35VulkanModel : ID3D12Model, IHiddenState
     private IntPtr _bNormQ8Set, _bPrismQ8Set, _bGatedQ8Set, _bAttnOutQ8Set, _bActQ8Set, _bSActQ8Set, _bMoeActQ8Set;
     private bool _mtpFusedGreedyReady;
     private readonly VulkanCompute.Kernel _kF32Mm, _kBiasBatch, _kCopy, _kConvB, _kL2B, _kRecB;
-    private readonly VulkanCompute.Kernel? _kConvChunk, _kRecChunk, _kConvChunkSnap, _kRecChunkSnap, _kRecChunkSnapF16, _kRecRestoreF16, _kConvTreeSnap, _kTreeWyVerify, _kTreeWyCommit, _kDecFlash;
+    private readonly VulkanCompute.Kernel? _kConvChunk, _kRecChunk, _kRecChunkWy16, _kConvChunkSnap, _kRecChunkSnap, _kRecChunkSnapF16, _kRecRestoreF16, _kConvTreeSnap, _kTreeWyVerify, _kTreeWyCommit, _kDecFlash;
     private readonly bool _enableVkTreeWy = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_NO_VK_TREE_WY"), "1", StringComparison.Ordinal);
     private VulkanCompute.Kernel? _kTrlPre, _kTrlPre128, _kTrlGemv, _kTrlGemvSplitK, _kTrlGemvPost128, _kTrlGemm, _kTrlGemmCm, _kTrlPost, _kTrlPost128, _kTrlGather;
     private VulkanCompute.GBuf? _gTrlDummyIdx, _gTrlXRot, _gTrlYRot, _gTrlYScaled, _gTrlBandRaw;
@@ -429,10 +438,20 @@ public sealed unsafe partial class Qwen35VulkanModel : ID3D12Model, IHiddenState
                     try { _kMoeQ8[t] = _vk.LoadEmbedded($"qmatvec_moe_q8_q{t}", 5, 16, 1u << 3); }
                     catch { _kMoeQ8[t] = null; }
                 }
+                if (_enableVkMoeB1Fused && loadQmvR2 && HasEmbeddedShader($"qmatvec_moe_q8_gate_up_swiglu_q8_q{t}"))
+                {
+                    try { _kMoeQ8GateUpSwigluQ8[t] = _vk.LoadEmbedded($"qmatvec_moe_q8_gate_up_swiglu_q8_q{t}", 7, 12, (1u << 4) | (1u << 5), requiredSubgroupSize: 32); }
+                    catch { _kMoeQ8GateUpSwigluQ8[t] = null; }
+                }
                 if (loadQmvR2 && HasEmbeddedShader($"qmatvec_moe_q8_gu_swiglu_q8_q{t}"))
                 {
                     try { _kMoeQ8GuSwigluQ8[t] = _vk.LoadEmbedded($"qmatvec_moe_q8_gu_swiglu_q8_q{t}", 7, 12, (1u << 4) | (1u << 5), requiredSubgroupSize: 32); }
                     catch { _kMoeQ8GuSwigluQ8[t] = null; }
+                }
+                if (_enableVkLmHeadExtrema && loadQmvR2 && HasEmbeddedShader($"lm_head_extrema_s1_q{t}"))
+                {
+                    try { _kLmHeadExtremaS1[t] = _vk.LoadEmbedded($"lm_head_extrema_s1_q{t}", 5, 12, (1u << 3) | (1u << 4), requiredSubgroupSize: 32); }
+                    catch { _kLmHeadExtremaS1[t] = null; }
                 }
                 if (loadQ8Gemv && HasEmbeddedShader($"qmatvec_moe_q8_gate_up_swiglu_q{t}"))
                 {
@@ -639,6 +658,21 @@ public sealed unsafe partial class Qwen35VulkanModel : ID3D12Model, IHiddenState
             _kRecB = _vk.LoadEmbedded("gdn_rec_b", 7, 16, (1u << 5) | (1u << 6));
             if (HasEmbeddedShader("gdn_conv_chunk")) _kConvChunk = _vk.LoadEmbedded("gdn_conv_chunk", 4, 8, (1u << 2) | (1u << 3));
             if (HasEmbeddedShader("gdn_rec_chunk")) _kRecChunk = _vk.LoadEmbedded("gdn_rec_chunk", 7, 16, (1u << 5) | (1u << 6));
+            if (_enableVkGdnC16 &&
+                _ctx.HasCooperativeMatrix && _ctx.SupportsFloat16 && _ctx.SupportsSubgroupArithmetic &&
+                (_ctx.SubgroupSize == 32 || _ctx.SupportsRequiredSubgroupSize32) &&
+                HasEmbeddedShader("gdn_rec_chunk_wy16"))
+            {
+                try { _kRecChunkWy16 = _vk.LoadEmbedded("gdn_rec_chunk_wy16", 7, 16, (1u << 5) | (1u << 6), requiredSubgroupSize: 32); }
+                catch { _kRecChunkWy16 = null; }
+            }
+            if (_enableVkLmHeadExtrema && _ctx.SupportsSubgroupArithmetic &&
+                (_ctx.SubgroupSize == 32 || _ctx.SupportsRequiredSubgroupSize32) &&
+                HasEmbeddedShader("lm_head_extrema_s2"))
+            {
+                try { _kLmHeadExtremaS2 = _vk.LoadEmbedded("lm_head_extrema_s2", 3, 8, 1u << 2, requiredSubgroupSize: 32); }
+                catch { _kLmHeadExtremaS2 = null; }
+            }
             if (HasEmbeddedShader("gdn_conv_chunk_snap")) _kConvChunkSnap = _vk.LoadEmbedded("gdn_conv_chunk_snap", 5, 12, (1u << 2) | (1u << 3) | (1u << 4));
             if (HasEmbeddedShader("gdn_rec_chunk_snap")) _kRecChunkSnap = _vk.LoadEmbedded("gdn_rec_chunk_snap", 8, 20, (1u << 5) | (1u << 6) | (1u << 7));
             if (HasEmbeddedShader("gdn_rec_chunk_snap_f16") && HasEmbeddedShader("gdn_rec_restore_f16"))
@@ -1242,9 +1276,10 @@ public sealed unsafe partial class Qwen35VulkanModel : ID3D12Model, IHiddenState
         (_kMoeQ8R2[QIdx(t)] != null || _kMoeQ8[QIdx(t)] != null) && (k & Q8GemvKAlignMask(t)) == 0;
 
     private bool CanUseMoeQ8GuSwigluQ8Single(GgufType gateT, GgufType upT, int k, int n) =>
-        gateT == upT && _enableVkQ8Gemv && _enableVkQmvR2 && _kQuantQ8_1 != null &&
+        _enableVkMoeB1Fused && gateT == upT && _enableVkQ8Gemv && _enableVkQmvR2 && _kQuantQ8_1 != null &&
         _gQ8Q != null && _gQ8D != null && _gMoeQ8Q != null && _gMoeQ8D != null &&
-        _kMoeQ8GuSwigluQ8[QIdx(gateT)] != null && (k & Q8GemvKAlignMask(gateT)) == 0 && (n & 31) == 0;
+        (_kMoeQ8GateUpSwigluQ8[QIdx(gateT)] != null || _kMoeQ8GuSwigluQ8[QIdx(gateT)] != null) &&
+        (k & Q8GemvKAlignMask(gateT)) == 0 && (n & 31) == 0;
 
     private bool CanUseMoeQ8GateUpSwigluSingle(GgufType gateT, GgufType upT, int k) =>
         gateT == upT && _enableVkQ8Gemv && _kQuantQ8_1 != null && _gQ8Q != null && _gQ8D != null &&
@@ -1321,6 +1356,7 @@ public sealed unsafe partial class Qwen35VulkanModel : ID3D12Model, IHiddenState
     public void ResetKvCache()
     {
         _mtpFusedGreedyReady = false;
+        _logitsBufferStale = false;
         _pendingTreeWyCommitSteps = 0;
         _lastVerifyUsedTreeWy = false;
         // KV positions are overwritten as new tokens are processed and attention only reads [0, pos],

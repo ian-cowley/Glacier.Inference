@@ -66,7 +66,11 @@ for t in 0 2 3; do
 done
 for t in 0 1 2 3; do
   $G13 -DQTYPE=$t qmatvec_q8_gu_swiglu_q8.comp -o qmatvec_q8_gu_swiglu_q8_q$t.spv
+  $G13 -DQTYPE=$t qmatvec_moe_q8_gate_up_swiglu_q8.comp -o qmatvec_moe_q8_gate_up_swiglu_q8_q$t.spv
+  $G13 -DQTYPE=$t lm_head_extrema_s1.comp -o lm_head_extrema_s1_q$t.spv
 done
+$G13 gdn_rec_chunk_wy16.comp -o gdn_rec_chunk_wy16.spv
+$G13 lm_head_extrema_s2.comp -o lm_head_extrema_s2.spv
 for t in 0 1 2 3 9 12; do
   $G13 -DQTYPE=$t qmatvec_q8.comp -o qmatvec_q8_q$t.spv
   $G13 -DR=2 -DQTYPE=$t qmatvec_q8.comp -o qmatvec_q8_y2_q$t.spv

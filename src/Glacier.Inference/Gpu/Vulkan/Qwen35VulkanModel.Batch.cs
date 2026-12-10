@@ -529,6 +529,7 @@ public sealed unsafe partial class Qwen35VulkanModel
                 m.BL2Set = _vk.MakeSet(_kL2B, _bConvOut);
                 m.BRecSet = _vk.MakeSet(_kRecB, _bConvOut, _bAlpha, _bBeta, m.DtBias!, m.AW!, m.RecState!, _bY);
                 if (_kRecChunk != null) m.BRecChunkSet = _vk.MakeSet(_kRecChunk, _bConvOut, _bAlpha, _bBeta, m.DtBias!, m.AW!, m.RecState!, _bY);
+                if (_kRecChunkWy16 != null) m.BRecChunkWy16Set = _vk.MakeSet(_kRecChunkWy16, _bConvOut, _bAlpha, _bBeta, m.DtBias!, m.AW!, m.RecState!, _bY);
                 m.BSsmNormSet = _vk.MakeSet(_kRms, _bY, m.SsmNorm!, _bY);
                 m.BSwiGdnSet = _vk.MakeSet(gdnGateKernel, _bZ, _bY, _bGated);
                 MakeBatchMatSets(m.OutW, _bGated, _bProj, out m.BOutSet, out m.BOutTrl, _bQ8Q, _bQ8D);
@@ -1101,7 +1102,14 @@ public sealed unsafe partial class Qwen35VulkanModel
                     {
                         _vk.Dispatch(_kConvChunk, m.BConvChunkSet, new uint[] { (uint)ch, (uint)b }, gxCh);
                         _vk.Dispatch(_kL2B, m.BL2Set, new uint[] { (uint)nK, (uint)ch }, (uint)nK, (uint)b);
-                        _vk.Dispatch(_kRecChunk, m.BRecChunkSet, new uint[] { (uint)nK, (uint)nV, (uint)ch, (uint)b }, (uint)nV, 4u);
+                        if (b >= 16 && _enableVkGdnC16 && _kRecChunkWy16 != null && m.BRecChunkWy16Set != IntPtr.Zero)
+                        {
+                            _vk.Dispatch(_kRecChunkWy16, m.BRecChunkWy16Set, new uint[] { (uint)nK, (uint)nV, (uint)ch, (uint)b }, (uint)(2 * nV), 1u);
+                        }
+                        else
+                        {
+                            _vk.Dispatch(_kRecChunk, m.BRecChunkSet, new uint[] { (uint)nK, (uint)nV, (uint)ch, (uint)b }, (uint)nV, 4u);
+                        }
                     }
                     else
                     {
@@ -1497,6 +1505,7 @@ public sealed unsafe partial class Qwen35VulkanModel
                     if (wantLogits)
                     {
                         Run(_finalOps, tokens[^1], startPos + tokens.Length - 1);
+                        _logitsBufferStale = false;
                     }
                 }
             }
