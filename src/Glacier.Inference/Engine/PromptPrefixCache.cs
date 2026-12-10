@@ -2,6 +2,7 @@ namespace Glacier.Inference.Engine;
 
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using Glacier.Inference.Gpu;
 using Glacier.Inference.Tokenizer;
 
@@ -20,12 +21,14 @@ internal sealed class PromptPrefixCache
         public required byte[] RecurrentState { get; set; }
         public int GpuSlotId { get; set; } = -1;
         public long LastUsedTick { get; set; }
+        public bool DiskBacked { get; set; }
     }
 
     private readonly long _maxBytes;
     private readonly List<int> _liveKvTokens = new();
     private readonly List<PrefixCheckpoint> _checkpoints = new();
     private IGpuPrefixCacheCapable? _gpuCache;
+    private DiskPrefixCacheStore? _diskStore;
     private long _cachedBytes;
     private long _tick;
 
@@ -40,8 +43,10 @@ internal sealed class PromptPrefixCache
     public long CachedBytes => _cachedBytes;
     public long MaxBytes => _maxBytes;
     internal IGpuPrefixCacheCapable? GpuCache => _gpuCache;
+    internal DiskPrefixCacheStore? DiskStore => _diskStore;
 
     internal void AttachGpuPrefixCache(IGpuPrefixCacheCapable? gpuCache) => _gpuCache = gpuCache;
+    internal void AttachDiskStore(DiskPrefixCacheStore? diskStore) => _diskStore = diskStore;
 
     public void ClearLiveTokens() => _liveKvTokens.Clear();
 
@@ -193,7 +198,87 @@ internal sealed class PromptPrefixCache
             }
         }
 
-        if (bestGpuCkpt != null && bestGpuLen > liveReuseLen)
+        int bestRamLen = Math.Max(liveReuseLen, bestGpuLen);
+        if (_diskStore != null)
+        {
+            int maxDiskLen = _diskStore.FindLongestMatchLength(promptTokens, maxReuseAllowed);
+            if (maxDiskLen > bestRamLen)
+            {
+                if (_gpuCache != null && _gpuCache.MaxGpuPrefixSlots > 0 && _gpuCache.SupportsDiskPrefixSnapshot)
+                {
+                    while (_diskStore.TryLoadLongestMatch(promptTokens, maxReuseAllowed, minLengthExclusive: bestRamLen, out var diskPayload))
+                    {
+                        int slotId = AcquireFreeOrEvictGpuSlot(_gpuCache, _gpuCache.MaxGpuPrefixSlots);
+                        if (slotId < 0)
+                            break;
+
+                        var gpuSnap = new GpuPrefixSlotSnapshot
+                        {
+                            TokenCount = diskPayload.Tokens.Length,
+                            IsFp16Kv = (diskPayload.Header.Flags & DiskPrefixCacheStore.DiskCheckpointFlags.Fp16Kv) != 0,
+                            KvBlob = diskPayload.KvBlob,
+                            GdnBlob = diskPayload.GdnBlob,
+                            PleBlob = diskPayload.PleBlob,
+                            QsaBlob = diskPayload.QsaBlob,
+                        };
+
+                        if (_gpuCache.TryImportGpuPrefixSlot(slotId, in gpuSnap))
+                        {
+                            var promoted = new PrefixCheckpoint
+                            {
+                                Tokens = diskPayload.Tokens,
+                                RecurrentState = Array.Empty<byte>(),
+                                GpuSlotId = slotId,
+                                LastUsedTick = ++_tick,
+                                DiskBacked = true
+                            };
+                            _checkpoints.Add(promoted);
+                            matchedCheckpoint = promoted;
+                            requiresGpuSlotRestore = true;
+                            return promoted.Tokens.Length;
+                        }
+
+                        _gpuCache.ReleaseGpuPrefixSlot(slotId);
+                        _diskStore.InvalidateEntry(diskPayload.FileName, deleteFile: true);
+                    }
+                }
+                else if (_gpuCache == null && stateSnapshotBytes > 0)
+                {
+                    while (_diskStore.TryLoadLongestMatch(promptTokens, maxReuseAllowed, minLengthExclusive: bestRamLen, out var diskPayload))
+                    {
+                        if (diskPayload.RecurrentBlob.Length == stateSnapshotBytes && diskPayload.RecurrentBlob.LongLength <= _maxBytes)
+                        {
+                            while (_cachedBytes + diskPayload.RecurrentBlob.LongLength > _maxBytes && _checkpoints.Count > 0)
+                            {
+                                int victim = FindLruVictimIndex();
+                                if (_checkpoints[victim].GpuSlotId >= 0)
+                                    _gpuCache?.ReleaseGpuPrefixSlot(_checkpoints[victim].GpuSlotId);
+                                _cachedBytes -= _checkpoints[victim].RecurrentState.LongLength;
+                                _checkpoints.RemoveAt(victim);
+                            }
+
+                            var promoted = new PrefixCheckpoint
+                            {
+                                Tokens = diskPayload.Tokens,
+                                RecurrentState = diskPayload.RecurrentBlob,
+                                GpuSlotId = -1,
+                                LastUsedTick = ++_tick,
+                                DiskBacked = true
+                            };
+                            _checkpoints.Add(promoted);
+                            _cachedBytes += promoted.RecurrentState.LongLength;
+                            matchedCheckpoint = promoted;
+                            requiresGpuSlotRestore = false;
+                            return promoted.Tokens.Length;
+                        }
+
+                        _diskStore.InvalidateEntry(diskPayload.FileName, deleteFile: true);
+                    }
+                }
+            }
+        }
+
+        if (bestGpuCkpt != null && bestGpuCkpt.GpuSlotId >= 0 && bestGpuLen > liveReuseLen)
         {
             bestGpuCkpt.LastUsedTick = ++_tick;
             matchedCheckpoint = bestGpuCkpt;
@@ -239,6 +324,7 @@ internal sealed class PromptPrefixCache
                     if (!gpuCache.TrySaveGpuPrefixSlot(existing.GpuSlotId, tokenCount))
                         return false;
                     existing.LastUsedTick = ++_tick;
+                    TryPersistGpuSlotToDisk(gpuCache, existing.GpuSlotId, existing);
                     return true;
                 }
                 int allocSlot = AcquireFreeOrEvictGpuSlot(gpuCache, maxSlots);
@@ -246,6 +332,7 @@ internal sealed class PromptPrefixCache
                     return false;
                 existing.GpuSlotId = allocSlot;
                 existing.LastUsedTick = ++_tick;
+                TryPersistGpuSlotToDisk(gpuCache, allocSlot, existing);
                 return true;
             }
         }
@@ -254,14 +341,41 @@ internal sealed class PromptPrefixCache
         if (slotId < 0 || !gpuCache.TrySaveGpuPrefixSlot(slotId, tokenCount))
             return false;
 
-        _checkpoints.Add(new PrefixCheckpoint
+        var added = new PrefixCheckpoint
         {
             Tokens = _liveKvTokens.GetRange(0, tokenCount).ToArray(),
             RecurrentState = Array.Empty<byte>(),
             GpuSlotId = slotId,
             LastUsedTick = ++_tick
-        });
+        };
+        _checkpoints.Add(added);
+        TryPersistGpuSlotToDisk(gpuCache, slotId, added);
         return true;
+    }
+
+    private void TryPersistGpuSlotToDisk(IGpuPrefixCacheCapable gpuCache, int slotId, PrefixCheckpoint ckpt)
+    {
+        if (_diskStore == null || !gpuCache.SupportsDiskPrefixSnapshot)
+            return;
+        if (ckpt.DiskBacked && _diskStore.ContainsExact(ckpt.Tokens))
+            return;
+        if (!gpuCache.TryExportGpuPrefixSlot(slotId, out var snap) || snap.TokenCount != ckpt.Tokens.Length)
+            return;
+
+        var flags = snap.IsFp16Kv
+            ? DiskPrefixCacheStore.DiskCheckpointFlags.Fp16Kv
+            : DiskPrefixCacheStore.DiskCheckpointFlags.None;
+        if (_diskStore.TrySave(
+                ckpt.Tokens,
+                flags,
+                snap.KvBlob,
+                snap.GdnBlob,
+                snap.PleBlob,
+                snap.QsaBlob,
+                ReadOnlySpan<byte>.Empty))
+        {
+            ckpt.DiskBacked = true;
+        }
     }
 
     private int AcquireFreeOrEvictGpuSlot(IGpuPrefixCacheCapable gpuCache, int maxSlots)
@@ -289,13 +403,10 @@ internal sealed class PromptPrefixCache
         if (victimIdx < 0) return -1;
         int reusedSlot = _checkpoints[victimIdx].GpuSlotId;
         gpuCache.ReleaseGpuPrefixSlot(reusedSlot);
+        _checkpoints[victimIdx].GpuSlotId = -1;
         if (_checkpoints[victimIdx].RecurrentState.Length == 0)
         {
             _checkpoints.RemoveAt(victimIdx);
-        }
-        else
-        {
-            _checkpoints[victimIdx].GpuSlotId = -1;
         }
         return reusedSlot;
     }
@@ -338,13 +449,29 @@ internal sealed class PromptPrefixCache
             _checkpoints.RemoveAt(victim);
         }
 
-        _checkpoints.Add(new PrefixCheckpoint
+        var added = new PrefixCheckpoint
         {
             Tokens = _liveKvTokens.ToArray(),
             RecurrentState = stateSnapshot,
             LastUsedTick = ++_tick
-        });
+        };
+        _checkpoints.Add(added);
         _cachedBytes += stateSnapshot.LongLength;
+
+        if (_diskStore != null && _gpuCache == null && !_diskStore.ContainsExact(added.Tokens))
+        {
+            if (_diskStore.TrySave(
+                    added.Tokens,
+                    DiskPrefixCacheStore.DiskCheckpointFlags.None,
+                    ReadOnlySpan<byte>.Empty,
+                    ReadOnlySpan<byte>.Empty,
+                    ReadOnlySpan<byte>.Empty,
+                    ReadOnlySpan<byte>.Empty,
+                    stateSnapshot))
+            {
+                added.DiskBacked = true;
+            }
+        }
         return true;
     }
 

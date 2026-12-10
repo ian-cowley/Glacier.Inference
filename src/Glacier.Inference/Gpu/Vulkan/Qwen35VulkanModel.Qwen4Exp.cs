@@ -3,6 +3,7 @@ namespace Glacier.Inference.Gpu;
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using Glacier.Inference.Engine;
 using Glacier.Inference.Gguf;
 using Glacier.Inference.Hardware;
@@ -49,7 +50,9 @@ public sealed unsafe partial class Qwen35VulkanModel
     private IntPtr _bHcBroadcastSet, _bHcScaleSiluSet, _bHcGateMeanSet, _bHcWriteSet, _bCopyBHcRToGHcR;
     private IntPtr _bQsaCopySet, _bCopyBQToGQ, _bCopyBGateToGGate, _bCopyGAttnOutToBAttnOut;
     private float[]? _bPleHostR, _bQsaSavedNormHost, _bQsaNormSingleHost;
-    private float* _bPleEmb;
+    private PleChunkPrefetcher? _plePrefetcher;
+    private bool _hostPlePreparedForChunk;
+    private int _hostPlePreparedCount;
     private readonly List<(int LayerIdx, int QsaSlot, int StartPos, int Count)> _pendingBatchQsaSlots = new();
 
     private PleLayerProcessor? _pleProcessor;
@@ -60,6 +63,7 @@ public sealed unsafe partial class Qwen35VulkanModel
     private float[]? _pleHostR;
     private PleLookupTicket _activePleTicket;
     private bool _pleEmbReadyForToken;
+    private readonly bool _enableAsyncPle = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_PLE_ASYNC"), "0", StringComparison.Ordinal);
 
     private QsaSparseAttentionIndexer?[]? _qsaIndexers;
     private float[]? _qsaNormX;
@@ -270,7 +274,7 @@ public sealed unsafe partial class Qwen35VulkanModel
         {
             int count = _hasHc ? _hcDim : _dim;
             _bPleHostR = new float[_batchMax * count];
-            _bPleEmb = (float*)NativeMemory.AllocZeroed((nuint)(_batchMax * _pleEmbDim * sizeof(float)));
+            _plePrefetcher = new PleChunkPrefetcher(_batchMax, _pleEmbDim, _enableAsyncPle);
             if (_pleGpuLayers != null)
             {
                 int pleHc = Math.Max(1, _hcCount);
@@ -534,27 +538,31 @@ public sealed unsafe partial class Qwen35VulkanModel
         _gPleEmb!.UploadFrom(_pleEmbBuf, (long)_pleEmbDim * sizeof(float));
     }
 
-    private void PreparePleGpuBatchEmbeddings(ReadOnlySpan<int> chunkTokens)
+    internal void BeginPleBatchPrefill() => InvalidateAndDrainPlePrefetch();
+
+    internal void EndPleBatchPrefill() => InvalidateAndDrainPlePrefetch();
+
+    private void InvalidateAndDrainPlePrefetch()
     {
-        if (_pleGpuLayers == null || _pleProcessor == null) return;
+        _plePrefetcher?.InvalidateAndDrain();
+        _hostPlePreparedForChunk = false;
+        _hostPlePreparedCount = 0;
+    }
+
+    private void PreparePleGpuBatchEmbeddings(ReadOnlySpan<int> chunkTokens)
+        => PreparePleGpuBatchEmbeddings(chunkTokens, ReadOnlySpan<int>.Empty);
+
+    internal void PreparePleGpuBatchEmbeddings(ReadOnlySpan<int> chunkTokens, ReadOnlySpan<int> nextChunkTokens)
+    {
+        if (_pleProcessor == null || _plePrefetcher == null) return;
         int b = chunkTokens.Length;
-        if (_pleTable != null)
+        _plePrefetcher.PrepareChunk(_pleTable, _pleProcessor.PreviousTokens, chunkTokens, nextChunkTokens);
+        _hostPlePreparedForChunk = true;
+        _hostPlePreparedCount = b;
+        if (_pleGpuLayers != null && b > 0)
         {
-            int prevCount = _pleProcessor.PreviousTokens.Length;
-            int[] rolling = new int[prevCount + b];
-            _pleProcessor.PreviousTokens.CopyTo(rolling);
-            chunkTokens.CopyTo(rolling.AsSpan(prevCount));
-            for (int t = 0; t < b; t++)
-            {
-                var ticket = _pleTable.IssueToken(chunkTokens[t], rolling.AsSpan(t, prevCount));
-                _pleTable.Collect(ticket, new Span<float>(_bPleEmb + (long)t * _pleEmbDim, _pleEmbDim));
-            }
+            _bPleEmbGpu!.UploadFrom(_plePrefetcher.ActiveBuffer, (long)b * _pleEmbDim * sizeof(float));
         }
-        else
-        {
-            new Span<float>(_bPleEmb, b * _pleEmbDim).Clear();
-        }
-        _bPleEmbGpu!.UploadFrom(_bPleEmb, (long)b * _pleEmbDim * sizeof(float));
     }
 
     private void DispatchPleGpuBatchStep(int layerIdx, int b, bool captureVerifySnaps = false, bool captureLastSlot = false)
@@ -663,7 +671,7 @@ public sealed unsafe partial class Qwen35VulkanModel
 
     private void ExecutePleHostBatchStep(int layerIdx, ReadOnlySpan<int> chunkTokens, ref bool pleEmbsPrepared)
     {
-        if (_pleProcessor == null || _pleSlotMap == null) return;
+        if (_pleProcessor == null || _pleSlotMap == null || _plePrefetcher == null) return;
         int slot = _pleSlotMap[layerIdx];
         if (slot < 0) return;
 
@@ -671,24 +679,15 @@ public sealed unsafe partial class Qwen35VulkanModel
         if (!pleEmbsPrepared)
         {
             pleEmbsPrepared = true;
-            if (_pleTable != null)
+            if (!(_hostPlePreparedForChunk && _hostPlePreparedCount == b))
             {
-                int prevCount = _pleProcessor.PreviousTokens.Length;
-                int[] rolling = new int[prevCount + b];
-                _pleProcessor.PreviousTokens.CopyTo(rolling);
-                chunkTokens.CopyTo(rolling.AsSpan(prevCount));
-                for (int t = 0; t < b; t++)
-                {
-                    var ticket = _pleTable.IssueToken(chunkTokens[t], rolling.AsSpan(t, prevCount));
-                    _pleTable.Collect(ticket, new Span<float>(_bPleEmb + (long)t * _pleEmbDim, _pleEmbDim));
-                }
-            }
-            else
-            {
-                new Span<float>(_bPleEmb, b * _pleEmbDim).Clear();
+                _plePrefetcher.PrepareChunk(_pleTable, _pleProcessor.PreviousTokens, chunkTokens, ReadOnlySpan<int>.Empty);
+                _hostPlePreparedForChunk = true;
+                _hostPlePreparedCount = b;
             }
         }
 
+        float* embBase = _plePrefetcher.ActiveBuffer;
         var resBuf = _hasHc ? _bHcR! : _bX!;
         int count = _hasHc ? _hcDim : _dim;
         long bytes = (long)b * count * sizeof(float);
@@ -710,7 +709,7 @@ public sealed unsafe partial class Qwen35VulkanModel
             resBuf.DownloadTo(pR, bytes);
             for (int t = 0; t < b; t++)
             {
-                _pleProcessor.ExecuteToken(slot, pR + (long)t * count, _bPleEmb + (long)t * _pleEmbDim, pleWeights);
+                _pleProcessor.ExecuteToken(slot, pR + (long)t * count, embBase + (long)t * _pleEmbDim, pleWeights);
             }
             resBuf.UploadFrom(pR, bytes);
         }
@@ -718,6 +717,8 @@ public sealed unsafe partial class Qwen35VulkanModel
 
     private void CapturePlePrevTokenSnapshotsAndPush(ReadOnlySpan<int> chunkTokens, bool captureVerifySnaps, bool captureLastSlot)
     {
+        _hostPlePreparedForChunk = false;
+        _hostPlePreparedCount = 0;
         if (_pleProcessor == null) return;
         for (int t = 0; t < chunkTokens.Length; t++)
         {
@@ -869,6 +870,7 @@ public sealed unsafe partial class Qwen35VulkanModel
 
     private void ResetQwen4ExpState()
     {
+        InvalidateAndDrainPlePrefetch();
         _pleProcessor?.Reset();
         if (_pleGpuLayers != null)
         {
@@ -892,6 +894,8 @@ public sealed unsafe partial class Qwen35VulkanModel
 
     private void DisposeQwen4Exp()
     {
+        _plePrefetcher?.Dispose();
+        _plePrefetcher = null;
         _pleTable?.Dispose();
         _pleTable = null;
         _pleProcessor?.Dispose();
@@ -901,11 +905,6 @@ public sealed unsafe partial class Qwen35VulkanModel
             NativeMemory.Free(_pleEmbBuf);
             _pleEmbBuf = null;
         }
-        if (_bPleEmb != null)
-        {
-            NativeMemory.Free(_bPleEmb);
-            _bPleEmb = null;
-        }
         if (_qsaIndexers != null)
         {
             for (int i = 0; i < _qsaIndexers.Length; i++)
@@ -913,6 +912,227 @@ public sealed unsafe partial class Qwen35VulkanModel
                 _qsaIndexers[i]?.Dispose();
                 _qsaIndexers[i] = null;
             }
+        }
+    }
+}
+
+/// <summary>
+/// Double-buffered asynchronous PLE Engram table prefetcher that overlaps the next prefill
+/// chunk's <see cref="DirectIoNgramTable"/> gather into a secondary host buffer while the GPU
+/// executes the current chunk, with deterministic predecessor state tracking and rollback invalidation.
+/// </summary>
+internal sealed unsafe class PleChunkPrefetcher : IDisposable
+{
+    private readonly int _maxBatch;
+    private readonly int _pleEmbDim;
+    private readonly bool _asyncEnabled;
+    private float* _activeBuf;
+    private float* _prefetchBuf;
+
+    private Task? _prefetchTask;
+    private int[] _prefetchTokens = Array.Empty<int>();
+    private int _prefetchTokenCount;
+    private int[] _prefetchExpectedPrev = Array.Empty<int>();
+    private int _prefetchPrevCount;
+    private bool _prefetchReady;
+    private int[]? _syncRolling;
+    private int[]? _asyncRolling;
+    private PleLookupTicket[]? _syncTickets;
+    private PleLookupTicket[]? _asyncTickets;
+    private bool _disposed;
+
+    public PleChunkPrefetcher(int maxBatch, int pleEmbDim, bool? asyncEnabledOverride = null)
+    {
+        if (maxBatch <= 0) throw new ArgumentOutOfRangeException(nameof(maxBatch));
+        if (pleEmbDim <= 0) throw new ArgumentOutOfRangeException(nameof(pleEmbDim));
+
+        _maxBatch = maxBatch;
+        _pleEmbDim = pleEmbDim;
+        _asyncEnabled = asyncEnabledOverride
+            ?? !string.Equals(Environment.GetEnvironmentVariable("GLACIER_PLE_ASYNC"), "0", StringComparison.Ordinal);
+
+        nuint bytes = (nuint)((long)maxBatch * pleEmbDim * sizeof(float));
+        _activeBuf = (float*)NativeMemory.AllocZeroed(bytes);
+        _prefetchBuf = (float*)NativeMemory.AllocZeroed(bytes);
+    }
+
+    public float* ActiveBuffer => _activeBuf;
+    public float* PrefetchBuffer => _prefetchBuf;
+    public bool AsyncEnabled => _asyncEnabled;
+    public long PrefetchHits { get; private set; }
+    public long PrefetchMisses { get; private set; }
+
+    public void PrepareChunk(
+        DirectIoNgramTable? table,
+        ReadOnlySpan<int> currentPrevTokens,
+        ReadOnlySpan<int> chunkTokens,
+        ReadOnlySpan<int> nextChunkTokens)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (chunkTokens.Length > _maxBatch)
+            throw new ArgumentOutOfRangeException(nameof(chunkTokens), $"Chunk length {chunkTokens.Length} exceeds maxBatch {_maxBatch}.");
+        if (nextChunkTokens.Length > _maxBatch)
+            throw new ArgumentOutOfRangeException(nameof(nextChunkTokens), $"Next chunk length {nextChunkTokens.Length} exceeds maxBatch {_maxBatch}.");
+
+        DrainTask();
+
+        bool hit = _prefetchReady
+            && _prefetchTokenCount == chunkTokens.Length
+            && _prefetchPrevCount == currentPrevTokens.Length
+            && _prefetchTokens.AsSpan(0, chunkTokens.Length).SequenceEqual(chunkTokens)
+            && _prefetchExpectedPrev.AsSpan(0, _prefetchPrevCount).SequenceEqual(currentPrevTokens);
+
+        if (hit)
+        {
+            float* tmp = _activeBuf;
+            _activeBuf = _prefetchBuf;
+            _prefetchBuf = tmp;
+            _prefetchReady = false;
+            _prefetchTokenCount = 0;
+            _prefetchPrevCount = 0;
+            PrefetchHits++;
+        }
+        else
+        {
+            _prefetchReady = false;
+            _prefetchTokenCount = 0;
+            _prefetchPrevCount = 0;
+            PrefetchMisses++;
+            ComputeChunkEmbeddings(table, currentPrevTokens, chunkTokens, _activeBuf, _pleEmbDim, ref _syncRolling, ref _syncTickets);
+        }
+
+        if (_asyncEnabled && table != null && !nextChunkTokens.IsEmpty)
+        {
+            int prevLen = currentPrevTokens.Length;
+            if (_prefetchExpectedPrev.Length < prevLen)
+                _prefetchExpectedPrev = new int[prevLen];
+            PleLayerProcessor.ComputePrevWindowAfterSteps(
+                currentPrevTokens,
+                chunkTokens,
+                chunkTokens.Length,
+                _prefetchExpectedPrev.AsSpan(0, prevLen));
+            _prefetchPrevCount = prevLen;
+
+            int nextLen = nextChunkTokens.Length;
+            if (_prefetchTokens.Length < nextLen)
+                _prefetchTokens = new int[nextLen];
+            nextChunkTokens.CopyTo(_prefetchTokens);
+            _prefetchTokenCount = nextLen;
+
+            nint dstAddr = (nint)_prefetchBuf;
+            int embDim = _pleEmbDim;
+            _prefetchReady = true;
+            _prefetchTask = Task.Run(() =>
+            {
+                ComputeChunkEmbeddings(
+                    table,
+                    _prefetchExpectedPrev.AsSpan(0, prevLen),
+                    _prefetchTokens.AsSpan(0, nextLen),
+                    (float*)dstAddr,
+                    embDim,
+                    ref _asyncRolling,
+                    ref _asyncTickets);
+            });
+        }
+    }
+
+    public void InvalidateAndDrain()
+    {
+        try
+        {
+            DrainTask();
+        }
+        finally
+        {
+            _prefetchReady = false;
+            _prefetchTokenCount = 0;
+            _prefetchPrevCount = 0;
+        }
+    }
+
+    public static void ComputeChunkEmbeddings(
+        DirectIoNgramTable? table,
+        ReadOnlySpan<int> initialPrevTokens,
+        ReadOnlySpan<int> chunkTokens,
+        float* destination,
+        int pleEmbDim,
+        ref int[]? rollingScratch,
+        ref PleLookupTicket[]? ticketScratch)
+    {
+        int b = chunkTokens.Length;
+        if (b == 0) return;
+
+        if (table == null)
+        {
+            new Span<float>(destination, checked(b * pleEmbDim)).Clear();
+            return;
+        }
+
+        int prevCount = initialPrevTokens.Length;
+        int neededRolling = prevCount + b;
+        if (rollingScratch == null || rollingScratch.Length < neededRolling)
+            rollingScratch = new int[neededRolling];
+
+        initialPrevTokens.CopyTo(rollingScratch);
+        chunkTokens.CopyTo(rollingScratch.AsSpan(prevCount));
+
+        const int WaveSize = 32;
+        if (ticketScratch == null || ticketScratch.Length < WaveSize)
+            ticketScratch = new PleLookupTicket[WaveSize];
+
+        for (int baseT = 0; baseT < b; baseT += WaveSize)
+        {
+            int waveCount = Math.Min(WaveSize, b - baseT);
+            for (int i = 0; i < waveCount; i++)
+            {
+                int t = baseT + i;
+                ticketScratch[i] = table.IssueToken(chunkTokens[t], rollingScratch.AsSpan(t, prevCount));
+            }
+            for (int i = 0; i < waveCount; i++)
+            {
+                int t = baseT + i;
+                table.Collect(ticketScratch[i], new Span<float>(destination + (long)t * pleEmbDim, pleEmbDim));
+                ticketScratch[i] = default;
+            }
+        }
+    }
+
+    private void DrainTask()
+    {
+        if (_prefetchTask != null)
+        {
+            try
+            {
+                _prefetchTask.GetAwaiter().GetResult();
+            }
+            finally
+            {
+                _prefetchTask = null;
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        try
+        {
+            InvalidateAndDrain();
+        }
+        catch
+        {
+            // Ensure native buffers are released even if an in-flight prefetch faulted.
+        }
+        if (_activeBuf != null)
+        {
+            NativeMemory.Free(_activeBuf);
+            _activeBuf = null;
+        }
+        if (_prefetchBuf != null)
+        {
+            NativeMemory.Free(_prefetchBuf);
+            _prefetchBuf = null;
         }
     }
 }
