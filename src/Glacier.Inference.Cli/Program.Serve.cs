@@ -74,6 +74,8 @@ public static partial class Program
         int dflashSteps = 3;
         int moeTailSkip = 0;
         bool noPrefixCache = false;
+        string? cacheDiskDir = null;
+        double cacheDiskGb = 64.0;
         var loraSpecs = new List<(string Name, string Path)>();
         var seenLoraNames = new HashSet<string>(StringComparer.Ordinal);
 
@@ -379,6 +381,46 @@ public static partial class Program
             {
                 noPrefixCache = true;
             }
+            else if (flag == "--cache-disk" || flag.StartsWith("--cache-disk=", StringComparison.Ordinal))
+            {
+                if (flag == "--cache-disk")
+                {
+                    if (!TryRequireFlagValue(args, ref i, flag, out string val)) return 1;
+                    cacheDiskDir = val;
+                }
+                else
+                {
+                    cacheDiskDir = flag["--cache-disk=".Length..];
+                }
+                if (string.IsNullOrWhiteSpace(cacheDiskDir))
+                {
+                    Console.ForegroundColor = ConsoleColor.Red;
+                    Console.Error.WriteLine("Error: --cache-disk requires a non-empty directory path.");
+                    Console.ResetColor();
+                    return 1;
+                }
+            }
+            else if (flag == "--cache-disk-gb" || flag.StartsWith("--cache-disk-gb=", StringComparison.Ordinal))
+            {
+                string rawVal;
+                if (flag == "--cache-disk-gb")
+                {
+                    if (!TryRequireFlagValue(args, ref i, flag, out rawVal)) return 1;
+                }
+                else
+                {
+                    rawVal = flag["--cache-disk-gb=".Length..];
+                }
+                if (!double.TryParse(rawVal, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double gb) ||
+                    double.IsNaN(gb) || double.IsInfinity(gb) || gb < 0.0)
+                {
+                    Console.ForegroundColor = ConsoleColor.Red;
+                    Console.Error.WriteLine($"Error: Invalid --cache-disk-gb '{rawVal}'. Expected a non-negative number.");
+                    Console.ResetColor();
+                    return 1;
+                }
+                cacheDiskGb = gb;
+            }
             else if (!flag.StartsWith("-", StringComparison.Ordinal) && modelPath == null)
             {
                 modelPath = flag;
@@ -594,6 +636,10 @@ public static partial class Program
         ulong? hostArenaBudgetBytes = hostArenaGib.HasValue ? (ulong)(hostArenaGib.Value * 1024.0 * 1024 * 1024) : null;
         using var session = new InferenceSession(modelPath, maxSeqLen: maxSeqLen, device: device, engine: engine, kvPrecision: kvPrecision, split: split, pleIoMode: pleIoMode, hostArenaBudgetBytes: hostArenaBudgetBytes, tieredMoe: tieredMoeOverride);
         session.EnablePrefixCache = !noPrefixCache;
+        if (!noPrefixCache && !string.IsNullOrWhiteSpace(cacheDiskDir))
+        {
+            session.ConfigureDiskPrefixCache(cacheDiskDir, cacheDiskGb);
+        }
         session.MoeTailSkipMinRank = moeTailSkip;
         if (loraSpecs.Count == 1)
         {
@@ -607,7 +653,7 @@ public static partial class Program
         string effectiveSpecMode = ResolveEffectiveSpeculativeMode(speculativeStr, draftModelPath, session.Weights.EmbeddedMtpBlockIndex, noMtp, allowAutoMtp);
         int resolvedDraftTokens = ResolveEffectiveDraftTokens(draftTokens, session, hwPolicy, effectiveSpecMode);
         using var draftBundle = CreateDraftBundle(session, effectiveSpecMode, draftModelPath, draftVocabStr, resolvedDraftTokens, dflashSteps, draftUrl);
-        Console.WriteLine($"Prefix Cache: {(session.EnablePrefixCache ? "enabled" : "disabled")}");
+        Console.WriteLine($"Prefix Cache: {(session.EnablePrefixCache ? "enabled" : "disabled")}{(session.DiskPrefixCacheDirectory != null ? $" (disk={session.DiskPrefixCacheDirectory}, loaded={session.DiskPrefixCacheEntryCount}, budget={session.DiskPrefixCacheMaxBytes / (1024.0 * 1024.0 * 1024.0):F1} GiB)" : "")}");
         if (draftBundle.Provider != null)
         {
             string mtpEngineTag = draftBundle.GpuMtp != null ? ", mtp=gpu" : (draftBundle.Mtp != null ? ", mtp=cpu" : "");

@@ -86,6 +86,10 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
 
     public bool EnablePrefixCache { get; set; } = true;
     public int LastPrefillCachedTokens { get; private set; }
+    public string? DiskPrefixCacheDirectory { get; private set; }
+    public long DiskPrefixCacheMaxBytes { get; private set; }
+    public int DiskPrefixCacheEntryCount => _prefixCache.DiskStore?.EntryCount ?? 0;
+    public long DiskPrefixCacheUsedBytes => _prefixCache.DiskStore?.UsedBytes ?? 0;
 
     public GgufFile Gguf => _gguf;
     public ModelWeights Weights => _weights;
@@ -941,6 +945,31 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
         _lastPrefixLora = _cpuModel?.LoraWeights;
     }
 
+    /// <summary>
+    /// Enables or disables the persistent <c>GLCKP1</c> disk prefix cache tier for this session.
+    /// Opt-in: passing <see langword="null"/> or whitespace disables disk caching.
+    /// </summary>
+    public void ConfigureDiskPrefixCache(string? cacheDirectory, double maxGigabytes = 64.0)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (string.IsNullOrWhiteSpace(cacheDirectory))
+        {
+            _prefixCache.AttachDiskStore(null);
+            DiskPrefixCacheDirectory = null;
+            DiskPrefixCacheMaxBytes = 0;
+            return;
+        }
+
+        long budgetBytes = DiskPrefixCacheStore.ResolveBudgetBytes(cacheDirectory, maxGigabytes);
+        byte[] compatHash = DiskPrefixCacheStore.ComputeCompatHash(_weights, KvPrecision, _maxSeqLen, ActiveBackend);
+        var gpuCache = (_d3d12Model as IGpuPrefixCacheCapable) ?? ((object?)_gpuModel as IGpuPrefixCacheCapable);
+        _prefixCache.AttachGpuPrefixCache(gpuCache is { MaxGpuPrefixSlots: > 0 } ? gpuCache : null);
+        var store = new DiskPrefixCacheStore(cacheDirectory, budgetBytes, compatHash, _maxSeqLen);
+        _prefixCache.AttachDiskStore(store);
+        DiskPrefixCacheDirectory = store.RootDirectory;
+        DiskPrefixCacheMaxBytes = store.MaxBytes;
+    }
+
     internal void TruncateLivePrefix(int count) => _prefixCache.TruncateLiveTokens(count);
 
     internal void TrySavePrefixCheckpoint()
@@ -1059,7 +1088,16 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
                     {
                         RestoreRecurrentState(ckpt.RecurrentState);
                     }
-                    _prefixCache.TruncateLiveTokens(reuseLen);
+                    if (_prefixCache.LiveTokenCount < reuseLen)
+                    {
+                        _prefixCache.SetLiveTokens(promptTokens.Slice(0, reuseLen));
+                        _stateDirty = true;
+                        _deviceLogitsValid = false;
+                    }
+                    else
+                    {
+                        _prefixCache.TruncateLiveTokens(reuseLen);
+                    }
                 }
             }
             else if (_stateDirty && (snapBytes > 0 || HasUnsnapshottableRecurrentState || IsRingBufferEnabled))

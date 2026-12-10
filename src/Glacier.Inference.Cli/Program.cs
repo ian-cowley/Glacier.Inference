@@ -508,6 +508,8 @@ public static partial class Program
         Console.WriteLine("  --dflash-steps <count>               DFlash diffusion steps (default: 3)");
         Console.WriteLine("  --moe-tail-skip <rank>               Skip MoE experts below minimum rank threshold");
         Console.WriteLine("  --no-prefix-cache                    Disable single-session prompt prefix caching");
+        Console.WriteLine("  --cache-disk <dir>                   Enable persistent GLCKP1 disk prefix cache tier in <dir>");
+        Console.WriteLine("  --cache-disk-gb <gb>                 Max disk prefix cache budget in GiB (0=auto, default: 64)");
         Console.WriteLine("  -h, --help                           Show this help message");
         Console.WriteLine();
         Console.WriteLine("HTTP API Endpoints:");
