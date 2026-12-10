@@ -19,9 +19,12 @@ public sealed class StrixLoadOptions
     public string? ShortlistPath { get; init; }
     public string? CsvSvdPath { get; init; }
     public string? ShaderDir { get; init; }
+    public string? DFlash2GgufPath { get; init; }
+    public string? CacheDiskDir { get; init; }
+    public string? SteerPath { get; init; }
     public int DeviceOrdinal { get; init; } = 0;
     public int MaxSeqLen { get; init; } = 8192;
-    public int MaxBatch { get; init; } = 256;
+    public int MaxBatch { get; init; } = 512;
     public bool UseMtp { get; init; } = true;
     public int MtpDepth { get; init; } = 2;
     public bool UseTreeMtp { get; init; } = false;
@@ -30,6 +33,52 @@ public sealed class StrixLoadOptions
     public float AdaptiveKThreshold { get; init; } = 1.0f;
     public int AdaptiveKMin { get; init; } = 8;
     public int MoeSpecBudget { get; init; } = 0;
+    public bool UseInt8Kv { get; init; } = false;
+
+    /// <summary>
+    /// PLE Engram direct SSD streaming mode: <c>null</c> = honor <c>STRIX_ENGRAM_DIRECT</c> env (default),
+    /// <c>false</c> = mmap, <c>true</c> = direct SSD streaming.
+    /// </summary>
+    public bool? UseEngramDirect { get; init; } = null;
+
+    /// <summary>Force online Tier-2 FWHT Hadamard rotation (<c>false</c> auto-detects from GGUF metadata).</summary>
+    public bool UseHadamard { get; init; } = false;
+
+    /// <summary>
+    /// Prompt-Lookup O(1) suffix matcher: <c>null</c> = auto (enabled when <see cref="UseMtp"/> is true),
+    /// <c>false</c> = force OFF, <c>true</c> = force ON.
+    /// </summary>
+    public bool? UsePromptLookup { get; init; } = null;
+
+    /// <summary>Maximum verbatim draft tokens proposed per Prompt-Lookup round (3..7, default 6).</summary>
+    public int LookupMax { get; init; } = 6;
+
+    /// <summary>
+    /// DFlash2 block-diffusion weight quantization mode: <c>0</c> = BF16, <c>1</c> = Q8_0,
+    /// <c>2</c> = Q4_K(big)+Q8_0(small) (default 2).
+    /// </summary>
+    public int DFlash2Q8 { get; init; } = 2;
+
+    /// <summary>Maximum DFlash2 draft tokens verified per round (1..7, default 5).</summary>
+    public int DFlash2Depth { get; init; } = 5;
+
+    /// <summary>
+    /// Safe-Fallback Hybrid Drafter Router (DFlash2 &lt;-&gt; blk.40 MTP): <c>null</c> = auto (enabled when both
+    /// DFlash2 and MTP are loaded), <c>false</c> = force OFF, <c>true</c> = force ON.
+    /// </summary>
+    public bool? UseHybridRouter { get; init; } = null;
+
+    /// <summary>Context position threshold at/above which Hybrid Router switches to blk.40 MTP (default 8192).</summary>
+    public int DrafterLongCtx { get; init; } = 8192;
+
+    /// <summary>NVMe disk prefix cache budget in GiB (0 = auto min(free/2, 64 GiB), default 64).</summary>
+    public int CacheDiskGb { get; init; } = 64;
+
+    /// <summary>When <see cref="SteerPath"/> is set, apply steering only while thinking mode is enabled.</summary>
+    public bool SteerThinkingOnly { get; init; } = false;
+
+    /// <summary>Number of tail trunk layers keeping routed MoE experts resident on CPU (0 = all GPU).</summary>
+    public int MoeCpuLayers { get; init; } = 0;
 }
 
 /// <summary>
@@ -54,17 +103,22 @@ public readonly record struct StrixGenerationMetrics(
 public sealed unsafe partial class Qwen4StrixNativeModel : ID3D12Model
 {
     private const string NativeLib = "libglacier_strix";
+    internal const int ExpectedAbiVersion = 2;
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct NativeLoadParams
+    internal struct NativeLoadParams
     {
+        public uint StructSize;
+        public int DeviceOrdinal;
         public byte* ModelGgufPath;
         public byte* EngramGgufPath;
         public byte* MtpGgufPath;
         public byte* ShortlistPath;
         public byte* CsvSvdPath;
         public byte* ShaderDir;
-        public int DeviceOrdinal;
+        public byte* DFlash2GgufPath;
+        public byte* CacheDiskDir;
+        public byte* SteerPath;
         public int MaxSeqLen;
         public int MaxBatch;
         public int UseMtp;
@@ -75,10 +129,22 @@ public sealed unsafe partial class Qwen4StrixNativeModel : ID3D12Model
         public float AdaptiveKThreshold;
         public int AdaptiveKMin;
         public int MoeSpecBudget;
+        public int UseInt8Kv;
+        public int UseEngramDirect;
+        public int UseHadamard;
+        public int UsePromptLookup;
+        public int LookupMax;
+        public int DFlash2Q8;
+        public int DFlash2Depth;
+        public int UseHybridRouter;
+        public int DrafterLongCtx;
+        public int CacheDiskGb;
+        public int SteerThinkingOnly;
+        public int MoeCpuLayers;
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct NativeGenParams
+    internal struct NativeGenParams
     {
         public int MaxTokens;
         public float Temperature;
@@ -89,7 +155,7 @@ public sealed unsafe partial class Qwen4StrixNativeModel : ID3D12Model
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct NativeMetrics
+    internal struct NativeMetrics
     {
         public int PromptTokens;
         public int GeneratedTokens;
@@ -102,6 +168,12 @@ public sealed unsafe partial class Qwen4StrixNativeModel : ID3D12Model
         public long MtpRounds;
         public long MtpAcceptedTokens;
     }
+
+    [LibraryImport(NativeLib, EntryPoint = "strix_version")]
+    private static partial byte* NativeVersion();
+
+    [LibraryImport(NativeLib, EntryPoint = "strix_abi_version")]
+    private static partial int NativeAbiVersion();
 
     [LibraryImport(NativeLib, EntryPoint = "strix_default_load_params")]
     private static partial void NativeDefaultLoadParams(NativeLoadParams* p);
@@ -156,14 +228,77 @@ public sealed unsafe partial class Qwen4StrixNativeModel : ID3D12Model
     private IntPtr _handle;
     private readonly int _vocabSize;
     private readonly int _eosToken;
+    private readonly bool _useInt8Kv;
     private readonly float[] _lastLogits;
     private int _lastSampledToken = -1;
     private bool _disposed;
 
     public int VocabSize => _vocabSize;
     public int EosToken => _eosToken;
-    public KvCachePrecision KvPrecision => KvCachePrecision.Fp16;
+    public KvCachePrecision KvPrecision => ResolveKvPrecision(_useInt8Kv);
     public bool SupportsDeviceSampling => true;
+
+    internal static KvCachePrecision ResolveKvPrecision(bool useInt8Kv)
+        => useInt8Kv ? KvCachePrecision.Q8_0 : KvCachePrecision.Fp16;
+
+    internal static void ValidateAbiVersion(int actualAbiVersion, string? nativeVersion)
+    {
+        if (actualAbiVersion != ExpectedAbiVersion)
+        {
+            throw new InvalidOperationException(
+                $"Glacier.Strix ABI version mismatch: managed wrapper expects ABI v{ExpectedAbiVersion}, " +
+                $"but native library '{NativeLib}' (version '{nativeVersion ?? "unknown"}') reported ABI v{actualAbiVersion}. " +
+                "Rebuild libglacier_strix and Glacier.Inference from matching commits.");
+        }
+    }
+
+    internal static void PopulateNativeLoadParams(
+        StrixLoadOptions options,
+        ref NativeLoadParams nativeParams,
+        byte* pModel,
+        byte* pEngram,
+        byte* pMtp,
+        byte* pShortlist,
+        byte* pCsvSvd,
+        byte* pShaderDir,
+        byte* pDflash2,
+        byte* pCacheDisk,
+        byte* pSteer)
+    {
+        nativeParams.StructSize = (uint)sizeof(NativeLoadParams);
+        nativeParams.DeviceOrdinal = options.DeviceOrdinal;
+        nativeParams.ModelGgufPath = pModel;
+        nativeParams.EngramGgufPath = pEngram;
+        nativeParams.MtpGgufPath = pMtp;
+        nativeParams.ShortlistPath = pShortlist;
+        nativeParams.CsvSvdPath = pCsvSvd;
+        nativeParams.ShaderDir = pShaderDir;
+        nativeParams.DFlash2GgufPath = pDflash2;
+        nativeParams.CacheDiskDir = pCacheDisk;
+        nativeParams.SteerPath = pSteer;
+        nativeParams.MaxSeqLen = options.MaxSeqLen;
+        nativeParams.MaxBatch = options.MaxBatch;
+        nativeParams.UseMtp = options.UseMtp ? 1 : 0;
+        nativeParams.MtpDepth = options.MtpDepth;
+        nativeParams.UseTreeMtp = options.UseTreeMtp ? 1 : 0;
+        nativeParams.UseCsvSvd = options.UseCsvSvd ? 1 : 0;
+        nativeParams.UseCpuShortlist = options.UseCpuShortlist ? 1 : 0;
+        nativeParams.AdaptiveKThreshold = options.AdaptiveKThreshold;
+        nativeParams.AdaptiveKMin = options.AdaptiveKMin;
+        nativeParams.MoeSpecBudget = options.MoeSpecBudget;
+        nativeParams.UseInt8Kv = options.UseInt8Kv ? 1 : 0;
+        nativeParams.UseEngramDirect = options.UseEngramDirect is null ? -1 : (options.UseEngramDirect.Value ? 1 : 0);
+        nativeParams.UseHadamard = options.UseHadamard ? 1 : 0;
+        nativeParams.UsePromptLookup = options.UsePromptLookup is null ? -1 : (options.UsePromptLookup.Value ? 1 : 0);
+        nativeParams.LookupMax = options.LookupMax;
+        nativeParams.DFlash2Q8 = options.DFlash2Q8;
+        nativeParams.DFlash2Depth = options.DFlash2Depth;
+        nativeParams.UseHybridRouter = options.UseHybridRouter is null ? -1 : (options.UseHybridRouter.Value ? 1 : 0);
+        nativeParams.DrafterLongCtx = options.DrafterLongCtx;
+        nativeParams.CacheDiskGb = options.CacheDiskGb;
+        nativeParams.SteerThinkingOnly = options.SteerThinkingOnly ? 1 : 0;
+        nativeParams.MoeCpuLayers = options.MoeCpuLayers;
+    }
 
     public Qwen4StrixNativeModel(StrixLoadOptions options)
     {
@@ -171,12 +306,17 @@ public sealed unsafe partial class Qwen4StrixNativeModel : ID3D12Model
         if (string.IsNullOrWhiteSpace(options.ModelGgufPath))
             throw new ArgumentException("ModelGgufPath is required.", nameof(options));
 
+        ValidateAbiVersion(NativeAbiVersion(), Marshal.PtrToStringUTF8((IntPtr)NativeVersion()));
+
         byte[]? modelBytes = ToNullTerminatedUtf8(options.ModelGgufPath);
         byte[]? engramBytes = ToNullTerminatedUtf8(options.EngramGgufPath);
         byte[]? mtpBytes = ToNullTerminatedUtf8(options.MtpGgufPath);
         byte[]? shortlistBytes = ToNullTerminatedUtf8(options.ShortlistPath);
         byte[]? csvSvdBytes = ToNullTerminatedUtf8(options.CsvSvdPath);
         byte[]? shaderDirBytes = ToNullTerminatedUtf8(options.ShaderDir);
+        byte[]? dflash2Bytes = ToNullTerminatedUtf8(options.DFlash2GgufPath);
+        byte[]? cacheDiskBytes = ToNullTerminatedUtf8(options.CacheDiskDir);
+        byte[]? steerBytes = ToNullTerminatedUtf8(options.SteerPath);
         byte[] errBuf = new byte[1024];
 
         fixed (byte* pModel = modelBytes)
@@ -185,27 +325,25 @@ public sealed unsafe partial class Qwen4StrixNativeModel : ID3D12Model
         fixed (byte* pShortlist = shortlistBytes)
         fixed (byte* pCsvSvd = csvSvdBytes)
         fixed (byte* pShaderDir = shaderDirBytes)
+        fixed (byte* pDflash2 = dflash2Bytes)
+        fixed (byte* pCacheDisk = cacheDiskBytes)
+        fixed (byte* pSteer = steerBytes)
         fixed (byte* pErr = errBuf)
         {
             NativeLoadParams nativeParams = default;
             NativeDefaultLoadParams(&nativeParams);
-            nativeParams.ModelGgufPath = pModel;
-            nativeParams.EngramGgufPath = pEngram;
-            nativeParams.MtpGgufPath = pMtp;
-            nativeParams.ShortlistPath = pShortlist;
-            nativeParams.CsvSvdPath = pCsvSvd;
-            nativeParams.ShaderDir = pShaderDir;
-            nativeParams.DeviceOrdinal = options.DeviceOrdinal;
-            nativeParams.MaxSeqLen = options.MaxSeqLen;
-            nativeParams.MaxBatch = options.MaxBatch;
-            nativeParams.UseMtp = options.UseMtp ? 1 : 0;
-            nativeParams.MtpDepth = options.MtpDepth;
-            nativeParams.UseTreeMtp = options.UseTreeMtp ? 1 : 0;
-            nativeParams.UseCsvSvd = options.UseCsvSvd ? 1 : 0;
-            nativeParams.UseCpuShortlist = options.UseCpuShortlist ? 1 : 0;
-            nativeParams.AdaptiveKThreshold = options.AdaptiveKThreshold;
-            nativeParams.AdaptiveKMin = options.AdaptiveKMin;
-            nativeParams.MoeSpecBudget = options.MoeSpecBudget;
+            PopulateNativeLoadParams(
+                options,
+                ref nativeParams,
+                pModel,
+                pEngram,
+                pMtp,
+                pShortlist,
+                pCsvSvd,
+                pShaderDir,
+                pDflash2,
+                pCacheDisk,
+                pSteer);
 
             _handle = NativeLoad(&nativeParams, pErr, (nuint)errBuf.Length);
             if (_handle == IntPtr.Zero)
@@ -215,6 +353,7 @@ public sealed unsafe partial class Qwen4StrixNativeModel : ID3D12Model
             }
         }
 
+        _useInt8Kv = options.UseInt8Kv;
         _vocabSize = NativeVocabSize(_handle);
         _eosToken = NativeEosToken(_handle);
         _lastLogits = _vocabSize > 0 ? new float[_vocabSize] : Array.Empty<float>();
@@ -456,7 +595,7 @@ public sealed unsafe partial class Qwen4StrixNativeModel : ID3D12Model
         return cb(tokenId, piece) ? 0 : 1;
     }
 
-    private static byte[]? ToNullTerminatedUtf8(string? s)
+    internal static byte[]? ToNullTerminatedUtf8(string? s)
     {
         if (s is null) return null;
         int byteCount = Encoding.UTF8.GetByteCount(s);
