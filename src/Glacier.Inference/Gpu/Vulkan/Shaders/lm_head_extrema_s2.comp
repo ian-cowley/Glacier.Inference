@@ -1,0 +1,57 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Stage 2 Two-Stage Chunk-Extrema Greedy LM Head Reduction (Wave32):
+//   Reduces L2-resident chunk extrema (chunkVals, chunkIds) emitted by lm_head_extrema_s1.comp
+//   into result[outOffset] = uvec2(bestIdx, floatBitsToUint(bestVal)) with smallest-index tie-breaking.
+//   Dispatch: gx = 1, gy = 1, gz = 1, local_size_x = 128 (requiredSubgroupSize: 32).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer CVAL { float chunkVals[]; };
+layout(std430, binding = 1) readonly buffer CIDX { uint chunkIds[]; };
+layout(std430, binding = 2) writeonly buffer RES { uvec2 result[]; };
+layout(push_constant) uniform PC { uint nChunks; uint outOffset; } pc;
+
+shared float sVal[4];
+shared uint  sIdx[4];
+
+void main() {
+    uint t    = gl_LocalInvocationID.x;
+    uint warp = t >> 5;
+    uint lane = t & 31u;
+
+    float bestV = -3.402823466e+38;
+    uint  bestI = 0xFFFFFFFFu;
+    for (uint i = t; i < pc.nChunks; i += 128u) {
+        float v  = chunkVals[i];
+        uint  id = chunkIds[i];
+        if (id != 0xFFFFFFFFu && (bestI == 0xFFFFFFFFu || v > bestV || (v == bestV && id < bestI))) {
+            bestV = v;
+            bestI = id;
+        }
+    }
+
+    float sgMax = subgroupMax(bestV);
+    uint  sgCand = (bestI != 0xFFFFFFFFu && bestV == sgMax) ? bestI : 0xFFFFFFFFu;
+    uint  sgIdx  = subgroupMin(sgCand);
+    if (lane == 0u) {
+        sVal[warp] = sgMax;
+        sIdx[warp] = sgIdx;
+    }
+    barrier();
+
+    if (t == 0u) {
+        float gMax = sVal[0];
+        uint  gIdx = sIdx[0];
+        for (uint wIdx = 1u; wIdx < 4u; wIdx++) {
+            float wV = sVal[wIdx];
+            uint  wI = sIdx[wIdx];
+            if (wI != 0xFFFFFFFFu && (gIdx == 0xFFFFFFFFu || wV > gMax || (wV == gMax && wI < gIdx))) {
+                gMax = wV;
+                gIdx = wI;
+            }
+        }
+        result[pc.outOffset] = uvec2(gIdx, floatBitsToUint(gMax));
+    }
+}

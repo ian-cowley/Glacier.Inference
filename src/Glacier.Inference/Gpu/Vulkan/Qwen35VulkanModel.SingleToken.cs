@@ -487,7 +487,7 @@ public sealed unsafe partial class Qwen35VulkanModel
 
                     bool moeActQuantized = false;
                     var fusedGuQ8K = CanUseMoeQ8GuSwigluQ8Single(gateExpsT, upExpsT, dim, F) && CanUseMoeQ8Single(downE.Type, F)
-                        ? _kMoeQ8GuSwigluQ8[QIdx(gateExpsT)]
+                        ? (_kMoeQ8GateUpSwigluQ8[QIdx(gateExpsT)] ?? _kMoeQ8GuSwigluQ8[QIdx(gateExpsT)])
                         : null;
                     var fusedQ8GuK = CanUseMoeQ8GateUpSwigluSingle(gateExpsT, upExpsT, dim)
                         ? _kMoeQ8GateUpSwiglu[QIdx(gateExpsT)]
@@ -745,11 +745,11 @@ public sealed unsafe partial class Qwen35VulkanModel
                 _outHcNorm = outHcNorm;
                 _outHcDown = outHcDown;
                 _outHcUp = outHcUp;
-                AddHcReadOps(_finalOps, outHcNorm, outHcDown, outHcUp, null, gX);
+                AddHcReadOps(_finalHeadPrepOps, outHcNorm, outHcDown, outHcUp, null, gX);
             }
             else
             {
-                _finalOps.Add(Copy(_gHcR!, gX, dim));
+                _finalHeadPrepOps.Add(Copy(_gHcR!, gX, dim));
             }
         }
         _outNorm = outNorm;
@@ -757,25 +757,52 @@ public sealed unsafe partial class Qwen35VulkanModel
         bool outNormQuantized = false;
         if (pendingProjResidual)
         {
-            _finalOps.Add(new Op { Name = "res_rmsnorm_q8", K = _kResRmsQ8!, Set = _vk.MakeSet(_kResRmsQ8!, gX, gProj, outNorm!, gNorm, _gQ8Q!, _gQ8D!), Push = new uint[] { (uint)dim, epsBits }, Gx = 1 });
+            _finalHeadPrepOps.Add(new Op { Name = "res_rmsnorm_q8", K = _kResRmsQ8!, Set = _vk.MakeSet(_kResRmsQ8!, gX, gProj, outNorm!, gNorm, _gQ8Q!, _gQ8D!), Push = new uint[] { (uint)dim, epsBits }, Gx = 1 });
             outNormQuantized = true;
         }
         else if (outNorm != null && canFuseNormQ8)
         {
-            _finalOps.Add(new Op { Name = "rmsnorm_q8", K = _kRmsQ8!, Set = _vk.MakeSet(_kRmsQ8!, gX, outNorm, gNorm, _gQ8Q!, _gQ8D!), Push = new uint[] { (uint)dim, epsBits }, Gx = 1 });
+            _finalHeadPrepOps.Add(new Op { Name = "rmsnorm_q8", K = _kRmsQ8!, Set = _vk.MakeSet(_kRmsQ8!, gX, outNorm, gNorm, _gQ8Q!, _gQ8D!), Push = new uint[] { (uint)dim, epsBits }, Gx = 1 });
             outNormQuantized = true;
         }
         else if (outNorm != null)
         {
-            _finalOps.Add(Rms(gX, outNorm, gNorm, dim, 1));
+            _finalHeadPrepOps.Add(Rms(gX, outNorm, gNorm, dim, 1));
         }
         else
         {
-            _finalOps.Add(Copy(gX, gNorm, dim));
+            _finalHeadPrepOps.Add(Copy(gX, gNorm, dim));
         }
         if (!outNormQuantized && NeedsNonPrismQ8Mv(outMat))
-            AddQuantQ8(_finalOps, gNorm, dim);
-        AddMv(_finalOps, outMat, gNorm, _gLogits, useQ8: true);
+            AddQuantQ8(_finalHeadPrepOps, gNorm, dim);
+        AddMv(_finalLmHeadOps, outMat, gNorm, _gLogits, useQ8: true);
+        if (outMat.PrismHadamard && _finalLmHeadOps.Count > 1)
+        {
+            for (int i = 0; i < _finalLmHeadOps.Count - 1; i++)
+                _finalHeadPrepOps.Add(_finalLmHeadOps[i]);
+            _finalLmHeadOps.RemoveRange(0, _finalLmHeadOps.Count - 1);
+        }
+        _finalOps.AddRange(_finalHeadPrepOps);
+        _finalOps.AddRange(_finalLmHeadOps);
+
+        if (_enableVkLmHeadExtrema &&
+            _kLmHeadExtremaS2 != null &&
+            outMat.Trellis == null &&
+            outMat.Banded == null &&
+            CanUseQ8Mv(outMat) &&
+            _kLmHeadExtremaS1[QIdx(outMat.Type)] is { } kExtremaS1)
+        {
+            int nChunks = (_vocab + 63) / 64;
+            _gLmExtremaVals = _vk.AllocDeviceOnly(nChunks * 4L);
+            _gLmExtremaIds = _vk.AllocDeviceOnly(nChunks * 4L);
+            _gLmExtremaResult = _vk.Alloc(8L);
+            var xQBuf = outMat.PrismHadamard ? _gPrismQ8Q! : _gQ8Q!;
+            var xDBuf = outMat.PrismHadamard ? _gPrismQ8D! : _gQ8D!;
+            _lmHeadExtremaS1Set = _vk.MakeSet(kExtremaS1, RequireBuf(outMat, nameof(outMat)), xQBuf, xDBuf, _gLmExtremaVals, _gLmExtremaIds);
+            _lmHeadExtremaS2Set = _vk.MakeSet(_kLmHeadExtremaS2, _gLmExtremaVals, _gLmExtremaIds, _gLmExtremaResult);
+            _extremaRepScratch = new int[4096];
+            _canUseLmHeadExtrema = true;
+        }
 
         // ---- embedding (allocated last: only one row is read per token; see the allocation-order note above) ----
         if (GgufTypes.IsTrellis(w.EmbdType) || _useInversePrismEmb)
@@ -903,6 +930,8 @@ public sealed unsafe partial class Qwen35VulkanModel
         _compiledEmbedSegments = CompileOpSegments(_embedOps);
         _compiledLayerSegments = CompileOpSegments(_layerOps);
         _compiledFinalSegments = CompileOpSegments(_finalOps);
+        _compiledFinalHeadPrepSegments = CompileOpSegments(_finalHeadPrepOps);
+        _compiledFinalLmHeadSegments = CompileOpSegments(_finalLmHeadOps);
     }
 
     private void RunSegments(StepSegment[]? segs, List<Op> fallbackOps, int token, int pos)
@@ -1072,7 +1101,15 @@ public sealed unsafe partial class Qwen35VulkanModel
         if (_embedOps.Count > 0) RunSegments(_compiledEmbedSegments, _embedOps, token, pos);
         RunSegments(_compiledLayerSegments, _layerOps, token, pos);
         RecordGpuHiddenHistorySingle(pos);
-        if (computeLogits) RunSegments(_compiledFinalSegments, _finalOps, token, pos);
+        if (computeLogits)
+        {
+            RunSegments(_compiledFinalSegments, _finalOps, token, pos);
+            _logitsBufferStale = false;
+        }
+        else
+        {
+            _logitsBufferStale = false;
+        }
         _vk.SubmitAndWait();
         FlushDeferredQsaKeys();
         EndPleForToken(token);
@@ -1097,9 +1134,20 @@ public sealed unsafe partial class Qwen35VulkanModel
         }
     }
 
+    private void EnsureMaterializedLogits()
+    {
+        if (!_logitsBufferStale) return;
+        EnsureSingleSegmentsCompiled();
+        _vk.Begin();
+        RunSegments(_compiledFinalLmHeadSegments, _finalLmHeadOps, 0, 0);
+        _vk.SubmitAndWait();
+        _logitsBufferStale = false;
+    }
+
     public int SampleDeviceToken(SamplingOptions options, ReadOnlySpan<int> recentTokens, Sampler fallbackSampler)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        EnsureMaterializedLogits();
         _deviceSampler ??= new VulkanDeviceSampler(_vk);
         return _deviceSampler.SampleToken(_gLogits, _vocab, options, recentTokens, fallbackSampler);
     }
@@ -1110,8 +1158,21 @@ public sealed unsafe partial class Qwen35VulkanModel
         if ((uint)pos >= (uint)_maxSeq) throw new ArgumentOutOfRangeException(nameof(pos), pos, $"Position exceeds MaxSeqLen ({_maxSeq}).");
         if ((uint)token >= (uint)_vocab) throw new ArgumentOutOfRangeException(nameof(token), token, "Token id outside vocabulary.");
         _mtpFusedGreedyReady = false;
-        _deviceSampler ??= new VulkanDeviceSampler(_vk);
-        _deviceSampler.PrepareSampleHostBuffers(_vocab, options, recentTokens, out bool isGreedy);
+
+        bool isGreedy = options.Temperature <= Sampler.GreedyTemperatureThreshold || options.TopK == 1;
+        bool useExtrema = false;
+        if (isGreedy && _canUseLmHeadExtrema)
+        {
+            Sampler.ValidateOptions(options);
+            Sampler.PrepareRepetitionPenaltyWindow(options, recentTokens, _vocab, out float effectivePenalty, _extremaRepScratch!, out int repCount);
+            useExtrema = effectivePenalty == 1.0f || repCount == 0;
+        }
+
+        if (!useExtrema)
+        {
+            _deviceSampler ??= new VulkanDeviceSampler(_vk);
+            _deviceSampler.PrepareSampleHostBuffers(_vocab, options, recentTokens, out isGreedy);
+        }
 
         if (_hostTrellisEmb != null)
         {
@@ -1138,8 +1199,20 @@ public sealed unsafe partial class Qwen35VulkanModel
         if (_embedOps.Count > 0) RunSegments(_compiledEmbedSegments, _embedOps, token, pos);
         RunSegments(_compiledLayerSegments, _layerOps, token, pos);
         RecordGpuHiddenHistorySingle(pos);
-        if (_finalOps.Count > 0) RunSegments(_compiledFinalSegments, _finalOps, token, pos);
-        _deviceSampler.EnqueueSampleDispatches(_gLogits, _vocab, options, isGreedy);
+        if (useExtrema)
+        {
+            if (_finalHeadPrepOps.Count > 0) RunSegments(_compiledFinalHeadPrepSegments, _finalHeadPrepOps, token, pos);
+            uint nChunks = (uint)((_vocab + 63) / 64);
+            _vk.Dispatch(_kLmHeadExtremaS1[QIdx(_outMat!.Type)]!, _lmHeadExtremaS1Set, new uint[] { (uint)_outMat.K, (uint)_vocab, nChunks }, nChunks);
+            _vk.Dispatch(_kLmHeadExtremaS2!, _lmHeadExtremaS2Set, new uint[] { nChunks, 0u }, 1u);
+            _logitsBufferStale = true;
+        }
+        else
+        {
+            if (_finalOps.Count > 0) RunSegments(_compiledFinalSegments, _finalOps, token, pos);
+            _deviceSampler!.EnqueueSampleDispatches(_gLogits, _vocab, options, isGreedy);
+            _logitsBufferStale = false;
+        }
         _vk.SubmitAndWait();
         FlushDeferredQsaKeys();
         EndPleForToken(token);
@@ -1159,7 +1232,13 @@ public sealed unsafe partial class Qwen35VulkanModel
             _lastHiddenDirty = true;
         }
 
-        return _deviceSampler.ReadSampleResult(_gLogits, _vocab, options, fallbackSampler, isGreedy);
+        if (useExtrema)
+        {
+            uint* res = stackalloc uint[2];
+            _gLmExtremaResult!.DownloadTo(res, 8L);
+            return (int)res[0];
+        }
+        return _deviceSampler!.ReadSampleResult(_gLogits, _vocab, options, fallbackSampler, isGreedy);
     }
 
     public void CopyDeviceLogitsToHost(Span<float> destination)
@@ -1167,6 +1246,7 @@ public sealed unsafe partial class Qwen35VulkanModel
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (destination.Length < _vocab)
             throw new ArgumentException($"Destination length {destination.Length} < VocabSize ({_vocab}).", nameof(destination));
+        EnsureMaterializedLogits();
         fixed (float* p = destination) _vk.DownloadDeviceBuffer(_gLogits, p, (long)_vocab * 4);
     }
 
