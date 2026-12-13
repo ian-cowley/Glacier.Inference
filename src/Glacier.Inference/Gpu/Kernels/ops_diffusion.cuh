@@ -485,8 +485,8 @@ __global__ void group_norm_silu(
     }
 
     for (int offset = 16; offset > 0; offset /= 2) {
-        threadSum += __shfl_down_sync(0xFFFFFFFF, threadSum, offset);
-        threadSumSq += __shfl_down_sync(0xFFFFFFFF, threadSumSq, offset);
+        threadSum += glacier_subwarp_shfl_down(threadSum, offset, WARP_SIZE);
+        threadSumSq += glacier_subwarp_shfl_down(threadSumSq, offset, WARP_SIZE);
     }
 
     __shared__ float sSum[8];
@@ -504,8 +504,8 @@ __global__ void group_norm_silu(
         float valSum = (lane < blockDim.x / 32) ? sSum[lane] : 0.0f;
         float valSumSq = (lane < blockDim.x / 32) ? sSumSq[lane] : 0.0f;
         for (int offset = 4; offset > 0; offset /= 2) {
-            valSum += __shfl_down_sync(0xFFFFFFFF, valSum, offset);
-            valSumSq += __shfl_down_sync(0xFFFFFFFF, valSumSq, offset);
+            valSum += glacier_subwarp_shfl_down(valSum, offset, WARP_SIZE);
+            valSumSq += glacier_subwarp_shfl_down(valSumSq, offset, WARP_SIZE);
         }
         if (lane == 0) {
             sSum[0] = valSum;

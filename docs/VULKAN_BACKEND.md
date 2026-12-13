@@ -98,6 +98,10 @@ Across the full Dec 2026 **V2 (`200-pt`, 30 tasks)** and **V3 (`180-pt`, 12 task
 * **Machine C (`200`, Radeon 890M RADV `STRIX1`):** `Qwen3.6-35B-A3B` MTP-3 scored **`171/200`** V2 at `43.22 tg` / `305.46 pp` (`403.3 s` vs `llama.cpp` `158/200` / `464.6 s`); `Gemma-4-26B` hit **`182/200`** V2 (`360.02 pp`) and **`135/180`** V3 (beating `llama.cpp` `120/180`); `Gemma-4-31B` tied `llama.cpp` (`179/200` V2, `135/180` V3) with zero `-4` crashes.
 * **Machine D (`101`, Radeon 680M RDNA2 Windows):** `Qwen3.5-35B-A3B` swept `llama.cpp` across V2 (**`143/200`** vs `134/200`), V3 (**`90/180`** vs `75/180`), decode (`24.40` vs `22.32 tg`), and V3 wall time (`441.9 s` vs `572.5 s`), while `NariQ-3.0bpw` ran V3 cleanly (`75/180` vs prior `15/180` TDR crash).
 
+### Vulkan 1.4 RADV vs AMD HIP Boundary on Consumer APUs
+
+On EVO-X1 (`AMD Radeon 890M`, `gfx1150`, synthetic `8L Q4_K Qwen3.5`), **Vulkan 1.4 RADV** beats ROCm 7.2 HIP by **`1.57x`** on single-token decode (`1.268 ms/tok` vs `1.993 ms/tok`) and **`2.26x`** on `L=64` prefill (`4.275 ms` vs `9.647 ms`). `Glacier.Strix` and `Qwen35VulkanModel` therefore keep small-batch APU inference on Vulkan 1.4 RADV. AMD HIP serves CDNA data-center targets (`gfx90a`, `gfx942`), Windows AMD fallback (bypassing Windows AMDVLK LLPC crashes), `30.2x` faster Linux cold load (`45.0 ms` vs `1,358.3 ms`), and `Glacier.Tune` shared `NativeGpuDriver` training.
+
 Dense model, single CLI run each (Qwen3.5-4B `Q4_K_M`, 2.7 GB): CPU engine 1.9 tok/s, Vulkan runner 21.8 tok/s.
 
 #### Qwen3.8-27B-NariQ (`2.5bpw`, 7.86 GB, 64 layers, 2,082 dispatches/token)
@@ -183,3 +187,4 @@ times higher than the GTT-bound figures above. Also prefer Q5_K/Q4_K projections
 * On Fedora `RADV`, pinning `/sys/class/drm/card*/device/power_dpm_force_performance_level` to `high` avoids GPU clock down-ramping between short dispatches.
 * Multi-GPU pipeline `--split` across multiple Vulkan devices is not wired into `Qwen35VulkanModel` yet.
 * Decode speed on unified-memory APUs still depends on BIOS carve-out vs GTT placement as noted in section 5.
+* On Windows Radeon 890M, AMDVLK LLPC crashes inside `vkCreateComputePipelines` on `qmatmat_wmma_q8`; use `--engine hip` or Linux Mesa RADV instead.

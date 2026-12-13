@@ -34,7 +34,7 @@ __global__ void quantize_q8_k_batch(
     float ax = fabsf(x);
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        ax = fmaxf(ax, __shfl_xor_sync(0xFFFFFFFFu, ax, off));
+        ax = fmaxf(ax, glacier_subwarp_shfl_xor(ax, off, WARP_SIZE));
     }
 
     __shared__ float sWarpMax[8];
@@ -42,9 +42,9 @@ __global__ void quantize_q8_k_batch(
     __syncthreads();
 
     float amax = sWarpMax[lane_id & 7];
-    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
-    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
-    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+    amax = fmaxf(amax, glacier_subwarp_shfl_xor(amax, 1, WARP_SIZE));
+    amax = fmaxf(amax, glacier_subwarp_shfl_xor(amax, 2, WARP_SIZE));
+    amax = fmaxf(amax, glacier_subwarp_shfl_xor(amax, 4, WARP_SIZE));
 
     float d = amax / 127.0f;
     float invD = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
@@ -57,7 +57,7 @@ __global__ void quantize_q8_k_batch(
     int sum = q;
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off);
+        sum += glacier_subwarp_shfl_xor(sum, off, WARP_SIZE);
     }
 
     if (lane_id == 0) {
@@ -123,7 +123,7 @@ __global__ void rms_norm_q8_k_batch(
             float ax = fabsf(v);
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) {
-                ax = fmaxf(ax, __shfl_xor_sync(0xFFFFFFFFu, ax, off));
+                ax = fmaxf(ax, glacier_subwarp_shfl_xor(ax, off, WARP_SIZE));
             }
             int slot = blk & 1;
             if (lane_id == 0) sWarpMax[slot][warp_id] = ax;
@@ -145,7 +145,7 @@ __global__ void rms_norm_q8_k_batch(
             int sum = q;
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) {
-                sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off);
+                sum += glacier_subwarp_shfl_xor(sum, off, WARP_SIZE);
             }
             if (lane_id == 0) {
                 bPtr[(size_t)blk * 8 + warp_id] = (int16_t)sum;
@@ -171,7 +171,7 @@ __global__ void rms_norm_q8_k_batch(
         float ax = fabsf(v);
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
-            ax = fmaxf(ax, __shfl_xor_sync(0xFFFFFFFFu, ax, off));
+            ax = fmaxf(ax, glacier_subwarp_shfl_xor(ax, off, WARP_SIZE));
         }
         int slot = blk & 1;
         if (lane_id == 0) sWarpMax[slot][warp_id] = ax;
@@ -193,7 +193,7 @@ __global__ void rms_norm_q8_k_batch(
         int sum = q;
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
-            sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off);
+            sum += glacier_subwarp_shfl_xor(sum, off, WARP_SIZE);
         }
         if (lane_id == 0) {
             bPtr[(size_t)blk * 8 + warp_id] = (int16_t)sum;
@@ -234,7 +234,7 @@ __global__ void swiglu_q8_k_batch(
     float ax = fabsf(val);
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        ax = fmaxf(ax, __shfl_xor_sync(0xFFFFFFFFu, ax, off));
+        ax = fmaxf(ax, glacier_subwarp_shfl_xor(ax, off, WARP_SIZE));
     }
 
     __shared__ float sWarpMax[8];
@@ -242,9 +242,9 @@ __global__ void swiglu_q8_k_batch(
     __syncthreads();
 
     float amax = sWarpMax[lane_id & 7];
-    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
-    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
-    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+    amax = fmaxf(amax, glacier_subwarp_shfl_xor(amax, 1, WARP_SIZE));
+    amax = fmaxf(amax, glacier_subwarp_shfl_xor(amax, 2, WARP_SIZE));
+    amax = fmaxf(amax, glacier_subwarp_shfl_xor(amax, 4, WARP_SIZE));
 
     float d = amax / 127.0f;
     float invD = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
@@ -257,7 +257,7 @@ __global__ void swiglu_q8_k_batch(
     int sum = q;
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off);
+        sum += glacier_subwarp_shfl_xor(sum, off, WARP_SIZE);
     }
 
     if (lane_id == 0) {

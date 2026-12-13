@@ -434,9 +434,9 @@ __global__ void argmax_kernel(
         }
     }
 
-    // Warp-level reduction
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset /= 2) {
+    // Warp-level reduction (full hardware wavefront: Wave32 or Wave64)
+    int wsize = glacier_wave_size();
+    for (int offset = wsize >> 1; offset > 0; offset >>= 1) {
         float other_val = __shfl_down_sync(0xffffffff, best_val, offset);
         int other_idx = __shfl_down_sync(0xffffffff, best_idx, offset);
         if (other_val > best_val) {
@@ -445,11 +445,12 @@ __global__ void argmax_kernel(
         }
     }
 
-    __shared__ float s_max_val[16]; // 512 / 32 = 16 warps
+    __shared__ float s_max_val[16]; // 512 / 32 = 16 warps (or 512 / 64 = 8 waves)
     __shared__ int s_max_idx[16];
 
-    int warp_id = tid / 32;
-    int lane_id = tid % 32;
+    int warp_id = tid / wsize;
+    int lane_id = tid & (wsize - 1);
+    int num_warps = (blockDim.x + wsize - 1) / wsize;
 
     if (lane_id == 0) {
         s_max_val[warp_id] = best_val;
@@ -457,10 +458,10 @@ __global__ void argmax_kernel(
     }
     __syncthreads();
 
-    // First warp reduces the 16 warp winners
+    // First warp reduces the warp/wavefront winners
     if (warp_id == 0) {
-        float val = (lane_id < 16) ? s_max_val[lane_id] : -1e30f;
-        int idx = (lane_id < 16) ? s_max_idx[lane_id] : -1;
+        float val = (lane_id < num_warps) ? s_max_val[lane_id] : -1e30f;
+        int idx = (lane_id < num_warps) ? s_max_idx[lane_id] : -1;
 
         #pragma unroll
         for (int offset = 8; offset > 0; offset /= 2) {
@@ -541,8 +542,8 @@ __global__ void argmax_offset_kernel(
         }
     }
 
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset /= 2) {
+    int wsize = glacier_wave_size();
+    for (int offset = wsize >> 1; offset > 0; offset >>= 1) {
         float other_val = __shfl_down_sync(0xffffffff, best_val, offset);
         int other_idx = __shfl_down_sync(0xffffffff, best_idx, offset);
         if (other_idx >= 0 && (best_idx < 0 || other_val > best_val || (other_val == best_val && other_idx < best_idx))) {
@@ -554,8 +555,9 @@ __global__ void argmax_offset_kernel(
     __shared__ float s_max_val[16];
     __shared__ int s_max_idx[16];
 
-    int warp_id = tid / 32;
-    int lane_id = tid % 32;
+    int warp_id = tid / wsize;
+    int lane_id = tid & (wsize - 1);
+    int num_warps = (blockDim.x + wsize - 1) / wsize;
     if (lane_id == 0) {
         s_max_val[warp_id] = best_val;
         s_max_idx[warp_id] = best_idx;
@@ -563,8 +565,8 @@ __global__ void argmax_offset_kernel(
     __syncthreads();
 
     if (warp_id == 0) {
-        float val = (lane_id < 16) ? s_max_val[lane_id] : -3.402823466e38f;
-        int idx = (lane_id < 16) ? s_max_idx[lane_id] : -1;
+        float val = (lane_id < num_warps) ? s_max_val[lane_id] : -3.402823466e38f;
+        int idx = (lane_id < num_warps) ? s_max_idx[lane_id] : -1;
 
         #pragma unroll
         for (int offset = 8; offset > 0; offset /= 2) {

@@ -172,7 +172,7 @@ __device__ __forceinline__ void quantize_warp_q4_0(float val, int lane_id, Block
     float amax = isfinite(val) ? fabsf(val) : (isinf(val) ? 458528.0f : 0.0f);
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, offset));
+        amax = fmaxf(amax, glacier_subwarp_shfl_xor(amax, offset, WARP_SIZE));
     }
     amax = fminf(amax, 458528.0f);
 
@@ -194,7 +194,7 @@ __device__ __forceinline__ void quantize_warp_q4_0(float val, int lane_id, Block
         q = min(max(q, 0), 15);
     }
 
-    int q_hi = __shfl_down_sync(0xffffffff, q, 16);
+    int q_hi = glacier_subwarp_shfl_down(q, 16, WARP_SIZE);
     if (lane_id < 16) {
         dst_blk->qs[lane_id] = (uint8_t)((q & 0x0F) | ((q_hi & 0x0F) << 4));
     }
@@ -485,7 +485,7 @@ __device__ __forceinline__ void quantize_warp_q8_0(float val, int lane_id, Block
     float amax = isfinite(val) ? fabsf(val) : (isinf(val) ? 8319008.0f : 0.0f);
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, offset));
+        amax = fmaxf(amax, glacier_subwarp_shfl_xor(amax, offset, WARP_SIZE));
     }
     amax = fminf(amax, 8319008.0f);
 

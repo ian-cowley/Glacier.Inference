@@ -16,10 +16,11 @@ public static partial class HipDriver
     public const uint HIP_MEMHOSTALLOC_DEVICEMAP = 0x02;
     public const uint HIP_MEMHOSTALLOC_WRITECOMBINED = 0x04;
 
-    public const int HIP_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75;
-    public const int HIP_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = 76;
-    public const int HIP_DEVICE_ATTRIBUTE_WARP_SIZE = 10;
-    public const int HIP_DEVICE_ATTRIBUTE_WAVEFRONT_SIZE = 84;
+    public const int HIP_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 23;
+    public const int HIP_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = 61;
+    public const int HIP_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT = 63;
+    public const int HIP_DEVICE_ATTRIBUTE_WARP_SIZE = 87;
+    public const int HIP_DEVICE_ATTRIBUTE_WAVEFRONT_SIZE = 87;
 
     static HipDriver()
     {
@@ -47,11 +48,11 @@ public static partial class HipDriver
         {
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
             {
-                if (NativeLibrary.TryLoad("amdhip64.dll", out IntPtr handle) && handle != IntPtr.Zero)
+                if (NativeLibrary.TryLoad("amdhip64_7.dll", out IntPtr handle) && handle != IntPtr.Zero)
                     return true;
                 if (NativeLibrary.TryLoad("amdhip64_6.dll", out handle) && handle != IntPtr.Zero)
                     return true;
-                if (NativeLibrary.TryLoad("amdhip64_7.dll", out handle) && handle != IntPtr.Zero)
+                if (NativeLibrary.TryLoad("amdhip64.dll", out handle) && handle != IntPtr.Zero)
                     return true;
             }
             else if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
@@ -111,6 +112,9 @@ public static partial class HipDriver
 
     [LibraryImport(HipLib, EntryPoint = "hipCtxSynchronize")]
     public static partial int CtxSynchronize();
+
+    [LibraryImport(HipLib, EntryPoint = "hipDeviceSynchronize")]
+    public static partial int DeviceSynchronize();
 
     [LibraryImport(HipLib, EntryPoint = "hipModuleLoadData")]
     public static partial int ModuleLoadData(out IntPtr module, byte[] image);
@@ -237,8 +241,9 @@ public static partial class HipDriver
             IntPtr lib = IntPtr.Zero;
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
             {
-                if (!NativeLibrary.TryLoad("amdhip64.dll", out lib) || lib == IntPtr.Zero)
-                    NativeLibrary.TryLoad("amdhip64_6.dll", out lib);
+                if (!NativeLibrary.TryLoad("amdhip64_7.dll", out lib) || lib == IntPtr.Zero)
+                    if (!NativeLibrary.TryLoad("amdhip64_6.dll", out lib) || lib == IntPtr.Zero)
+                        NativeLibrary.TryLoad("amdhip64.dll", out lib);
             }
             else if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
             {

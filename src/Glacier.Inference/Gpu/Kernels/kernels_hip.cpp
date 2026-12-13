@@ -1,7 +1,7 @@
-// Glacier.Inference Native AMD ROCm / HIP Kernels (RDNA 3.5 gfx1150 Wave32)
-// Compiled with:
-//   hipcc --genco --offload-arch=gfx1150 -O3 -D__HIP_PLATFORM_AMD__ -I. kernels_hip.cpp -o kernels_gfx1150.hsaco
-// Excludes NVIDIA-only PTX kernels (trellis.cuh) and NVIDIA-only FP8 KV kernels.
+// Glacier.Inference Native AMD ROCm / HIP Multi-Arch Kernels
+// Targets: Wave32 (gfx1150, gfx1100, gfx1200) + Wave64 (gfx90a, gfx942), Code Object V5.
+// Built reproducibly via build_kernels_hip.sh -> kernels_gfx1150.hsaco.
+// Excludes NVIDIA-only PTX/inline-asm kernels (trellis.cuh) and NVIDIA-only OCP FP8 KV kernels.
 
 #include "common.cuh"
 #include "gemv.cuh"

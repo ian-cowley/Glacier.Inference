@@ -36,6 +36,16 @@ public static unsafe class GpuRuntimeBenchmarks
             Console.WriteLine($"  CUDA[0] {cu.DeviceName} | Arch={cu.ArchString}");
         }
 
+#pragma warning disable GLACIER_EXP001
+        bool hipSupported = HipContext.IsSupported;
+        Console.WriteLine($"HIP Supported: {hipSupported}");
+        if (hipSupported)
+        {
+            using var hip = new HipContext();
+            Console.WriteLine($"  HIP[0] {hip.DeviceName} | Arch={hip.ArchString} | Wave={hip.WarpSize} | CUs/WGPs={hip.MultiprocessorCount}");
+        }
+#pragma warning restore GLACIER_EXP001
+
         string tmpDir = Path.Combine(Path.GetTempPath(), "glacier_gpu_bench_" + Guid.NewGuid().ToString("N")[..8]);
         Directory.CreateDirectory(tmpDir);
         try
@@ -44,7 +54,19 @@ public static unsafe class GpuRuntimeBenchmarks
             // Realistic 8-layer Qwen3.5 hybrid (6 GDN + 2 Attn) with dim=1024, nK=8, nV=16, stateDim=128
             BuildSyntheticQwen35Gguf(q35Path, nLayers: 8, dim: 1024, ffnDim: 2048, nHeads: 8, nKv: 2, nK: 8, nV: 16, vocabSize: 1024, q4K: true);
 
+            var runnableVkDevices = vkDevices.FindAll(d =>
+                !(RuntimeInformation.IsOSPlatform(OSPlatform.Windows) &&
+                  (d.Name.Contains("AMD", StringComparison.OrdinalIgnoreCase) ||
+                   d.Name.Contains("Radeon", StringComparison.OrdinalIgnoreCase))));
             foreach (var d in vkDevices)
+            {
+                if (!runnableVkDevices.Contains(d))
+                {
+                    Console.WriteLine($"\n--- Skipping Vulkan[{d.Index}] {d.Name} on Windows (AMDVLK LLPC crashes in vkCreateComputePipelines on qmatmat_wmma_q8; use Linux Mesa RADV) ---");
+                }
+            }
+
+            foreach (var d in runnableVkDevices)
             {
                 BenchmarkVulkanModel(d.Index, q35Path);
             }
@@ -54,13 +76,22 @@ public static unsafe class GpuRuntimeBenchmarks
                 BenchmarkCudaModel(q35Path);
             }
 
-            foreach (var d in vkDevices)
+            if (hipSupported)
+            {
+                BenchmarkHipModel(q35Path);
+            }
+
+            foreach (var d in runnableVkDevices)
             {
                 BenchmarkVulkanPrefixSwitch(d.Index, d.Name, q35Path);
             }
             if (GpuContext.IsSupported)
             {
                 BenchmarkCudaPrefixSwitch(q35Path);
+            }
+            if (hipSupported)
+            {
+                BenchmarkHipPrefixSwitch(q35Path);
             }
         }
         finally
@@ -143,6 +174,22 @@ public static unsafe class GpuRuntimeBenchmarks
         swTok.Stop();
         Console.WriteLine($"  SingleToken ForwardDeviceOnly ({singleSteps} steps): {swTok.Elapsed.TotalMilliseconds / singleSteps:F3} ms/tok ({singleSteps / swTok.Elapsed.TotalSeconds:F1} tok/s)");
 
+        // 1b. Batched prefill (L=64, 5 rounds)
+        int[] prefill64 = new int[64];
+        for (int i = 0; i < prefill64.Length; i++) prefill64[i] = (i % 100) + 1;
+        model.ResetKvCache();
+        model.ForwardBatchDeviceOnly(prefill64, 0, computeLogits: true);
+        double pp64Ms = 0;
+        for (int r = 0; r < 5; r++)
+        {
+            model.ResetKvCache();
+            var swPp = Stopwatch.StartNew();
+            model.ForwardBatchDeviceOnly(prefill64, 0, computeLogits: true);
+            swPp.Stop();
+            pp64Ms += swPp.Elapsed.TotalMilliseconds;
+        }
+        Console.WriteLine($"  PrefillBatch(L=64): {pp64Ms / 5.0:F3} ms ({64.0 / (pp64Ms / 5000.0):F1} tok/s)");
+
         // 2. Speculative VerifyBatch(K=4, K=8) + Restore(mid) + Accept-All
         foreach (int k in new[] { 4, 8 })
         {
@@ -208,6 +255,21 @@ public static unsafe class GpuRuntimeBenchmarks
         swTok.Stop();
         Console.WriteLine($"  SingleToken ForwardDeviceOnly (32 steps): {swTok.Elapsed.TotalMilliseconds / 32.0:F3} ms/tok ({32.0 / swTok.Elapsed.TotalSeconds:F1} tok/s)");
 
+        int[] prefill64 = new int[64];
+        for (int i = 0; i < prefill64.Length; i++) prefill64[i] = (i % 100) + 1;
+        model.ResetKvCache();
+        model.ForwardBatchDeviceOnly(prefill64, 0, computeLogits: true);
+        double pp64Ms = 0;
+        for (int r = 0; r < 5; r++)
+        {
+            model.ResetKvCache();
+            var swPp = Stopwatch.StartNew();
+            model.ForwardBatchDeviceOnly(prefill64, 0, computeLogits: true);
+            swPp.Stop();
+            pp64Ms += swPp.Elapsed.TotalMilliseconds;
+        }
+        Console.WriteLine($"  PrefillBatch(L=64): {pp64Ms / 5.0:F3} ms ({64.0 / (pp64Ms / 5000.0):F1} tok/s)");
+
         foreach (int k in new[] { 4, 8 })
         {
             int[] draft = new int[k];
@@ -232,6 +294,102 @@ public static unsafe class GpuRuntimeBenchmarks
             }
             Console.WriteLine($"  VerifyBatch(K={k}) + Restore({k / 2 - 1}): verify={verifyOnlyMs / iters:F3} ms | restore={restoreOnlyMs / iters:F3} ms | total={(verifyOnlyMs + restoreOnlyMs) / iters:F3} ms");
         }
+    }
+
+    private static void BenchmarkHipModel(string ggufPath)
+    {
+        using var gguf = GgufFile.Open(ggufPath);
+        using var w = new ModelWeights(gguf);
+        var swLoad = Stopwatch.StartNew();
+        using var model = new Qwen35CudaModel(w, maxSeqLen: 512, deviceOrdinal: 0, kvPrecision: KvCachePrecision.Fp16, useHip: true);
+        swLoad.Stop();
+        Console.WriteLine($"\n--- HIP[0] {model.DeviceName} ({model.ArchString}, Load={swLoad.Elapsed.TotalMilliseconds:F1} ms, SnapBytes={model.StateSnapshotBytes / (1024.0 * 1024.0):F2} MiB) ---");
+
+        int[] warmup = [1, 2, 3, 4];
+        int[] preds = new int[8];
+        model.ForwardBatchDeviceOnly(warmup, 0, computeLogits: true);
+        model.VerifyBatch([5, 6, 7, 8], 4, preds);
+        model.RestoreVerificationSnapshot(1);
+        model.ResetKvCache();
+
+        for (int p = 0; p < 8; p++)
+            model.ForwardDeviceOnly((p % 100) + 1, p, computeLogits: true);
+        model.ResetKvCache();
+
+        const int singleSteps = 32;
+        var swTok = Stopwatch.StartNew();
+        for (int p = 0; p < singleSteps; p++)
+        {
+            model.ForwardDeviceOnly((p % 100) + 1, p, computeLogits: true);
+        }
+        swTok.Stop();
+        Console.WriteLine($"  SingleToken ForwardDeviceOnly ({singleSteps} steps): {swTok.Elapsed.TotalMilliseconds / singleSteps:F3} ms/tok ({singleSteps / swTok.Elapsed.TotalSeconds:F1} tok/s)");
+
+        int[] prefill64 = new int[64];
+        for (int i = 0; i < prefill64.Length; i++) prefill64[i] = (i % 100) + 1;
+        model.ResetKvCache();
+        model.ForwardBatchDeviceOnly(prefill64, 0, computeLogits: true);
+        double pp64Ms = 0;
+        for (int r = 0; r < 5; r++)
+        {
+            model.ResetKvCache();
+            var swPp = Stopwatch.StartNew();
+            model.ForwardBatchDeviceOnly(prefill64, 0, computeLogits: true);
+            swPp.Stop();
+            pp64Ms += swPp.Elapsed.TotalMilliseconds;
+        }
+        Console.WriteLine($"  PrefillBatch(L=64): {pp64Ms / 5.0:F3} ms ({64.0 / (pp64Ms / 5000.0):F1} tok/s)");
+
+        foreach (int k in new[] { 4, 8 })
+        {
+            int[] draft = new int[k];
+            for (int i = 0; i < k; i++) draft[i] = i + 10;
+
+            model.ResetKvCache();
+            model.ForwardBatchDeviceOnly(warmup, 0, computeLogits: true);
+
+            const int iters = 10;
+            double verifyOnlyMs = 0, restoreOnlyMs = 0;
+            for (int it = 0; it < iters; it++)
+            {
+                var swV = Stopwatch.StartNew();
+                model.VerifyBatch(draft, 4, preds);
+                swV.Stop();
+                verifyOnlyMs += swV.Elapsed.TotalMilliseconds;
+
+                var swR = Stopwatch.StartNew();
+                model.RestoreVerificationSnapshot(k / 2 - 1);
+                swR.Stop();
+                restoreOnlyMs += swR.Elapsed.TotalMilliseconds;
+            }
+            Console.WriteLine($"  VerifyBatch(K={k}) + Restore({k / 2 - 1}): verify={verifyOnlyMs / iters:F3} ms | restore={restoreOnlyMs / iters:F3} ms | total={(verifyOnlyMs + restoreOnlyMs) / iters:F3} ms");
+        }
+    }
+
+    private static void BenchmarkHipPrefixSwitch(string ggufPath)
+    {
+        using var gguf = GgufFile.Open(ggufPath);
+        using var w = new ModelWeights(gguf);
+        using var model = new Qwen35CudaModel(w, maxSeqLen: 512, deviceOrdinal: 0, kvPrecision: KvCachePrecision.Fp16, useHip: true);
+        int[] sysA = new int[256];
+        for (int i = 0; i < sysA.Length; i++) sysA[i] = (i % 200) + 10;
+        model.ForwardBatchDeviceOnly(sysA, 0, computeLogits: true);
+        model.TrySaveGpuPrefixSlot(0, sysA.Length);
+        int[] sideB = new int[32];
+        for (int i = 0; i < sideB.Length; i++) sideB[i] = (i % 100) + 500;
+        model.ResetKvCache();
+        model.ForwardBatchDeviceOnly(sideB, 0, computeLogits: true);
+
+        const int rounds = 5;
+        double restoreMs = 0;
+        for (int r = 0; r < rounds; r++)
+        {
+            var sw = Stopwatch.StartNew();
+            model.TryRestoreGpuPrefixSlot(0, sysA.Length);
+            sw.Stop();
+            restoreMs += sw.Elapsed.TotalMilliseconds;
+        }
+        Console.WriteLine($"  PrefixRestore [HIP[0]] (L=256 D2D slot): {restoreMs / rounds:F3} ms");
     }
 
     private static void BenchmarkVulkanPrefixSwitch(int devOrdinal, string devName, string ggufPath)

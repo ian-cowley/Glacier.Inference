@@ -20,11 +20,17 @@ __device__ __forceinline__ mma_half_t mma_f2h(float v) {
     float c = fminf(fmaxf(v, -65504.0f), 65504.0f);
     return (mma_half_t)c;
 }
+__device__ __forceinline__ float mma_h2f(mma_half_t v) {
+    return (float)v;
+}
 #else
 typedef __half mma_half_t;
 __device__ __forceinline__ __half mma_f2h(float v) {
     float c = fminf(fmaxf(v, -65504.0f), 65504.0f);
     return __float2half(c);
+}
+__device__ __forceinline__ float mma_h2f(__half v) {
+    return __half2float(v);
 }
 #endif
 
@@ -123,7 +129,7 @@ __device__ __forceinline__ void mma_scale_min_k4(int j, uint32_t s0, uint32_t s1
         MMA_STORE_TILE(c11, 16, 16); \
     } while (0)
 
-#elif defined(__HIP_PLATFORM_AMD__)
+#elif defined(__HIP_PLATFORM_AMD__) && GLACIER_HIP_HAS_RDNA3_WMMA
 
 __device__ __forceinline__ void mma_hip_step_32x32x32(
     const mma_half_t (&sX)[64][40],
@@ -212,23 +218,35 @@ __device__ __forceinline__ void mma_hip_store_tile(
 #else
 
 #define MMA_DECLARE_ACCUMS() \
-    float s_acc[16] = {0}
+    float s_acc[32] = {0}
 
 #define MMA_STEP_32x32x32() \
     do { \
-        int tokL = lane_id & 15; \
-        int rowL = lane_id >> 4; \
+        int rLocal = wN * 32 + lane_id; \
         for (int k = 0; k < 32; k++) { \
-            float x0 = __half2float(sX[wB * 32 + tokL][k]); \
-            float x1 = __half2float(sX[wB * 32 + 16 + tokL][k]); \
-            for (int r = 0; r < 8; r++) { \
-                s_acc[r] += x0 * __half2float(sW[wN * 32 + rowL * 16 + r][k]); \
-                s_acc[r + 8] += x1 * __half2float(sW[wN * 32 + rowL * 16 + r][k]); \
+            float wv = mma_h2f(sW[rLocal][k]); \
+            for (int tt = 0; tt < 32; tt++) { \
+                s_acc[tt] = fmaf(mma_h2f(sX[wB * 32 + tt][k]), wv, s_acc[tt]); \
             } \
         } \
     } while (0)
 
-#define MMA_EPILOGUE() ((void)s_acc[0])
+#define MMA_EPILOGUE() \
+    do { \
+        int rOut = row_base + wN * 32 + lane_id; \
+        if (rOut < m_rows) { \
+            float bVal = (bias != nullptr) ? bias[rOut] : 0.0f; \
+            for (int tt = 0; tt < 32; tt++) { \
+                int tok = t_base + wB * 32 + tt; \
+                if (tok < batch_size) { \
+                    float val = s_acc[tt] + bVal; \
+                    size_t out_idx = (size_t)tok * m_rows + rOut; \
+                    if (residual != nullptr) residual[out_idx] += val; \
+                    if (Y != nullptr) Y[out_idx] = val; \
+                } \
+            } \
+        } \
+    } while (0)
 
 #endif
 
@@ -500,7 +518,7 @@ gemm_ggml_q2_0_mma_q8(
         for (int n = 0; n < 4; n++)
             for (int r = 0; r < 4; r++)
                 acc[m][n][r] = 0.0f;
-#elif defined(__HIP_PLATFORM_AMD__)
+#elif defined(__HIP_PLATFORM_AMD__) && GLACIER_HIP_HAS_RDNA3_WMMA
     mma_float8_t c00 = {0}, c01 = {0}, c10 = {0}, c11 = {0};
 #else
     float acc[32];
@@ -560,7 +578,7 @@ gemm_ggml_q2_0_mma_q8(
             }                                                                                   \
         }                                                                                       \
     } while (0)
-#elif defined(__HIP_PLATFORM_AMD__)
+#elif defined(__HIP_PLATFORM_AMD__) && GLACIER_HIP_HAS_RDNA3_WMMA
 #define GEMM_MMA_Q8_BODY(BUF)                                                                   \
     do {                                                                                        \
         int idx16 = lane_id & 15;                                                               \
@@ -898,7 +916,7 @@ gemm_ggml_q2_0_mma_q8(
             }
         }
     }
-#elif defined(__HIP_PLATFORM_AMD__)
+#elif defined(__HIP_PLATFORM_AMD__) && GLACIER_HIP_HAS_RDNA3_WMMA
     mma_hip_store_tile(c00, 0,  0,  t_base, row_base, wB, wN, lane_id, m_rows, batch_size, bias, residual, Y);
     mma_hip_store_tile(c01, 0,  16, t_base, row_base, wB, wN, lane_id, m_rows, batch_size, bias, residual, Y);
     mma_hip_store_tile(c10, 16, 0,  t_base, row_base, wB, wN, lane_id, m_rows, batch_size, bias, residual, Y);
@@ -971,6 +989,7 @@ gemm_ggml_q2_0_mma_q8_128(
     int nb = k_cols >> 6;
     const uint8_t* row_w = (row < m_rows) ? (W + (size_t)row * nb * 18) : nullptr;
 
+#if GLACIER_HIP_HAS_RDNA3_WMMA
     mma_float8_t c0 = {0}, c1 = {0}, c2 = {0}, c3 = {0};
     mma_float8_t c4 = {0}, c5 = {0}, c6 = {0}, c7 = {0};
 
@@ -1016,6 +1035,33 @@ gemm_ggml_q2_0_mma_q8_128(
         Q2_128_TOK(6, c6);                                                                      \
         Q2_128_TOK(7, c7);                                                                      \
     } while (0)
+#else
+    float acc[64];
+    #pragma unroll
+    for (int i = 0; i < 64; i++) acc[i] = 0.0f;
+
+#define GEMM_MMA_Q8_128_BODY()                                                                  \
+    do {                                                                                        \
+        int idx16 = lane_id & 15;                                                               \
+        int halfW = lane_id >> 4;                                                               \
+        int warpRowBase = warp_id * 16 + idx16;                                                 \
+        float wd = sWD[warpRowBase];                                                            \
+        int wv[16];                                                                             \
+        _Pragma("unroll")                                                                       \
+        for (int kw = 0; kw < 16; kw++) wv[kw] = (int)sWQ[warpRowBase][kw];                     \
+        for (int tt = 0; tt < 64; tt++) {                                                       \
+            int tok = halfW * 64 + tt;                                                          \
+            if (t_base + tok < batch_size) {                                                    \
+                int isum = 0;                                                                   \
+                _Pragma("unroll")                                                               \
+                for (int kw = 0; kw < 16; kw++) {                                               \
+                    isum = glacier_dp4a(wv[kw], (int)sXQ[tok][kw], isum);                       \
+                }                                                                               \
+                acc[tt] = fmaf((float)isum, sXD[tok] * wd, acc[tt]);                            \
+            }                                                                                   \
+        }                                                                                       \
+    } while (0)
+#endif
 
     int r0Load = tid >> 3;  // 0..31 (4 rows per iter, 8 threads/row -> 128 rows total)
     int tInR = tid & 7;     // 0..7
@@ -1142,8 +1188,11 @@ gemm_ggml_q2_0_mma_q8_128(
         __syncthreads();
     }
 #undef GEMM_MMA_Q8_128_BODY
+#ifdef Q2_128_TOK
 #undef Q2_128_TOK
+#endif
 
+#if GLACIER_HIP_HAS_RDNA3_WMMA
 #define Q2_128_STORE(TM, C)                                                                     \
     if (t_base + (TM) * 16 < batch_size) {                                                      \
         mma_hip_store_tile((C), 0, 0, t_base + (TM) * 16, row_base + warp_id * 16, 0, 0, lane_id, m_rows, batch_size, bias, residual, Y); \
@@ -1157,6 +1206,24 @@ gemm_ggml_q2_0_mma_q8_128(
     Q2_128_STORE(6, c6);
     Q2_128_STORE(7, c7);
 #undef Q2_128_STORE
+#else
+    {
+        int rOut = row_base + warp_id * 16 + (lane_id & 15);
+        int halfW = lane_id >> 4;
+        if (rOut < m_rows) {
+            float bVal = (bias != nullptr) ? bias[rOut] : 0.0f;
+            for (int tt = 0; tt < 64; tt++) {
+                int tok = t_base + halfW * 64 + tt;
+                if (tok < batch_size) {
+                    float val = acc[tt] + bVal;
+                    size_t out_idx = (size_t)tok * m_rows + rOut;
+                    if (residual != nullptr) residual[out_idx] += val;
+                    if (Y != nullptr) Y[out_idx] = val;
+                }
+            }
+        }
+    }
+#endif
 }
 #endif
 
@@ -1199,7 +1266,7 @@ __global__ void gemm_ggml_q2_0_mma_q8_b16(
     for (int n = 0; n < 2; n++)
         for (int r = 0; r < 4; r++)
             acc[n][r] = 0.0f;
-#elif defined(__HIP_PLATFORM_AMD__)
+#elif defined(__HIP_PLATFORM_AMD__) && GLACIER_HIP_HAS_RDNA3_WMMA
     mma_float8_t c00 = {0};
 #else
     float acc[16];
@@ -1250,7 +1317,7 @@ __global__ void gemm_ggml_q2_0_mma_q8_b16(
             acc[n][3] = fmaf((float)d3, xD1 * wD1, acc[n][3]);                                  \
         }                                                                                       \
     } while (0)
-#elif defined(__HIP_PLATFORM_AMD__)
+#elif defined(__HIP_PLATFORM_AMD__) && GLACIER_HIP_HAS_RDNA3_WMMA
 #define GEMM_MMA_B16_BODY()                                                                     \
     do {                                                                                        \
         int idx16 = lane_id & 15;                                                               \
@@ -1450,7 +1517,7 @@ __global__ void gemm_ggml_q2_0_mma_q8_b16(
             }
         }
     }
-#elif defined(__HIP_PLATFORM_AMD__)
+#elif defined(__HIP_PLATFORM_AMD__) && GLACIER_HIP_HAS_RDNA3_WMMA
     int idx16 = lane_id & 15;
     int halfW = lane_id >> 4;
     int r = row_base + warp_id * 16 + idx16;
@@ -1474,7 +1541,7 @@ __global__ void gemm_ggml_q2_0_mma_q8_b16(
         float bVal = (bias != nullptr) ? bias[rOut] : 0.0f;
         for (int tt = 0; tt < 16; tt++) {
             float v = acc[tt];
-            v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
+            v += glacier_subwarp_shfl_xor(v, 16, WARP_SIZE);
             int tok = t_base + tt;
             if (halfFb == 0 && tok < batch_size) {
                 float val = v + bVal;
@@ -1509,7 +1576,7 @@ __global__ void gemm_ggml_q2_0_mma_q8_b8(
     int warp_id = tid / WARP_SIZE; // 0..7
     int lane_id = tid % WARP_SIZE; // 0..31
     int row_base = blockIdx.x * 128;
-#if defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_PLATFORM_AMD__) && GLACIER_HIP_HAS_RDNA3_WMMA
     const int TOK_CAP = 16;
     int t_base = blockIdx.y * 16;
     __shared__ uint32_t sXQ[16][17];
@@ -1534,7 +1601,7 @@ __global__ void gemm_ggml_q2_0_mma_q8_b8(
 
 #if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-#elif defined(__HIP_PLATFORM_AMD__)
+#elif defined(__HIP_PLATFORM_AMD__) && GLACIER_HIP_HAS_RDNA3_WMMA
     mma_float8_t c00 = {0};
 #else
     float acc[8];
@@ -1582,7 +1649,7 @@ __global__ void gemm_ggml_q2_0_mma_q8_b8(
         acc2 = fmaf((float)d2, wD1 * xD0, acc2);                                                \
         acc3 = fmaf((float)d3, wD1 * xD1, acc3);                                                \
     } while (0)
-#elif defined(__HIP_PLATFORM_AMD__)
+#elif defined(__HIP_PLATFORM_AMD__) && GLACIER_HIP_HAS_RDNA3_WMMA
 #define GEMM_MMA_B8_BODY()                                                                      \
     do {                                                                                        \
         int idx16 = lane_id & 15;                                                               \
@@ -1780,7 +1847,7 @@ __global__ void gemm_ggml_q2_0_mma_q8_b8(
             if (Y != nullptr) Y[oi] = val;
         }
     }
-#elif defined(__HIP_PLATFORM_AMD__)
+#elif defined(__HIP_PLATFORM_AMD__) && GLACIER_HIP_HAS_RDNA3_WMMA
     int idx16 = lane_id & 15;
     int halfW = lane_id >> 4;
     int r = row_base + warp_id * 16 + idx16;
@@ -1804,7 +1871,7 @@ __global__ void gemm_ggml_q2_0_mma_q8_b8(
         float bVal = (bias != nullptr) ? bias[rOut] : 0.0f;
         for (int tt = 0; tt < 8; tt++) {
             float v = acc[tt];
-            v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
+            v += glacier_subwarp_shfl_xor(v, 16, WARP_SIZE);
             int tok = t_base + tt;
             if (halfFb == 0 && tok < batch_size) {
                 float val = v + bVal;

@@ -7,20 +7,20 @@
 extern "C" {
 
 __device__ __forceinline__ float q35_warp_sum(float v) {
-    v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
-    v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
-    v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
-    v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
-    v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+    v += glacier_subwarp_shfl_xor(v, 16, WARP_SIZE);
+    v += glacier_subwarp_shfl_xor(v, 8, WARP_SIZE);
+    v += glacier_subwarp_shfl_xor(v, 4, WARP_SIZE);
+    v += glacier_subwarp_shfl_xor(v, 2, WARP_SIZE);
+    v += glacier_subwarp_shfl_xor(v, 1, WARP_SIZE);
     return v;
 }
 
 __device__ __forceinline__ float q35_warp_max(float v) {
-    v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 16));
-    v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 8));
-    v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 4));
-    v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 2));
-    v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 1));
+    v = fmaxf(v, glacier_subwarp_shfl_xor(v, 16, WARP_SIZE));
+    v = fmaxf(v, glacier_subwarp_shfl_xor(v, 8, WARP_SIZE));
+    v = fmaxf(v, glacier_subwarp_shfl_xor(v, 4, WARP_SIZE));
+    v = fmaxf(v, glacier_subwarp_shfl_xor(v, 2, WARP_SIZE));
+    v = fmaxf(v, glacier_subwarp_shfl_xor(v, 1, WARP_SIZE));
     return v;
 }
 
@@ -656,7 +656,7 @@ __device__ __forceinline__ void q35_prism_hadamard_exec(
         if (block_size >= 32) {
             #pragma unroll
             for (int len = 1; len < 32; len <<= 1) {
-                float partner = __shfl_xor_sync(0xFFFFFFFFu, val, len);
+                float partner = glacier_subwarp_shfl_xor(val, len, WARP_SIZE);
                 val = (lane & len) ? (partner - val) : (val + partner);
             }
         }
@@ -694,7 +694,7 @@ __device__ __forceinline__ void q35_prism_hadamard_exec(
             float av = fmaxf(fabsf(v0), fabsf(v1));
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) {
-                av = fmaxf(av, __shfl_xor_sync(0xFFFFFFFFu, av, off));
+                av = fmaxf(av, glacier_subwarp_shfl_xor(av, off, WARP_SIZE));
             }
             float d = av * (1.0f / 127.0f);
             float inv_d = (av > 0.0f) ? (127.0f / av) : 0.0f;
@@ -751,7 +751,7 @@ __global__ void q35_quantize_q8_soa(
     float av = fmaxf(fabsf(v0), fabsf(v1));
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        av = fmaxf(av, __shfl_xor_sync(0xFFFFFFFFu, av, off));
+        av = fmaxf(av, glacier_subwarp_shfl_xor(av, off, WARP_SIZE));
     }
     float d = av * (1.0f / 127.0f);
     float inv_d = (av > 0.0f) ? (127.0f / av) : 0.0f;

@@ -14,8 +14,8 @@
 
     <!-- NuGet Package Properties -->
     <PackageId>Glacier.Inference</PackageId>
-    <Version>1.13.1</Version>
-    <PackageReleaseNotes>v1.13.1: Added default-ON Vulkan adaptive rows-per-workgroup (GLACIER_VK_MV_ADAPT, WG_TARGET=1024), concurrent shared-expert overlap beside MoE router (GLACIER_VK_SHARED_OVERLAP), and CostGatedDraftPolicy 8K context gate + 8-pass DFlash probation (+3.30% Qwen3.6-35B-A3B MoE decode on Fedora RADV 890M, GreedyExact=True).</PackageReleaseNotes>
+    <Version>1.14.0</Version>
+    <PackageReleaseNotes>v1.14.0: Hardened AMD HIP kernels for Wave32 (gfx1150, gfx1100, gfx1200) and Wave64 (gfx90a, gfx942) with Code Object V5 cross-OS execution (Windows amdhip64_7.dll + Linux libamdhip64.so.7), fixed HIP driver attribute/sync bindings, exposed public NativeGpuDriver for Glacier.Tune, and benchmarked EVO-X1 RADV vs HIP boundaries.</PackageReleaseNotes>
 
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>
@@ -46,6 +46,8 @@
     <InternalsVisibleTo Include="Glacier.Inference.Tests" />
     <InternalsVisibleTo Include="Glacier.Cluster" />
     <InternalsVisibleTo Include="Glacier.Cluster.Tests" />
+    <InternalsVisibleTo Include="Glacier.Tune" />
+    <InternalsVisibleTo Include="Glacier.Tune.Tests" />
   </ItemGroup>
 </Project>
 

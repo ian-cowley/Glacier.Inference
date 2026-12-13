@@ -8,6 +8,28 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+
+__device__ __forceinline__ int glacier_wave_size() {
+    return 32;
+}
+
+template <typename T>
+__device__ __forceinline__ T glacier_subwarp_shfl_down(T val, unsigned int delta, int width) {
+    (void)width;
+    return __shfl_down_sync(0xffffffffu, val, delta);
+}
+
+template <typename T>
+__device__ __forceinline__ T glacier_subwarp_shfl_xor(T val, int lane_mask, int width) {
+    (void)width;
+    return __shfl_xor_sync(0xffffffffu, val, lane_mask);
+}
+
+template <typename T>
+__device__ __forceinline__ T glacier_subwarp_shfl(T val, int src_lane, int width) {
+    (void)width;
+    return __shfl_sync(0xffffffffu, val, src_lane);
+}
 #endif
 
 #define QK_K 256
@@ -69,7 +91,20 @@ static_assert(sizeof(BlockGgmlQ2_0) == 18, "BlockGgmlQ2_0 must be 18 bytes");
 
 __device__ __forceinline__ int glacier_dp4a(int a, int b, int c) {
 #if defined(__HIP_PLATFORM_AMD__)
-    return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
+    #if GLACIER_HIP_HAS_SUDOT4
+        return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
+    #elif GLACIER_HIP_HAS_SDOT4
+        return __builtin_amdgcn_sdot4(a, b, c, false);
+    #else
+        int s = c;
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            int8_t av = (int8_t)((uint32_t)a >> (i * 8));
+            int8_t bv = (int8_t)((uint32_t)b >> (i * 8));
+            s += (int)av * (int)bv;
+        }
+        return s;
+    #endif
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
     return __dp4a(a, b, c);
 #else
@@ -130,11 +165,26 @@ __device__ __forceinline__ int get_scale_k3(int idx, const uint8_t* scales) {
     return (int)b - 32;
 }
 
-// Warp reduction helper using hardware shuffles
+// Full-wavefront reductions (Wave32 on CUDA/RDNA, Wave64 on CDNA)
+__device__ __forceinline__ float wave_reduce_sum(float val) {
+    for (int offset = glacier_wave_size() >> 1; offset > 0; offset >>= 1) {
+        val += __shfl_down_sync(0xffffffffu, val, offset);
+    }
+    return val;
+}
+
+__device__ __forceinline__ float wave_reduce_max(float val) {
+    for (int offset = glacier_wave_size() >> 1; offset > 0; offset >>= 1) {
+        val = fmaxf(val, __shfl_down_sync(0xffffffffu, val, offset));
+    }
+    return val;
+}
+
+// 32-lane logical sub-warp reductions (isolated across halves of a Wave64 wavefront)
 __device__ __forceinline__ float warp_reduce_sum(float val) {
     #pragma unroll
     for (int offset = 16; offset > 0; offset /= 2) {
-        val += __shfl_down_sync(0xffffffff, val, offset);
+        val += glacier_subwarp_shfl_down(val, offset, WARP_SIZE);
     }
     return val;
 }
@@ -142,40 +192,48 @@ __device__ __forceinline__ float warp_reduce_sum(float val) {
 __device__ __forceinline__ float warp_reduce_max(float val) {
     #pragma unroll
     for (int offset = 16; offset > 0; offset /= 2) {
-        val = fmaxf(val, __shfl_down_sync(0xffffffff, val, offset));
+        val = fmaxf(val, glacier_subwarp_shfl_down(val, offset, WARP_SIZE));
     }
     return val;
 }
 
 __device__ __forceinline__ float block_reduce_max_128(float val, float* s_warp_mem) {
-    val = warp_reduce_max(val);
-    int warp_id = threadIdx.x / WARP_SIZE;
-    int lane_id = threadIdx.x % WARP_SIZE;
+    val = wave_reduce_max(val);
+    int wsize = glacier_wave_size();
+    int warp_id = threadIdx.x / wsize;
+    int lane_id = threadIdx.x & (wsize - 1);
+    int num_warps = (blockDim.x + wsize - 1) / wsize;
     if (lane_id == 0) {
         s_warp_mem[warp_id] = val;
     }
     __syncthreads();
-    float block_max = (threadIdx.x < 4) ? s_warp_mem[threadIdx.x] : -1e30f;
-    block_max = warp_reduce_max(block_max);
-    if (threadIdx.x == 0) {
-        s_warp_mem[0] = block_max;
+    if (warp_id == 0) {
+        float block_max = (lane_id < num_warps) ? s_warp_mem[lane_id] : -1e30f;
+        block_max = wave_reduce_max(block_max);
+        if (lane_id == 0) {
+            s_warp_mem[0] = block_max;
+        }
     }
     __syncthreads();
     return s_warp_mem[0];
 }
 
 __device__ __forceinline__ float block_reduce_sum_128(float val, float* s_warp_mem) {
-    val = warp_reduce_sum(val);
-    int warp_id = threadIdx.x / WARP_SIZE;
-    int lane_id = threadIdx.x % WARP_SIZE;
+    val = wave_reduce_sum(val);
+    int wsize = glacier_wave_size();
+    int warp_id = threadIdx.x / wsize;
+    int lane_id = threadIdx.x & (wsize - 1);
+    int num_warps = (blockDim.x + wsize - 1) / wsize;
     if (lane_id == 0) {
         s_warp_mem[warp_id] = val;
     }
     __syncthreads();
-    float block_sum = (threadIdx.x < 4) ? s_warp_mem[threadIdx.x] : 0.0f;
-    block_sum = warp_reduce_sum(block_sum);
-    if (threadIdx.x == 0) {
-        s_warp_mem[0] = block_sum;
+    if (warp_id == 0) {
+        float block_sum = (lane_id < num_warps) ? s_warp_mem[lane_id] : 0.0f;
+        block_sum = wave_reduce_sum(block_sum);
+        if (lane_id == 0) {
+            s_warp_mem[0] = block_sum;
+        }
     }
     __syncthreads();
     return s_warp_mem[0];
@@ -183,17 +241,18 @@ __device__ __forceinline__ float block_reduce_sum_128(float val, float* s_warp_m
 
 __device__ __forceinline__ float block_reduce_sum(float val) {
     __shared__ float s_warp_sum[32];
-    int lane = threadIdx.x & 31;
-    int wid = threadIdx.x >> 5;
-    int num_warps = (blockDim.x + 31) >> 5;
-    val = warp_reduce_sum(val);
+    int wsize = glacier_wave_size();
+    int lane = threadIdx.x & (wsize - 1);
+    int wid = threadIdx.x / wsize;
+    int num_warps = (blockDim.x + wsize - 1) / wsize;
+    val = wave_reduce_sum(val);
     if (lane == 0) {
         s_warp_sum[wid] = val;
     }
     __syncthreads();
-    float block_sum = (threadIdx.x < num_warps) ? s_warp_sum[threadIdx.x] : 0.0f;
     if (wid == 0) {
-        block_sum = warp_reduce_sum(block_sum);
+        float block_sum = (lane < num_warps) ? s_warp_sum[lane] : 0.0f;
+        block_sum = wave_reduce_sum(block_sum);
         if (lane == 0) {
             s_warp_sum[0] = block_sum;
         }

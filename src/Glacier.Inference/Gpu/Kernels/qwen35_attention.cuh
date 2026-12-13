@@ -717,8 +717,8 @@ __global__ void q35_attn_prefill_flash(
                     l = l * alpha + w_u;
                     m = m_new;
                 }
-                alpha = __shfl_sync(0xFFFFFFFFu, alpha, 0);
-                w_u = __shfl_sync(0xFFFFFFFFu, w_u, 0);
+                alpha = glacier_subwarp_shfl(alpha, 0, WARP_SIZE);
+                w_u = glacier_subwarp_shfl(w_u, 0, WARP_SIZE);
                 #pragma unroll
                 for (int g = 0; g < 8; g++) {
                     acc[g] = fmaf(w_u, sV[u][g * 32 + lane], acc[g] * alpha);
@@ -729,7 +729,7 @@ __global__ void q35_attn_prefill_flash(
     }
 
     if (validQ) {
-        float invL = __shfl_sync(0xFFFFFFFFu, (l > 0.0f) ? (1.0f / l) : 0.0f, 0);
+        float invL = glacier_subwarp_shfl((l > 0.0f) ? (1.0f / l) : 0.0f, 0, WARP_SIZE);
         #pragma unroll
         for (int g = 0; g < 8; g++) {
             int d = g * 32 + lane;
@@ -818,8 +818,8 @@ __global__ void q35_attn_prefill_flash_q8(
                     l = l * alpha + w_u;
                     m = m_new;
                 }
-                alpha = __shfl_sync(0xFFFFFFFFu, alpha, 0);
-                w_u = __shfl_sync(0xFFFFFFFFu, w_u, 0);
+                alpha = glacier_subwarp_shfl(alpha, 0, WARP_SIZE);
+                w_u = glacier_subwarp_shfl(w_u, 0, WARP_SIZE);
                 #pragma unroll
                 for (int g = 0; g < 8; g++) {
                     acc[g] = fmaf(w_u, sV[u][g * 32 + lane], acc[g] * alpha);
@@ -830,7 +830,7 @@ __global__ void q35_attn_prefill_flash_q8(
     }
 
     if (validQ) {
-        float invL = __shfl_sync(0xFFFFFFFFu, (l > 0.0f) ? (1.0f / l) : 0.0f, 0);
+        float invL = glacier_subwarp_shfl((l > 0.0f) ? (1.0f / l) : 0.0f, 0, WARP_SIZE);
         #pragma unroll
         for (int g = 0; g < 8; g++) {
             int d = g * 32 + lane;

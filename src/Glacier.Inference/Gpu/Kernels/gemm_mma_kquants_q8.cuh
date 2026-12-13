@@ -294,7 +294,7 @@ __device__ __forceinline__ void kq8_64_load_x_sub32(
         } \
     } while (0)
 
-#elif defined(__HIP_PLATFORM_AMD__)
+#elif defined(__HIP_PLATFORM_AMD__) && GLACIER_HIP_HAS_RDNA3_WMMA
 
 #define KQ8_DECLARE_ACCUMS() mma_float8_t c00 = {0}, c01 = {0}, c10 = {0}, c11 = {0}
 

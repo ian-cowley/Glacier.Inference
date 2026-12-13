@@ -109,7 +109,7 @@ __global__ void attention_gqa_dpos(
 __device__ __forceinline__ float attn_warp_allreduce_sum(float val) {
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        val += __shfl_xor_sync(0xffffffff, val, offset);
+        val += glacier_subwarp_shfl_xor(val, offset, WARP_SIZE);
     }
     return val;
 }
@@ -176,8 +176,8 @@ __device__ __forceinline__ void attention_gqa_f16_impl(
                     l = l * alpha + w_t;
                     m = m_new;
                 }
-                alpha = __shfl_sync(0xFFFFFFFFu, alpha, 0);
-                w_t = __shfl_sync(0xFFFFFFFFu, w_t, 0);
+                alpha = glacier_subwarp_shfl(alpha, 0, WARP_SIZE);
+                w_t = glacier_subwarp_shfl(w_t, 0, WARP_SIZE);
 
                 accv.x = fmaf(w_t, vf0.x, accv.x * alpha);
                 accv.y = fmaf(w_t, vf0.y, accv.y * alpha);
@@ -257,8 +257,8 @@ __device__ __forceinline__ void attention_gqa_f16_impl(
                     l = l * alpha + w_t;
                     m = m_new;
                 }
-                alpha = __shfl_sync(0xFFFFFFFFu, alpha, 0);
-                w_t = __shfl_sync(0xFFFFFFFFu, w_t, 0);
+                alpha = glacier_subwarp_shfl(alpha, 0, WARP_SIZE);
+                w_t = glacier_subwarp_shfl(w_t, 0, WARP_SIZE);
 
                 accv.x = fmaf(w_t, vf.x, accv.x * alpha);
                 accv.y = fmaf(w_t, vf.y, accv.y * alpha);
@@ -301,8 +301,8 @@ __device__ __forceinline__ void attention_gqa_f16_impl(
                     l = l * alpha + w_t;
                     m = m_new;
                 }
-                alpha = __shfl_sync(0xFFFFFFFFu, alpha, 0);
-                w_t = __shfl_sync(0xFFFFFFFFu, w_t, 0);
+                alpha = glacier_subwarp_shfl(alpha, 0, WARP_SIZE);
+                w_t = glacier_subwarp_shfl(w_t, 0, WARP_SIZE);
 
                 #pragma unroll
                 for (int c = 0; c < 4; c++) {
@@ -919,8 +919,8 @@ __global__ void attention_gqa_batch_f16_flash(
                         l = l * alpha + w_t;
                         m = m_new;
                     }
-                    alpha = __shfl_sync(0xFFFFFFFFu, alpha, 0);
-                    w_t = __shfl_sync(0xFFFFFFFFu, w_t, 0);
+                    alpha = glacier_subwarp_shfl(alpha, 0, WARP_SIZE);
+                    w_t = glacier_subwarp_shfl(w_t, 0, WARP_SIZE);
 
                     uint2 vu = *((const uint2*)&sV[u][d0]);
                     __half2 vh0, vh1;
@@ -939,7 +939,7 @@ __global__ void attention_gqa_batch_f16_flash(
         }
 
         if (validQ) {
-            float invL = __shfl_sync(0xFFFFFFFFu, (l > 0.0f) ? (1.0f / l) : 0.0f, 0);
+            float invL = glacier_subwarp_shfl((l > 0.0f) ? (1.0f / l) : 0.0f, 0, WARP_SIZE);
             float4 outv = make_float4(accv.x * invL, accv.y * invL, accv.z * invL, accv.w * invL);
             *((float4*)(attn_out_batch + q_base + d0)) = outv;
         }
@@ -998,8 +998,8 @@ __global__ void attention_gqa_batch_f16_flash(
                     l = l * alpha + w_t;
                     m = m_new;
                 }
-                alpha = __shfl_sync(0xFFFFFFFFu, alpha, 0);
-                w_t = __shfl_sync(0xFFFFFFFFu, w_t, 0);
+                alpha = glacier_subwarp_shfl(alpha, 0, WARP_SIZE);
+                w_t = glacier_subwarp_shfl(w_t, 0, WARP_SIZE);
 
                 #pragma unroll
                 for (int c = 0; c < 4; c++) {
@@ -1014,7 +1014,7 @@ __global__ void attention_gqa_batch_f16_flash(
     }
 
     if (validQ) {
-        float invL = __shfl_sync(0xFFFFFFFFu, (l > 0.0f) ? (1.0f / l) : 0.0f, 0);
+        float invL = glacier_subwarp_shfl((l > 0.0f) ? (1.0f / l) : 0.0f, 0, WARP_SIZE);
         #pragma unroll
         for (int c = 0; c < 4; c++) {
             int d = lane + c * 32;

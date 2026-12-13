@@ -60,7 +60,7 @@
         KQMMA_STORE_TILE(c10, 16, 0); \
         KQMMA_STORE_TILE(c11, 16, 16); \
     } while (0)
-#elif defined(__HIP_PLATFORM_AMD__)
+#elif defined(__HIP_PLATFORM_AMD__) && GLACIER_HIP_HAS_RDNA3_WMMA
 #define KQMMA_DECLARE_ACCUMS() mma_float8_t c00 = {0}, c01 = {0}, c10 = {0}, c11 = {0}
 #define KQMMA_STEP_32x32x32() mma_hip_step_32x32x32(sX, sW, wB, wN, lane_id, c00, c01, c10, c11)
 #define KQMMA_EPILOGUE() \
@@ -71,21 +71,33 @@
         mma_hip_store_tile(c11, 16, 16, t_base, row_base, wB, wN, lane_id, m_rows, batch_size, bias, residual, Y); \
     } while (0)
 #else
-#define KQMMA_DECLARE_ACCUMS() float s_acc[16] = {0}
+#define KQMMA_DECLARE_ACCUMS() float s_acc[32] = {0}
 #define KQMMA_STEP_32x32x32() \
     do { \
-        int tokL = lane_id & 15; \
-        int rowL = lane_id >> 4; \
+        int rLocal = wN * 32 + lane_id; \
         for (int k = 0; k < 32; k++) { \
-            float x0 = __half2float(sX[wB * 32 + tokL][k]); \
-            float x1 = __half2float(sX[wB * 32 + 16 + tokL][k]); \
-            for (int r = 0; r < 8; r++) { \
-                s_acc[r] += x0 * __half2float(sW[wN * 32 + rowL * 16 + r][k]); \
-                s_acc[r + 8] += x1 * __half2float(sW[wN * 32 + rowL * 16 + r][k]); \
+            float wv = mma_h2f(sW[rLocal][k]); \
+            for (int tt = 0; tt < 32; tt++) { \
+                s_acc[tt] = fmaf(mma_h2f(sX[wB * 32 + tt][k]), wv, s_acc[tt]); \
             } \
         } \
     } while (0)
-#define KQMMA_EPILOGUE() ((void)s_acc[0])
+#define KQMMA_EPILOGUE() \
+    do { \
+        int rOut = row_base + wN * 32 + lane_id; \
+        if (rOut < m_rows) { \
+            float bVal = (bias != nullptr) ? bias[rOut] : 0.0f; \
+            for (int tt = 0; tt < 32; tt++) { \
+                int tok = t_base + wB * 32 + tt; \
+                if (tok < batch_size) { \
+                    float val = s_acc[tt] + bVal; \
+                    size_t out_idx = (size_t)tok * m_rows + rOut; \
+                    if (residual != nullptr) residual[out_idx] += val; \
+                    if (Y != nullptr) Y[out_idx] = val; \
+                } \
+            } \
+        } \
+    } while (0)
 #endif
 
 extern "C" {

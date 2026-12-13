@@ -59,9 +59,9 @@ public static class NativeDriverResolver
         {
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
             {
-                if (NativeLibrary.TryLoad("amdhip64.dll", assembly, securePath, out IntPtr handle) ||
+                if (NativeLibrary.TryLoad("amdhip64_7.dll", assembly, securePath, out IntPtr handle) ||
                     NativeLibrary.TryLoad("amdhip64_6.dll", assembly, securePath, out handle) ||
-                    NativeLibrary.TryLoad("amdhip64_7.dll", assembly, securePath, out handle))
+                    NativeLibrary.TryLoad("amdhip64.dll", assembly, securePath, out handle))
                     return handle;
             }
             else if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))

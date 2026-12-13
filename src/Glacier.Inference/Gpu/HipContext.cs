@@ -19,6 +19,8 @@ public sealed class HipContext : IDisposable
     public ulong TotalVramBytes { get; }
     public int DeviceOrdinal { get; }
     public (int Major, int Minor) ComputeCapability { get; }
+    public int MultiprocessorCount { get; }
+    public int WarpSize { get; }
     public string ArchString { get; }
     public IntPtr Handle => _ctx;
 
@@ -76,6 +78,12 @@ public sealed class HipContext : IDisposable
         ComputeCapability = (major, minor);
         ArchString = HipDriver.TryGetGcnArchName(dev)
             ?? (minor >= 10 ? $"gfx{major}{minor}" : $"gfx{major}{minor}0");
+        MultiprocessorCount = HipDriver.DeviceGetAttribute(out int cuCount, HipDriver.HIP_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev) == 0 && cuCount > 0
+            ? cuCount
+            : 8;
+        WarpSize = HipDriver.DeviceGetAttribute(out int warpSz, HipDriver.HIP_DEVICE_ATTRIBUTE_WARP_SIZE, dev) == 0 && (warpSz == 32 || warpSz == 64)
+            ? warpSz
+            : (ArchString.StartsWith("gfx9", StringComparison.OrdinalIgnoreCase) ? 64 : 32);
 
         if (HipDriver.DeviceTotalMem(out nuint totalBytes, dev) == 0)
         {
@@ -146,6 +154,8 @@ public sealed class HipContext : IDisposable
     {
         HipDriver.CtxSetCurrent(_ctx);
         int res = HipDriver.CtxSynchronize();
+        if (res == 801) // hipErrorNotSupported on Windows amdhip64_7.dll
+            res = HipDriver.DeviceSynchronize();
         if (res != 0)
             throw new InvalidOperationException($"hipCtxSynchronize failed: code {res}");
     }

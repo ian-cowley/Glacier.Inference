@@ -152,6 +152,21 @@ Measured cleanly in isolation on Machine B (`NVIDIA GeForce RTX 4060 Laptop GPU`
 | **`RamTieredQsaKvPool` `Q8_0` QSA KV (`524K`)** | Full-VRAM `Fp16`: **`OOM (>8 GB)`** | Tiered `Q8_0`: **`1.666 ms/L`** (`87.13 MiB` VRAM, `525.9 MiB` RAM) | **`3/3` needles**, `cos=0.999975` |
 | **`RamTieredQsaKvPool` `Q8_0` QSA KV (`1M`)** | Full-VRAM `Fp16`: **`OOM (>8 GB)`** | Tiered `Q8_0`: **`1.720 ms/L`** (`87.13 MiB` VRAM, `1,051.9 MiB` RAM) | **`3/3` needles**, `cos=0.999966` (`235.1x` VRAM saved) |
 
+### AMD HIP Wave32/Wave64 vs Vulkan 1.4 RADV & CUDA (`v1.14.0`, `--gpu-bench`)
+
+Measured on **EVO-X1 (Fedora Linux 45, Radeon 890M `gfx1150`, Mesa RADV `STRIX1` vs ROCm 7.2 `libamdhip64.so.7`)** and **Machine B (Windows 11, RTX 4060 `sm_89` vs Radeon 890M `amdhip64_7.dll`)** using the synthetic 8-layer `Q4_K` hybrid `Qwen3.5` harness (`dim=1024, nK=8, nV=16, stateDim=128`):
+
+| Host & Backend | Cold Load | Single-Token `ForwardDeviceOnly` | `PrefillBatch (L=64)` | `VerifyBatch (K=4)+Restore(1)` | `VerifyBatch (K=8)+Restore(3)` |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **EVO-X1 Linux — `VK[0]` Radeon 890M (`RADV STRIX1`)** | `1,358.3 ms` | **`1.268 ms/tok` (`788.6 tok/s`)** | **`4.275 ms` (`14,971.9 tok/s`)** | **`2.876 ms`** (`0.175 ms` restore) | **`2.790 ms`** (`0.156 ms` restore) |
+| **EVO-X1 Linux — `HIP[0]` Radeon 890M (`gfx1150`)** | **`45.0 ms`** | `1.993 ms/tok` (`501.7 tok/s`) | `9.647 ms` (`6,634.3 tok/s`) | `4.197 ms` (**`0.018 ms`** restore) | `5.438 ms` (**`0.015 ms`** restore) |
+| **Machine B Win11 — `CUDA[0]` RTX 4060 (`sm_89`)** | `104.6 ms` | **`0.782 ms/tok` (`1,279.5 tok/s`)** | **`3.075 ms` (`20,813.5 tok/s`)** | `2.343 ms` (`0.087 ms` restore) | **`2.785 ms`** (`0.081 ms` restore) |
+| **Machine B Win11 — `VK[0]` RTX 4060 (`Vulkan`)** | `456.5 ms` | `0.911 ms/tok` (`1,097.7 tok/s`) | `4.110 ms` (`15,571.8 tok/s`) | **`2.170 ms`** (`0.163 ms` restore) | `3.372 ms` (`0.160 ms` restore) |
+| **Machine B Win11 — `HIP[0]` Radeon 890M (`amdhip64_7`)** | `426.6 ms` | `3.930 ms/tok` (`254.5 tok/s`) | `10.735 ms` (`5,961.6 tok/s`) | `5.139 ms` (**`0.011 ms`** restore) | `7.350 ms` (**`0.010 ms`** restore) |
+
+- **Why `Glacier.Strix` keeps Vulkan 1.4 RADV on Linux APUs:** On identical EVO-X1 hardware, Vulkan 1.4 RADV beats ROCm HIP by **`1.57x`** on single-token decode (`1.268` vs `1.993 ms/tok`) and **`2.26x`** on `L=64` prefill (`4.275` vs `9.647 ms`).
+- **Where AMD HIP excels:** HIP cuts cold kernel load **`30.2x`** on Linux (`45.0` vs `1,358.3 ms`), speeds D2D verification/prefix restore **`9.7x–10.4x`** (`0.015–0.018 ms` vs `0.156–0.175 ms`; `L=256` prefix restore `0.344 ms` on Linux / `0.346 ms` on Windows), avoids the Windows AMDVLK LLPC pipeline crash on `qmatmat_wmma_q8`, runs CDNA (`gfx90a`/`gfx942`) GPUs, and shares `NativeGpuDriver` with `Glacier.Tune`.
+
 ---
 
 ## 2. Real-World GPU Suite & Reproducibility Parameters (Nov 2026)

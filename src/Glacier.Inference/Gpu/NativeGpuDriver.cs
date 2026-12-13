@@ -11,20 +11,31 @@ using System.Runtime.CompilerServices;
 /// <c>nvcuda.dll</c> <c>[SuppressGCTransition]</c> P/Invokes during AMD HIP JIT compilation (and vice versa).
 /// </summary>
 #pragma warning disable GLACIER_EXP001
-internal abstract class NativeGpuDriver : IDisposable
+public abstract class NativeGpuDriver : IDisposable
 {
+    public static bool IsCudaSupported => GpuContext.IsSupported;
+    public static bool IsHipSupported => HipContext.IsSupported;
     public static NativeGpuDriver CreateCuda(int deviceOrdinal = 0) => new CudaGpuDriver(new GpuContext(deviceOrdinal), ownsContext: true);
     public static NativeGpuDriver WrapCuda(GpuContext cuda) => new CudaGpuDriver(cuda, ownsContext: false);
     public static NativeGpuDriver CreateHip(int deviceOrdinal = 0) => new HipGpuDriver(new HipContext(deviceOrdinal), ownsContext: true);
+    [Experimental("GLACIER_EXP001")]
+    public static NativeGpuDriver WrapHip(HipContext hip) => new HipGpuDriver(hip, ownsContext: false);
 
     public abstract bool IsHip { get; }
     public abstract GpuContext? CudaContext { get; }
+    public abstract IntPtr Handle { get; }
     public abstract string DeviceName { get; }
     public abstract string ArchString { get; }
+    public abstract ulong TotalVramBytes { get; }
+    public abstract int WarpSize { get; }
+    public abstract int MultiprocessorCount { get; }
 
     public abstract void MakeCurrent();
+    public abstract void Synchronize();
     public abstract IntPtr AllocateDevice(nuint bytes);
     public abstract void FreeDevice(IntPtr ptr);
+    public abstract void CopyToDevice(IntPtr dstDevice, IntPtr srcHost, nuint bytes);
+    public abstract void CopyToHost(IntPtr dstHost, IntPtr srcDevice, nuint bytes);
     public abstract (ulong FreeBytes, ulong TotalBytes) GetMemoryInfo();
     public abstract void Check(int res, string op);
 
@@ -47,6 +58,7 @@ internal abstract class NativeGpuDriver : IDisposable
     public abstract int MemcpyHtoDAsync(IntPtr dstDevice, IntPtr srcHost, nuint byteCount, IntPtr hStream);
     public abstract int MemcpyDtoH(IntPtr dstHost, IntPtr srcDevice, nuint byteCount);
     public abstract int MemcpyDtoHAsync(IntPtr dstHost, IntPtr srcDevice, nuint byteCount, IntPtr hStream);
+    public abstract int MemcpyDtoD(IntPtr dstDevice, IntPtr srcDevice, nuint byteCount);
     public abstract int MemcpyDtoDAsync(IntPtr dstDevice, IntPtr srcDevice, nuint byteCount, IntPtr hStream);
 
     public abstract int StreamCreate(out IntPtr phStream, uint flags);
@@ -75,13 +87,20 @@ internal abstract class NativeGpuDriver : IDisposable
 
         public override bool IsHip => false;
         public override GpuContext? CudaContext => _ctx;
+        public override IntPtr Handle => _ctx.Handle;
         public override string DeviceName => _ctx.DeviceName;
         public override string ArchString => _ctx.ArchString;
+        public override ulong TotalVramBytes => _ctx.TotalVramBytes;
+        public override int WarpSize => 32;
+        public override int MultiprocessorCount => _ctx.MultiprocessorCount;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public override void MakeCurrent() => _ctx.MakeCurrent();
+        public override void Synchronize() => _ctx.Synchronize();
         public override IntPtr AllocateDevice(nuint bytes) => _ctx.AllocateDevice(bytes);
         public override void FreeDevice(IntPtr ptr) => _ctx.FreeDevice(ptr);
+        public override void CopyToDevice(IntPtr dstDevice, IntPtr srcHost, nuint bytes) => _ctx.CopyToDevice(dstDevice, srcHost, bytes);
+        public override void CopyToHost(IntPtr dstHost, IntPtr srcDevice, nuint bytes) => _ctx.CopyToHost(dstHost, srcDevice, bytes);
         public override (ulong FreeBytes, ulong TotalBytes) GetMemoryInfo() => _ctx.GetMemoryInfo();
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -104,6 +123,8 @@ internal abstract class NativeGpuDriver : IDisposable
         public override int MemcpyDtoH(IntPtr dst, IntPtr src, nuint bytes) => CuDriver.MemcpyDtoH(dst, src, bytes);
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public override int MemcpyDtoHAsync(IntPtr dst, IntPtr src, nuint bytes, IntPtr stream) => CuDriver.MemcpyDtoHAsync(dst, src, bytes, stream);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public override int MemcpyDtoD(IntPtr dst, IntPtr src, nuint bytes) => CuDriver.MemcpyDtoD(dst, src, bytes);
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public override int MemcpyDtoDAsync(IntPtr dst, IntPtr src, nuint bytes, IntPtr stream) => CuDriver.MemcpyDtoDAsync(dst, src, bytes, stream);
 
@@ -140,13 +161,20 @@ internal abstract class NativeGpuDriver : IDisposable
 
         public override bool IsHip => true;
         public override GpuContext? CudaContext => null;
+        public override IntPtr Handle => _ctx.Handle;
         public override string DeviceName => _ctx.DeviceName;
         public override string ArchString => _ctx.ArchString;
+        public override ulong TotalVramBytes => _ctx.TotalVramBytes;
+        public override int WarpSize => _ctx.WarpSize;
+        public override int MultiprocessorCount => _ctx.MultiprocessorCount;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public override void MakeCurrent() => _ctx.MakeCurrent();
+        public override void Synchronize() => _ctx.Synchronize();
         public override IntPtr AllocateDevice(nuint bytes) => _ctx.AllocateDevice(bytes);
         public override void FreeDevice(IntPtr ptr) => _ctx.FreeDevice(ptr);
+        public override void CopyToDevice(IntPtr dstDevice, IntPtr srcHost, nuint bytes) => _ctx.CopyToDevice(dstDevice, srcHost, bytes);
+        public override void CopyToHost(IntPtr dstHost, IntPtr srcDevice, nuint bytes) => _ctx.CopyToHost(dstHost, srcDevice, bytes);
         public override (ulong FreeBytes, ulong TotalBytes) GetMemoryInfo() => _ctx.GetMemoryInfo();
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -169,6 +197,8 @@ internal abstract class NativeGpuDriver : IDisposable
         public override int MemcpyDtoH(IntPtr dst, IntPtr src, nuint bytes) => HipDriver.MemcpyDtoH(dst, src, bytes);
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public override int MemcpyDtoHAsync(IntPtr dst, IntPtr src, nuint bytes, IntPtr stream) => HipDriver.MemcpyDtoHAsync(dst, src, bytes, stream);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public override int MemcpyDtoD(IntPtr dst, IntPtr src, nuint bytes) => HipDriver.MemcpyDtoD(dst, src, bytes);
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public override int MemcpyDtoDAsync(IntPtr dst, IntPtr src, nuint bytes, IntPtr stream) => HipDriver.MemcpyDtoDAsync(dst, src, bytes, stream);
 

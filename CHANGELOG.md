@@ -3,6 +3,14 @@
 All notable changes to Glacier.Inference are recorded here. Versions follow the package version in
 `src/Glacier.Inference/Glacier.Inference.csproj`.
 
+## [1.14.0] - 2026-12-13
+
+### Added & Changed
+- **Multi-Architecture Wave32 + Wave64 AMD HIP Kernels (`Gpu/Kernels/`):** Updated `hip_compat.cuh`, `common.cuh`, `gemm_mma*.cuh`, `ops*.cuh`, `attention.cuh`, and `qwen35*.cuh` for Wave32 (`gfx1150`, `gfx1100`, `gfx1200`) and Wave64 (`gfx90a`, `gfx942`). Added `GLACIER_HIP_WAVEFRONT_SIZE`, `warpSize`-safe `glacier_wave_shfl_*` helpers, explicit-width 32-lane `glacier_subwarp_shfl_*` helpers, `GLACIER_HIP_HAS_RDNA3_WMMA`, `GLACIER_HIP_HAS_SUDOT4` / `GLACIER_HIP_HAS_SDOT4`, and FP32/DP4A fallbacks for RDNA 2, RDNA 4, and CDNA.
+- **Reproducible HIP Code Object V5 Bundle (`build_kernels_hip.sh`):** Added `build_kernels_hip.sh` compiling with `hipcc --genco -mcode-object-version=5` across five architectures (`gfx1150`, `gfx1100`, `gfx1200`, `gfx90a`, `gfx942`) into unified `kernels_gfx1150.hsaco` (`5,059,616` bytes), tested on both Linux `libamdhip64.so.7` and Windows `amdhip64_7.dll` / `amdhip64.dll`.
+- **HIP Driver Fixes & Public `NativeGpuDriver` Contract (`Gpu/`, `Glacier.Inference.csproj`):** Updated `NativeDriverResolver` and `HipDriver` to prefer `amdhip64_7.dll -> amdhip64_6.dll -> amdhip64.dll` on Windows, fixed ROCm device attribute constants (`Major=23`, `Minor=61`, `MpCount=63`, `WarpSize=87`), added `hipDeviceSynchronize` fallback on code `801` in `HipContext.Synchronize`, added `HipContext.WarpSize` and `MultiprocessorCount`, exposed public `NativeGpuDriver` (`IsCudaSupported`, `IsHipSupported`, `WrapHip`, `Synchronize`, `CopyToDevice`, `CopyToHost`, `MemcpyDtoD`), and added `InternalsVisibleTo` for `Glacier.Tune`.
+- **Kernel R&D Boundaries & Benchmarks (`HipKernelParityTests`, `GpuRuntimeBenchmarks`):** Left `trellis.cuh` (NVIDIA PTX MMA/async copy; AMD uses `TrellisVulkanRunner`) and FP8 KV (`ops_kv_cache.cuh`; no RDNA 3 hardware convert and `gfx942` FNUZ bias-8 mismatch vs OCP E4M3; AMD HIP uses `Q8_0`/`Fp16` KV) on existing paths. Measured EVO-X1 Radeon 890M (`gfx1150`) `Qwen3.5` Q4_K (`8L, dim=512..1024`): HIP loads in `45.0 ms` vs RADV `1,358.3 ms` (`30.2x`), while Vulkan 1.4 RADV leads decode (`1.268 ms/tok` vs `1.993 ms/tok`) and `L=64` prefill (`4.275 ms` vs `9.647 ms`), keeping `Glacier.Strix` small-batch APU decode on Vulkan 1.4 RADV.
+
 ## [1.13.1] - 2026-12-09
 
 ### Added & Changed
