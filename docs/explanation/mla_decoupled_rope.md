@@ -68,7 +68,7 @@ Because $\mathcal{R}_{\Theta, t}$ is a position-dependent orthogonal matrix, $k_
 
 $$k_{t, h}' = \mathcal{R}_{\Theta, t} (W_{UK}^h c_t)$$
 
-This would require performing full decompression and rotary embedding for every cached token at every decoding step, defeating the memory and compute benefits of the cache.
+This would require running full decompression and rotary embedding for every cached token at every decoding step, defeating the memory and compute benefits of the cache.
 
 ---
 
@@ -232,7 +232,7 @@ public static void RoPEMla(
 ### Key Architectural Invariants of `RoPEMla`:
 1. **Pointer Offsetting (`q + h * qHeadDim + qkNopeDim`):** The first 128 dimensions of every query head ($q_{\text{nope}}$) remain untouched in physical memory. RoPE operates exclusively on the trailing 64 dimensions ($q_{\text{rope}}$).
 2. **Single Shared $k^{\text{rope}}$ Rotation:** The positional key $k^{\text{rope}}$ is rotated once per token step, rather than $N_{\text{heads}}$ times.
-3. **Seamless YaRN Integration:** When `invFreqTable` and `mscale` are supplied from `QuantKernels.PrecomputeYarnFrequencies`, `RoPEMla` applies piecewise YaRN scaling directly to the 64 positional dimensions.
+3. **Direct YaRN Integration:** When `invFreqTable` and `mscale` are supplied from `QuantKernels.PrecomputeYarnFrequencies`, `RoPEMla` applies piecewise YaRN scaling directly to the 64 positional dimensions.
 
 ### 6.2 Forward Execution in `Qwen2Model.Mla.cs`
 

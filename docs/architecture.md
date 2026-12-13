@@ -5,6 +5,16 @@
 ## System Context & Data Flow
 
 ```mermaid
+%%{init: {'theme': 'base', 'themeVariables': {
+  'background': '#0f1014',
+  'primaryColor': '#181a20',
+  'primaryTextColor': '#e5e7eb',
+  'primaryBorderColor': '#06b6d4',
+  'lineColor': '#8b93a3',
+  'secondaryColor': '#131419',
+  'tertiaryColor': '#1e2028',
+  'fontFamily': 'Inter, Segoe UI, sans-serif'
+}}}%%
 flowchart TD
     subgraph WeightBank ["1. Memory-Mapped Model Ingestion (GGUF & Safetensors)"]
         W1[GGUF v2/v3 / Safetensors File] --> W2[MemoryMappedFile Base Pointer: byte*]
@@ -73,7 +83,7 @@ flowchart TD
 
 ## Windows TDR Safety & Memory Placement Constraints
 
-- **Windows Display Driver Watchdog (TDR):** Display GPUs terminate single compute dispatches exceeding ~2 seconds (`DXGI_ERROR_DEVICE_RESET`). Cooperative Direct3D 12 prefill chunks prompts into bounded 32-token micro-batches, and display-attached cards default away from long un-preempted SASS passes unless selected explicitly.
+- **Windows Display Driver Watchdog (TDR):** Display GPUs halt single compute dispatches exceeding ~2 seconds (`DXGI_ERROR_DEVICE_RESET`). Cooperative Direct3D 12 prefill chunks prompts into bounded 32-token micro-batches, and display-attached cards default away from long un-preempted SASS passes unless selected explicitly.
 - **Unified Memory Carve-Out on APUs:** On integrated Radeon 890M GPUs (Linux RADV), only the BIOS frame-buffer carve-out streams at full carve-out speed (~85 GB/s), whereas larger allocations spill into GTT (~16–30 GB/s). Prioritizing heavily read buffers such as the output head and re-quantizing dense projections helps keep active working sets inside the faster pool. See [VULKAN_BACKEND.md](VULKAN_BACKEND.md) for measurements.
 
 ## Core Design Decisions

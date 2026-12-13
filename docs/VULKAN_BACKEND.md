@@ -36,6 +36,16 @@ It is the primary GPU path on **Linux**, where Direct3D 12 does not exist, and a
 ## 2. How it works
 
 ```mermaid
+%%{init: {'theme': 'base', 'themeVariables': {
+  'background': '#0f1014',
+  'primaryColor': '#181a20',
+  'primaryTextColor': '#e5e7eb',
+  'primaryBorderColor': '#06b6d4',
+  'lineColor': '#8b93a3',
+  'secondaryColor': '#131419',
+  'tertiaryColor': '#1e2028',
+  'fontFamily': 'Inter, Segoe UI, sans-serif'
+}}}%%
 flowchart LR
     G[GGUF mmap] -->|staging or UMA copy once| W[DEVICE_LOCAL GPU buffers]
     W --> P[Op plan: ~880-2082 dispatches per token]
