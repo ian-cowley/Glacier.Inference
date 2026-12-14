@@ -14,8 +14,8 @@
 
     <!-- NuGet Package Properties -->
     <PackageId>Glacier.Inference</PackageId>
-    <Version>1.14.0</Version>
-    <PackageReleaseNotes>v1.14.0: Hardened AMD HIP kernels for Wave32 (gfx1150, gfx1100, gfx1200) and Wave64 (gfx90a, gfx942) with Code Object V5 cross-OS execution (Windows amdhip64_7.dll + Linux libamdhip64.so.7), fixed HIP driver attribute/sync bindings, exposed public NativeGpuDriver for Glacier.Tune, and benchmarked EVO-X1 RADV vs HIP boundaries.</PackageReleaseNotes>
+    <Version>1.15.0</Version>
+    <PackageReleaseNotes>v1.15.0: Added cache-blocked AVX-512 (8x16) / AVX2 (8x8) / Vector128 (4x4) FP32 QuantKernels.SgemmNT (155.1-178.8 GFLOPS, 0 B steady-state allocs), upgraded Gemma4VisionTower, Gemma4AudioTower, and their preprocessors to portable SIMD + SgemmNT across net10.0 and net10.0-android (7.77x Audio Subsample, 4.02x LogMel, 1.78x Bicubic, 0.999942 HF vision golden cosine), and added loopback HTTP proxy bypass in NpuSidecarDiscovery.</PackageReleaseNotes>
 
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>

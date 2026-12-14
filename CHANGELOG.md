@@ -3,6 +3,17 @@
 All notable changes to Glacier.Inference are recorded here. Versions follow the package version in
 `src/Glacier.Inference/Glacier.Inference.csproj`.
 
+## [1.15.0] - 2026-12-14
+
+### Added & Changed
+- **Cache-Blocked FP32 `QuantKernels.SgemmNT` (`Quant/QuantKernels.MatMul.cs`, `SgemmNtTests`):** Added public cache-blocked FP32 matrix multiplication `C[M, N] = A[M, K] * B^T[N, K] (+ bias)` with optional accumulation, adaptive `Mc`/`Nc`/`Kc` tiling, thread-local packed `B` panels, AVX-512 (`8x16` FMA) / AVX2 (`8x8` FMA) / `Vector128` (`4x4` FMA) / scalar microkernels, and `GlacierCpuPool` parallelization with zero steady-state heap allocations. Measured **`155.1–178.8 GFLOPS`** (`256x512x512`) on Ryzen AI 9 HX 370 (`.NET 10.0.15`), verified within `<= 1e-4` across odd and blocked shapes (`14/14` passing in `SgemmNtTests`).
+- **Portable SIMD + `SgemmNT` Gemma 4 Vision & Audio Towers (`Embedding/Gemma4VisionTower.cs`, `Embedding/Gemma4AudioTower.cs`, `Gemma4MultimodalSimdTests`):** Replaced scalar hot loops with cross-TFM portable `Vector512`/`Vector256`/`Vector128` SIMD (compiling cleanly on both `net10.0` and `net10.0-android`) and `QuantKernels.SgemmNT`:
+  - `Gemma4ImagePreprocessor.ResizeBicubic` (`1024x768 -> 768x576`): zero-copy horizontal pass + contiguous `Vector512<double>` vertical FMA (`6.83 -> 3.84 ms`, **`1.78x`**, `MaxByteDiff = 1`, `Cos = 1.00000000`).
+  - `Gemma4VisionTower` (`mmproj-embeddinggemma-2-Q8_0.gguf`, `48x48 = 2,304` patches): `SgemmNT` patch embed, precomputed axial 2-D RoPE tables, head-major tiled `SgemmNT` attention, and pooled scratch (`PatchCos = 1.00000000`, `MaxPatchErr = 3.052e-5`, live E2E **`CosVsHfGolden = 0.999942`**).
+  - `Gemma4AudioPreprocessor.ExtractLogMel` (`5 s / 499 frames` at `16 kHz`): cached window/mel/twiddle tables, stackalloc SIMD radix-2 FFT, and single `SgemmNT` mel filterbank (`3.55 -> 0.88 ms`, **`4.02x`**, `MaxLinearMelErr = 2.670e-5`, `Cos = 1.00000000`).
+  - `Gemma4AudioTower.Subsample` (`199 frames -> 50 tokens` on `mmproj-embeddinggemma-2-Q8_0.gguf`): im2col + `SgemmNT` `Conv0`/`Conv1` + parallel SIMD `LayerNormRelu`, plus contiguous tap-major `CausalDepthwiseConvSimd`, stackalloc SIMD `ChunkedRelativeAttention`, and SIMD `ClippedLinear` (`39.83 -> 5.13 ms`, **`7.77x`**, `Cos = 1.00000000`, `MaxErr = 1.526e-5`; live E2E `419 ms`, **`CosVsHfGolden = 0.988144`**).
+- **Loopback HTTP Proxy Bypass in `NpuSidecarDiscovery` (`Hardware/NpuSidecarDiscovery.cs`):** Added `CreateProbeHttpClient` and `LoopbackBypassProxy` (`UseProxy = false` when all candidate endpoints are loopback; selective loopback bypass over `HttpClient.DefaultProxy` for mixed candidate lists) so local `127.0.0.1` / `localhost` / `::1` NPU sidecar probes never route through inherited `HTTP_PROXY`/`HTTPS_PROXY` settings.
+
 ## [1.14.0] - 2026-12-13
 
 ### Added & Changed

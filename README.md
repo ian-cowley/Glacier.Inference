@@ -54,8 +54,9 @@ Measured with greedy decoding (`--temp 0`, `--ctx 4096`) and BenchmarkDotNet (`S
 | **`RamTieredQsaKvPool`** (`Q8_0` QSA KV) | RTX 4060 8 GB Win (D3D12) | `87.13 MiB` VRAM (`32K–1M`) | **1.666 ms/L** (`524K`), **1.720** (`1M`) | `3/3` needles at `1M` (`235.1x` VRAM saved vs FP16 OOM) |
 | **`TieredMoe` & D3D12 Hosted MoE** | RTX 4060 8 GB Win (Vk / D3D12) | `2.26x pp` / `4.87x pp` | **1.95x tg** (`212.31` synthetic) | `VkMegaArena` `101.3x` `AllocStorm`, `9.17x` `qsa_flash_attn`, `4.30x` prefix switch |
 | **CPU `R4` & Kernels (`Dim=3584`)** | Ryzen AI 9 HX 370 (`.NET 10.0.15`) | `VecDotF32` `137.6 ns` (`0 B`) | **1.56x** `Q8_0_R4`, **83.5x** O(1) lookup | **9.3x** `VecDotF16`/`Ternary256`, **1.50x** `CsvSvdLmHead` exact argmax |
+| **FP32 `SgemmNT` & `Gemma 4` SIMD (`v1.15.0`)** | Ryzen AI 9 HX 370 (AVX-512) | `155.1–178.8 GFLOPS` (`0 B`) | **7.77x** Subsample, **4.02x** LogMel | **1.78x** Bicubic; Vision HF golden **`0.999942`**, Audio `0.988144` |
 
-Every full model table (`TwIL-8B`, `Gemma-4-31B`, `NariQ`, AMD HIP vs Vulkan `v1.14.0`, V2/V3 4-host sweeps, `FLUX.1`, `EmbeddingGemma 2`, `Kokoro`, and CLI reproduction flags) is preserved in [docs/benchmarks.md](docs/benchmarks.md).
+Every full model table (`TwIL-8B`, `Gemma-4-31B`, `NariQ`, `v1.15.0` `SgemmNT` & `Gemma 4` multimodal SIMD, AMD HIP vs Vulkan `v1.14.0`, V2/V3 4-host sweeps, `FLUX.1`, `EmbeddingGemma 2`, `Kokoro`, and CLI reproduction flags) is preserved in [docs/benchmarks.md](docs/benchmarks.md).
 
 ## Go Deeper
 
