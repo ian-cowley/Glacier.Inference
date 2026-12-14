@@ -38,6 +38,14 @@ await session.GenerateAsync(
 glacier-ai devices
 glacier-ai run "models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf" "Explain quicksort in C#."
 glacier-ai serve "models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf" --port 11434 --host 127.0.0.1
+
+# Co-hosted or standalone OpenAI multimodal serving (/v1/audio/*, /v1/images/*, /v1/videos/*, /v1/embeddings, /v1/media/capabilities)
+glacier-ai serve --port 11434 --tts-model "models/kitten/kitten-nano.safetensors" --tts-voices "models/kitten/kitten-voices.safetensors" --embed-model "models/embeddinggemma-2-Q8_0.gguf" --embed-mmproj "models/mmproj-embeddinggemma-2-Q8_0.gguf" --media-device auto
+
+# Wave 1-3 FLUX image & Wan video CLI flags (solvers, CFG-Zero*/APG, TaylorSeer, Img2Img/I2V/FLF2V, QOI/Y4M/MJPEG, DivPrune)
+glacier-ai image generate "crystal glacier at dawn" --solver unipc2m --guidance-mode cfg_zero_star --forecaster teacache --codec qoi --out dawn.qoi
+glacier-ai video generate "aerial fjord flyover" --solver unipc2m --guidance-mode cfg_zero_star --image start.png --last-image end.png --strength 0.75 --format y4m --out fjord.y4m
+glacier-ai video query frames_dir "Describe motion" --compress divprune --keep-ratio 0.25
 ```
 
 ## Highlights
