@@ -3,6 +3,7 @@ namespace Glacier.Inference.Hardware;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Net;
 using System.Net.Http;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -211,7 +212,7 @@ public static class NpuSidecarDiscovery
             return null;
 
         bool ownsClient = httpClient == null;
-        HttpClient client = httpClient ?? new HttpClient();
+        HttpClient client = httpClient ?? CreateProbeHttpClient(targets);
         TimeSpan timeout = NormalizeTimeout(perEndpointTimeout);
 
         if (targets.Count == 1)
@@ -452,6 +453,68 @@ public static class NpuSidecarDiscovery
         string basePart = suffixIdx >= 0 ? normalizedBaseUrl[..suffixIdx] : normalizedBaseUrl;
         string suffix = suffixIdx >= 0 ? normalizedBaseUrl[suffixIdx..] : string.Empty;
         return $"{basePart}/v1/models{suffix}";
+    }
+
+    private static HttpClient CreateProbeHttpClient(IReadOnlyList<(string BaseUrl, NpuSidecarRuntime Runtime)> targets)
+    {
+        bool allLoopback = true;
+        for (int i = 0; i < targets.Count; i++)
+        {
+            if (!IsLoopbackBaseUrl(targets[i].BaseUrl))
+            {
+                allLoopback = false;
+                break;
+            }
+        }
+
+        if (allLoopback)
+        {
+            return new HttpClient(new SocketsHttpHandler { UseProxy = false }, disposeHandler: true);
+        }
+
+        var handler = new SocketsHttpHandler
+        {
+            UseProxy = true,
+            Proxy = new LoopbackBypassProxy(HttpClient.DefaultProxy)
+        };
+        return new HttpClient(handler, disposeHandler: true);
+    }
+
+    internal static bool IsLoopbackBaseUrl(string? baseUrl)
+    {
+        if (string.IsNullOrWhiteSpace(baseUrl))
+            return false;
+        return Uri.TryCreate(baseUrl.Trim(), UriKind.Absolute, out Uri? uri) && IsLoopbackUri(uri);
+    }
+
+    internal static bool IsLoopbackUri(Uri uri)
+    {
+        if (uri.IsLoopback)
+            return true;
+
+        string host = uri.Host;
+        if (string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(host, "127.0.0.1", StringComparison.Ordinal) ||
+            string.Equals(host, "::1", StringComparison.Ordinal) ||
+            string.Equals(host, "[::1]", StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        return IPAddress.TryParse(host, out IPAddress? ip) && IPAddress.IsLoopback(ip);
+    }
+
+    private sealed class LoopbackBypassProxy(IWebProxy inner) : IWebProxy
+    {
+        public ICredentials? Credentials
+        {
+            get => inner.Credentials;
+            set => inner.Credentials = value;
+        }
+
+        public Uri? GetProxy(Uri destination) => IsLoopbackUri(destination) ? null : inner.GetProxy(destination);
+
+        public bool IsBypassed(Uri host) => IsLoopbackUri(host) || inner.IsBypassed(host);
     }
 
     private static NpuSidecarRuntime InferRuntime(string? url)

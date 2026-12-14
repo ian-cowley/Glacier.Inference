@@ -1017,4 +1017,760 @@ public static unsafe partial class QuantKernels
         };
     }
 
+    // =========================================================================
+    // Cache-Blocked AVX-512 (8x16 FMA) / AVX2 (8x8 FMA) / Scalar FP32 SGEMM NT
+    // Computes C[M, N] = A[M, K] * B^T[N, K] (+ bias), with optional accumulate
+    // =========================================================================
+
+    [ThreadStatic]
+    private static float[]? t_sgemmPackB;
+
+    private static float[] GetSgemmPackB(int minElements)
+    {
+        var buf = t_sgemmPackB;
+        if (buf == null || buf.Length < minElements)
+        {
+            buf = new float[minElements];
+            t_sgemmPackB = buf;
+        }
+        return buf;
+    }
+
+    private struct SgemmNtCtx
+    {
+        public float* A;
+        public float* B;
+        public float* C;
+        public float* Bias;
+        public int M;
+        public int N;
+        public int K;
+        public int Mc;
+        public int Nc;
+        public int Kc;
+        public int NumMTiles;
+        public int NumNTiles;
+        public bool Accumulate;
+    }
+
+    /// <summary>
+    /// Cache-blocked FP32 matrix multiplication: <c>C[M, N] = A[M, K] * B^T[N, K] (+ bias)</c>.
+    /// Dispatches AVX-512 (8x16 FMA), AVX2 (8x8 FMA), Vector128 (4x4 FMA), or scalar fallback
+    /// and parallelizes across <see cref="GlacierCpuPool"/> with zero steady-state heap allocations.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static void SgemmNT(
+        float* a,
+        float* b,
+        float* c,
+        int m,
+        int n,
+        int k,
+        float* bias = null,
+        bool accumulate = false)
+    {
+        if (m <= 0 || n <= 0)
+            return;
+
+        if (k <= 0)
+        {
+            for (int i = 0; i < m; i++)
+            {
+                float* cRow = c + (nint)i * n;
+                if (!accumulate)
+                {
+                    if (bias != null)
+                        Buffer.MemoryCopy(bias, cRow, (long)n * sizeof(float), (long)n * sizeof(float));
+                    else
+                        new Span<float>(cRow, n).Clear();
+                }
+                else if (bias != null)
+                {
+                    for (int j = 0; j < n; j++)
+                        cRow[j] += bias[j];
+                }
+            }
+            return;
+        }
+
+        int nr = Vector512.IsHardwareAccelerated ? 16 : (Vector256.IsHardwareAccelerated ? 8 : 4);
+        int workers = GlacierCpuPool.WorkerCount;
+        long totalOps = (long)m * n * k;
+
+        int mc = 64;
+        int nc = (Vector512.IsHardwareAccelerated && n >= 256) ? 128 : 64;
+        int kc = (k >= 256) ? 128 : Math.Max(16, k);
+
+        // Adapt tile granularity on mid-sized matrices so all workers stay saturated.
+        if (totalOps >= 65_536 && workers > 1)
+        {
+            int curTiles = ((m + mc - 1) / mc) * ((n + nc - 1) / nc);
+            if (curTiles < workers)
+            {
+                if (n >= m && n > nr)
+                {
+                    int targetNc = ((n + workers - 1) / workers + nr - 1) & ~(nr - 1);
+                    nc = Math.Clamp(targetNc, nr, nc);
+                }
+                curTiles = ((m + mc - 1) / mc) * ((n + nc - 1) / nc);
+                if (curTiles < workers && m > 8)
+                {
+                    int nTiles = (n + nc - 1) / nc;
+                    int wantMTiles = (workers + nTiles - 1) / nTiles;
+                    int targetMc = ((m + wantMTiles - 1) / wantMTiles + 7) & ~7;
+                    mc = Math.Clamp(targetMc, 8, mc);
+                }
+            }
+        }
+
+        int numMTiles = (m + mc - 1) / mc;
+        int numNTiles = (n + nc - 1) / nc;
+        int totalTiles = numMTiles * numNTiles;
+
+        var ctx = new SgemmNtCtx
+        {
+            A = a,
+            B = b,
+            C = c,
+            Bias = bias,
+            M = m,
+            N = n,
+            K = k,
+            Mc = mc,
+            Nc = nc,
+            Kc = kc,
+            NumMTiles = numMTiles,
+            NumNTiles = numNTiles,
+            Accumulate = accumulate
+        };
+
+        if (totalTiles <= 1 || totalOps < 32_768 || workers <= 1)
+        {
+            SgemmNtTileWorker(0, totalTiles, (nint)(&ctx));
+        }
+        else
+        {
+            GlacierCpuPool.ParallelFor(totalTiles, &SgemmNtTileWorker, (nint)(&ctx), minItemsPerWorker: 1);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void SgemmNtTileWorker(int startTile, int endTile, nint ctxPtr)
+    {
+        var ctx = *(SgemmNtCtx*)ctxPtr;
+        int m = ctx.M;
+        int n = ctx.N;
+        int k = ctx.K;
+        int mc = ctx.Mc;
+        int nc = ctx.Nc;
+        int kc = ctx.Kc;
+        int numNTiles = ctx.NumNTiles;
+        bool useAvx512 = Vector512.IsHardwareAccelerated;
+        bool useAvx2 = !useAvx512 && Vector256.IsHardwareAccelerated;
+        bool useVec128 = !useAvx512 && !useAvx2 && Vector128.IsHardwareAccelerated;
+        int nr = useAvx512 ? 16 : (useAvx2 ? 8 : (useVec128 ? 4 : 4));
+
+        int ncPadded = ((nc + nr - 1) / nr) * nr;
+        float[] packBArr = GetSgemmPackB(kc * ncPadded);
+
+        fixed (float* packB = packBArr)
+        {
+            for (int tileIdx = startTile; tileIdx < endTile; tileIdx++)
+            {
+                int mTile = tileIdx / numNTiles;
+                int nTile = tileIdx % numNTiles;
+
+                int i0 = mTile * mc;
+                int mLen = Math.Min(mc, m - i0);
+                int j0 = nTile * nc;
+                int nLen = Math.Min(nc, n - j0);
+
+                for (int p0 = 0; p0 < k; p0 += kc)
+                {
+                    int kLen = Math.Min(kc, k - p0);
+                    bool firstK = (p0 == 0);
+                    bool loadC = !firstK || ctx.Accumulate;
+                    float* biasForPass = firstK ? ctx.Bias : null;
+
+                    // Pack B[j0..j0+nLen, p0..p0+kLen] into contiguous [kLen, nr] micro-panels.
+                    PackBTile(ctx.B, packB, j0, nLen, p0, kLen, k, nr);
+
+                    int panelOffset = 0;
+                    for (int jr = 0; jr < nLen; jr += nr)
+                    {
+                        int cols = Math.Min(nr, nLen - jr);
+                        float* pBPanel = packB + panelOffset;
+                        float* pBiasCol = biasForPass != null ? biasForPass + j0 + jr : null;
+
+                        if (useAvx512)
+                        {
+                            ExecuteMicroPanels512(
+                                ctx.A + (nint)i0 * k + p0,
+                                pBPanel,
+                                ctx.C + (nint)i0 * n + j0 + jr,
+                                pBiasCol,
+                                mLen, kLen, cols, k, n, loadC);
+                        }
+                        else if (useAvx2)
+                        {
+                            ExecuteMicroPanels256(
+                                ctx.A + (nint)i0 * k + p0,
+                                pBPanel,
+                                ctx.C + (nint)i0 * n + j0 + jr,
+                                pBiasCol,
+                                mLen, kLen, cols, k, n, loadC);
+                        }
+                        else if (useVec128)
+                        {
+                            ExecuteMicroPanels128(
+                                ctx.A + (nint)i0 * k + p0,
+                                pBPanel,
+                                ctx.C + (nint)i0 * n + j0 + jr,
+                                pBiasCol,
+                                mLen, kLen, cols, k, n, loadC);
+                        }
+                        else
+                        {
+                            ExecuteMicroPanelsScalar(
+                                ctx.A + (nint)i0 * k + p0,
+                                pBPanel,
+                                ctx.C + (nint)i0 * n + j0 + jr,
+                                pBiasCol,
+                                mLen, kLen, cols, k, n, loadC, nr);
+                        }
+
+                        panelOffset += kLen * nr;
+                    }
+                }
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void PackBTile(
+        float* b,
+        float* packB,
+        int j0,
+        int nLen,
+        int p0,
+        int kLen,
+        int ldb,
+        int nr)
+    {
+        float* dst = packB;
+        for (int jr = 0; jr < nLen; jr += nr)
+        {
+            int cols = Math.Min(nr, nLen - jr);
+            if (cols == nr)
+            {
+                float* bBase = b + (nint)(j0 + jr) * ldb + p0;
+                for (int p = 0; p < kLen; p++)
+                {
+                    float* dRow = dst + (nint)p * nr;
+                    for (int r = 0; r < nr; r++)
+                    {
+                        dRow[r] = bBase[(nint)r * ldb + p];
+                    }
+                }
+            }
+            else
+            {
+                float* bBase = b + (nint)(j0 + jr) * ldb + p0;
+                for (int p = 0; p < kLen; p++)
+                {
+                    float* dRow = dst + (nint)p * nr;
+                    int r = 0;
+                    for (; r < cols; r++)
+                    {
+                        dRow[r] = bBase[(nint)r * ldb + p];
+                    }
+                    for (; r < nr; r++)
+                    {
+                        dRow[r] = 0f;
+                    }
+                }
+            }
+            dst += kLen * nr;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void ExecuteMicroPanels512(
+        float* aBase,
+        float* bPanel,
+        float* cBase,
+        float* biasCol,
+        int mLen,
+        int kLen,
+        int cols,
+        int lda,
+        int ldc,
+        bool loadC)
+    {
+        Vector512<float> vBias = Vector512<float>.Zero;
+        if (biasCol != null)
+        {
+            if (cols == 16)
+            {
+                vBias = Vector512.Load(biasCol);
+            }
+            else
+            {
+                float* tmp = stackalloc float[16];
+                for (int r = 0; r < cols; r++) tmp[r] = biasCol[r];
+                for (int r = cols; r < 16; r++) tmp[r] = 0f;
+                vBias = Vector512.Load(tmp);
+            }
+        }
+
+        int i = 0;
+        for (; i <= mLen - 8; i += 8)
+        {
+            float* a0 = aBase + (nint)(i + 0) * lda;
+            float* a1 = a0 + lda;
+            float* a2 = a1 + lda;
+            float* a3 = a2 + lda;
+            float* a4 = a3 + lda;
+            float* a5 = a4 + lda;
+            float* a6 = a5 + lda;
+            float* a7 = a6 + lda;
+
+            float* c0Ptr = cBase + (nint)(i + 0) * ldc;
+            float* c1Ptr = c0Ptr + ldc;
+            float* c2Ptr = c1Ptr + ldc;
+            float* c3Ptr = c2Ptr + ldc;
+            float* c4Ptr = c3Ptr + ldc;
+            float* c5Ptr = c4Ptr + ldc;
+            float* c6Ptr = c5Ptr + ldc;
+            float* c7Ptr = c6Ptr + ldc;
+
+            Vector512<float> c0, c1, c2, c3, c4, c5, c6, c7;
+            if (loadC)
+            {
+                c0 = LoadPartial512(c0Ptr, cols) + vBias;
+                c1 = LoadPartial512(c1Ptr, cols) + vBias;
+                c2 = LoadPartial512(c2Ptr, cols) + vBias;
+                c3 = LoadPartial512(c3Ptr, cols) + vBias;
+                c4 = LoadPartial512(c4Ptr, cols) + vBias;
+                c5 = LoadPartial512(c5Ptr, cols) + vBias;
+                c6 = LoadPartial512(c6Ptr, cols) + vBias;
+                c7 = LoadPartial512(c7Ptr, cols) + vBias;
+            }
+            else
+            {
+                c0 = vBias; c1 = vBias; c2 = vBias; c3 = vBias;
+                c4 = vBias; c5 = vBias; c6 = vBias; c7 = vBias;
+            }
+
+            float* pB = bPanel;
+            int p = 0;
+            for (; p <= kLen - 4; p += 4)
+            {
+                var vb0 = Vector512.Load(pB);
+                c0 = Vector512.FusedMultiplyAdd(Vector512.Create(a0[p]), vb0, c0);
+                c1 = Vector512.FusedMultiplyAdd(Vector512.Create(a1[p]), vb0, c1);
+                c2 = Vector512.FusedMultiplyAdd(Vector512.Create(a2[p]), vb0, c2);
+                c3 = Vector512.FusedMultiplyAdd(Vector512.Create(a3[p]), vb0, c3);
+                c4 = Vector512.FusedMultiplyAdd(Vector512.Create(a4[p]), vb0, c4);
+                c5 = Vector512.FusedMultiplyAdd(Vector512.Create(a5[p]), vb0, c5);
+                c6 = Vector512.FusedMultiplyAdd(Vector512.Create(a6[p]), vb0, c6);
+                c7 = Vector512.FusedMultiplyAdd(Vector512.Create(a7[p]), vb0, c7);
+
+                var vb1 = Vector512.Load(pB + 16);
+                c0 = Vector512.FusedMultiplyAdd(Vector512.Create(a0[p + 1]), vb1, c0);
+                c1 = Vector512.FusedMultiplyAdd(Vector512.Create(a1[p + 1]), vb1, c1);
+                c2 = Vector512.FusedMultiplyAdd(Vector512.Create(a2[p + 1]), vb1, c2);
+                c3 = Vector512.FusedMultiplyAdd(Vector512.Create(a3[p + 1]), vb1, c3);
+                c4 = Vector512.FusedMultiplyAdd(Vector512.Create(a4[p + 1]), vb1, c4);
+                c5 = Vector512.FusedMultiplyAdd(Vector512.Create(a5[p + 1]), vb1, c5);
+                c6 = Vector512.FusedMultiplyAdd(Vector512.Create(a6[p + 1]), vb1, c6);
+                c7 = Vector512.FusedMultiplyAdd(Vector512.Create(a7[p + 1]), vb1, c7);
+
+                var vb2 = Vector512.Load(pB + 32);
+                c0 = Vector512.FusedMultiplyAdd(Vector512.Create(a0[p + 2]), vb2, c0);
+                c1 = Vector512.FusedMultiplyAdd(Vector512.Create(a1[p + 2]), vb2, c1);
+                c2 = Vector512.FusedMultiplyAdd(Vector512.Create(a2[p + 2]), vb2, c2);
+                c3 = Vector512.FusedMultiplyAdd(Vector512.Create(a3[p + 2]), vb2, c3);
+                c4 = Vector512.FusedMultiplyAdd(Vector512.Create(a4[p + 2]), vb2, c4);
+                c5 = Vector512.FusedMultiplyAdd(Vector512.Create(a5[p + 2]), vb2, c5);
+                c6 = Vector512.FusedMultiplyAdd(Vector512.Create(a6[p + 2]), vb2, c6);
+                c7 = Vector512.FusedMultiplyAdd(Vector512.Create(a7[p + 2]), vb2, c7);
+
+                var vb3 = Vector512.Load(pB + 48);
+                c0 = Vector512.FusedMultiplyAdd(Vector512.Create(a0[p + 3]), vb3, c0);
+                c1 = Vector512.FusedMultiplyAdd(Vector512.Create(a1[p + 3]), vb3, c1);
+                c2 = Vector512.FusedMultiplyAdd(Vector512.Create(a2[p + 3]), vb3, c2);
+                c3 = Vector512.FusedMultiplyAdd(Vector512.Create(a3[p + 3]), vb3, c3);
+                c4 = Vector512.FusedMultiplyAdd(Vector512.Create(a4[p + 3]), vb3, c4);
+                c5 = Vector512.FusedMultiplyAdd(Vector512.Create(a5[p + 3]), vb3, c5);
+                c6 = Vector512.FusedMultiplyAdd(Vector512.Create(a6[p + 3]), vb3, c6);
+                c7 = Vector512.FusedMultiplyAdd(Vector512.Create(a7[p + 3]), vb3, c7);
+
+                pB += 64;
+            }
+            for (; p < kLen; p++)
+            {
+                var vb = Vector512.Load(pB);
+                c0 = Vector512.FusedMultiplyAdd(Vector512.Create(a0[p]), vb, c0);
+                c1 = Vector512.FusedMultiplyAdd(Vector512.Create(a1[p]), vb, c1);
+                c2 = Vector512.FusedMultiplyAdd(Vector512.Create(a2[p]), vb, c2);
+                c3 = Vector512.FusedMultiplyAdd(Vector512.Create(a3[p]), vb, c3);
+                c4 = Vector512.FusedMultiplyAdd(Vector512.Create(a4[p]), vb, c4);
+                c5 = Vector512.FusedMultiplyAdd(Vector512.Create(a5[p]), vb, c5);
+                c6 = Vector512.FusedMultiplyAdd(Vector512.Create(a6[p]), vb, c6);
+                c7 = Vector512.FusedMultiplyAdd(Vector512.Create(a7[p]), vb, c7);
+                pB += 16;
+            }
+
+            StorePartial512(c0Ptr, c0, cols);
+            StorePartial512(c1Ptr, c1, cols);
+            StorePartial512(c2Ptr, c2, cols);
+            StorePartial512(c3Ptr, c3, cols);
+            StorePartial512(c4Ptr, c4, cols);
+            StorePartial512(c5Ptr, c5, cols);
+            StorePartial512(c6Ptr, c6, cols);
+            StorePartial512(c7Ptr, c7, cols);
+        }
+
+        for (; i <= mLen - 4; i += 4)
+        {
+            float* a0 = aBase + (nint)(i + 0) * lda;
+            float* a1 = a0 + lda;
+            float* a2 = a1 + lda;
+            float* a3 = a2 + lda;
+
+            float* c0Ptr = cBase + (nint)(i + 0) * ldc;
+            float* c1Ptr = c0Ptr + ldc;
+            float* c2Ptr = c1Ptr + ldc;
+            float* c3Ptr = c2Ptr + ldc;
+
+            Vector512<float> c0 = loadC ? LoadPartial512(c0Ptr, cols) + vBias : vBias;
+            Vector512<float> c1 = loadC ? LoadPartial512(c1Ptr, cols) + vBias : vBias;
+            Vector512<float> c2 = loadC ? LoadPartial512(c2Ptr, cols) + vBias : vBias;
+            Vector512<float> c3 = loadC ? LoadPartial512(c3Ptr, cols) + vBias : vBias;
+
+            float* pB = bPanel;
+            for (int p = 0; p < kLen; p++)
+            {
+                var vb = Vector512.Load(pB);
+                c0 = Vector512.FusedMultiplyAdd(Vector512.Create(a0[p]), vb, c0);
+                c1 = Vector512.FusedMultiplyAdd(Vector512.Create(a1[p]), vb, c1);
+                c2 = Vector512.FusedMultiplyAdd(Vector512.Create(a2[p]), vb, c2);
+                c3 = Vector512.FusedMultiplyAdd(Vector512.Create(a3[p]), vb, c3);
+                pB += 16;
+            }
+
+            StorePartial512(c0Ptr, c0, cols);
+            StorePartial512(c1Ptr, c1, cols);
+            StorePartial512(c2Ptr, c2, cols);
+            StorePartial512(c3Ptr, c3, cols);
+        }
+
+        for (; i < mLen; i++)
+        {
+            float* a0 = aBase + (nint)i * lda;
+            float* c0Ptr = cBase + (nint)i * ldc;
+            Vector512<float> c0 = loadC ? LoadPartial512(c0Ptr, cols) + vBias : vBias;
+
+            float* pB = bPanel;
+            for (int p = 0; p < kLen; p++)
+            {
+                c0 = Vector512.FusedMultiplyAdd(Vector512.Create(a0[p]), Vector512.Load(pB), c0);
+                pB += 16;
+            }
+
+            StorePartial512(c0Ptr, c0, cols);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector512<float> LoadPartial512(float* ptr, int cols)
+    {
+        if (cols == 16) return Vector512.Load(ptr);
+        float* tmp = stackalloc float[16];
+        for (int r = 0; r < cols; r++) tmp[r] = ptr[r];
+        for (int r = cols; r < 16; r++) tmp[r] = 0f;
+        return Vector512.Load(tmp);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StorePartial512(float* ptr, Vector512<float> v, int cols)
+    {
+        if (cols == 16)
+        {
+            v.Store(ptr);
+            return;
+        }
+        float* tmp = stackalloc float[16];
+        v.Store(tmp);
+        for (int r = 0; r < cols; r++) ptr[r] = tmp[r];
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void ExecuteMicroPanels256(
+        float* aBase,
+        float* bPanel,
+        float* cBase,
+        float* biasCol,
+        int mLen,
+        int kLen,
+        int cols,
+        int lda,
+        int ldc,
+        bool loadC)
+    {
+        Vector256<float> vBias = Vector256<float>.Zero;
+        if (biasCol != null)
+        {
+            if (cols == 8)
+            {
+                vBias = Vector256.Load(biasCol);
+            }
+            else
+            {
+                float* tmp = stackalloc float[8];
+                for (int r = 0; r < cols; r++) tmp[r] = biasCol[r];
+                for (int r = cols; r < 8; r++) tmp[r] = 0f;
+                vBias = Vector256.Load(tmp);
+            }
+        }
+
+        int i = 0;
+        for (; i <= mLen - 8; i += 8)
+        {
+            float* a0 = aBase + (nint)(i + 0) * lda;
+            float* a1 = a0 + lda;
+            float* a2 = a1 + lda;
+            float* a3 = a2 + lda;
+            float* a4 = a3 + lda;
+            float* a5 = a4 + lda;
+            float* a6 = a5 + lda;
+            float* a7 = a6 + lda;
+
+            float* c0Ptr = cBase + (nint)(i + 0) * ldc;
+            float* c1Ptr = c0Ptr + ldc;
+            float* c2Ptr = c1Ptr + ldc;
+            float* c3Ptr = c2Ptr + ldc;
+            float* c4Ptr = c3Ptr + ldc;
+            float* c5Ptr = c4Ptr + ldc;
+            float* c6Ptr = c5Ptr + ldc;
+            float* c7Ptr = c6Ptr + ldc;
+
+            Vector256<float> c0, c1, c2, c3, c4, c5, c6, c7;
+            if (loadC)
+            {
+                c0 = LoadPartial256(c0Ptr, cols) + vBias;
+                c1 = LoadPartial256(c1Ptr, cols) + vBias;
+                c2 = LoadPartial256(c2Ptr, cols) + vBias;
+                c3 = LoadPartial256(c3Ptr, cols) + vBias;
+                c4 = LoadPartial256(c4Ptr, cols) + vBias;
+                c5 = LoadPartial256(c5Ptr, cols) + vBias;
+                c6 = LoadPartial256(c6Ptr, cols) + vBias;
+                c7 = LoadPartial256(c7Ptr, cols) + vBias;
+            }
+            else
+            {
+                c0 = vBias; c1 = vBias; c2 = vBias; c3 = vBias;
+                c4 = vBias; c5 = vBias; c6 = vBias; c7 = vBias;
+            }
+
+            float* pB = bPanel;
+            for (int p = 0; p < kLen; p++)
+            {
+                var vb = Vector256.Load(pB);
+                c0 = Vector256.FusedMultiplyAdd(Vector256.Create(a0[p]), vb, c0);
+                c1 = Vector256.FusedMultiplyAdd(Vector256.Create(a1[p]), vb, c1);
+                c2 = Vector256.FusedMultiplyAdd(Vector256.Create(a2[p]), vb, c2);
+                c3 = Vector256.FusedMultiplyAdd(Vector256.Create(a3[p]), vb, c3);
+                c4 = Vector256.FusedMultiplyAdd(Vector256.Create(a4[p]), vb, c4);
+                c5 = Vector256.FusedMultiplyAdd(Vector256.Create(a5[p]), vb, c5);
+                c6 = Vector256.FusedMultiplyAdd(Vector256.Create(a6[p]), vb, c6);
+                c7 = Vector256.FusedMultiplyAdd(Vector256.Create(a7[p]), vb, c7);
+                pB += 8;
+            }
+
+            StorePartial256(c0Ptr, c0, cols);
+            StorePartial256(c1Ptr, c1, cols);
+            StorePartial256(c2Ptr, c2, cols);
+            StorePartial256(c3Ptr, c3, cols);
+            StorePartial256(c4Ptr, c4, cols);
+            StorePartial256(c5Ptr, c5, cols);
+            StorePartial256(c6Ptr, c6, cols);
+            StorePartial256(c7Ptr, c7, cols);
+        }
+
+        for (; i < mLen; i++)
+        {
+            float* a0 = aBase + (nint)i * lda;
+            float* c0Ptr = cBase + (nint)i * ldc;
+            Vector256<float> c0 = loadC ? LoadPartial256(c0Ptr, cols) + vBias : vBias;
+
+            float* pB = bPanel;
+            for (int p = 0; p < kLen; p++)
+            {
+                c0 = Vector256.FusedMultiplyAdd(Vector256.Create(a0[p]), Vector256.Load(pB), c0);
+                pB += 8;
+            }
+
+            StorePartial256(c0Ptr, c0, cols);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<float> LoadPartial256(float* ptr, int cols)
+    {
+        if (cols == 8) return Vector256.Load(ptr);
+        float* tmp = stackalloc float[8];
+        for (int r = 0; r < cols; r++) tmp[r] = ptr[r];
+        for (int r = cols; r < 8; r++) tmp[r] = 0f;
+        return Vector256.Load(tmp);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StorePartial256(float* ptr, Vector256<float> v, int cols)
+    {
+        if (cols == 8)
+        {
+            v.Store(ptr);
+            return;
+        }
+        float* tmp = stackalloc float[8];
+        v.Store(tmp);
+        for (int r = 0; r < cols; r++) ptr[r] = tmp[r];
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void ExecuteMicroPanels128(
+        float* aBase,
+        float* bPanel,
+        float* cBase,
+        float* biasCol,
+        int mLen,
+        int kLen,
+        int cols,
+        int lda,
+        int ldc,
+        bool loadC)
+    {
+        Vector128<float> vBias = Vector128<float>.Zero;
+        if (biasCol != null)
+        {
+            if (cols == 4)
+            {
+                vBias = Vector128.Load(biasCol);
+            }
+            else
+            {
+                float* tmp = stackalloc float[4];
+                for (int r = 0; r < cols; r++) tmp[r] = biasCol[r];
+                for (int r = cols; r < 4; r++) tmp[r] = 0f;
+                vBias = Vector128.Load(tmp);
+            }
+        }
+
+        int i = 0;
+        for (; i <= mLen - 4; i += 4)
+        {
+            float* a0 = aBase + (nint)(i + 0) * lda;
+            float* a1 = a0 + lda;
+            float* a2 = a1 + lda;
+            float* a3 = a2 + lda;
+
+            float* c0Ptr = cBase + (nint)(i + 0) * ldc;
+            float* c1Ptr = c0Ptr + ldc;
+            float* c2Ptr = c1Ptr + ldc;
+            float* c3Ptr = c2Ptr + ldc;
+
+            Vector128<float> c0 = loadC ? LoadPartial128(c0Ptr, cols) + vBias : vBias;
+            Vector128<float> c1 = loadC ? LoadPartial128(c1Ptr, cols) + vBias : vBias;
+            Vector128<float> c2 = loadC ? LoadPartial128(c2Ptr, cols) + vBias : vBias;
+            Vector128<float> c3 = loadC ? LoadPartial128(c3Ptr, cols) + vBias : vBias;
+
+            float* pB = bPanel;
+            for (int p = 0; p < kLen; p++)
+            {
+                var vb = Vector128.Load(pB);
+                c0 = Vector128.FusedMultiplyAdd(Vector128.Create(a0[p]), vb, c0);
+                c1 = Vector128.FusedMultiplyAdd(Vector128.Create(a1[p]), vb, c1);
+                c2 = Vector128.FusedMultiplyAdd(Vector128.Create(a2[p]), vb, c2);
+                c3 = Vector128.FusedMultiplyAdd(Vector128.Create(a3[p]), vb, c3);
+                pB += 4;
+            }
+
+            StorePartial128(c0Ptr, c0, cols);
+            StorePartial128(c1Ptr, c1, cols);
+            StorePartial128(c2Ptr, c2, cols);
+            StorePartial128(c3Ptr, c3, cols);
+        }
+
+        for (; i < mLen; i++)
+        {
+            float* a0 = aBase + (nint)i * lda;
+            float* c0Ptr = cBase + (nint)i * ldc;
+            Vector128<float> c0 = loadC ? LoadPartial128(c0Ptr, cols) + vBias : vBias;
+
+            float* pB = bPanel;
+            for (int p = 0; p < kLen; p++)
+            {
+                c0 = Vector128.FusedMultiplyAdd(Vector128.Create(a0[p]), Vector128.Load(pB), c0);
+                pB += 4;
+            }
+
+            StorePartial128(c0Ptr, c0, cols);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<float> LoadPartial128(float* ptr, int cols)
+    {
+        if (cols == 4) return Vector128.Load(ptr);
+        float* tmp = stackalloc float[4];
+        for (int r = 0; r < cols; r++) tmp[r] = ptr[r];
+        for (int r = cols; r < 4; r++) tmp[r] = 0f;
+        return Vector128.Load(tmp);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StorePartial128(float* ptr, Vector128<float> v, int cols)
+    {
+        if (cols == 4)
+        {
+            v.Store(ptr);
+            return;
+        }
+        float* tmp = stackalloc float[4];
+        v.Store(tmp);
+        for (int r = 0; r < cols; r++) ptr[r] = tmp[r];
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void ExecuteMicroPanelsScalar(
+        float* aBase,
+        float* bPanel,
+        float* cBase,
+        float* biasCol,
+        int mLen,
+        int kLen,
+        int cols,
+        int lda,
+        int ldc,
+        bool loadC,
+        int nr)
+    {
+        for (int i = 0; i < mLen; i++)
+        {
+            float* aRow = aBase + (nint)i * lda;
+            float* cRow = cBase + (nint)i * ldc;
+            for (int r = 0; r < cols; r++)
+            {
+                float acc = (loadC ? cRow[r] : 0f) + (biasCol != null ? biasCol[r] : 0f);
+                for (int p = 0; p < kLen; p++)
+                {
+                    acc += aRow[p] * bPanel[(nint)p * nr + r];
+                }
+                cRow[r] = acc;
+            }
+        }
+    }
+
 }

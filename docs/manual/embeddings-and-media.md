@@ -11,15 +11,18 @@ using Glacier.Inference.Embedding;
 using Glacier.Inference.Gguf;
 
 using var model = EmbeddingGemma2Model.Load("models/embeddinggemma-2-Q8_0.gguf", new EmbeddingGemma2Options());
-float[] textEmbedding = model.Embed("Semantic search query");
+float[] textEmbedding = model.Embed("Semantic search query", dimensions: 768); // Matryoshka: 768, 512, 256, 128
 
-// Attach multimodal projector weights for image or audio inputs
+// Attach multimodal projector weights for image, video, or 16 kHz mono audio inputs
 model.AttachMultimodalProjector("models/mmproj-embeddinggemma-2-Q8_0.gguf");
-// model.EmbedImage(rgbBytes, width, height);
+float[] imageEmbedding = model.EmbedImage(rgbBytes, width, height);
+float[] videoEmbedding = model.EmbedVideo(framesRgb, width, height);
+float[] audioEmbedding = model.EmbedAudio(pcm16kSamples);
 ```
 
 - Check GGUF compatibility with `EmbeddingGemma2Model.IsSupported(gguf)`.
-- Choose CPU/Vulkan target via `EmbeddingDevice` and preprocessing helpers `Gemma4AudioPreprocessor` (16 kHz audio) and `Gemma4ImagePreprocessor` (RGB frames) along with `ForwardHidden` and span-writing `Embed(text, Span<float>)` overloads.
+- Choose the target backend via `EmbeddingDevice` (`Auto`, `Cpu`, `D3D12`, `Vulkan`) and inspect raw states or avoid allocations via `ForwardHidden` and span-writing `Embed(text, Span<float>)`.
+- In `v1.15.0`, `Gemma4ImagePreprocessor`, `Gemma4VisionTower`, `Gemma4AudioPreprocessor`, and `Gemma4AudioTower` execute with portable `Vector512`/`Vector256`/`Vector128` SIMD and cache-blocked `QuantKernels.SgemmNT` across both `net10.0` and `net10.0-android` (`7.77x` faster audio subsampling, `4.02x` faster 16 kHz Log-Mel extraction, `1.78x` faster bicubic resize, and `0.999942` vision / `0.988144` audio cosine parity against Hugging Face golden vectors).
 
 ## 2. Image Generation (`glacier-ai image`, FLUX.1 DiT + VAE)
 

@@ -167,6 +167,18 @@ Measured on **EVO-X1 (Fedora Linux 45, Radeon 890M `gfx1150`, Mesa RADV `STRIX1`
 - **Why `Glacier.Strix` keeps Vulkan 1.4 RADV on Linux APUs:** On identical EVO-X1 hardware, Vulkan 1.4 RADV beats ROCm HIP by **`1.57x`** on single-token decode (`1.268` vs `1.993 ms/tok`) and **`2.26x`** on `L=64` prefill (`4.275` vs `9.647 ms`).
 - **Where AMD HIP excels:** HIP cuts cold kernel load **`30.2x`** on Linux (`45.0` vs `1,358.3 ms`), speeds D2D verification/prefix restore **`9.7x–10.4x`** (`0.015–0.018 ms` vs `0.156–0.175 ms`; `L=256` prefix restore `0.344 ms` on Linux / `0.346 ms` on Windows), avoids the Windows AMDVLK LLPC pipeline crash on `qmatmat_wmma_q8`, runs CDNA (`gfx90a`/`gfx942`) GPUs, and shares `NativeGpuDriver` with `Glacier.Tune`.
 
+### Cache-Blocked FP32 `SgemmNT` & `Gemma 4` Multimodal SIMD (`v1.15.0`, Machine B)
+
+Measured on Machine B (`AMD Ryzen AI 9 HX 370`, 12C/24T AVX-512, `.NET 10.0.15`) using `SgemmNtTests` (`256x512x512`, 20 iterations) and `Gemma4MultimodalSimdTests` against real local `mmproj-embeddinggemma-2-Q8_0.gguf` weights:
+
+| Kernel / Path | Workload | Before (Scalar) | After (`v1.15.0` SIMD + `SgemmNT`) | Speedup & Numerical Parity |
+| :--- | :--- | :---: | :---: | :--- |
+| **`QuantKernels.SgemmNT`** | `256x512x512` FP32 `A * B^T + bias` (`0 B` alloc) | — | **`155.1–178.8 GFLOPS`** | `maxAbsErr <= 1e-4` across odd/blocked shapes (`14/14` tests) |
+| **`Gemma4AudioTower.Subsample`** | `199 frames -> 50 tokens` (`mmproj` Q8_0) | `39.83 ms` | **`5.13 ms`** | **`7.77x`**, `Cos = 1.00000000`, `MaxErr = 1.526e-5` (live E2E `419 ms`, HF golden **`0.988144`**) |
+| **`Gemma4AudioPreprocessor.ExtractLogMel`** | `5 s` (`499` frames @ `16 kHz`) | `3.55 ms` | **`0.88 ms`** | **`4.02x`**, `Cos = 1.00000000`, `MaxLinearMelErr = 2.670e-5` |
+| **`Gemma4ImagePreprocessor.ResizeBicubic`** | `1024x768 -> 768x576` RGB8 | `6.83 ms` | **`3.84 ms`** | **`1.78x`**, `Cos = 1.00000000`, `MaxByteDiff = 1` |
+| **`Gemma4VisionTower.Encode`** | `48x48` (`2,304` patches, `mmproj` Q8_0) | Reference scalar | `SgemmNT` + axial 2-D RoPE + tiled attn | `PatchCos = 1.00000000`, `MaxPatchErr = 3.052e-5`, live E2E HF golden **`0.999942`** |
+
 ---
 
 ## 2. Real-World GPU Suite & Reproducibility Parameters (Nov 2026)
