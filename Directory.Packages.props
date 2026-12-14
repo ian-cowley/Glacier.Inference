@@ -14,10 +14,10 @@
     <PackageVersion Include="Glacier.Media" Version="1.2.0" />
     <PackageVersion Include="Glacier.MemEx" Version="1.6.1" />
     <PackageVersion Include="Glacier.Serve" Version="1.11.0" />
-    <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.8.1" />
-    <PackageVersion Include="Vortice.D3DCompiler" Version="3.8.3" />
-    <PackageVersion Include="Vortice.Direct3D12" Version="3.8.3" />
+    <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+    <PackageVersion Include="Vortice.D3DCompiler" Version="3.9.0" />
+    <PackageVersion Include="Vortice.Direct3D12" Version="3.9.0" />
     <PackageVersion Include="xunit" Version="2.9.3" />
-    <PackageVersion Include="xunit.runner.visualstudio" Version="3.1.5" />
+    <PackageVersion Include="xunit.runner.visualstudio" Version="4.0.2" />
   </ItemGroup>
 </Project>
