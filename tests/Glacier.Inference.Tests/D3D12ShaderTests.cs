@@ -1121,8 +1121,8 @@ public class D3D12ShaderTests
     public void D3D12_Qwen2_ForwardPass_Matches_CPU()
     {
         if (!OperatingSystem.IsWindows()) return;
-        string modelPath = @"C:\Users\spuri\.ollama\models\blobs\sha256-183715c435899236895da3869489cc30ac241476b4971a20285b1a462818a5b4";
-        if (!File.Exists(modelPath)) return;
+        string? modelPath = Environment.GetEnvironmentVariable("GLACIER_TEST_QWEN2_GGUF");
+        if (string.IsNullOrWhiteSpace(modelPath) || !File.Exists(modelPath)) return;
 
         using var gguf = GgufFile.Open(modelPath);
         var weights = new ModelWeights(gguf);
@@ -1159,8 +1159,8 @@ public class D3D12ShaderTests
     public unsafe void D3D12_Profile_ForwardPass_Timing()
     {
         if (!OperatingSystem.IsWindows()) return;
-        string modelPath = @"C:\Users\spuri\.ollama\models\blobs\sha256-183715c435899236895da3869489cc30ac241476b4971a20285b1a462818a5b4";
-        if (!File.Exists(modelPath)) return;
+        string? modelPath = Environment.GetEnvironmentVariable("GLACIER_TEST_QWEN2_GGUF");
+        if (string.IsNullOrWhiteSpace(modelPath) || !File.Exists(modelPath)) return;
 
         using var gguf = GgufFile.Open(modelPath);
         var weights = new ModelWeights(gguf);
@@ -1199,8 +1199,8 @@ public class D3D12ShaderTests
     public unsafe void D3D12_ForwardBatch_Matches_Sequential()
     {
         if (!OperatingSystem.IsWindows()) return;
-        string modelPath = @"C:\Users\spuri\.ollama\models\blobs\sha256-183715c435899236895da3869489cc30ac241476b4971a20285b1a462818a5b4";
-        if (!File.Exists(modelPath)) return;
+        string? modelPath = Environment.GetEnvironmentVariable("GLACIER_TEST_QWEN2_GGUF");
+        if (string.IsNullOrWhiteSpace(modelPath) || !File.Exists(modelPath)) return;
 
         using var gguf = GgufFile.Open(modelPath);
         var weights = new ModelWeights(gguf);
@@ -1241,8 +1241,8 @@ public class D3D12ShaderTests
     public unsafe void D3D12_BatchedPrefill_NumericalParity_ArgmaxAndTopK()
     {
         if (!OperatingSystem.IsWindows()) return;
-        string modelPath = @"C:\Users\spuri\.ollama\models\blobs\sha256-183715c435899236895da3869489cc30ac241476b4971a20285b1a462818a5b4";
-        if (!File.Exists(modelPath)) return;
+        string? modelPath = Environment.GetEnvironmentVariable("GLACIER_TEST_QWEN2_GGUF");
+        if (string.IsNullOrWhiteSpace(modelPath) || !File.Exists(modelPath)) return;
 
         using var gguf = GgufFile.Open(modelPath);
         var weights = new ModelWeights(gguf);
@@ -1318,8 +1318,8 @@ public class D3D12ShaderTests
     public unsafe void D3D12_Profile_ForwardBatch_Kernels()
     {
         if (!OperatingSystem.IsWindows()) return;
-        string modelPath = @"C:\Users\spuri\.ollama\models\blobs\sha256-183715c435899236895da3869489cc30ac241476b4971a20285b1a462818a5b4";
-        if (!File.Exists(modelPath)) return;
+        string? modelPath = Environment.GetEnvironmentVariable("GLACIER_TEST_QWEN2_GGUF");
+        if (string.IsNullOrWhiteSpace(modelPath) || !File.Exists(modelPath)) return;
 
         using var gguf = GgufFile.Open(modelPath);
         var weights = new ModelWeights(gguf);
@@ -1348,8 +1348,8 @@ public class D3D12ShaderTests
     public void D3D12_InVram_EmbeddingCache_OperatesWithZeroPcieCopies()
     {
         if (!OperatingSystem.IsWindows()) return;
-        string modelPath = @"C:\Users\spuri\.ollama\models\blobs\sha256-183715c435899236895da3869489cc30ac241476b4971a20285b1a462818a5b4";
-        if (!File.Exists(modelPath)) return;
+        string? modelPath = Environment.GetEnvironmentVariable("GLACIER_TEST_QWEN2_GGUF");
+        if (string.IsNullOrWhiteSpace(modelPath) || !File.Exists(modelPath)) return;
 
         using var gguf = GgufFile.Open(modelPath);
         var weights = new ModelWeights(gguf);
