@@ -1,7 +1,17 @@
 # Changelog
 
 All notable changes to Glacier.Inference are recorded here. Versions follow the package version in
-`src/Glacier.Inference/Glacier.Inference.csproj`.
+`src/Glacier.Inference/Glacier.Inference.csproj` (with CLI-only tool releases noted on `Glacier.Inference.Cli`).
+
+## [1.15.1] - 2026-12-14
+
+### Added & Changed (`Glacier.Inference.Cli`)
+- **Unified Multimodal OpenAI Server Wiring (`Program.Serve.cs`):** Added `--tts-model`, `--tts-voices`, `--flux-model`, `--wan-model`, `--embed-model`, `--embed-mmproj`, and `--media-device` flags to `glacier-ai serve`, wiring `Glacier.Serve` `OpenAiMediaService` and `MapOpenAiMediaEndpoints` (`/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/images/generations`, `/v1/videos/generations`, multimodal `/v1/embeddings`, and `/v1/media/capabilities`) in co-hosted LLM + Media mode (both continuous-batching `GlacierServeApp` and ASP.NET Core paths) as well as standalone media-only mode when `-m` is omitted.
+- **Wave 1–3 Media CLI Controls (`Program.Media.cs`):**
+  - `glacier-ai image generate`: exposed `--negative-prompt`, `--cfg`/`--guidance`, `--solver` (`euler|heun|midpoint|dpm++2m|unipc2m`), `--guidance-mode` (`standard|cfg_zero_star|apg`), `--forecaster` (`none|fbcache|teacache|taylorseer`), `--device` (`auto|cuda|hip|cpu`), `--image`/`--init-image` + `--strength` (FLUX SDEdit Img2Img), `--codec` (`png|bmp|qoi`), and `--no-evict`.
+  - `glacier-ai video generate`: exposed `--model`/`-m`, `--vae`, `--t5`, `--negative-prompt`, `--solver`, `--guidance-mode`, `--forecaster`, `--device`, `--last-image` (FLF2V dual-frame anchoring), `--strength`, and `--format` (`apng|gif|avi|mjpeg|y4m|all`).
+  - `glacier-ai video query`: exposed `--compress` (`none|divprune|tome`) and `--keep-ratio` temporal visual token compression flags.
+- **Dependency Alignment:** Aligned `Glacier.Media` (`1.2.0`) and `Glacier.Serve` (`1.11.0`) in `Directory.Packages.props`.
 
 ## [1.15.0] - 2026-12-14
 

@@ -3,11 +3,14 @@ namespace Glacier.Inference.Cli;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
+using Glacier.Media;
 using Glacier.Media.Vision;
 using Glacier.Media.Video;
 using Glacier.Media.Image;
 using Glacier.Media.Image.Gguf;
+using Glacier.Serve.Inference.Http;
 
 public static partial class Program
 {
@@ -219,8 +222,19 @@ public static partial class Program
             string format = "apng";
             int? seed = null;
             string? imagePath = null;
+            string? lastImagePath = null;
+            string? wanModelPath = null;
+            string? wanVaePath = null;
+            string? wanT5Path = null;
+            string? negativePrompt = null;
+            string? solverStr = null;
+            string? guidanceModeStr = null;
+            string? forecasterStr = null;
+            string? deviceStr = null;
             float? duration = null;
             float guidance = 5.0f;
+            float strength = 0.75f;
+            bool evictDiT = true;
 
             for (int i = 2; i < args.Length; i++)
             {
@@ -233,26 +247,29 @@ public static partial class Program
                 else if (args[i] == "--format" && i + 1 < args.Length) format = args[++i].ToLowerInvariant();
                 else if (args[i] == "--seed" && i + 1 < args.Length && int.TryParse(args[++i], out int sd)) seed = sd;
                 else if ((args[i] == "--image" || args[i] == "-i") && i + 1 < args.Length) imagePath = args[++i];
-                else if (args[i] == "--duration" && i + 1 < args.Length && float.TryParse(args[++i], out float dur)) duration = dur;
-                else if (args[i] == "--guidance" && i + 1 < args.Length && float.TryParse(args[++i], out float gd)) guidance = gd;
+                else if (args[i] == "--last-image" && i + 1 < args.Length) lastImagePath = args[++i];
+                else if ((args[i] == "--model" || args[i] == "-m") && i + 1 < args.Length) wanModelPath = args[++i];
+                else if (args[i] == "--vae" && i + 1 < args.Length) wanVaePath = args[++i];
+                else if (args[i] == "--t5" && i + 1 < args.Length) wanT5Path = args[++i];
+                else if (args[i] == "--negative-prompt" && i + 1 < args.Length) negativePrompt = args[++i];
+                else if (args[i] == "--solver" && i + 1 < args.Length) solverStr = args[++i];
+                else if (args[i] == "--guidance-mode" && i + 1 < args.Length) guidanceModeStr = args[++i];
+                else if (args[i] == "--forecaster" && i + 1 < args.Length) forecasterStr = args[++i];
+                else if ((args[i] == "--device" || args[i] == "-d") && i + 1 < args.Length) deviceStr = args[++i];
+                else if (args[i] == "--no-evict") evictDiT = false;
+                else if (args[i] == "--duration" && i + 1 < args.Length && float.TryParse(args[++i], NumberStyles.Float, CultureInfo.InvariantCulture, out float dur)) duration = dur;
+                else if ((args[i] == "--guidance" || args[i] == "--cfg") && i + 1 < args.Length && float.TryParse(args[++i], NumberStyles.Float, CultureInfo.InvariantCulture, out float gd)) guidance = gd;
+                else if (args[i] == "--strength" && i + 1 < args.Length && float.TryParse(args[++i], NumberStyles.Float, CultureInfo.InvariantCulture, out float strVal)) strength = strVal;
                 else if (args[i] == "--motion" && i + 1 < args.Length)
                 {
-                    string mStr = args[++i].ToLowerInvariant();
-                    explicitMotion = mStr switch
-                    {
-                        "pan-left" or "panleft" => CameraMotion.PanLeft,
-                        "pan-right" or "panright" => CameraMotion.PanRight,
-                        "tilt-up" or "tiltup" => CameraMotion.TiltUp,
-                        "tilt-down" or "tiltdown" => CameraMotion.TiltDown,
-                        "zoom-in" or "zoomin" => CameraMotion.ZoomIn,
-                        "zoom-out" or "zoomout" => CameraMotion.ZoomOut,
-                        "orbit" => CameraMotion.Orbit,
-                        "fluid" or "dynamic" => CameraMotion.DynamicFluid,
-                        "static" => CameraMotion.Static,
-                        _ => CameraMotion.PanRight
-                    };
+                    explicitMotion = OpenAiMediaService.ParseCameraMotion(args[++i]);
                 }
             }
+
+            FlowSolverKind solver = OpenAiMediaService.ParseSolver(solverStr, FlowSolverKind.UniPc2M);
+            FlowGuidanceMode guidanceMode = OpenAiMediaService.ParseGuidanceMode(guidanceModeStr, FlowGuidanceMode.CfgZeroStar);
+            MediaDevicePreference devicePref = OpenAiMediaService.ParseDevicePreference(deviceStr);
+            DiTStepForecasterOptions? forecasterOpts = ParseCliForecasterOptions(forecasterStr, DiTForecastPreset.Wan21T2v1_3B, streamCount: guidance > 1.0f ? 2 : 1);
 
             // Dynamically infer camera motion from natural language prompt semantics if not explicitly specified
             CameraMotion motion = explicitMotion ?? VideoGenerationPipeline.InferMotionFromPrompt(prompt, CameraMotion.PanRight);
@@ -268,7 +285,18 @@ public static partial class Program
             {
                 if (outPath.EndsWith(".gif", StringComparison.OrdinalIgnoreCase)) format = "gif";
                 else if (outPath.EndsWith(".avi", StringComparison.OrdinalIgnoreCase)) format = "avi";
+                else if (outPath.EndsWith(".y4m", StringComparison.OrdinalIgnoreCase)) format = "y4m";
             }
+
+            var videoOpts = new VideoGenerationOptions
+            {
+                Solver = solver,
+                GuidanceMode = guidanceMode,
+                Forecaster = forecasterOpts,
+                NegativePrompt = string.IsNullOrWhiteSpace(negativePrompt) ? VideoGenerationOptions.DefaultNegativePrompt : negativePrompt,
+                Strength = Math.Clamp(strength, 0.05f, 1.0f),
+                EvictDiTBeforeVaeDecode = evictDiT
+            };
 
             Console.ForegroundColor = ConsoleColor.Cyan;
             Console.WriteLine("==========================================================================");
@@ -278,24 +306,35 @@ public static partial class Program
             Console.ResetColor();
             Console.WriteLine();
             Console.WriteLine($"Prompt: \"{prompt}\"");
-            if (!string.IsNullOrEmpty(imagePath)) Console.WriteLine($"Reference Image: {imagePath}");
+            if (!string.IsNullOrEmpty(imagePath)) Console.WriteLine($"First Frame Image: {imagePath}");
+            if (!string.IsNullOrEmpty(lastImagePath)) Console.WriteLine($"Last Frame Image:  {lastImagePath}");
             float totalDurationSec = (float)frames / fps;
             Console.WriteLine($"Resolution: {width}x{height} | Duration: {totalDurationSec:F1}s ({frames} frames @ {fps} FPS)");
-            Console.WriteLine($"Camera Motion: {motion} | Format: {format.ToUpperInvariant()}");
-            Console.WriteLine($"Flow Steps: {steps} | Guidance: {guidance:F1} | ODE: Rectified Flow Euler Solver");
+            Console.WriteLine($"Camera Motion: {motion} | Format: {format.ToUpperInvariant()} | Device: {devicePref}");
+            Console.WriteLine($"Flow Steps: {steps} | Guidance: {guidance:F1} ({guidanceMode}) | Solver: {solver} | Forecaster: {forecasterOpts?.Mode.ToString() ?? "Disabled"}");
             Console.WriteLine();
 
             VideoGenerationResult result;
-            using var pipeline = new VideoGenerationPipeline();
-            if (!string.IsNullOrEmpty(imagePath) && File.Exists(imagePath))
+            using var pipeline = new VideoGenerationPipeline(modelPath: wanModelPath, t5Path: wanT5Path, vaePath: wanVaePath);
+            if (!string.IsNullOrEmpty(imagePath) && File.Exists(imagePath) &&
+                !string.IsNullOrEmpty(lastImagePath) && File.Exists(lastImagePath))
             {
-                Console.WriteLine($"Animating reference image: {imagePath} with camera motion {motion}...");
+                Console.WriteLine($"Generating FLF2V transition from '{imagePath}' -> '{lastImagePath}' (strength={videoOpts.Strength:F2})...");
+                var (rgbFirst, w1, h1) = ImageDecoder.Load(imagePath);
+                var (rgbLast, w2, h2) = ImageDecoder.Load(lastImagePath);
+                result = pipeline.GenerateFromFirstLastFrames(
+                    rgbFirst, w1, h1, rgbLast, w2, h2,
+                    prompt, width, height, frames, fps, steps, motion, seed, guidance, videoOpts);
+            }
+            else if (!string.IsNullOrEmpty(imagePath) && File.Exists(imagePath))
+            {
+                Console.WriteLine($"Animating reference image: {imagePath} with camera motion {motion} (strength={videoOpts.Strength:F2})...");
                 var (rgb, srcW, srcH) = ImageDecoder.Load(imagePath);
-                result = pipeline.GenerateFromImage(rgb, srcW, srcH, prompt, width, height, frames, fps, steps, motion, seed);
+                result = pipeline.GenerateFromImage(rgb, srcW, srcH, prompt, width, height, frames, fps, steps, motion, seed, guidance, videoOpts);
             }
             else
             {
-                result = pipeline.Generate(prompt, width, height, frames, fps, steps, motion, seed, guidance);
+                result = pipeline.Generate(prompt, width, height, frames, fps, steps, motion, seed, guidance, videoOpts);
             }
 
             if (format == "all")
@@ -305,10 +344,12 @@ public static partial class Program
                 string apngFile = string.IsNullOrEmpty(dir) ? $"{baseName}.apng" : Path.Combine(dir, $"{baseName}.apng");
                 string gifFile = string.IsNullOrEmpty(dir) ? $"{baseName}.gif" : Path.Combine(dir, $"{baseName}.gif");
                 string aviFile = string.IsNullOrEmpty(dir) ? $"{baseName}.avi" : Path.Combine(dir, $"{baseName}.avi");
+                string y4mFile = string.IsNullOrEmpty(dir) ? $"{baseName}.y4m" : Path.Combine(dir, $"{baseName}.y4m");
 
-                result.SaveApng(apngFile);
-                result.SaveGif(gifFile);
-                result.SaveAvi(aviFile);
+                ApngWriter.SaveApng(apngFile, result.Frames, result.Width, result.Height, result.Fps, adaptiveFiltering: true);
+                GifWriter.SaveGif(gifFile, result.Frames, result.Width, result.Height, result.Fps, GifEncodingOptions.HighCompression);
+                AviWriter.SaveMjpegAvi(aviFile, result.Frames, result.Width, result.Height, result.Fps);
+                Y4mWriter.SaveY4m(y4mFile, result.Frames, result.Width, result.Height, result.Fps);
 
                 int totalF = result.Frames.Count;
                 int[] sampleIndices = [0, totalF / 4, totalF / 2, 3 * totalF / 4, totalF - 1];
@@ -325,6 +366,28 @@ public static partial class Program
                 Console.WriteLine($"[Exported APNG] -> {apngFile} ({new FileInfo(apngFile).Length / 1024} KB)");
                 Console.WriteLine($"[Exported GIF]  -> {gifFile} ({new FileInfo(gifFile).Length / 1024} KB)");
                 Console.WriteLine($"[Exported AVI]  -> {aviFile} ({new FileInfo(aviFile).Length / 1024} KB)");
+                Console.WriteLine($"[Exported Y4M]  -> {y4mFile} ({new FileInfo(y4mFile).Length / 1024} KB)");
+                Console.ResetColor();
+            }
+            else if (format == "y4m")
+            {
+                Y4mWriter.SaveY4m(outPath, result.Frames, result.Width, result.Height, result.Fps);
+                Console.ForegroundColor = ConsoleColor.Green;
+                Console.WriteLine($"[Exported Y4M] -> {outPath} ({new FileInfo(outPath).Length / 1024} KB)");
+                Console.ResetColor();
+            }
+            else if (format is "mjpeg" or "mjpeg-avi")
+            {
+                AviWriter.SaveMjpegAvi(outPath, result.Frames, result.Width, result.Height, result.Fps);
+                Console.ForegroundColor = ConsoleColor.Green;
+                Console.WriteLine($"[Exported MJPEG AVI] -> {outPath} ({new FileInfo(outPath).Length / 1024} KB)");
+                Console.ResetColor();
+            }
+            else if (format == "gif")
+            {
+                GifWriter.SaveGif(outPath, result.Frames, result.Width, result.Height, result.Fps, GifEncodingOptions.HighCompression);
+                Console.ForegroundColor = ConsoleColor.Green;
+                Console.WriteLine($"[Exported GIF] -> {outPath} ({new FileInfo(outPath).Length / 1024} KB)");
                 Console.ResetColor();
             }
             else
@@ -430,6 +493,24 @@ public static partial class Program
 
             string dir = args[1];
             string prompt = args[2];
+            TemporalTokenCompressionMode compressMode = TemporalTokenCompressionMode.None;
+            float keepRatio = 0.25f;
+            for (int i = 3; i < args.Length; i++)
+            {
+                if (args[i] == "--compress" && i + 1 < args.Length)
+                {
+                    compressMode = args[++i].ToLowerInvariant() switch
+                    {
+                        "divprune" => TemporalTokenCompressionMode.DivPrune,
+                        "tome" => TemporalTokenCompressionMode.ToMe,
+                        _ => TemporalTokenCompressionMode.None
+                    };
+                }
+                else if (args[i] == "--keep-ratio" && i + 1 < args.Length && float.TryParse(args[++i], NumberStyles.Float, CultureInfo.InvariantCulture, out float kr))
+                {
+                    keepRatio = Math.Clamp(kr, 0.05f, 1.0f);
+                }
+            }
 
             if (!Directory.Exists(dir))
             {
@@ -449,6 +530,11 @@ public static partial class Program
 
 #pragma warning disable GLACIER_EXP001
             using var video = new VideoPipeline();
+            if (compressMode != TemporalTokenCompressionMode.None)
+            {
+                CompressedVideoTokens compressed = video.ProcessVideoCompressed(frames, 448, 448, targetKeyframes: 4, compressionMode: compressMode, keepRatio: keepRatio);
+                Console.WriteLine($"[Temporal Compression: {compressMode}] {compressed.OriginalTokenCount} -> {compressed.CompressedTokenCount} visual tokens ({compressed.RetentionRatio * 100:F1}% retained).");
+            }
             string answer = video.Query(frames, 448, 448, prompt, 4);
 #pragma warning restore GLACIER_EXP001
 
@@ -462,9 +548,18 @@ public static partial class Program
         return 1;
     }
 
-    private static void SaveImage(string path, byte[] rgbPixels, int width, int height)
+    private static void SaveImage(string path, byte[] rgbPixels, int width, int height, string? codec = null)
     {
-        if (path.EndsWith(".bmp", StringComparison.OrdinalIgnoreCase))
+        string resolved = !string.IsNullOrWhiteSpace(codec)
+            ? codec.Trim().ToLowerInvariant()
+            : Path.GetExtension(path).TrimStart('.').ToLowerInvariant();
+
+        if (resolved == "qoi")
+        {
+            byte[] qoiBytes = QoiCodec.Encode(rgbPixels, width, height, channels: 3);
+            File.WriteAllBytes(path, qoiBytes);
+        }
+        else if (resolved == "bmp")
         {
             BmpWriter.SaveBmp24(path, rgbPixels, width, height);
         }
@@ -473,6 +568,40 @@ public static partial class Program
             // Default to W3C-standard 24-bit PNG
             PngWriter.SavePng24(path, rgbPixels, width, height);
         }
+    }
+
+    private static DiTStepForecasterOptions? ParseCliForecasterOptions(string? modeStr, DiTForecastPreset preset, int streamCount)
+    {
+        if (string.IsNullOrWhiteSpace(modeStr)) return null;
+        string m = modeStr.Trim().ToLowerInvariant().Replace("-", "", StringComparison.Ordinal).Replace("_", "", StringComparison.Ordinal);
+        return m switch
+        {
+            "none" or "off" or "disabled" => null,
+            "fbcache" or "firstblockcache" => new DiTStepForecasterOptions
+            {
+                Mode = DiTForecastMode.FirstBlockCache,
+                Preset = preset,
+                Threshold = 0.08f,
+                StreamCount = streamCount
+            },
+            "teacache" => new DiTStepForecasterOptions
+            {
+                Mode = DiTForecastMode.TeaCache,
+                Preset = preset,
+                Threshold = preset.DefaultThreshold,
+                StreamCount = streamCount
+            },
+            "taylorseer" or "taylor" => new DiTStepForecasterOptions
+            {
+                Mode = DiTForecastMode.TaylorSeer,
+                Preset = preset,
+                TaylorOrder = 2,
+                TaylorInterval = 3,
+                WarmupSteps = 3,
+                StreamCount = streamCount
+            },
+            _ => throw new ArgumentException($"Unknown forecaster mode '{modeStr}'. Valid: none, fbcache, teacache, taylorseer.")
+        };
     }
 
     private static int RunImage(string[] args)
@@ -571,10 +700,20 @@ public static partial class Program
             string? vaePath = null;
             string? clipPath = null;
             string? t5Path = null;
+            string? negativePrompt = null;
+            string? solverStr = null;
+            string? guidanceModeStr = null;
+            string? forecasterStr = null;
+            string? deviceStr = null;
+            string? codecStr = null;
+            string? initImagePath = null;
             int? steps = null;
             int? width = null;
             int? height = null;
             int? seed = null;
+            float guidanceScale = 3.5f;
+            float strength = 0.75f;
+            bool evictDiT = true;
 
             for (int i = 2; i < args.Length; i++)
             {
@@ -583,11 +722,29 @@ public static partial class Program
                 else if (args[i] is "--vae" && i + 1 < args.Length) vaePath = args[++i];
                 else if (args[i] is "--clip" && i + 1 < args.Length) clipPath = args[++i];
                 else if (args[i] is "--t5" && i + 1 < args.Length) t5Path = args[++i];
+                else if (args[i] == "--negative-prompt" && i + 1 < args.Length) negativePrompt = args[++i];
+                else if (args[i] == "--solver" && i + 1 < args.Length) solverStr = args[++i];
+                else if (args[i] == "--guidance-mode" && i + 1 < args.Length) guidanceModeStr = args[++i];
+                else if (args[i] == "--forecaster" && i + 1 < args.Length) forecasterStr = args[++i];
+                else if ((args[i] == "--device" || args[i] == "-d") && i + 1 < args.Length) deviceStr = args[++i];
+                else if (args[i] == "--codec" && i + 1 < args.Length) codecStr = args[++i];
+                else if ((args[i] == "--image" || args[i] == "--init-image" || args[i] == "-i") && i + 1 < args.Length) initImagePath = args[++i];
+                else if (args[i] == "--no-evict") evictDiT = false;
                 else if (args[i] is "--steps" or "-s" && i + 1 < args.Length && int.TryParse(args[++i], out var st)) steps = st;
                 else if (args[i] is "--width" or "-w" && i + 1 < args.Length && int.TryParse(args[++i], out var w)) width = w;
                 else if (args[i] is "--height" or "-h" && i + 1 < args.Length && int.TryParse(args[++i], out var h)) height = h;
                 else if (args[i] is "--seed" && i + 1 < args.Length && int.TryParse(args[++i], out var sd)) seed = sd;
+                else if ((args[i] == "--cfg" || args[i] == "--guidance") && i + 1 < args.Length && float.TryParse(args[++i], NumberStyles.Float, CultureInfo.InvariantCulture, out var cfgVal)) guidanceScale = cfgVal;
+                else if (args[i] == "--strength" && i + 1 < args.Length && float.TryParse(args[++i], NumberStyles.Float, CultureInfo.InvariantCulture, out var strVal)) strength = strVal;
             }
+
+            FlowSolverKind solver = OpenAiMediaService.ParseSolver(solverStr, FlowSolverKind.Euler);
+            FlowGuidanceMode guidanceMode = OpenAiMediaService.ParseGuidanceMode(guidanceModeStr, FlowGuidanceMode.StandardCfg);
+            MediaDevicePreference devicePref = OpenAiMediaService.ParseDevicePreference(deviceStr);
+            DiTStepForecasterOptions? forecasterOpts = ParseCliForecasterOptions(
+                forecasterStr,
+                DiTForecastPreset.Flux1,
+                streamCount: negativePrompt != null && guidanceScale > 1.0f ? 2 : 1);
 
             // Auto-detect default model paths if not explicitly provided
             static string FindFile(string filename)
@@ -651,17 +808,48 @@ public static partial class Program
             int outH = height ?? 512;
             int numSteps = steps ?? (model.RecommendedSteps > 0 ? model.RecommendedSteps : 4);
 
-            Console.WriteLine($"   Architecture: {model.DiffusionArch} | Scheduler: {model.RecommendedSchedule} | {outW}x{outH} ({numSteps} steps)");
-            Console.WriteLine($"   VAE Decoder:  {(pipeline.NeuralVae != null ? "Active Neural Flux VAE" : "Missing")}");
+            var fluxOpts = new FluxGenerationOptions
+            {
+                Width = outW,
+                Height = outH,
+                NumSteps = numSteps,
+                GuidanceScale = guidanceScale,
+                Seed = seed,
+                NegativePrompt = negativePrompt,
+                Solver = solver,
+                GuidanceMode = guidanceMode,
+                Forecaster = forecasterOpts,
+                UseDynamicTimeShift = true,
+                EvictDiTBeforeVaeDecode = evictDiT
+            };
+
+            Console.WriteLine($"   Architecture: {model.DiffusionArch} | Solver: {solver} | Guidance: {guidanceScale:F1} ({guidanceMode}) | {outW}x{outH} ({numSteps} steps)");
+            Console.WriteLine($"   VAE Decoder:  {(pipeline.NeuralVae != null ? "Active Neural Flux VAE" : "Missing")} | Device Pref: {devicePref}");
             Console.WriteLine($"   CLIP Encoder: {(!string.IsNullOrEmpty(clipPath) ? "Active CLIP ViT-L/14" : "Missing")}");
-            Console.WriteLine($"   T5 Encoder:   {(pipeline.T5Encoder != null ? "Active T5-XXL GGUF" : "Missing")}");
+            Console.WriteLine($"   T5 Encoder:   {(pipeline.T5Encoder != null ? "Active T5-XXL GGUF" : "Missing")} | Forecaster: {forecasterOpts?.Mode.ToString() ?? "Disabled"}");
             Console.WriteLine($"   Seed:         {(seed.HasValue ? seed.Value.ToString() : "Random")}");
             Console.WriteLine($"   Executing reverse diffusion trajectory on {(pipeline.ActiveBackend == "Cuda" ? "GPU" : "CPU SIMD")}...");
 
-            var res = pipeline.Generate(prompt, width: outW, height: outH, numSteps: numSteps, seed: seed);
-            SaveImage(outPath, res.RgbPixels, res.Width, res.Height);
+            ImageGenerationResult res;
+            if (!string.IsNullOrEmpty(initImagePath) && File.Exists(initImagePath))
+            {
+                var (srcRgb, srcW, srcH) = ImageDecoder.Load(initImagePath);
+                byte[] inputRgb = (srcW == outW && srcH == outH)
+                    ? srcRgb
+                    : ResizeRgbToTarget(srcRgb, srcW, srcH, outW, outH);
+                Console.WriteLine($"   Img2Img Mode: '{initImagePath}' ({srcW}x{srcH} -> {outW}x{outH}, strength={Math.Clamp(strength, 0.05f, 1.0f):F2})");
+                res = pipeline.GenerateImg2Img(prompt, inputRgb, outW, outH, Math.Clamp(strength, 0.05f, 1.0f), fluxOpts);
+            }
+            else
+            {
+                res = pipeline.Generate(prompt, fluxOpts);
+            }
 
-            string outFmt = outPath.EndsWith(".bmp", StringComparison.OrdinalIgnoreCase) ? "BMP" : "PNG";
+            SaveImage(outPath, res.RgbPixels, res.Width, res.Height, codecStr);
+
+            string outFmt = !string.IsNullOrWhiteSpace(codecStr)
+                ? codecStr.Trim().ToUpperInvariant()
+                : (outPath.EndsWith(".qoi", StringComparison.OrdinalIgnoreCase) ? "QOI" : (outPath.EndsWith(".bmp", StringComparison.OrdinalIgnoreCase) ? "BMP" : "PNG"));
             Console.ForegroundColor = ConsoleColor.Green;
             Console.WriteLine($"[Generated] Saved to '{outPath}' ({outFmt}) in {res.ElapsedMilliseconds}ms ({res.PixelsPerSecond:F0} px/s)");
             Console.WriteLine($"Image saved: file:///{Path.GetFullPath(outPath).Replace('\\', '/')}");
@@ -671,5 +859,12 @@ public static partial class Program
 
         Console.Error.WriteLine($"Unknown image command: '{subCmd}'. Use 'glacier-ai image --help' for usage.");
         return 1;
+    }
+
+    private static byte[] ResizeRgbToTarget(byte[] srcRgb, int srcW, int srcH, int dstW, int dstH)
+    {
+        byte[] dst = new byte[checked(dstW * dstH * 3)];
+        MediaKernels.ResizeBicubic(srcRgb, srcW, srcH, channels: 3, dst, dstW, dstH);
+        return dst;
     }
 }

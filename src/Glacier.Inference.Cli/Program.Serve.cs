@@ -21,12 +21,18 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Glacier.Inference.Config;
 using Glacier.Inference.Diagnostics;
+using Glacier.Inference.Embedding;
 using Glacier.Inference.Engine;
 using Glacier.Inference.Gguf;
 using Glacier.Inference.Hardware;
 using Glacier.Inference.Memory;
 using Glacier.Inference.Model;
 using Glacier.Inference.Sampling;
+using Glacier.Media;
+using Glacier.Media.Audio;
+using Glacier.Media.Audio.Kitten;
+using Glacier.Media.Image.Gguf;
+using Glacier.Media.Video;
 using Glacier.Serve.Inference.Batching;
 using Glacier.Serve.Inference.Http;
 using Glacier.Serve.Server;
@@ -78,6 +84,13 @@ public static partial class Program
         double cacheDiskGb = 64.0;
         var loraSpecs = new List<(string Name, string Path)>();
         var seenLoraNames = new HashSet<string>(StringComparer.Ordinal);
+        string? ttsModelPath = null;
+        string? ttsVoicesPath = null;
+        string? fluxModelPath = null;
+        string? wanModelPath = null;
+        string? embedModelPath = null;
+        string? embedMmprojPath = null;
+        string? mediaDeviceStr = null;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -421,6 +434,41 @@ public static partial class Program
                 }
                 cacheDiskGb = gb;
             }
+            else if (TryMatchServeOption(args, ref i, flag, "--tts-model", out string? parsedTtsModel, out bool ttsModelErr))
+            {
+                if (ttsModelErr) return 1;
+                ttsModelPath = parsedTtsModel;
+            }
+            else if (TryMatchServeOption(args, ref i, flag, "--tts-voices", out string? parsedTtsVoices, out bool ttsVoicesErr))
+            {
+                if (ttsVoicesErr) return 1;
+                ttsVoicesPath = parsedTtsVoices;
+            }
+            else if (TryMatchServeOption(args, ref i, flag, "--flux-model", out string? parsedFluxModel, out bool fluxModelErr))
+            {
+                if (fluxModelErr) return 1;
+                fluxModelPath = parsedFluxModel;
+            }
+            else if (TryMatchServeOption(args, ref i, flag, "--wan-model", out string? parsedWanModel, out bool wanModelErr))
+            {
+                if (wanModelErr) return 1;
+                wanModelPath = parsedWanModel;
+            }
+            else if (TryMatchServeOption(args, ref i, flag, "--embed-model", out string? parsedEmbedModel, out bool embedModelErr))
+            {
+                if (embedModelErr) return 1;
+                embedModelPath = parsedEmbedModel;
+            }
+            else if (TryMatchServeOption(args, ref i, flag, "--embed-mmproj", out string? parsedEmbedMmproj, out bool embedMmprojErr))
+            {
+                if (embedMmprojErr) return 1;
+                embedMmprojPath = parsedEmbedMmproj;
+            }
+            else if (TryMatchServeOption(args, ref i, flag, "--media-device", out string? parsedMediaDevice, out bool mediaDeviceErr))
+            {
+                if (mediaDeviceErr) return 1;
+                mediaDeviceStr = parsedMediaDevice;
+            }
             else if (!flag.StartsWith("-", StringComparison.Ordinal) && modelPath == null)
             {
                 modelPath = flag;
@@ -432,6 +480,27 @@ public static partial class Program
                 Console.ResetColor();
                 return 1;
             }
+        }
+
+        bool hasMediaFlags =
+            !string.IsNullOrWhiteSpace(ttsModelPath) ||
+            !string.IsNullOrWhiteSpace(fluxModelPath) ||
+            !string.IsNullOrWhiteSpace(wanModelPath) ||
+            !string.IsNullOrWhiteSpace(embedModelPath);
+
+        if (string.IsNullOrEmpty(modelPath) && hasMediaFlags)
+        {
+            return await RunStandaloneMediaServeAsync(
+                host,
+                port,
+                apiKey,
+                ttsModelPath,
+                ttsVoicesPath,
+                fluxModelPath,
+                wanModelPath,
+                embedModelPath,
+                embedMmprojPath,
+                mediaDeviceStr);
         }
 
         if (string.IsNullOrEmpty(modelPath))
@@ -581,6 +650,14 @@ public static partial class Program
             }
             using var serveApp = serveBuilder.Build();
             serveApp.MapInference(batchEngine, modelName, batchSleepMemory);
+            using OpenAiMediaService? batchMediaService = hasMediaFlags
+                ? CreateCliOpenAiMediaService(ttsModelPath, ttsVoicesPath, fluxModelPath, wanModelPath, embedModelPath, embedMmprojPath, mediaDeviceStr)
+                : null;
+            if (batchMediaService != null)
+            {
+                serveApp.MapOpenAiMediaEndpoints(batchMediaService);
+                PrintMediaServeSummary(batchMediaService);
+            }
 
             using var cts = new CancellationTokenSource();
             Console.CancelKeyPress += (_, e) =>
@@ -662,7 +739,15 @@ public static partial class Program
         if (moeTailSkip > 0)
             Console.WriteLine($"MoE TailSkip: minRank={moeTailSkip}");
 
+        using OpenAiMediaService? pathBMediaService = hasMediaFlags
+            ? CreateCliOpenAiMediaService(ttsModelPath, ttsVoicesPath, fluxModelPath, wanModelPath, embedModelPath, embedMmprojPath, mediaDeviceStr)
+            : null;
         await using var app = CreateServeApp(session, modelPath, apiKey, host, port, defaultMaxThinkTokens, sleepMemory, attachedLoraName, draftBundle.Provider, resolvedDraftTokens, dflashSteps, defaultEnableThinking);
+        if (pathBMediaService != null)
+        {
+            MapAspNetOpenAiMediaEndpoints(app, pathBMediaService);
+            PrintMediaServeSummary(pathBMediaService);
+        }
 
         Console.ForegroundColor = ConsoleColor.Green;
         Console.WriteLine($"\n>>> Glacier.Inference server running on http://{host}:{port}");
@@ -2144,5 +2229,395 @@ public static partial class Program
             "stop" or "length" or "tool_calls" or "content_filter" or "function_call" => trimmed,
             _ => "stop"
         };
+    }
+
+    // =========================================================================
+    // Additive Unified OpenAI Multimodal Serving (Glacier.Serve + Glacier.Media)
+    // =========================================================================
+
+    private static bool TryMatchServeOption(
+        string[] args,
+        ref int index,
+        string flag,
+        string optionName,
+        out string? value,
+        out bool hasError)
+    {
+        value = null;
+        hasError = false;
+        if (flag == optionName)
+        {
+            if (!TryRequireFlagValue(args, ref index, flag, out string val))
+            {
+                hasError = true;
+                return true;
+            }
+            value = val;
+            return true;
+        }
+        string prefix = optionName + "=";
+        if (flag.StartsWith(prefix, StringComparison.Ordinal))
+        {
+            value = flag[prefix.Length..];
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                Console.ForegroundColor = ConsoleColor.Red;
+                Console.Error.WriteLine($"Error: {optionName} requires a non-empty value.");
+                Console.ResetColor();
+                hasError = true;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static async Task<int> RunStandaloneMediaServeAsync(
+        string host,
+        int port,
+        string? apiKey,
+        string? ttsModelPath,
+        string? ttsVoicesPath,
+        string? fluxModelPath,
+        string? wanModelPath,
+        string? embedModelPath,
+        string? embedMmprojPath,
+        string? mediaDeviceStr)
+    {
+        using OpenAiMediaService mediaService = CreateCliOpenAiMediaService(
+            ttsModelPath,
+            ttsVoicesPath,
+            fluxModelPath,
+            wanModelPath,
+            embedModelPath,
+            embedMmprojPath,
+            mediaDeviceStr);
+
+        var serveBuilder = GlacierServeApp.CreateBuilder()
+            .UseHost(host)
+            .UsePort(port);
+        if (!string.IsNullOrEmpty(apiKey))
+        {
+            Console.WriteLine("API Auth:     Enabled (Bearer)");
+            serveBuilder.UseBearerAuth(apiKey);
+        }
+
+        using var serveApp = serveBuilder.Build();
+        serveApp.MapOpenAiMediaEndpoints(mediaService);
+        PrintMediaServeSummary(mediaService);
+
+        using var cts = new CancellationTokenSource();
+        Console.CancelKeyPress += (_, e) =>
+        {
+            e.Cancel = true;
+            cts.Cancel();
+        };
+
+        await serveApp.StartAsync(cts.Token);
+
+        Console.ForegroundColor = ConsoleColor.Green;
+        Console.WriteLine($"\n>>> Glacier.Serve unified multimodal server running on http://{host}:{port}");
+        Console.WriteLine("    Endpoints: /v1/audio/speech, /v1/audio/transcriptions, /v1/images/generations, /v1/videos/generations, /v1/embeddings, /v1/media/capabilities");
+        Console.ResetColor();
+
+        try
+        {
+            await Task.Delay(Timeout.Infinite, cts.Token);
+        }
+        catch (TaskCanceledException)
+        {
+        }
+
+        return 0;
+    }
+
+    private static OpenAiMediaService CreateCliOpenAiMediaService(
+        string? ttsModelPath,
+        string? ttsVoicesPath,
+        string? fluxModelPath,
+        string? wanModelPath,
+        string? embedModelPath,
+        string? embedMmprojPath,
+        string? mediaDeviceStr)
+    {
+        MediaDevicePreference mediaDevice = OpenAiMediaService.ParseDevicePreference(mediaDeviceStr);
+        ISpeechSynthesizer? synthesizer = null;
+        string ttsModelId = "kitten-tts";
+        DiffusionGgufPipeline? imagePipeline = null;
+        string imageModelId = "flux-schnell";
+        VideoGenerationPipeline? videoPipeline = null;
+        string videoModelId = "wan-2.1";
+        EmbeddingGemma2Model? embeddingModel = null;
+        string embedModelId = "embeddinggemma-2";
+
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(ttsModelPath))
+            {
+                string trimmedTts = ttsModelPath.Trim();
+                if (trimmedTts.Equals("procedural", StringComparison.OrdinalIgnoreCase) ||
+                    trimmedTts.Equals("formant", StringComparison.OrdinalIgnoreCase))
+                {
+                    synthesizer = new ProceduralFormantTtsEngine();
+                    ttsModelId = "procedural-formant";
+                }
+                else if (trimmedTts.Equals("kokoro", StringComparison.OrdinalIgnoreCase))
+                {
+                    synthesizer = new KokoroTtsEngine();
+                    ttsModelId = "kokoro-formant";
+                }
+                else
+                {
+                    string resolvedVoices = !string.IsNullOrWhiteSpace(ttsVoicesPath)
+                        ? ttsVoicesPath
+                        : ResolveCompanionFile(trimmedTts, "kitten-voices.safetensors", "voices.safetensors")
+                            ?? throw new FileNotFoundException(
+                                $"TTS voices pack not found alongside '{trimmedTts}'. Pass --tts-voices <path>.");
+                    string? configPath = ResolveCompanionFile(trimmedTts, "config.json");
+                    synthesizer = new KittenTtsEngine(trimmedTts, resolvedVoices, configPath);
+                    ttsModelId = Path.GetFileNameWithoutExtension(trimmedTts);
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(fluxModelPath))
+            {
+                var fluxModel = DiffusionGgufModel.Open(fluxModelPath);
+                try
+                {
+                    imagePipeline = new DiffusionGgufPipeline(fluxModel);
+                    imageModelId = Path.GetFileNameWithoutExtension(fluxModelPath);
+                }
+                catch
+                {
+                    fluxModel.Dispose();
+                    throw;
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(wanModelPath))
+            {
+                videoPipeline = new VideoGenerationPipeline(modelPath: wanModelPath);
+                videoModelId = Path.GetFileNameWithoutExtension(wanModelPath);
+            }
+
+            if (!string.IsNullOrWhiteSpace(embedModelPath))
+            {
+                var embedOpts = new EmbeddingGemma2Options
+                {
+                    Device = mediaDevice == MediaDevicePreference.Cpu ? EmbeddingDevice.Cpu : EmbeddingDevice.Auto
+                };
+                embeddingModel = EmbeddingGemma2Model.Load(embedModelPath, embedOpts);
+                embedModelId = Path.GetFileNameWithoutExtension(embedModelPath);
+                if (!string.IsNullOrWhiteSpace(embedMmprojPath))
+                {
+                    embeddingModel.AttachMultimodalProjector(embedMmprojPath);
+                }
+            }
+
+            return new OpenAiMediaService(new OpenAiMediaServiceOptions
+            {
+                SpeechSynthesizer = synthesizer,
+                TtsModelId = ttsModelId,
+                ImagePipeline = imagePipeline,
+                ImageModelId = imageModelId,
+                VideoPipeline = videoPipeline,
+                VideoModelId = videoModelId,
+                EmbeddingModel = embeddingModel,
+                EmbeddingModelId = embedModelId,
+                PreferredDevice = mediaDevice
+            });
+        }
+        catch
+        {
+            synthesizer?.Dispose();
+            imagePipeline?.Dispose();
+            videoPipeline?.Dispose();
+            embeddingModel?.Dispose();
+            throw;
+        }
+    }
+
+    private static string? ResolveCompanionFile(string primaryPath, params string[] candidateNames)
+    {
+        string? dir = Path.GetDirectoryName(Path.GetFullPath(primaryPath));
+        if (string.IsNullOrEmpty(dir)) return null;
+        foreach (string name in candidateNames)
+        {
+            string candidate = Path.Combine(dir, name);
+            if (File.Exists(candidate))
+                return candidate;
+        }
+        return null;
+    }
+
+    private static void PrintMediaServeSummary(OpenAiMediaService service)
+    {
+        Glacier.Serve.Serialization.MediaCapabilitiesResponse caps = service.GetCapabilities();
+        Console.WriteLine($"Media Topo:   {caps.Topology} (DiT={caps.DitDevice}, VAE={caps.VaeDevice}, Overlap={caps.SupportsConcurrentStageOverlap})");
+        if (caps.Engines.TtsLoaded)
+            Console.WriteLine($"Media TTS:    {caps.Engines.TtsModel} ({caps.Engines.TtsBackend}, {caps.Engines.TtsSampleRate} Hz, neural={caps.Engines.TtsNeural})");
+        if (caps.Engines.SttLoaded)
+            Console.WriteLine($"Media STT:    {caps.Engines.SttModel} ({caps.Engines.SttBackend}, local={caps.Engines.SttLocal})");
+        if (caps.Engines.ImageLoaded)
+            Console.WriteLine($"Media Image:  {caps.Engines.ImageModel} ({caps.Engines.ImageBackend})");
+        if (caps.Engines.VideoLoaded)
+            Console.WriteLine($"Media Video:  {caps.Engines.VideoModel} ({caps.Engines.VideoBackend})");
+        if (caps.Engines.EmbeddingsLoaded)
+            Console.WriteLine($"Media Embed:  {caps.Engines.EmbeddingsModel} ({caps.Engines.EmbeddingsBackend}, {caps.Engines.EmbeddingsDimensions}d, img={caps.Engines.EmbeddingsSupportsImages}, aud={caps.Engines.EmbeddingsSupportsAudio})");
+    }
+
+    private static void MapAspNetOpenAiMediaEndpoints(WebApplication app, OpenAiMediaService service)
+    {
+        app.MapPost("/v1/audio/speech", async (HttpContext ctx) =>
+        {
+            await ExecuteAspNetMediaAsync(ctx, async () =>
+            {
+                Glacier.Serve.Serialization.OpenAiSpeechRequest? req = await ctx.Request.ReadFromJsonAsync(
+                    Glacier.Serve.Serialization.ServeJsonContext.Default.OpenAiSpeechRequest,
+                    ctx.RequestAborted);
+                if (req == null)
+                    throw new ArgumentException("Invalid JSON request body for /v1/audio/speech.");
+
+                MediaBinaryResponse res = await service.SynthesizeSpeechAsync(req, ctx.RequestAborted);
+                await WriteAspNetMediaBinaryAsync(ctx, res);
+            });
+        });
+
+        app.MapPost("/v1/audio/transcriptions", async (HttpContext ctx) =>
+        {
+            await ExecuteAspNetMediaAsync(ctx, async () =>
+            {
+                using var bodyMs = new MemoryStream();
+                await ctx.Request.Body.CopyToAsync(bodyMs, ctx.RequestAborted);
+                byte[] rawBody = bodyMs.ToArray();
+                if (rawBody.Length == 0)
+                    throw new ArgumentException("Request body must contain audio data.");
+
+                string? contentType = ctx.Request.ContentType;
+                ReadOnlyMemory<byte> audioBytes = rawBody;
+                string? fileName = null;
+                string? fileContentType = contentType;
+                string? language = ctx.Request.Query["language"].FirstOrDefault();
+                string? responseFormat = ctx.Request.Query["response_format"].FirstOrDefault();
+                int sampleRate = int.TryParse(ctx.Request.Query["sample_rate"].FirstOrDefault(), out int qSr) && qSr > 0
+                    ? qSr
+                    : MediaRagInterop.EmbeddingAudioSampleRate;
+
+                if (!string.IsNullOrEmpty(contentType) &&
+                    contentType.Contains("multipart/form-data", StringComparison.OrdinalIgnoreCase))
+                {
+                    string? boundary = OpenAiMediaEndpoints.ExtractMultipartBoundary(contentType);
+                    if (string.IsNullOrEmpty(boundary))
+                        throw new ArgumentException("Missing multipart/form-data boundary parameter.");
+
+                    var parsed = OpenAiMediaEndpoints.ParseMultipartFormData(rawBody, boundary);
+                    if (parsed.FileBytes.IsEmpty)
+                        throw new ArgumentException("Multipart request is missing required audio 'file' part.");
+
+                    audioBytes = parsed.FileBytes;
+                    fileName = parsed.FileName;
+                    fileContentType = parsed.FileContentType;
+                    if (parsed.Fields.TryGetValue("language", out string? fl) && !string.IsNullOrWhiteSpace(fl))
+                        language = fl;
+                    if (parsed.Fields.TryGetValue("response_format", out string? ff) && !string.IsNullOrWhiteSpace(ff))
+                        responseFormat = ff;
+                    if (parsed.Fields.TryGetValue("sample_rate", out string? fsr) && int.TryParse(fsr, out int parsedSr) && parsedSr > 0)
+                        sampleRate = parsedSr;
+                }
+
+                MediaBinaryResponse res = await service.TranscribeAudioAsync(
+                    audioBytes,
+                    fileName,
+                    fileContentType,
+                    language,
+                    responseFormat,
+                    sampleRate,
+                    ctx.RequestAborted);
+                await WriteAspNetMediaBinaryAsync(ctx, res);
+            });
+        });
+
+        app.MapPost("/v1/images/generations", async (HttpContext ctx) =>
+        {
+            await ExecuteAspNetMediaAsync(ctx, async () =>
+            {
+                Glacier.Serve.Serialization.OpenAiImageGenerationRequest? req = await ctx.Request.ReadFromJsonAsync(
+                    Glacier.Serve.Serialization.ServeJsonContext.Default.OpenAiImageGenerationRequest,
+                    ctx.RequestAborted);
+                if (req == null)
+                    throw new ArgumentException("Invalid JSON request body for /v1/images/generations.");
+
+                MediaBinaryResponse res = await service.GenerateImagesAsync(req, ctx.RequestAborted);
+                await WriteAspNetMediaBinaryAsync(ctx, res);
+            });
+        });
+
+        app.MapPost("/v1/videos/generations", async (HttpContext ctx) =>
+        {
+            await ExecuteAspNetMediaAsync(ctx, async () =>
+            {
+                Glacier.Serve.Serialization.OpenAiVideoGenerationRequest? req = await ctx.Request.ReadFromJsonAsync(
+                    Glacier.Serve.Serialization.ServeJsonContext.Default.OpenAiVideoGenerationRequest,
+                    ctx.RequestAborted);
+                if (req == null)
+                    throw new ArgumentException("Invalid JSON request body for /v1/videos/generations.");
+
+                MediaBinaryResponse res = await service.GenerateVideoAsync(req, ctx.RequestAborted);
+                await WriteAspNetMediaBinaryAsync(ctx, res);
+            });
+        });
+
+        app.MapPost("/v1/embeddings", async (HttpContext ctx) =>
+        {
+            await ExecuteAspNetMediaAsync(ctx, async () =>
+            {
+                Glacier.Serve.Serialization.OpenAiEmbeddingRequest? req = await ctx.Request.ReadFromJsonAsync(
+                    Glacier.Serve.Serialization.ServeJsonContext.Default.OpenAiEmbeddingRequest,
+                    ctx.RequestAborted);
+                if (req == null)
+                    throw new ArgumentException("Invalid JSON request body for /v1/embeddings.");
+
+                Glacier.Serve.Serialization.OpenAiEmbeddingResponse res = await service.CreateEmbeddingsAsync(req, ctx.RequestAborted);
+                byte[] payload = JsonSerializer.SerializeToUtf8Bytes(res, Glacier.Serve.Serialization.ServeJsonContext.Default.OpenAiEmbeddingResponse);
+                await WriteAspNetMediaBinaryAsync(ctx, new MediaBinaryResponse(payload, "application/json; charset=utf-8"));
+            });
+        });
+
+        app.MapGet("/v1/media/capabilities", async (HttpContext ctx) =>
+        {
+            await ExecuteAspNetMediaAsync(ctx, async () =>
+            {
+                Glacier.Serve.Serialization.MediaCapabilitiesResponse caps = service.GetCapabilities();
+                byte[] payload = JsonSerializer.SerializeToUtf8Bytes(caps, Glacier.Serve.Serialization.ServeJsonContext.Default.MediaCapabilitiesResponse);
+                await WriteAspNetMediaBinaryAsync(ctx, new MediaBinaryResponse(payload, "application/json; charset=utf-8"));
+            });
+        });
+    }
+
+    private static async Task ExecuteAspNetMediaAsync(HttpContext ctx, Func<Task> action)
+    {
+        try
+        {
+            await action();
+        }
+        catch (MediaServiceUnavailableException ex)
+        {
+            await WritePathBApiErrorAsync(ctx, StatusCodes.Status503ServiceUnavailable, ex.Message, "service_unavailable");
+        }
+        catch (Exception ex) when (ex is ArgumentException or FormatException or InvalidDataException or JsonException or BadHttpRequestException)
+        {
+            await WritePathBApiErrorAsync(ctx, StatusCodes.Status400BadRequest, ex.Message, "invalid_request_error");
+        }
+        catch (NotSupportedException ex)
+        {
+            await WritePathBApiErrorAsync(ctx, StatusCodes.Status501NotImplemented, ex.Message, "not_implemented");
+        }
+    }
+
+    private static async Task WriteAspNetMediaBinaryAsync(HttpContext ctx, MediaBinaryResponse res)
+    {
+        ctx.Response.StatusCode = res.StatusCode;
+        ctx.Response.ContentType = res.ContentType;
+        ctx.Response.ContentLength = res.Payload.Length;
+        await ctx.Response.Body.WriteAsync(res.Payload, ctx.RequestAborted);
     }
 }
