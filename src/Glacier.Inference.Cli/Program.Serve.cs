@@ -1258,7 +1258,7 @@ public static partial class Program
                 && soProp.ValueKind == JsonValueKind.Object
                 && soProp.TryGetProperty("include_usage", out var iuProp)
                 && iuProp.ValueKind == JsonValueKind.True;
-            if (!TryParseSamplingOptionsInternal(req, defaultMaxThinkTokens, out var options, out bool? explicitEnableThinking, out string? budgetErr))
+            if (!TryParseSamplingOptionsInternal(req, defaultMaxThinkTokens, out var options, out bool? explicitEnableThinking, out ReasoningEffortMode effortMode, out string? budgetErr))
             {
                 await WritePathBApiErrorAsync(ctx, StatusCodes.Status400BadRequest, budgetErr!, "invalid_request_error");
                 return;
@@ -1281,6 +1281,10 @@ public static partial class Program
                 messages = OpenAiToolCallHelper.InjectToolsIntoMessages(messages, toolSystemPrompt);
             }
             bool thinkingMode = explicitEnableThinking ?? defaultEnableThinking ?? modelHasThinkTag;
+            if (effortMode == ReasoningEffortMode.Draft && thinkingMode)
+            {
+                messages = ReasoningBudgetPolicy.ApplyReasoningEffortToMessages(messages, effortMode);
+            }
             string formattedPrompt = session.Tokenizer.FormatConversation(messages, thinkingMode: thinkingMode, sanitizeSystemAndTools: !hasTools);
             string completionId = $"chatcmpl-{Guid.NewGuid():N}";
             long createdTimestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -1706,7 +1710,7 @@ public static partial class Program
             }
 
             bool stream = !req.TryGetProperty("stream", out var s) || s.ValueKind != JsonValueKind.False;
-            if (!TryParseSamplingOptionsInternal(req, defaultMaxThinkTokens, out var options, out bool? explicitEnableThinking, out string? budgetErr))
+            if (!TryParseSamplingOptionsInternal(req, defaultMaxThinkTokens, out var options, out bool? explicitEnableThinking, out ReasoningEffortMode effortMode, out string? budgetErr))
             {
                 await WritePathBApiErrorAsync(ctx, StatusCodes.Status400BadRequest, budgetErr!, "invalid_request_error");
                 return;
@@ -1729,6 +1733,10 @@ public static partial class Program
                 messages = OpenAiToolCallHelper.InjectToolsIntoMessages(messages, toolSystemPrompt);
             }
             bool thinkingMode = explicitEnableThinking ?? defaultEnableThinking ?? modelHasThinkTag;
+            if (effortMode == ReasoningEffortMode.Draft && thinkingMode)
+            {
+                messages = ReasoningBudgetPolicy.ApplyReasoningEffortToMessages(messages, effortMode);
+            }
             string formattedPrompt = session.Tokenizer.FormatConversation(messages, thinkingMode: thinkingMode, sanitizeSystemAndTools: !hasTools);
 
             await inferenceLock.WaitAsync(ctx.RequestAborted);
@@ -1948,7 +1956,7 @@ public static partial class Program
 
     public static SamplingOptions ParseSamplingOptions(JsonElement req, int defaultMaxThinkTokens = ReasoningBudgetPolicy.AutoBudgetSentinel)
     {
-        if (!TryParseSamplingOptionsInternal(req, defaultMaxThinkTokens, out var options, out _, out string? error))
+        if (!TryParseSamplingOptionsInternal(req, defaultMaxThinkTokens, out var options, out _, out _, out string? error))
         {
             throw new ArgumentOutOfRangeException(nameof(req), error);
         }
@@ -1961,9 +1969,19 @@ public static partial class Program
         out SamplingOptions options,
         out bool? explicitEnableThinking,
         out string? errorMessage)
+        => TryParseSamplingOptionsInternal(req, defaultMaxThinkTokens, out options, out explicitEnableThinking, out _, out errorMessage);
+
+    private static bool TryParseSamplingOptionsInternal(
+        JsonElement req,
+        int defaultMaxThinkTokens,
+        out SamplingOptions options,
+        out bool? explicitEnableThinking,
+        out ReasoningEffortMode effortMode,
+        out string? errorMessage)
     {
         options = new SamplingOptions();
         explicitEnableThinking = null;
+        effortMode = ReasoningEffortMode.Unspecified;
         errorMessage = null;
 
         if (req.TryGetProperty("temperature", out var tempProp) && tempProp.TryGetSingle(out float temp))
@@ -2002,6 +2020,20 @@ public static partial class Program
             explicitEnableThinking = TryExtractEnableThinking(optsForEnable);
         }
 
+        string? rawEffort = TryExtractReasoningEffort(req);
+        if (string.IsNullOrWhiteSpace(rawEffort) &&
+            req.TryGetProperty("options", out var optsForEffort) &&
+            optsForEffort.ValueKind == JsonValueKind.Object)
+        {
+            rawEffort = TryExtractReasoningEffort(optsForEffort);
+        }
+        if (!ReasoningBudgetPolicy.TryParseReasoningEffort(rawEffort, out effortMode))
+        {
+            errorMessage = $"Unsupported reasoning_effort '{rawEffort}'. Valid values: off, low, medium, high, draft.";
+            return false;
+        }
+        explicitEnableThinking = ReasoningBudgetPolicy.ResolveEffectiveEnableThinking(explicitEnableThinking, effortMode);
+
         int configuredThinkBudget = defaultMaxThinkTokens;
         bool hasExplicitThinkBudget = false;
         if (!TryExtractThinkBudget(req, out hasExplicitThinkBudget, out int rootThinkBudget, out errorMessage))
@@ -2032,6 +2064,26 @@ public static partial class Program
 
         options.MaxReasoningTokens = ReasoningBudgetPolicy.ResolveBudget(configuredThinkBudget, options.MaxTokens);
         return true;
+    }
+
+    private static string? TryExtractReasoningEffort(JsonElement obj)
+    {
+        if (obj.TryGetProperty("chat_template_kwargs", out var kwargsProp)
+            && kwargsProp.ValueKind == JsonValueKind.Object
+            && kwargsProp.TryGetProperty("reasoning_effort", out var kwargsEffort)
+            && kwargsEffort.ValueKind == JsonValueKind.String)
+        {
+            string? val = kwargsEffort.GetString();
+            if (!string.IsNullOrWhiteSpace(val)) return val;
+        }
+
+        if (obj.TryGetProperty("reasoning_effort", out var effortProp)
+            && effortProp.ValueKind == JsonValueKind.String)
+        {
+            return effortProp.GetString();
+        }
+
+        return null;
     }
 
     private static string ExtractLastUserMessage(List<(string Role, string Content)> messages)

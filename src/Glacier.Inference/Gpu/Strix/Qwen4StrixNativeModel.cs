@@ -152,6 +152,7 @@ public sealed unsafe partial class Qwen4StrixNativeModel : ID3D12Model
         public float TopP;
         public ulong Seed;
         public int EnableThinking;
+        public int MaxThinkTokens;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -513,6 +514,7 @@ public sealed unsafe partial class Qwen4StrixNativeModel : ID3D12Model
         gp.TopP = options.TopP;
         gp.Seed = seed;
         gp.EnableThinking = enableThinking ? 1 : 0;
+        gp.MaxThinkTokens = options.MaxReasoningTokens;
 
         NativeMetrics metrics = default;
         GCHandle cbHandle = default;

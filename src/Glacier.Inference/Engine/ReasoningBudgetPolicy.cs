@@ -5,6 +5,19 @@ using System.Collections.Generic;
 using Glacier.Inference.Tokenizer;
 
 /// <summary>
+/// Supported reasoning effort modes across OpenAI-compatible (<c>reasoning_effort</c>) and Strix/Serve APIs.
+/// </summary>
+public enum ReasoningEffortMode
+{
+    Unspecified = 0,
+    Off = 1,
+    Low = 2,
+    Medium = 3,
+    High = 4,
+    Draft = 5
+}
+
+/// <summary>
 /// Controls automatic and explicit reasoning (&lt;think&gt;) token budgets so models
 /// cannot exhaust MaxTokens inside thinking tags before emitting a final answer.
 /// </summary>
@@ -15,6 +28,126 @@ public static class ReasoningBudgetPolicy
     /// indicating automatic scaling from <c>MaxTokens</c>.
     /// </summary>
     public const int AutoBudgetSentinel = -1;
+
+    /// <summary>
+    /// Canonical Verified Chain-of-Draft system directive shared across Glacier.Strix, Glacier.Inference, and Glacier.Serve.
+    /// </summary>
+    public const string VerifiedDraftSystemDirective =
+        "During internal reasoning, use ultra-concise symbolic steps or terse bullet points (<=8 words per step), " +
+        "end reasoning with a 1-line check of the exact requirement and arithmetic, and keep prose minimal.";
+
+    /// <summary>
+    /// Parses <c>reasoning_effort</c> (<c>off</c>, <c>low</c>, <c>medium</c>, <c>high</c>, <c>draft</c>/<c>concise</c>/<c>cod</c>/<c>fast</c>).
+    /// Null/whitespace parses as <see cref="ReasoningEffortMode.Unspecified"/> and returns <c>true</c>.
+    /// </summary>
+    public static bool TryParseReasoningEffort(string? raw, out ReasoningEffortMode mode)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            mode = ReasoningEffortMode.Unspecified;
+            return true;
+        }
+
+        switch (raw.Trim().ToLowerInvariant())
+        {
+            case "off":
+            case "none":
+                mode = ReasoningEffortMode.Off;
+                return true;
+            case "low":
+                mode = ReasoningEffortMode.Low;
+                return true;
+            case "medium":
+                mode = ReasoningEffortMode.Medium;
+                return true;
+            case "high":
+                mode = ReasoningEffortMode.High;
+                return true;
+            case "draft":
+            case "concise":
+            case "cod":
+            case "fast":
+                mode = ReasoningEffortMode.Draft;
+                return true;
+            default:
+                mode = ReasoningEffortMode.Unspecified;
+                return false;
+        }
+    }
+
+    /// <summary>
+    /// Resolves effective <c>enable_thinking</c> toggle from an explicit boolean override and parsed <paramref name="effortMode"/>.
+    /// Explicit <paramref name="explicitEnableThinking"/> wins when supplied.
+    /// </summary>
+    public static bool? ResolveEffectiveEnableThinking(bool? explicitEnableThinking, ReasoningEffortMode effortMode)
+    {
+        if (explicitEnableThinking.HasValue)
+        {
+            return explicitEnableThinking.Value;
+        }
+
+        return effortMode switch
+        {
+            ReasoningEffortMode.Off => false,
+            ReasoningEffortMode.Low or ReasoningEffortMode.Medium or ReasoningEffortMode.High or ReasoningEffortMode.Draft => true,
+            _ => null
+        };
+    }
+
+    /// <summary>
+    /// Injects <see cref="VerifiedDraftSystemDirective"/> into chat messages when <paramref name="mode"/> is <see cref="ReasoningEffortMode.Draft"/>.
+    /// Idempotent if the directive is already present; appends to the first system/developer message or prepends a new system message.
+    /// </summary>
+    public static List<(string Role, string Content)> ApplyReasoningEffortToMessages(
+        IReadOnlyList<(string Role, string Content)> messages,
+        ReasoningEffortMode mode)
+    {
+        ArgumentNullException.ThrowIfNull(messages);
+
+        var result = new List<(string Role, string Content)>(messages.Count + 1);
+        for (int i = 0; i < messages.Count; i++)
+        {
+            result.Add(messages[i]);
+        }
+
+        if (mode != ReasoningEffortMode.Draft)
+        {
+            return result;
+        }
+
+        int firstSystemIdx = -1;
+        for (int i = 0; i < result.Count; i++)
+        {
+            string role = result[i].Role?.Trim() ?? string.Empty;
+            if (role.Equals("system", StringComparison.OrdinalIgnoreCase) ||
+                role.Equals("developer", StringComparison.OrdinalIgnoreCase))
+            {
+                if (firstSystemIdx < 0)
+                {
+                    firstSystemIdx = i;
+                }
+                if (result[i].Content?.Contains(VerifiedDraftSystemDirective, StringComparison.Ordinal) == true)
+                {
+                    return result;
+                }
+            }
+        }
+
+        if (firstSystemIdx >= 0)
+        {
+            string existing = result[firstSystemIdx].Content ?? string.Empty;
+            string updated = string.IsNullOrWhiteSpace(existing)
+                ? VerifiedDraftSystemDirective
+                : $"{existing.TrimEnd()}\n\n{VerifiedDraftSystemDirective}";
+            result[firstSystemIdx] = (result[firstSystemIdx].Role, updated);
+        }
+        else
+        {
+            result.Insert(0, ("system", VerifiedDraftSystemDirective));
+        }
+
+        return result;
+    }
 
     /// <summary>
     /// Computes the automatic reasoning token budget for a given generation <paramref name="maxTokens"/> limit.

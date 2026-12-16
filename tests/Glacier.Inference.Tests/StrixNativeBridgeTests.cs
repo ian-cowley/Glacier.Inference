@@ -14,6 +14,7 @@ public sealed unsafe class StrixNativeBridgeTests
         Assert.Equal(2, Qwen4StrixNativeModel.ExpectedAbiVersion);
         Assert.Equal(168, Marshal.SizeOf<Qwen4StrixNativeModel.NativeLoadParams>());
         Assert.Equal(32, Marshal.SizeOf<Qwen4StrixNativeModel.NativeGenParams>());
+        Assert.Equal(28, (int)Marshal.OffsetOf<Qwen4StrixNativeModel.NativeGenParams>(nameof(Qwen4StrixNativeModel.NativeGenParams.MaxThinkTokens)));
         Assert.Equal(72, Marshal.SizeOf<Qwen4StrixNativeModel.NativeMetrics>());
 
         Assert.Equal(0, (int)Marshal.OffsetOf<Qwen4StrixNativeModel.NativeLoadParams>(nameof(Qwen4StrixNativeModel.NativeLoadParams.StructSize)));
