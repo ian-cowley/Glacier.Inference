@@ -97,6 +97,55 @@ public sealed class ThinkingBudgetTests : IDisposable
         Assert.Equal(0, nestedOpts.MaxReasoningTokens);
     }
 
+    [Theory]
+    [InlineData(null, ReasoningEffortMode.Unspecified, true)]
+    [InlineData("", ReasoningEffortMode.Unspecified, true)]
+    [InlineData("off", ReasoningEffortMode.Off, true)]
+    [InlineData("none", ReasoningEffortMode.Off, true)]
+    [InlineData("LOW", ReasoningEffortMode.Low, true)]
+    [InlineData("medium", ReasoningEffortMode.Medium, true)]
+    [InlineData("high", ReasoningEffortMode.High, true)]
+    [InlineData("draft", ReasoningEffortMode.Draft, true)]
+    [InlineData("concise", ReasoningEffortMode.Draft, true)]
+    [InlineData("cod", ReasoningEffortMode.Draft, true)]
+    [InlineData("fast", ReasoningEffortMode.Draft, true)]
+    [InlineData("turbo_bogus", ReasoningEffortMode.Unspecified, false)]
+    public void TryParseReasoningEffort_ParsesAliasesAndRejectsUnknown(string? raw, ReasoningEffortMode expectedMode, bool expectedOk)
+    {
+        bool ok = ReasoningBudgetPolicy.TryParseReasoningEffort(raw, out ReasoningEffortMode mode);
+        Assert.Equal(expectedOk, ok);
+        Assert.Equal(expectedMode, mode);
+    }
+
+    [Fact]
+    public void ApplyReasoningEffortToMessages_MergesSystemIdempotently_AndPrependsWhenMissing()
+    {
+        var noSys = new List<(string Role, string Content)> { ("user", "What is 2+2?") };
+        var prepended = ReasoningBudgetPolicy.ApplyReasoningEffortToMessages(noSys, ReasoningEffortMode.Draft);
+        Assert.Equal(2, prepended.Count);
+        Assert.Equal("system", prepended[0].Role);
+        Assert.Equal(ReasoningBudgetPolicy.VerifiedDraftSystemDirective, prepended[0].Content);
+        Assert.DoesNotContain("<think>", ReasoningBudgetPolicy.VerifiedDraftSystemDirective, StringComparison.Ordinal);
+        Assert.DoesNotContain("</think>", ReasoningBudgetPolicy.VerifiedDraftSystemDirective, StringComparison.Ordinal);
+
+        var idempotent = ReasoningBudgetPolicy.ApplyReasoningEffortToMessages(prepended, ReasoningEffortMode.Draft);
+        Assert.Equal(2, idempotent.Count);
+        Assert.Equal(ReasoningBudgetPolicy.VerifiedDraftSystemDirective, idempotent[0].Content);
+
+        var withSys = new List<(string Role, string Content)>
+        {
+            ("system", "Be exact."),
+            ("user", "Solve 3*7.")
+        };
+        var merged = ReasoningBudgetPolicy.ApplyReasoningEffortToMessages(withSys, ReasoningEffortMode.Draft);
+        Assert.Equal(2, merged.Count);
+        Assert.Equal($"Be exact.\n\n{ReasoningBudgetPolicy.VerifiedDraftSystemDirective}", merged[0].Content);
+
+        using var draftDoc = JsonDocument.Parse("""{"max_tokens": 1000, "reasoning_effort": "draft"}""");
+        var draftOpts = Program.ParseSamplingOptions(draftDoc.RootElement, defaultMaxThinkTokens: 0);
+        Assert.Equal(650, draftOpts.MaxReasoningTokens);
+    }
+
     [Fact]
     public void ReasoningBudgetTracker_TracksPromptOpenAndTriggersOnceAtLimit()
     {
