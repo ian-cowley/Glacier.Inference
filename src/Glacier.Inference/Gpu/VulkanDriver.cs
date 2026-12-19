@@ -21,6 +21,7 @@ public static unsafe partial class VulkanDriver
     public const int VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO = 12;
     public const int VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO = 5;
     public const int VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO = 16;
+    public const int VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO = 18;
     public const int VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO = 29;
     public const int VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO = 30;
     public const int VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO = 32;
@@ -42,6 +43,10 @@ public static unsafe partial class VulkanDriver
     public const int VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES = 1000225000;
     public const int VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO = 1000225001;
     public const int VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES = 1000225002;
+    public const int VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES = 1000196000;
+    public const int VK_DRIVER_ID_AMD_PROPRIETARY = 1;
+    public const int VK_DRIVER_ID_AMD_OPEN_SOURCE = 2;
+    public const int VK_DRIVER_ID_MESA_RADV = 3;
     public const uint VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT = 0x00000001;
     public const uint VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT = 0x00000002;
 
@@ -382,6 +387,37 @@ public static unsafe partial class VulkanDriver
         public int sType;
         public IntPtr pNext;
         public uint requiredSubgroupSize;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct VkConformanceVersion
+    {
+        public byte major;
+        public byte minor;
+        public byte subminor;
+        public byte patch;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct VkPhysicalDeviceDriverProperties
+    {
+        public int sType;
+        public IntPtr pNext;
+        public int driverID;
+        public fixed byte driverNameRaw[256];
+        public fixed byte driverInfoRaw[256];
+        public VkConformanceVersion conformanceVersion;
+
+        public string driverName
+        {
+            get
+            {
+                fixed (byte* p = driverNameRaw)
+                {
+                    return Marshal.PtrToStringUTF8((IntPtr)p) ?? string.Empty;
+                }
+            }
+        }
     }
 
     [StructLayout(LayoutKind.Sequential)]

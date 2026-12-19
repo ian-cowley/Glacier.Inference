@@ -227,27 +227,50 @@ public sealed unsafe partial class Qwen35VulkanModel : ID3D12Model, IHiddenState
     public bool TieredMoe => _tieredMoe;
     public bool SupportsDeviceSampling => Environment.GetEnvironmentVariable("GLACIER_NO_DEVICE_SAMPLING") != "1";
 
+    private static bool IsLayeredOrSoftwareAdapter(string name) =>
+        name.Contains("llvmpipe", StringComparison.OrdinalIgnoreCase) ||
+        name.Contains("lavapipe", StringComparison.OrdinalIgnoreCase) ||
+        name.Contains("software", StringComparison.OrdinalIgnoreCase) ||
+        name.Contains("Microsoft Direct3D12", StringComparison.OrdinalIgnoreCase) ||
+        name.Contains("Dozen", StringComparison.OrdinalIgnoreCase);
+
     /// <summary>
     /// Maps a Glacier device name (e.g. "AMD Radeon 890M Graphics") to a Vulkan physical-device ordinal.
-    /// Returns -1 when no real GPU matches (software rasterisers such as llvmpipe are never selected).
+    /// Prefers native Vulkan ICD drivers over D3D12/Dozen layered adapters and never selects software rasterizers.
     /// </summary>
     public static int FindVulkanDevice(string glacierDeviceName)
     {
         try
         {
             var devices = VulkanContext.EnumerateDevices();
-            int firstReal = -1;
+            int firstNative = -1;
             foreach (var d in devices)
             {
-                if (d.Name.Contains("llvmpipe", StringComparison.OrdinalIgnoreCase) || d.Name.Contains("software", StringComparison.OrdinalIgnoreCase))
+                if (IsLayeredOrSoftwareAdapter(d.Name))
                     continue;
-                if (firstReal < 0) firstReal = d.Index;
+                if (firstNative < 0) firstNative = d.Index;
                 if (!string.IsNullOrEmpty(glacierDeviceName) &&
                     (d.Name.Contains(glacierDeviceName, StringComparison.OrdinalIgnoreCase) ||
                      glacierDeviceName.Contains(d.Name, StringComparison.OrdinalIgnoreCase)))
                     return d.Index;
             }
-            return firstReal;
+            if (firstNative >= 0)
+                return firstNative;
+
+            int firstLayered = -1;
+            foreach (var d in devices)
+            {
+                if (d.Name.Contains("llvmpipe", StringComparison.OrdinalIgnoreCase) ||
+                    d.Name.Contains("lavapipe", StringComparison.OrdinalIgnoreCase) ||
+                    d.Name.Contains("software", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (firstLayered < 0) firstLayered = d.Index;
+                if (!string.IsNullOrEmpty(glacierDeviceName) &&
+                    (d.Name.Contains(glacierDeviceName, StringComparison.OrdinalIgnoreCase) ||
+                     glacierDeviceName.Contains(d.Name, StringComparison.OrdinalIgnoreCase)))
+                    return d.Index;
+            }
+            return firstLayered;
         }
         catch
         {
@@ -659,7 +682,8 @@ public sealed unsafe partial class Qwen35VulkanModel : ID3D12Model, IHiddenState
             if (HasEmbeddedShader("gdn_conv_chunk")) _kConvChunk = _vk.LoadEmbedded("gdn_conv_chunk", 4, 8, (1u << 2) | (1u << 3));
             if (HasEmbeddedShader("gdn_rec_chunk")) _kRecChunk = _vk.LoadEmbedded("gdn_rec_chunk", 7, 16, (1u << 5) | (1u << 6));
             if (_enableVkGdnC16 &&
-                _ctx.HasCooperativeMatrix && _ctx.SupportsFloat16 && _ctx.SupportsSubgroupArithmetic &&
+                _ctx.HasCooperativeMatrix && _ctx.HasCooperativeMatrixFp16Acc && !_ctx.IsAmdProprietaryDriver &&
+                _ctx.SupportsFloat16 && _ctx.SupportsSubgroupArithmetic &&
                 (_ctx.SubgroupSize == 32 || _ctx.SupportsRequiredSubgroupSize32) &&
                 HasEmbeddedShader("gdn_rec_chunk_wy16"))
             {

@@ -21,11 +21,15 @@ public sealed unsafe class VulkanContext : IDisposable
     private bool _disposed;
 
     public string DeviceName { get; }
+    public int DriverId { get; }
+    public string DriverName { get; } = string.Empty;
+    public bool IsAmdProprietaryDriver { get; }
     public ulong TotalVramBytes { get; }
     /// <summary>Size in bytes of the largest DEVICE_LOCAL memory heap (actual dedicated VRAM on discrete GPUs, or UMA pool on APUs).</summary>
     public ulong DeviceLocalVramBytes { get; }
     public int DeviceOrdinal { get; }
     public bool HasCooperativeMatrix { get; }
+    public bool HasCooperativeMatrixFp16Acc { get; }
     public bool HasCooperativeMatrixInt8 { get; }
     public bool HasCooperativeMatrixInt8Rdna3 { get; }
     public bool SupportsFloat16 { get; }
@@ -254,24 +258,33 @@ public sealed unsafe class VulkanContext : IDisposable
         VulkanDriver.GetPhysicalDeviceProperties(_physicalDevice, out var props);
         DeviceName = props.deviceName;
 
-        // Query Vulkan 1.1 subgroup shuffle capabilities and Vulkan 1.3 integer dot product / subgroup size control support
+        // Query Vulkan 1.1 subgroup shuffle capabilities and Vulkan 1.2/1.3 driver properties, integer dot product, and subgroup size control support
         uint vk11 = VulkanDriver.MakeVersion(1, 1, 0);
+        uint vk12 = VulkanDriver.MakeVersion(1, 2, 0);
         uint vk13 = VulkanDriver.MakeVersion(1, 3, 0);
         bool canReqSg32Prop = false;
         if (props.apiVersion >= vk11)
         {
             try
             {
+                bool queryDriverProps = requestedApiVersion >= vk12 && props.apiVersion >= vk12;
                 bool querySgCtrl = requestedApiVersion >= vk13 && props.apiVersion >= vk13;
+                var drvProps = new VulkanDriver.VkPhysicalDeviceDriverProperties
+                {
+                    sType = VulkanDriver.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
+                    pNext = IntPtr.Zero
+                };
                 var sgCtrlProps = new VulkanDriver.VkPhysicalDeviceSubgroupSizeControlProperties
                 {
                     sType = VulkanDriver.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES,
-                    pNext = IntPtr.Zero
+                    pNext = queryDriverProps ? new IntPtr(&drvProps) : IntPtr.Zero
                 };
                 var sgProps = new VulkanDriver.VkPhysicalDeviceSubgroupProperties
                 {
                     sType = VulkanDriver.VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
-                    pNext = querySgCtrl ? new IntPtr(&sgCtrlProps) : IntPtr.Zero
+                    pNext = querySgCtrl
+                        ? new IntPtr(&sgCtrlProps)
+                        : (queryDriverProps ? new IntPtr(&drvProps) : IntPtr.Zero)
                 };
                 var props2 = new VulkanDriver.VkPhysicalDeviceProperties2
                 {
@@ -279,6 +292,11 @@ public sealed unsafe class VulkanContext : IDisposable
                     pNext = new IntPtr(&sgProps)
                 };
                 VulkanDriver.GetPhysicalDeviceProperties2(_physicalDevice, ref props2);
+                if (queryDriverProps)
+                {
+                    DriverId = drvProps.driverID;
+                    DriverName = drvProps.driverName;
+                }
                 SubgroupSize = sgProps.subgroupSize;
                 MinStorageBufferOffsetAlignment = Math.Max(1UL, props.limits.minStorageBufferOffsetAlignment);
                 const uint requiredSgOps = VulkanDriver.VK_SUBGROUP_FEATURE_BASIC_BIT | VulkanDriver.VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
@@ -309,11 +327,17 @@ public sealed unsafe class VulkanContext : IDisposable
             }
         }
 
+        IsAmdProprietaryDriver =
+            DriverId == VulkanDriver.VK_DRIVER_ID_AMD_PROPRIETARY ||
+            (DriverId == 0 && RuntimeInformation.IsOSPlatform(OSPlatform.Windows) && props.vendorID == 0x1002 &&
+             !DeviceName.Contains("Direct3D12", StringComparison.OrdinalIgnoreCase));
+
         bool supportsIntDot = false;
         bool supportsFloat16 = false;
         bool supportsInt8 = false;
         bool supports16BitStorage = false;
         bool supportsCoopMat = false;
+        bool supportsCoopMatFp16Acc = false;
         bool supportsCoopMatInt8 = false;
         bool supportsSgCtrl = false;
         if (requestedApiVersion >= vk13 && props.apiVersion >= vk13)
@@ -405,6 +429,13 @@ public sealed unsafe class VulkanContext : IDisposable
                                         {
                                             supportsCoopMat = true;
                                         }
+                                        // 16x16x16 F16(0) * F16(0) + F16(0) -> F16(0) at Subgroup scope (3)
+                                        if (pCm[ci].MSize == 16 && pCm[ci].NSize == 16 && pCm[ci].KSize == 16 &&
+                                            pCm[ci].AType == 0 && pCm[ci].BType == 0 &&
+                                            pCm[ci].CType == 0 && pCm[ci].ResultType == 0 && pCm[ci].scope == 3)
+                                        {
+                                            supportsCoopMatFp16Acc = true;
+                                        }
                                         // 16x16x16 SINT8(3) * SINT8(3) + SINT32(5) -> SINT32(5) at Subgroup scope (3)
                                         if (pCm[ci].MSize == 16 && pCm[ci].NSize == 16 && pCm[ci].KSize == 16 &&
                                             pCm[ci].AType == 3 && pCm[ci].BType == 3 &&
@@ -426,6 +457,7 @@ public sealed unsafe class VulkanContext : IDisposable
                 supportsInt8 = false;
                 supports16BitStorage = false;
                 supportsCoopMat = false;
+                supportsCoopMatFp16Acc = false;
                 supportsCoopMatInt8 = false;
                 supportsSgCtrl = false;
             }
@@ -553,6 +585,7 @@ public sealed unsafe class VulkanContext : IDisposable
         if ((devRes != 0 || _device == IntPtr.Zero) && supportsCoopMat)
         {
             supportsCoopMat = false;
+            supportsCoopMatFp16Acc = false;
             supportsCoopMatInt8 = false;
             enableF16Feat.pNext = IntPtr.Zero;
             devInfo.enabledExtensionCount = 0;
@@ -564,6 +597,7 @@ public sealed unsafe class VulkanContext : IDisposable
             supportsIntDot = false;
             supportsFloat16 = false;
             supportsInt8 = false;
+            supportsCoopMatFp16Acc = false;
             supportsCoopMatInt8 = false;
             supportsSgCtrl = false;
             devInfo.pNext = IntPtr.Zero;
@@ -578,8 +612,9 @@ public sealed unsafe class VulkanContext : IDisposable
         SupportsInt8 = supportsInt8;
         SupportsRequiredSubgroupSize32 = supportsSgCtrl;
         HasCooperativeMatrix = supportsCoopMat;
+        HasCooperativeMatrixFp16Acc = supportsCoopMat && supportsCoopMatFp16Acc;
         HasCooperativeMatrixInt8 = supportsCoopMat && supportsCoopMatInt8 && supportsInt8;
-        HasCooperativeMatrixInt8Rdna3 = HasCooperativeMatrixInt8 && (SubgroupSize == 32 || SupportsRequiredSubgroupSize32) && IsAmdRdna3Device(DeviceName);
+        HasCooperativeMatrixInt8Rdna3 = HasCooperativeMatrixInt8 && !IsAmdProprietaryDriver && (SubgroupSize == 32 || SupportsRequiredSubgroupSize32) && IsAmdRdna3Device(DeviceName);
 
         VulkanDriver.GetDeviceQueue(_device, _computeQueueIndex, 0, out _computeQueue);
 
