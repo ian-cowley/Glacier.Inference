@@ -78,40 +78,85 @@ public sealed unsafe partial class MmapWeightBank : IDisposable
         if (!File.Exists(filePath))
             throw new FileNotFoundException("Expert weight bank file not found.", filePath);
 
-        var fi = new FileInfo(filePath);
-        _fileLength = fi.Length;
+        const int MaxLayers = 10_000;
+        const int MaxExperts = 100_000;
+        const long MaxPageAlignment = 64L * 1024L * 1024L;
+
+        using (var fsLen = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            _fileLength = fsLen.Length;
+        }
         if (_fileLength < sizeof(GmoeHeader))
             throw new InvalidDataException("File is too small to contain a valid weight bank.");
 
         _mmf = MemoryMappedFile.CreateFromFile(filePath, FileMode.Open, null, 0, MemoryMappedFileAccess.Read);
-        _accessor = _mmf.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
-        _accessor.SafeMemoryMappedViewHandle.AcquirePointer(ref _basePointer);
-
-        // Check if file has GMOE header
-        GmoeHeader* header = (GmoeHeader*)_basePointer;
-        if (header->Magic == GmoeMagic)
+        try
         {
-            _numLayers = header->NumLayers;
-            _numExperts = header->NumExperts;
-            _expertRawBytes = header->ExpertRawBytes;
-            _pageAlignment = header->PageAlignment > 0 ? header->PageAlignment : PageSize4KB;
-            _expertStrideBytes = header->ExpertStrideBytes;
-            _dataOffset = header->HeaderSize > 0 ? header->HeaderSize : sizeof(GmoeHeader);
-            // Align data offset to page boundary
-            long rem = _dataOffset % _pageAlignment;
-            if (rem != 0) _dataOffset += (_pageAlignment - rem);
+            _accessor = _mmf.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
+            _accessor.SafeMemoryMappedViewHandle.AcquirePointer(ref _basePointer);
+
+            // Check if file has GMOE header
+            GmoeHeader* header = (GmoeHeader*)_basePointer;
+            if (header->Magic == GmoeMagic)
+            {
+                if (header->NumLayers <= 0 || header->NumLayers > MaxLayers)
+                    throw new InvalidDataException($"Invalid GMOE NumLayers ({header->NumLayers}).");
+                if (header->NumExperts <= 0 || header->NumExperts > MaxExperts)
+                    throw new InvalidDataException($"Invalid GMOE NumExperts ({header->NumExperts}).");
+                if (header->ExpertRawBytes <= 0)
+                    throw new InvalidDataException($"Invalid GMOE ExpertRawBytes ({header->ExpertRawBytes}).");
+
+                long align = header->PageAlignment == 0 ? PageSize4KB : header->PageAlignment;
+                if (align <= 0 || align > MaxPageAlignment || (align & (align - 1)) != 0)
+                    throw new InvalidDataException($"Invalid GMOE PageAlignment ({header->PageAlignment}): must be a power of two up to {MaxPageAlignment}.");
+
+                if (header->ExpertStrideBytes < header->ExpertRawBytes)
+                    throw new InvalidDataException($"Invalid GMOE ExpertStrideBytes ({header->ExpertStrideBytes} < ExpertRawBytes {header->ExpertRawBytes}).");
+
+                long hdrSize = header->HeaderSize == 0 ? sizeof(GmoeHeader) : header->HeaderSize;
+                if (hdrSize < sizeof(GmoeHeader))
+                    throw new InvalidDataException($"Invalid GMOE HeaderSize ({header->HeaderSize}).");
+
+                long rem = hdrSize % align;
+                ulong dataOff = (ulong)hdrSize;
+                if (rem != 0)
+                    dataOff = checked(dataOff + (ulong)(align - rem));
+
+                _numLayers = header->NumLayers;
+                _numExperts = header->NumExperts;
+                _expertRawBytes = header->ExpertRawBytes;
+                _pageAlignment = align;
+                _expertStrideBytes = header->ExpertStrideBytes;
+                _dataOffset = checked((long)dataOff);
+            }
+            else
+            {
+                if (numLayers <= 0 || numExperts <= 0 || expertByteSize <= 0)
+                    throw new ArgumentException("Non-GMOE file requires explicit numLayers, numExperts, and expertByteSize.");
+                if (pageAlignment <= 0 || pageAlignment > MaxPageAlignment || (pageAlignment & (pageAlignment - 1)) != 0)
+                    throw new ArgumentException("Page alignment must be a power of two.", nameof(pageAlignment));
+
+                _numLayers = numLayers;
+                _numExperts = numExperts;
+                _expertRawBytes = expertByteSize;
+                _pageAlignment = pageAlignment;
+                _expertStrideBytes = ComputeAlignedStride(expertByteSize, pageAlignment);
+                _dataOffset = 0;
+            }
+
+            // Validate full bank fits within file length using overflow-safe subtraction
+            ulong totalExperts = checked((ulong)_numLayers * (ulong)_numExperts);
+            ulong fileLen = (ulong)_fileLength;
+            if ((ulong)_dataOffset > fileLen)
+                throw new InvalidDataException($"Weight bank data offset ({_dataOffset}) exceeds file length ({_fileLength}).");
+            ulong lastExpertOffset = checked((ulong)_dataOffset + checked((totalExperts - 1UL) * (ulong)_expertStrideBytes));
+            if (lastExpertOffset > fileLen || (ulong)_expertRawBytes > fileLen - lastExpertOffset)
+                throw new InvalidDataException("Weight bank dimensions exceed mapped file length.");
         }
-        else
+        catch
         {
-            if (numLayers <= 0 || numExperts <= 0 || expertByteSize <= 0)
-                throw new ArgumentException("Non-GMOE file requires explicit numLayers, numExperts, and expertByteSize.");
-
-            _numLayers = numLayers;
-            _numExperts = numExperts;
-            _expertRawBytes = expertByteSize;
-            _pageAlignment = pageAlignment;
-            _expertStrideBytes = ComputeAlignedStride(expertByteSize, pageAlignment);
-            _dataOffset = 0;
+            Dispose();
+            throw;
         }
     }
 
@@ -139,7 +184,7 @@ public sealed unsafe partial class MmapWeightBank : IDisposable
         long rem = dataOffset % pageAlignment;
         if (rem != 0) dataOffset += (pageAlignment - rem);
 
-        long totalSize = dataOffset + ((long)numLayers * numExperts * stride);
+        long totalSize = checked(dataOffset + checked(checked((long)numLayers * numExperts) * stride));
 
         string? dir = Path.GetDirectoryName(filePath);
         if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
@@ -184,9 +229,9 @@ public sealed unsafe partial class MmapWeightBank : IDisposable
                 {
                     for (int e = 0; e < numExperts; e++)
                     {
-                        long offset = ((long)l * numExperts + e) * stride;
+                        long offset = checked(checked((long)l * numExperts + e) * stride);
                         byte* expertPtr = dataBase + offset;
-                        Span<byte> span = new(expertPtr, (int)expertRawBytes);
+                        Span<byte> span = new(expertPtr, checked((int)expertRawBytes));
                         initializer(l, e, span);
                     }
                 }
@@ -212,8 +257,9 @@ public sealed unsafe partial class MmapWeightBank : IDisposable
         if ((uint)expertIdx >= (uint)_numExperts)
             throw new ArgumentOutOfRangeException(nameof(expertIdx), expertIdx, $"Expert index must be 0..{_numExperts - 1}.");
 
-        long offset = _dataOffset + (((long)layerIdx * _numExperts + expertIdx) * _expertStrideBytes);
-        if (offset + _expertRawBytes > _fileLength)
+        ulong offset = checked((ulong)_dataOffset + checked(checked((ulong)layerIdx * (ulong)_numExperts + (ulong)expertIdx) * (ulong)_expertStrideBytes));
+        ulong fileLen = (ulong)_fileLength;
+        if (offset > fileLen || (ulong)_expertRawBytes > fileLen - offset)
             throw new InvalidOperationException("Expert offset exceeds mapped file length.");
 
         return _basePointer + offset;
@@ -374,13 +420,13 @@ public sealed unsafe partial class MmapWeightBank : IDisposable
         if (!_disposed)
         {
             _disposed = true;
-            if (_basePointer != null)
+            if (_basePointer != null && _accessor != null)
             {
                 _accessor.SafeMemoryMappedViewHandle.ReleasePointer();
                 _basePointer = null;
             }
-            _accessor.Dispose();
-            _mmf.Dispose();
+            _accessor?.Dispose();
+            _mmf?.Dispose();
         }
     }
 }

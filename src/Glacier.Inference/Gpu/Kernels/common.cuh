@@ -146,11 +146,12 @@ __device__ __forceinline__ void get_scale_min_k4(int j, const uint8_t* q, uint8_
     }
 }
 
-// Unpack scale for Q3_K
+// Unpack scale for Q3_K (safe unaligned loads; BlockQ3_K is 110 bytes / 2-byte aligned)
 __device__ __forceinline__ int get_scale_k3(int idx, const uint8_t* scales) {
-    uint32_t raw_aux0 = *(const uint32_t*)(scales);
-    uint32_t raw_aux1 = *(const uint32_t*)(scales + 4);
-    uint32_t raw_aux2 = *(const uint32_t*)(scales + 8);
+    uint32_t raw_aux0, raw_aux1, raw_aux2;
+    memcpy(&raw_aux0, scales, sizeof(uint32_t));
+    memcpy(&raw_aux1, scales + 4, sizeof(uint32_t));
+    memcpy(&raw_aux2, scales + 8, sizeof(uint32_t));
     const uint32_t kmask1 = 0x03030303;
     const uint32_t kmask2 = 0x0F0F0F0F;
     uint32_t sc0 = (raw_aux0 & kmask2) | (((raw_aux2 >> 0) & kmask1) << 4);

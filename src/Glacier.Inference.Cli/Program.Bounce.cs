@@ -19,10 +19,11 @@ public static partial class Program
             return 0;
         }
 
-        string primaryEndpoint = "http://192.168.1.108:18080";
+        string primaryEndpoint = "http://127.0.0.1:18080";
         string? criticEndpoint = null;
         string host = "127.0.0.1";
         int port = 18090;
+        string? apiKey = Environment.GetEnvironmentVariable("GLACIER_API_KEY");
         string? harnessPath = null;
         int maxRepairs = 2;
         bool compilerBounce = true;
@@ -31,7 +32,7 @@ public static partial class Program
         for (int i = 0; i < args.Length; i++)
         {
             string arg = args[i];
-            if (arg is "--primary" or "--critic" or "--peer-critic" or "--host" or "--port" or "--harness" or "--max-repairs" or "--model-alias")
+            if (arg is "--primary" or "--critic" or "--peer-critic" or "--host" or "--port" or "--harness" or "--max-repairs" or "--model-alias" or "--api-key")
             {
                 if (i + 1 >= args.Length)
                 {
@@ -80,6 +81,9 @@ public static partial class Program
                 case "--model-alias":
                     modelAlias = args[++i];
                     break;
+                case "--api-key":
+                    apiKey = args[++i];
+                    break;
                 case "--no-compiler-bounce":
                     compilerBounce = false;
                     break;
@@ -93,6 +97,23 @@ public static partial class Program
                     PrintBounceHelp();
                     return 1;
             }
+        }
+
+        if (!IsValidHttpEndpoint(primaryEndpoint))
+        {
+            Console.Error.WriteLine($"Error: --primary must be a valid http(s) URL (got '{primaryEndpoint}').");
+            return 1;
+        }
+        if (criticEndpoint != null && !IsValidHttpEndpoint(criticEndpoint))
+        {
+            Console.Error.WriteLine($"Error: --critic must be a valid http(s) URL (got '{criticEndpoint}').");
+            return 1;
+        }
+        bool isLoopback = IsLoopbackHost(host);
+        if (!isLoopback && string.IsNullOrWhiteSpace(apiKey))
+        {
+            Console.Error.WriteLine($"Error: Binding bounce server to non-loopback host '{host}' requires --api-key or GLACIER_API_KEY.");
+            return 1;
         }
 
         if (string.IsNullOrWhiteSpace(harnessPath))
@@ -122,10 +143,12 @@ public static partial class Program
         Console.WriteLine("  Routes:   GET /v1/models, POST /v1/chat/completions, POST /api/bounce/chat/completions, GET /api/bounce/status, GET /health");
         Console.WriteLine();
 
-        using var app = GlacierServeApp.CreateBuilder()
+        var appBuilder = GlacierServeApp.CreateBuilder()
             .UseHost(host)
-            .UsePort(port)
-            .Build();
+            .UsePort(port);
+        if (!string.IsNullOrWhiteSpace(apiKey))
+            appBuilder.UseBearerAuth(apiKey);
+        using var app = appBuilder.Build();
         app.MapPeerBounce(bounceService, mapOpenAiAndHealthRoutes: true, modelAlias: modelAlias);
 
         using var cts = new CancellationTokenSource();
@@ -146,6 +169,25 @@ public static partial class Program
         }
 
         return 0;
+    }
+
+    internal static bool IsValidHttpEndpoint(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return false;
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return false;
+        return uri.Scheme is "http" or "https";
+    }
+
+    internal static bool IsLoopbackHost(string host)
+    {
+        if (string.IsNullOrWhiteSpace(host)) return false;
+        string h = host.Trim();
+        if (string.Equals(h, "localhost", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(h, "127.0.0.1", StringComparison.Ordinal) ||
+            string.Equals(h, "::1", StringComparison.Ordinal) ||
+            string.Equals(h, "[::1]", StringComparison.Ordinal))
+            return true;
+        return System.Net.IPAddress.TryParse(h.Trim('[', ']'), out var ip) && System.Net.IPAddress.IsLoopback(ip);
     }
 
     public static string? ResolveDefaultHarnessPath(string? currentDirectory = null, string? baseDirectory = null)

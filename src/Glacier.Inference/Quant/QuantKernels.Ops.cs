@@ -27,21 +27,40 @@ public static unsafe partial class QuantKernels
         float* selectedWeights,
         bool normTopK = true)
     {
-        float* logits = stackalloc float[expertCount];
+        if (expertCount <= 0)
+            throw new ArgumentOutOfRangeException(nameof(expertCount), expertCount, "Expert count must be positive.");
+        if (topK <= 0)
+            throw new ArgumentOutOfRangeException(nameof(topK), topK, "topK must be positive.");
 
-        // 1. Compute router logits for all experts
-        for (int e = 0; e < expertCount; e++)
+        const int StackLimit = 256;
+        float[]? rented = null;
+        Span<float> logits = expertCount <= StackLimit
+            ? stackalloc float[expertCount]
+            : (rented = System.Buffers.ArrayPool<float>.Shared.Rent(expertCount)).AsSpan(0, expertCount);
+        try
         {
-            float* row = gateInpWeight + (long)e * dim;
-            float z = VecDotF32(row, x, dim);
-            if (gateInpBias != null)
+            // 1. Compute router logits for all experts
+            for (int e = 0; e < expertCount; e++)
             {
-                z += gateInpBias[e];
+                float* row = gateInpWeight + (long)e * dim;
+                float z = VecDotF32(row, x, dim);
+                if (gateInpBias != null)
+                {
+                    z += gateInpBias[e];
+                }
+                logits[e] = z;
             }
-            logits[e] = z;
-        }
 
-        SoftmaxTopK(logits, expertCount, topK, selectedIndices, selectedWeights, normTopK);
+            fixed (float* pLogits = logits)
+            {
+                SoftmaxTopK(pLogits, expertCount, topK, selectedIndices, selectedWeights, normTopK);
+            }
+        }
+        finally
+        {
+            if (rented != null)
+                System.Buffers.ArrayPool<float>.Shared.Return(rented);
+        }
     }
 
     /// <summary>
@@ -55,64 +74,112 @@ public static unsafe partial class QuantKernels
         float* selectedWeights,
         bool normTopK = true)
     {
-        float maxLogit = float.MinValue;
+        if (expertCount <= 0)
+            throw new ArgumentOutOfRangeException(nameof(expertCount), expertCount, "Expert count must be positive.");
+        if (topK <= 0)
+            throw new ArgumentOutOfRangeException(nameof(topK), topK, "topK must be positive.");
+        if (topK > expertCount)
+            topK = expertCount;
+
+        float maxLogit = float.NegativeInfinity;
         for (int e = 0; e < expertCount; e++)
         {
-            if (logits[e] > maxLogit) maxLogit = logits[e];
+            float v = logits[e];
+            if (float.IsFinite(v) && v > maxLogit) maxLogit = v;
         }
+        bool allNonFinite = !float.IsFinite(maxLogit);
 
         // 2. Softmax probabilities over all experts
-        float* probs = stackalloc float[expertCount];
-        float sumExp = 0f;
-        for (int e = 0; e < expertCount; e++)
+        const int StackLimit = 256;
+        float[]? rented = null;
+        Span<float> probs = expertCount <= StackLimit
+            ? stackalloc float[expertCount]
+            : (rented = System.Buffers.ArrayPool<float>.Shared.Rent(expertCount)).AsSpan(0, expertCount);
+        try
         {
-            float ep = MathF.Exp(logits[e] - maxLogit);
-            probs[e] = ep;
-            sumExp += ep;
-        }
-
-        float invSumExp = sumExp > 0f ? 1.0f / sumExp : 1.0f;
-        for (int e = 0; e < expertCount; e++)
-        {
-            probs[e] *= invSumExp;
-        }
-
-        // 3. Select top-K experts with largest probabilities
-        for (int k = 0; k < topK; k++)
-        {
-            float bestVal = -1f;
-            int bestIdx = -1;
-            for (int e = 0; e < expertCount; e++)
+            float sumExp = 0f;
+            if (!allNonFinite)
             {
-                if (probs[e] > bestVal)
+                for (int e = 0; e < expertCount; e++)
                 {
-                    bestVal = probs[e];
-                    bestIdx = e;
+                    float v = logits[e];
+                    float ep = float.IsNaN(v) ? 0f : MathF.Exp(v - maxLogit);
+                    if (!float.IsFinite(ep)) ep = 0f;
+                    probs[e] = ep;
+                    sumExp += ep;
                 }
             }
 
-            selectedIndices[k] = bestIdx;
-            selectedWeights[k] = bestVal;
-            if (bestIdx >= 0)
+            if (sumExp > 0f && float.IsFinite(sumExp))
             {
+                float invSumExp = 1.0f / sumExp;
+                for (int e = 0; e < expertCount; e++)
+                {
+                    probs[e] *= invSumExp;
+                }
+            }
+            else
+            {
+                float uniform = 1.0f / expertCount;
+                probs.Fill(uniform);
+            }
+
+            // 3. Select top-K experts with largest probabilities
+            for (int k = 0; k < topK; k++)
+            {
+                float bestVal = -1f;
+                int bestIdx = -1;
+                for (int e = 0; e < expertCount; e++)
+                {
+                    if (probs[e] > bestVal)
+                    {
+                        bestVal = probs[e];
+                        bestIdx = e;
+                    }
+                }
+
+                if (bestIdx < 0)
+                {
+                    bestIdx = k < expertCount ? k : 0;
+                    bestVal = 0f;
+                }
+
+                selectedIndices[k] = bestIdx;
+                selectedWeights[k] = bestVal;
                 probs[bestIdx] = -2f; // Mark as visited
             }
+
+            // 4. Renormalize top-K weights if requested (e.g. Qwen2-MoE, Mixtral)
+            if (normTopK)
+            {
+                float sumWeights = 0f;
+                for (int k = 0; k < topK; k++)
+                {
+                    sumWeights += selectedWeights[k];
+                }
+
+                if (sumWeights > 0f && float.IsFinite(sumWeights))
+                {
+                    float invSum = 1.0f / sumWeights;
+                    for (int k = 0; k < topK; k++)
+                    {
+                        selectedWeights[k] *= invSum;
+                    }
+                }
+                else
+                {
+                    float uniform = 1.0f / topK;
+                    for (int k = 0; k < topK; k++)
+                    {
+                        selectedWeights[k] = uniform;
+                    }
+                }
+            }
         }
-
-        // 4. Renormalize top-K weights if requested (e.g. Qwen2-MoE, Mixtral)
-        if (normTopK)
+        finally
         {
-            float sumWeights = 0f;
-            for (int k = 0; k < topK; k++)
-            {
-                sumWeights += selectedWeights[k];
-            }
-
-            float invSum = sumWeights > 0f ? 1.0f / sumWeights : 1.0f / topK;
-            for (int k = 0; k < topK; k++)
-            {
-                selectedWeights[k] *= invSum;
-            }
+            if (rented != null)
+                System.Buffers.ArrayPool<float>.Shared.Return(rented);
         }
     }
 

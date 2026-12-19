@@ -186,7 +186,7 @@ public sealed class GgufTensorInfo
         {
             if (Dimensions.Length == 0) return 0;
             ulong total = 1;
-            for (int i = 0; i < Dimensions.Length; i++) total *= Dimensions[i];
+            for (int i = 0; i < Dimensions.Length; i++) total = checked(total * Dimensions[i]);
             return total;
         }
     }
@@ -196,38 +196,38 @@ public sealed class GgufTensorInfo
         ulong count = ElementCount;
         return Type switch
         {
-            GgufType.F32 => count * 4,
-            GgufType.F16 or GgufType.BF16 => count * 2,
+            GgufType.F32 => checked(count * 4),
+            GgufType.F16 or GgufType.BF16 => checked(count * 2),
             GgufType.F8_E4M3 => count,
-            GgufType.Q8_0 => (count / 32) * 34,
-            GgufType.Q4_0 => (count / 32) * 18,
-            GgufType.Q5_0 => (count / 32) * 22,
-            GgufType.Q5_1 => (count / 32) * 24,
-            GgufType.Q4_K => (count / 256) * 144, // 256 elements in 144 bytes
-            GgufType.Q6_K => (count / 256) * 210, // 256 elements in 210 bytes
-            GgufType.Q3_K => (count / 256) * 110, // 256 elements in 110 bytes
-            GgufType.Q5_K => (count / 256) * 176, // 256 elements in 176 bytes
-            GgufType.Q2_K => (count / 256) * 84,  // 256 elements in 84 bytes
-            GgufType.IQ1_S => (count / 256) * 50, // 256 elements in 50 bytes
-            GgufType.IQ1_M => (count / 256) * 56, // 256 elements in 56 bytes
-            GgufType.IQ2_XXS => (count / 256) * 66, // 256 elements in 66 bytes (2.0625 b/w)
-            GgufType.IQ2_XS => (count / 256) * 74, // 256 elements in 74 bytes (2.3125 b/w)
-            GgufType.IQ2_S => (count / 256) * 82,  // 256 elements in 82 bytes (2.5625 b/w)
-            GgufType.IQ3_XXS => (count / 256) * 98, // 256 elements in 98 bytes (3.0625 b/w)
-            GgufType.IQ3_S => (count / 256) * 110, // 256 elements in 110 bytes (3.4375 b/w)
-            GgufType.IQ4_XS => (count / 256) * 136, // 256 elements in 136 bytes
-            GgufType.IQ4_NL => (count / 32) * 18,  // 32 elements in 18 bytes
-            GgufType.Q2_0 => (count / 64) * 20,    // 64 elements in 20 bytes (2.50 b/w fast MoE block)
-            GgufType.MXFP4 => (count / 32) * 17,  // 32 elements in 17 bytes (E8M0 + 32x E2M1 FP4)
-            GgufType.GgmlQ2_0 => (count / 64) * 18, // 64 elements in 18 bytes (upstream GGML_TYPE_Q2_0 = 42, 2.25 b/w)
-            GgufType.TRL1 => (count / 16) * 2,  // NariQ trellis 1 bpw (16x16 tiles, 2 bytes per 16 elements)
-            GgufType.TRL2 => (count / 16) * 4,  // NariQ trellis 2 bpw
-            GgufType.TRL3 => (count / 16) * 6,  // NariQ trellis 3 bpw
-            GgufType.TRL4 => (count / 16) * 8,  // NariQ trellis 4 bpw
-            GgufType.TRL5 => (count / 16) * 10, // NariQ trellis 5 bpw
-            GgufType.TRL6 => (count / 16) * 12, // NariQ trellis 6 bpw
-            GgufType.Ternary_1_58 or GgufType.PQ2_0 => (count / 256) * 68, // 256 elements in 68 bytes (2.125 b/w multiplication-free ternary / Prism PQ2_0)
-            _ => count * 2 // conservative fallback
+            GgufType.Q8_0 => checked((count / 32) * 34),
+            GgufType.Q4_0 => checked((count / 32) * 18),
+            GgufType.Q5_0 => checked((count / 32) * 22),
+            GgufType.Q5_1 => checked((count / 32) * 24),
+            GgufType.Q4_K => checked((count / 256) * 144), // 256 elements in 144 bytes
+            GgufType.Q6_K => checked((count / 256) * 210), // 256 elements in 210 bytes
+            GgufType.Q3_K => checked((count / 256) * 110), // 256 elements in 110 bytes
+            GgufType.Q5_K => checked((count / 256) * 176), // 256 elements in 176 bytes
+            GgufType.Q2_K => checked((count / 256) * 84),  // 256 elements in 84 bytes
+            GgufType.IQ1_S => checked((count / 256) * 50), // 256 elements in 50 bytes
+            GgufType.IQ1_M => checked((count / 256) * 56), // 256 elements in 56 bytes
+            GgufType.IQ2_XXS => checked((count / 256) * 66), // 256 elements in 66 bytes (2.0625 b/w)
+            GgufType.IQ2_XS => checked((count / 256) * 74), // 256 elements in 74 bytes (2.3125 b/w)
+            GgufType.IQ2_S => checked((count / 256) * 82),  // 256 elements in 82 bytes (2.5625 b/w)
+            GgufType.IQ3_XXS => checked((count / 256) * 98), // 256 elements in 98 bytes (3.0625 b/w)
+            GgufType.IQ3_S => checked((count / 256) * 110), // 256 elements in 110 bytes (3.4375 b/w)
+            GgufType.IQ4_XS => checked((count / 256) * 136), // 256 elements in 136 bytes
+            GgufType.IQ4_NL => checked((count / 32) * 18),  // 32 elements in 18 bytes
+            GgufType.Q2_0 => checked((count / 64) * 20),    // 64 elements in 20 bytes (2.50 b/w fast MoE block)
+            GgufType.MXFP4 => checked((count / 32) * 17),  // 32 elements in 17 bytes (E8M0 + 32x E2M1 FP4)
+            GgufType.GgmlQ2_0 => checked((count / 64) * 18), // 64 elements in 18 bytes (upstream GGML_TYPE_Q2_0 = 42, 2.25 b/w)
+            GgufType.TRL1 => checked((count / 16) * 2),  // NariQ trellis 1 bpw (16x16 tiles, 2 bytes per 16 elements)
+            GgufType.TRL2 => checked((count / 16) * 4),  // NariQ trellis 2 bpw
+            GgufType.TRL3 => checked((count / 16) * 6),  // NariQ trellis 3 bpw
+            GgufType.TRL4 => checked((count / 16) * 8),  // NariQ trellis 4 bpw
+            GgufType.TRL5 => checked((count / 16) * 10), // NariQ trellis 5 bpw
+            GgufType.TRL6 => checked((count / 16) * 12), // NariQ trellis 6 bpw
+            GgufType.Ternary_1_58 or GgufType.PQ2_0 => checked((count / 256) * 68), // 256 elements in 68 bytes (2.125 b/w multiplication-free ternary / Prism PQ2_0)
+            _ => checked(count * 2) // conservative fallback
         };
     }
 

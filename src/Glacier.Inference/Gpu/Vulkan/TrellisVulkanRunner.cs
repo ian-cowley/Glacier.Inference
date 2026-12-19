@@ -117,49 +117,74 @@ public sealed unsafe class TrellisVulkanRunner : IDisposable
     public double MatVecMul(DeviceMatrix m, ReadOnlySpan<float> xHost, Span<float> yHost)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(m);
+        if (m.K <= 0 || m.N <= 0)
+            throw new ArgumentOutOfRangeException(nameof(m), $"Matrix dimensions must be positive (K={m.K}, N={m.N}).");
         if (m.ColsKind > 1 || m.RowsKind > 1)
             throw new NotSupportedException($"Vulkan shader currently supports kind=0 (identity) and kind=1 (block RHT <= 2048); got cols={m.ColsKind}, rows={m.RowsKind}.");
+        if (m.ColsKind == 1 && (m.ColsBlock <= 0 || m.K % m.ColsBlock != 0))
+            throw new ArgumentException($"Invalid ColsBlock={m.ColsBlock} for K={m.K} (must be > 0 and divide K).", nameof(m));
+        if (m.RowsKind == 1 && (m.RowsBlock <= 0 || m.N % m.RowsBlock != 0))
+            throw new ArgumentException($"Invalid RowsBlock={m.RowsBlock} for N={m.N} (must be > 0 and divide N).", nameof(m));
+        if (xHost.Length < m.K)
+            throw new ArgumentException($"Input span too short: need {m.K}, got {xHost.Length}.", nameof(xHost));
+        if (yHost.Length < m.N)
+            throw new ArgumentException($"Output span too short: need {m.N}, got {yHost.Length}.", nameof(yHost));
 
-        var gX = _vk.Alloc((long)m.K * sizeof(float));
-        var gXRot = _vk.AllocDeviceOnly((long)m.K * sizeof(float));
-        var gYRot = _vk.AllocDeviceOnly((long)m.N * sizeof(float));
-        var gYScaled = m.HasPout ? _vk.AllocDeviceOnly((long)m.N * sizeof(float)) : _vk.Alloc((long)m.N * sizeof(float));
-        var gYFinal = m.HasPout ? _vk.Alloc((long)m.N * sizeof(float)) : gYScaled;
+        var gX = _vk.Alloc(checked((long)m.K * sizeof(float)));
+        var gXRot = _vk.AllocDeviceOnly(checked((long)m.K * sizeof(float)));
+        var gYRot = _vk.AllocDeviceOnly(checked((long)m.N * sizeof(float)));
+        var gYScaled = m.HasPout ? _vk.AllocDeviceOnly(checked((long)m.N * sizeof(float))) : _vk.Alloc(checked((long)m.N * sizeof(float)));
+        var gYFinal = m.HasPout ? _vk.Alloc(checked((long)m.N * sizeof(float))) : gYScaled;
 
-        fixed (float* px = xHost)
-            gX.UploadFrom(px, (long)m.K * sizeof(float));
-
-        bool usePre128 = m.ColsKind == 1 && m.ColsBlock == 128 && _kPreRht128 != null;
-        var kPre = usePre128 ? _kPreRht128! : _kPreRht;
-        bool usePost128 = m.RowsKind == 1 && m.RowsBlock == 128 && _kPostRht128 != null;
-        var kPost = usePost128 ? _kPostRht128! : _kPostRht;
-        int kt = m.K >> 4;
-        bool useSplitK = m.N <= 6144 && kt >= 64 && _kGemvSplitK != null;
-        var kGemv = useSplitK ? _kGemvSplitK! : _kGemv;
-
-        IntPtr setPre = _vk.MakeSet(kPre, gX, m.Pre, m.Pin ?? _dummyIdx, gXRot, m.S16);
-        IntPtr setGemv = _vk.MakeSet(kGemv, m.CodeWords, gXRot, gYRot);
-        IntPtr setPost = _vk.MakeSet(kPost, gYRot, m.Post, gYScaled);
-        IntPtr setGather = m.HasPout ? _vk.MakeSet(_kGather, gYScaled, m.Pout!, gYFinal) : IntPtr.Zero;
-
-        uint preGrid = m.ColsKind == 1 ? (uint)(m.K / m.ColsBlock) : (uint)((m.K + 255) / 256);
-        uint gemvGrid = useSplitK ? (uint)((m.N + 15) / 16) : (uint)((m.N + 63) / 64);
-        uint postGrid = m.RowsKind == 1 ? (uint)(m.N / m.RowsBlock) : (uint)((m.N + 255) / 256);
-
-        _vk.Begin();
-        _vk.Dispatch(kPre, setPre, [(uint)m.K, (uint)m.ColsKind, (uint)m.ColsBlock, m.HasPin ? 1u : 0u], preGrid);
-        _vk.Dispatch(kGemv, setGemv, [(uint)m.K, (uint)m.N, (uint)m.Bits], gemvGrid);
-        _vk.Dispatch(kPost, setPost, [(uint)m.N, (uint)m.RowsKind, (uint)m.RowsBlock, 0u], postGrid);
-        if (m.HasPout)
+        try
         {
-            _vk.Dispatch(_kGather, setGather, [(uint)m.N], (uint)((m.N + 255) / 256));
+            long xBytes = checked((long)m.K * sizeof(float));
+            long yBytes = checked((long)m.N * sizeof(float));
+            fixed (float* px = xHost)
+                gX.UploadFrom(px, xBytes);
+
+            bool usePre128 = m.ColsKind == 1 && m.ColsBlock == 128 && _kPreRht128 != null;
+            var kPre = usePre128 ? _kPreRht128! : _kPreRht;
+            bool usePost128 = m.RowsKind == 1 && m.RowsBlock == 128 && _kPostRht128 != null;
+            var kPost = usePost128 ? _kPostRht128! : _kPostRht;
+            int kt = m.K >> 4;
+            bool useSplitK = m.N <= 6144 && kt >= 64 && _kGemvSplitK != null;
+            var kGemv = useSplitK ? _kGemvSplitK! : _kGemv;
+
+            IntPtr setPre = _vk.MakeSet(kPre, gX, m.Pre, m.Pin ?? _dummyIdx, gXRot, m.S16);
+            IntPtr setGemv = _vk.MakeSet(kGemv, m.CodeWords, gXRot, gYRot);
+            IntPtr setPost = _vk.MakeSet(kPost, gYRot, m.Post, gYScaled);
+            IntPtr setGather = m.HasPout ? _vk.MakeSet(_kGather, gYScaled, m.Pout!, gYFinal) : IntPtr.Zero;
+
+            uint preGrid = m.ColsKind == 1 ? (uint)(m.K / m.ColsBlock) : (uint)((m.K + 255) / 256);
+            uint gemvGrid = useSplitK ? (uint)((m.N + 15) / 16) : (uint)((m.N + 63) / 64);
+            uint postGrid = m.RowsKind == 1 ? (uint)(m.N / m.RowsBlock) : (uint)((m.N + 255) / 256);
+
+            _vk.Begin();
+            _vk.Dispatch(kPre, setPre, [(uint)m.K, (uint)m.ColsKind, (uint)m.ColsBlock, m.HasPin ? 1u : 0u], preGrid);
+            _vk.Dispatch(kGemv, setGemv, [(uint)m.K, (uint)m.N, (uint)m.Bits], gemvGrid);
+            _vk.Dispatch(kPost, setPost, [(uint)m.N, (uint)m.RowsKind, (uint)m.RowsBlock, 0u], postGrid);
+            if (m.HasPout)
+            {
+                _vk.Dispatch(_kGather, setGather, [(uint)m.N], (uint)((m.N + 255) / 256));
+            }
+
+            double ms = _vk.SubmitAndWait();
+            fixed (float* py = yHost)
+                gYFinal.DownloadTo(py, yBytes);
+
+            return ms;
         }
-
-        double ms = _vk.SubmitAndWait();
-        fixed (float* py = yHost)
-            gYFinal.DownloadTo(py, (long)m.N * sizeof(float));
-
-        return ms;
+        finally
+        {
+            _vk.ResetDescriptorPools();
+            if (m.HasPout) _vk.Free(gYFinal);
+            _vk.Free(gYScaled);
+            _vk.Free(gYRot);
+            _vk.Free(gXRot);
+            _vk.Free(gX);
+        }
     }
 
     public void Dispose()

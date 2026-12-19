@@ -73,13 +73,23 @@ internal sealed unsafe class VulkanCompute : IDisposable
 
         public void UploadFrom(void* src, long bytes)
         {
+            if (bytes < 0)
+                throw new ArgumentOutOfRangeException(nameof(bytes), bytes, "Byte count must be non-negative.");
+            if (bytes == 0) return;
+            if ((ulong)bytes > Size)
+                throw new ArgumentOutOfRangeException(nameof(bytes), bytes, $"Source copy ({bytes} B) exceeds buffer capacity ({Size} B).");
             if (IsDeviceOnly) Owner.UploadDeviceBuffer(this, src, bytes);
-            else if (MappedPtr != IntPtr.Zero) Buffer.MemoryCopy(src, (void*)MappedPtr, (ulong)bytes, (ulong)bytes);
+            else if (MappedPtr != IntPtr.Zero) Buffer.MemoryCopy(src, (void*)MappedPtr, Size, (ulong)bytes);
             else Owner.Ctx.CopyToBuffer(Mem, (IntPtr)src, (ulong)bytes, Offset);
         }
         public void Upload(float[] d) { fixed (float* p = d) UploadFrom(p, d.Length * 4L); }
         public void DownloadTo(void* dst, long bytes)
         {
+            if (bytes < 0)
+                throw new ArgumentOutOfRangeException(nameof(bytes), bytes, "Byte count must be non-negative.");
+            if (bytes == 0) return;
+            if ((ulong)bytes > Size)
+                throw new ArgumentOutOfRangeException(nameof(bytes), bytes, $"Download ({bytes} B) exceeds buffer capacity ({Size} B).");
             if (IsDeviceOnly) Owner.DownloadDeviceBuffer(this, dst, bytes);
             else if (MappedPtr != IntPtr.Zero) Buffer.MemoryCopy((void*)MappedPtr, dst, (ulong)bytes, (ulong)bytes);
             else Owner.Ctx.CopyFromBuffer((IntPtr)dst, Mem, (ulong)bytes, Offset);
@@ -325,11 +335,14 @@ internal sealed unsafe class VulkanCompute : IDisposable
     public void UploadDeviceBuffer(GBuf dst, void* src, long bytes)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (bytes <= 0) return;
+        if (bytes < 0) throw new ArgumentOutOfRangeException(nameof(bytes), bytes, "Byte count must be non-negative.");
+        if (bytes == 0) return;
+        if ((ulong)bytes > dst.Size)
+            throw new ArgumentOutOfRangeException(nameof(bytes), bytes, $"Upload ({bytes} B) exceeds destination capacity ({dst.Size} B).");
         if (!Ctx.PreferDeviceLocalStaging)
         {
             if (dst.MappedPtr != IntPtr.Zero)
-                Buffer.MemoryCopy(src, (void*)dst.MappedPtr, (ulong)bytes, (ulong)bytes);
+                Buffer.MemoryCopy(src, (void*)dst.MappedPtr, dst.Size, (ulong)bytes);
             else
                 Ctx.CopyToBuffer(dst.Mem, (IntPtr)src, (ulong)bytes, dst.Offset);
             return;
@@ -980,6 +993,23 @@ internal sealed unsafe class VulkanCompute : IDisposable
         }
         _kernels.Clear();
         _pools.Clear();
+        _setAccess.Clear();
+    }
+
+    public void ResetDescriptorPools()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_recording)
+            throw new InvalidOperationException("Cannot reset descriptor pools while recording a command buffer.");
+        IntPtr device = Ctx.DeviceHandle;
+        if (device != IntPtr.Zero)
+        {
+            for (int i = 0; i < _pools.Count; i++)
+            {
+                if (_pools[i] != IntPtr.Zero)
+                    Check(VulkanDriver.ResetDescriptorPool(device, _pools[i], 0), "vkResetDescriptorPool");
+            }
+        }
         _setAccess.Clear();
     }
 

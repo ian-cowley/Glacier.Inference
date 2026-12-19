@@ -249,13 +249,13 @@ public sealed unsafe class GgufFile : IDisposable
                     else if (val is int i32 && i32 > 0) parsedAlign = (uint)i32;
                     else if (val is ulong u64 && u64 <= uint.MaxValue) parsedAlign = (uint)u64;
 
-                    if (parsedAlign > 0 && (parsedAlign & (parsedAlign - 1)) == 0)
+                    if (parsedAlign > 0 && parsedAlign <= 1_048_576u && (parsedAlign & (parsedAlign - 1)) == 0)
                     {
                         Alignment = parsedAlign;
                     }
                     else if (parsedAlign > 0)
                     {
-                        throw new InvalidDataException($"Invalid GGUF general.alignment ({parsedAlign}): must be a positive power of 2.");
+                        throw new InvalidDataException($"Invalid GGUF general.alignment ({parsedAlign}): must be a positive power of 2 <= 1048576.");
                     }
                 }
             }
@@ -313,7 +313,7 @@ public sealed unsafe class GgufFile : IDisposable
             if (Tensors.TryGetValue("per_layer_token_embd.weight", out var primaryPle))
             {
                 PleTableFilePath = filePath;
-                PleTableByteOffset = (long)(TensorDataOffset + primaryPle.Offset);
+                PleTableByteOffset = checked((long)checked(TensorDataOffset + primaryPle.Offset));
             }
 
             LoadExtraShards(filePath);
@@ -333,11 +333,12 @@ public sealed unsafe class GgufFile : IDisposable
             return (byte*)shardPtr;
 
         ulong byteSize = tensor.GetByteSize();
-        ulong endOffset = TensorDataOffset + tensor.Offset + byteSize;
-        if (endOffset > (ulong)_fileLength)
+        ulong fileLen = (ulong)_fileLength;
+        ulong relOffset = checked(TensorDataOffset + tensor.Offset);
+        if (relOffset > fileLen || byteSize > fileLen - relOffset)
             throw new InvalidDataException($"Tensor '{tensor.Name}' bounds exceed file bounds.");
 
-        return _basePointer + TensorDataOffset + tensor.Offset;
+        return _basePointer + relOffset;
     }
 
     public byte* GetTensorPointer(string tensorName)
@@ -792,10 +793,10 @@ public sealed unsafe class GgufFile : IDisposable
                         else if (val is int i32 && i32 > 0) parsedAlign = (uint)i32;
                         else if (val is ulong u64 && u64 <= uint.MaxValue) parsedAlign = (uint)u64;
 
-                        if (parsedAlign > 0 && (parsedAlign & (parsedAlign - 1)) == 0)
+                        if (parsedAlign > 0 && parsedAlign <= 1_048_576u && (parsedAlign & (parsedAlign - 1)) == 0)
                             shardAlign = parsedAlign;
                         else if (parsedAlign > 0)
-                            throw new InvalidDataException($"Invalid GGUF general.alignment ({parsedAlign}) in shard '{shardPath}': must be a positive power of 2.");
+                            throw new InvalidDataException($"Invalid GGUF general.alignment ({parsedAlign}) in shard '{shardPath}': must be a positive power of 2 <= 1048576.");
                     }
                 }
 
