@@ -74,13 +74,57 @@ public static unsafe partial class QuantKernels
             return;
         }
 
+        float[]? rentedSums = null;
+        System.Buffers.MemoryHandle sumsPin = default;
         if (type == GgufType.Q4_K && xSums == null && nCols >= 32)
         {
             int nChunks = nCols / 32;
-            float* localSums = stackalloc float[nChunks];
-            ComputeBlockSums32(x, localSums, nCols);
-            xSums = localSums;
+            if (nChunks <= 256)
+            {
+                float* localSums = stackalloc float[nChunks];
+                ComputeBlockSums32(x, localSums, nCols);
+                xSums = localSums;
+                var ctxStack = new MatVecCtx
+                {
+                    Type = type,
+                    WeightData = weightData,
+                    X = x,
+                    XSums = xSums,
+                    Y = y,
+                    RowBytes = rowBytes,
+                    NCols = nCols
+                };
+                GlacierCpuPool.ParallelFor(nRows, &MatVecWorker, (nint)(&ctxStack), minItemsPerWorker: 4);
+                return;
+            }
+
+            rentedSums = System.Buffers.ArrayPool<float>.Shared.Rent(nChunks);
+            try
+            {
+                fixed (float* pSums = rentedSums)
+                {
+                    ComputeBlockSums32(x, pSums, nCols);
+                    var ctxPooled = new MatVecCtx
+                    {
+                        Type = type,
+                        WeightData = weightData,
+                        X = x,
+                        XSums = pSums,
+                        Y = y,
+                        RowBytes = rowBytes,
+                        NCols = nCols
+                    };
+                    GlacierCpuPool.ParallelFor(nRows, &MatVecWorker, (nint)(&ctxPooled), minItemsPerWorker: 4);
+                }
+            }
+            finally
+            {
+                System.Buffers.ArrayPool<float>.Shared.Return(rentedSums);
+            }
+            return;
         }
+        _ = rentedSums;
+        _ = sumsPin;
 
         var ctx = new MatVecCtx
         {

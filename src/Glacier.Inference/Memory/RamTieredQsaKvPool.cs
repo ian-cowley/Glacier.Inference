@@ -567,7 +567,7 @@ public sealed unsafe class RamTieredQsaKvPool : IDisposable
                                     float v = src[start + elem];
                                     if (float.IsNaN(v)) q = 0;
                                     else if (float.IsInfinity(v)) q = v > 0f ? 127 : -127;
-                                    else if (d > 0f) q = Math.Clamp((int)MathF.Round(v * invD), -127, 127);
+                                    else if (d > 0f) q = (int)Math.Clamp(MathF.Round(v * invD), -127f, 127f);
                                 }
                                 packed |= ((uint)(sbyte)q & 0xFFu) << (b * 8);
                             }
@@ -624,7 +624,7 @@ public sealed unsafe class RamTieredQsaKvPool : IDisposable
                                 float v = src[start + i];
                                 if (float.IsNaN(v)) q = 8;
                                 else if (float.IsInfinity(v)) q = v > 0f ? 15 : 0;
-                                else if (d > 0f) q = Math.Clamp((int)MathF.Round(v * invD) + 8, 0, 15);
+                                else if (d > 0f) q = (int)Math.Clamp(MathF.Round(v * invD) + 8f, 0f, 15f);
                             }
                             qs[i] = (uint)q;
                         }

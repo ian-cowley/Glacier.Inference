@@ -216,6 +216,19 @@ public static partial class DeviceManager
                                 engines.Add(InferenceEngineType.DirectML);
                             engines.Add(InferenceEngineType.Cpu);
 
+                            bool vkAvailHip = VulkanDriver.IsAvailable();
+                            bool isAmdApu = name.Contains("Radeon(TM)", StringComparison.OrdinalIgnoreCase) ||
+                                            name.Contains("Radeon ", StringComparison.OrdinalIgnoreCase) && (
+                                                name.Contains("890M", StringComparison.OrdinalIgnoreCase) ||
+                                                name.Contains("880M", StringComparison.OrdinalIgnoreCase) ||
+                                                name.Contains("8060S", StringComparison.OrdinalIgnoreCase) ||
+                                                name.Contains("8050S", StringComparison.OrdinalIgnoreCase) ||
+                                                name.Contains("8040S", StringComparison.OrdinalIgnoreCase) ||
+                                                name.Contains("780M", StringComparison.OrdinalIgnoreCase) ||
+                                                name.Contains("760M", StringComparison.OrdinalIgnoreCase) ||
+                                                name.Contains("680M", StringComparison.OrdinalIgnoreCase) ||
+                                                name.Contains("660M", StringComparison.OrdinalIgnoreCase) ||
+                                                name.Contains("Graphics", StringComparison.OrdinalIgnoreCase));
                             results.Add(new DeviceInfo
                             {
                                 Id = slug,
@@ -226,8 +239,10 @@ public static partial class DeviceManager
                                 SharedVramBytes = 0,
                                 IsDisplayDevice = false,
                                 SupportedEngines = engines,
-                                RecommendedEngine = InferenceEngineType.BareMetal,
-                                SafetyNotes = "AMD ROCm / HIP driver engine. Direct HSA / KFD kernel execution via AQL queues & hardware doorbells."
+                                RecommendedEngine = (isAmdApu && vkAvailHip) ? InferenceEngineType.Vulkan : InferenceEngineType.BareMetal,
+                                SafetyNotes = (isAmdApu && vkAvailHip)
+                                    ? "AMD Strix Point / RDNA APU: Vulkan 1.4 RADV recommended over HIP for ~2x lower small-batch decode launch latency."
+                                    : "AMD ROCm / HIP driver engine. Direct HSA / KFD kernel execution via AQL queues & hardware doorbells."
                             });
                         }
                     }
@@ -445,7 +460,25 @@ public static partial class DeviceManager
                                 supportedEngines.Add(InferenceEngineType.DirectML);
                                 supportedEngines.Add(InferenceEngineType.Cpu);
 
-                                if (hipAvail)
+                                bool isAmdApu = desc.Description.Contains("Radeon(TM)", StringComparison.OrdinalIgnoreCase) ||
+                                                (desc.Description.Contains("Radeon ", StringComparison.OrdinalIgnoreCase) && (
+                                                    desc.Description.Contains("890M", StringComparison.OrdinalIgnoreCase) ||
+                                                    desc.Description.Contains("880M", StringComparison.OrdinalIgnoreCase) ||
+                                                    desc.Description.Contains("8060S", StringComparison.OrdinalIgnoreCase) ||
+                                                    desc.Description.Contains("8050S", StringComparison.OrdinalIgnoreCase) ||
+                                                    desc.Description.Contains("8040S", StringComparison.OrdinalIgnoreCase) ||
+                                                    desc.Description.Contains("780M", StringComparison.OrdinalIgnoreCase) ||
+                                                    desc.Description.Contains("760M", StringComparison.OrdinalIgnoreCase) ||
+                                                    desc.Description.Contains("680M", StringComparison.OrdinalIgnoreCase) ||
+                                                    desc.Description.Contains("660M", StringComparison.OrdinalIgnoreCase) ||
+                                                    desc.Description.Contains("Graphics", StringComparison.OrdinalIgnoreCase)));
+
+                                if (isAmdApu && vkAvail)
+                                {
+                                    recommendedEngine = InferenceEngineType.Vulkan;
+                                    safetyNotes = "AMD Strix Point / RDNA APU: Vulkan 1.4 RADV recommended over HIP for ~2x lower small-batch decode launch latency.";
+                                }
+                                else if (hipAvail)
                                 {
                                     recommendedEngine = InferenceEngineType.BareMetal;
                                     safetyNotes = "AMD ROCm / HIP driver engine (amdhip64.dll). Vulkan Hardware Tensor and DirectML also supported.";

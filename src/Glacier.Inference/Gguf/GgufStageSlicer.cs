@@ -190,9 +190,7 @@ public static unsafe class GgufStageSlicer
         ulong dataOffsetPad = (alignment - (totalHeaderSize % alignment)) % alignment;
         if (dataOffsetPad > 0)
         {
-            Span<byte> pad = stackalloc byte[(int)dataOffsetPad];
-            pad.Clear();
-            destStream.Write(pad);
+            WriteZeroPadding(destStream, dataOffsetPad);
         }
 
         // 3. Stream Tensor Payloads
@@ -230,13 +228,41 @@ public static unsafe class GgufStageSlicer
                 ulong gap = newOffsets[i + 1] - (newOffsets[i] + t.GetByteSize());
                 if (gap > 0)
                 {
-                    byte[] gapBytes = new byte[gap];
-                    destStream.Write(gapBytes, 0, gapBytes.Length);
+                    WriteZeroPadding(destStream, gap);
                 }
             }
         }
 
         destStream.Flush();
+    }
+
+    private static void WriteZeroPadding(Stream destStream, ulong byteCount)
+    {
+        if (byteCount <= 256)
+        {
+            Span<byte> stackPad = stackalloc byte[(int)byteCount];
+            stackPad.Clear();
+            destStream.Write(stackPad);
+            return;
+        }
+
+        const int ChunkSize = 65536;
+        byte[] rented = System.Buffers.ArrayPool<byte>.Shared.Rent(ChunkSize);
+        try
+        {
+            Array.Clear(rented, 0, ChunkSize);
+            ulong remaining = byteCount;
+            while (remaining > 0)
+            {
+                int chunk = (int)Math.Min((ulong)ChunkSize, remaining);
+                destStream.Write(rented, 0, chunk);
+                remaining -= (ulong)chunk;
+            }
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+        }
     }
 
     /// <summary>

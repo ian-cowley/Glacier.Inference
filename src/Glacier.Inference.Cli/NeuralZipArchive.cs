@@ -194,13 +194,19 @@ public static class NeuralZipArchive
 
         if (expectedRawLen < 0 || tokenCount < 0)
             throw new InvalidDataException("Corrupt GNZ1 header lengths.");
+        if (precisionBits <= 0 || precisionBits > 24)
+            throw new InvalidDataException($"Invalid GNZ1 precisionBits ({precisionBits}).");
 
         NeuralProbabilityProvider provider = providerFactory(precisionBits, enableOnlineTemp);
         uint[] cdf = new uint[provider.VocabSize + 1];
         var decoder = new RangeDecoder(gnzSpan.Slice(HeaderBytes));
         provider.Reset(useBosToken: useBos);
 
-        using var ms = new MemoryStream(Math.Max(expectedRawLen, tokenCount * 4));
+        const int MaxInitialStreamCapacity = 4 * 1024 * 1024;
+        long estFromTokens = (long)tokenCount * 4L;
+        long estFromArchive = Math.Max(256L, (long)gnzSpan.Length * 16L);
+        int initialCapacity = (int)Math.Min(Math.Max((long)expectedRawLen, estFromTokens), Math.Min(estFromArchive, MaxInitialStreamCapacity));
+        using var ms = new MemoryStream(Math.Max(0, initialCapacity));
         for (int t = 0; t < tokenCount; t++)
         {
             provider.ComputeNextCdf(cdf);

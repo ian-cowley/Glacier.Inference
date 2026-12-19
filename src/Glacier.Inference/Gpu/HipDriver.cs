@@ -48,11 +48,11 @@ public static partial class HipDriver
         {
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
             {
-                if (NativeLibrary.TryLoad("amdhip64_7.dll", out IntPtr handle) && handle != IntPtr.Zero)
+                if (NativeLibrary.TryLoad("amdhip64_7.dll", typeof(HipDriver).Assembly, DllImportSearchPath.System32, out IntPtr handle) && handle != IntPtr.Zero)
                     return true;
-                if (NativeLibrary.TryLoad("amdhip64_6.dll", out handle) && handle != IntPtr.Zero)
+                if (NativeLibrary.TryLoad("amdhip64_6.dll", typeof(HipDriver).Assembly, DllImportSearchPath.System32, out handle) && handle != IntPtr.Zero)
                     return true;
-                if (NativeLibrary.TryLoad("amdhip64.dll", out handle) && handle != IntPtr.Zero)
+                if (NativeLibrary.TryLoad("amdhip64.dll", typeof(HipDriver).Assembly, DllImportSearchPath.System32, out handle) && handle != IntPtr.Zero)
                     return true;
             }
             else if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
@@ -236,14 +236,14 @@ public static partial class HipDriver
 
     public static unsafe string? TryGetGcnArchName(int device)
     {
+        IntPtr lib = IntPtr.Zero;
         try
         {
-            IntPtr lib = IntPtr.Zero;
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
             {
-                if (!NativeLibrary.TryLoad("amdhip64_7.dll", out lib) || lib == IntPtr.Zero)
-                    if (!NativeLibrary.TryLoad("amdhip64_6.dll", out lib) || lib == IntPtr.Zero)
-                        NativeLibrary.TryLoad("amdhip64.dll", out lib);
+                if (!NativeLibrary.TryLoad("amdhip64_7.dll", typeof(HipDriver).Assembly, DllImportSearchPath.System32, out lib) || lib == IntPtr.Zero)
+                    if (!NativeLibrary.TryLoad("amdhip64_6.dll", typeof(HipDriver).Assembly, DllImportSearchPath.System32, out lib) || lib == IntPtr.Zero)
+                        NativeLibrary.TryLoad("amdhip64.dll", typeof(HipDriver).Assembly, DllImportSearchPath.System32, out lib);
             }
             else if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
             {
@@ -299,6 +299,11 @@ public static partial class HipDriver
         catch
         {
             // Fall back to major/minor formatting if property struct probe is unavailable
+        }
+        finally
+        {
+            if (lib != IntPtr.Zero)
+                NativeLibrary.Free(lib);
         }
         return null;
     }

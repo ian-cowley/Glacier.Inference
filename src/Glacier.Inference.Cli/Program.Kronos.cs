@@ -7,6 +7,8 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -95,27 +97,42 @@ public static partial class Program
     private static async Task<int> RunKronosServeAsync(string[] args)
     {
         var (modelDir, tokDir, quant) = ParseKronosModelArgs(args, KronosQuantMode.Q8_0);
-        string host = "0.0.0.0";
+        string host = "127.0.0.1";
         int port = 5080;
+        string? apiKey = Environment.GetEnvironmentVariable("GLACIER_API_KEY");
         string modelId = "NeoQuasar/Kronos-base";
         string tokenizerId = "NeoQuasar/Kronos-Tokenizer-base";
 
         for (int i = 0; i < args.Length; i++)
         {
             if (args[i] == "--host" && i + 1 < args.Length) host = args[++i];
-            else if (args[i] == "--port" && i + 1 < args.Length) port = int.Parse(args[++i], CultureInfo.InvariantCulture);
+            else if (args[i] == "--port" && i + 1 < args.Length)
+            {
+                if (!int.TryParse(args[++i], NumberStyles.Integer, CultureInfo.InvariantCulture, out int p) || p < 1 || p > 65535)
+                    throw new ArgumentException("--port must be between 1 and 65535.");
+                port = p;
+            }
             else if (args[i] == "--model-id" && i + 1 < args.Length) modelId = args[++i];
+            else if (args[i] == "--api-key" && i + 1 < args.Length) apiKey = args[++i];
         }
+
+        if (!IsLoopbackHost(host) && string.IsNullOrWhiteSpace(apiKey))
+            throw new InvalidOperationException($"Binding Kronos server to non-loopback host '{host}' requires --api-key or GLACIER_API_KEY.");
 
         var loadSw = Stopwatch.StartNew();
         using var predictor = KronosPredictor.Load(modelDir, tokDir, quant);
         loadSw.Stop();
         Console.WriteLine($"[Kronos] Loaded pure-C# {modelId} (quant={quant}) in {loadSw.ElapsedMilliseconds} ms.");
 
+        const int MaxCacheEntries = 512;
+        const int MaxPredLen = 64;
+        const int MaxKPaths = 256;
+        const int MaxInputBars = 4096;
         var startedAt = DateTime.UtcNow;
         var cache = new ConcurrentDictionary<string, (DateTime CachedAt, KronosForecastSummary Summary)>(StringComparer.OrdinalIgnoreCase);
         var cacheTtl = TimeSpan.FromHours(6);
         string dtypeLabel = quant == KronosQuantMode.Q8_0 ? "q8_0_simd" : "float32_simd";
+        byte[]? apiKeyBytes = string.IsNullOrWhiteSpace(apiKey) ? null : Encoding.UTF8.GetBytes(apiKey);
 
         var builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
@@ -135,51 +152,148 @@ public static partial class Program
 
         app.MapPost("/predict", async (HttpContext ctx) =>
         {
-            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body, cancellationToken: ctx.RequestAborted).ConfigureAwait(false);
-            var root = doc.RootElement;
-            string ticker = root.TryGetProperty("ticker", out var tEl) ? (tEl.GetString() ?? "UNKNOWN").Trim().ToUpperInvariant() : "UNKNOWN";
-            int predLen = root.TryGetProperty("pred_len", out var plEl) ? plEl.GetInt32() : 5;
-            int kPaths = root.TryGetProperty("k_paths", out var kpEl) ? kpEl.GetInt32() : 24;
-            double temp = root.TryGetProperty("temperature", out var tpEl) ? tpEl.GetDouble() : 1.0;
-            double topP = root.TryGetProperty("top_p", out var ppEl) ? ppEl.GetDouble() : 0.9;
-            bool forceRefresh = root.TryGetProperty("force_refresh", out var frEl) && frEl.ValueKind == JsonValueKind.True;
+            if (apiKeyBytes != null)
+            {
+                string auth = ctx.Request.Headers.Authorization.ToString();
+                string token = auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? auth[7..].Trim() : string.Empty;
+                byte[] tokenBytes = Encoding.UTF8.GetBytes(token);
+                if (tokenBytes.Length != apiKeyBytes.Length || !CryptographicOperations.FixedTimeEquals(tokenBytes, apiKeyBytes))
+                {
+                    ctx.Response.StatusCode = 401;
+                    ctx.Response.ContentType = "application/json";
+                    await ctx.Response.Body.WriteAsync(BuildDetailErrorJson("Unauthorized."), ctx.RequestAborted).ConfigureAwait(false);
+                    return;
+                }
+            }
 
-            if (!root.TryGetProperty("bars", out var barsEl) || barsEl.ValueKind != JsonValueKind.Array)
+            JsonDocument doc;
+            try
+            {
+                doc = await JsonDocument.ParseAsync(ctx.Request.Body, cancellationToken: ctx.RequestAborted).ConfigureAwait(false);
+            }
+            catch (JsonException)
             {
                 ctx.Response.StatusCode = 400;
                 ctx.Response.ContentType = "application/json";
-                await ctx.Response.Body.WriteAsync(BuildDetailErrorJson("Missing 'bars' array."), ctx.RequestAborted).ConfigureAwait(false);
+                await ctx.Response.Body.WriteAsync(BuildDetailErrorJson("Malformed JSON payload."), ctx.RequestAborted).ConfigureAwait(false);
                 return;
             }
 
-            var bars = ParseBarsArray(barsEl);
-            var clean = bars.Where(b => b.Close > 0 && b.High > 0 && b.Low > 0 && b.Open > 0).OrderBy(b => b.UnixSeconds).ToList();
-            if (clean.Count < 60)
+            using (doc)
             {
-                ctx.Response.StatusCode = 400;
+                var root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object)
+                {
+                    ctx.Response.StatusCode = 400;
+                    ctx.Response.ContentType = "application/json";
+                    await ctx.Response.Body.WriteAsync(BuildDetailErrorJson("Expected JSON object."), ctx.RequestAborted).ConfigureAwait(false);
+                    return;
+                }
+
+                string ticker;
+                int predLen, kPaths;
+                double temp, topP;
+                bool forceRefresh;
+                List<KronosOhlcvBar> bars;
+                try
+                {
+                    ticker = root.TryGetProperty("ticker", out var tEl) && tEl.ValueKind == JsonValueKind.String
+                        ? (tEl.GetString() ?? "UNKNOWN").Trim().ToUpperInvariant()
+                        : "UNKNOWN";
+                    predLen = root.TryGetProperty("pred_len", out var plEl) ? plEl.GetInt32() : 5;
+                    kPaths = root.TryGetProperty("k_paths", out var kpEl) ? kpEl.GetInt32() : 24;
+                    temp = root.TryGetProperty("temperature", out var tpEl) ? tpEl.GetDouble() : 1.0;
+                    topP = root.TryGetProperty("top_p", out var ppEl) ? ppEl.GetDouble() : 0.9;
+                    forceRefresh = root.TryGetProperty("force_refresh", out var frEl) && frEl.ValueKind == JsonValueKind.True;
+
+                    if (predLen < 1 || predLen > MaxPredLen || kPaths < 1 || kPaths > MaxKPaths ||
+                        !double.IsFinite(temp) || temp < 0.0 || temp > 10.0 ||
+                        !double.IsFinite(topP) || topP <= 0.0 || topP > 1.0)
+                    {
+                        ctx.Response.StatusCode = 400;
+                        ctx.Response.ContentType = "application/json";
+                        await ctx.Response.Body.WriteAsync(BuildDetailErrorJson($"Parameters out of range (pred_len 1..{MaxPredLen}, k_paths 1..{MaxKPaths}, temperature 0..10, top_p (0,1])."), ctx.RequestAborted).ConfigureAwait(false);
+                        return;
+                    }
+
+                    if (!root.TryGetProperty("bars", out var barsEl) || barsEl.ValueKind != JsonValueKind.Array)
+                    {
+                        ctx.Response.StatusCode = 400;
+                        ctx.Response.ContentType = "application/json";
+                        await ctx.Response.Body.WriteAsync(BuildDetailErrorJson("Missing 'bars' array."), ctx.RequestAborted).ConfigureAwait(false);
+                        return;
+                    }
+                    if (barsEl.GetArrayLength() > MaxInputBars)
+                    {
+                        ctx.Response.StatusCode = 400;
+                        ctx.Response.ContentType = "application/json";
+                        await ctx.Response.Body.WriteAsync(BuildDetailErrorJson($"Too many bars (max {MaxInputBars})."), ctx.RequestAborted).ConfigureAwait(false);
+                        return;
+                    }
+
+                    bars = ParseBarsArray(barsEl);
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or FormatException or OverflowException or JsonException)
+                {
+                    ctx.Response.StatusCode = 400;
+                    ctx.Response.ContentType = "application/json";
+                    await ctx.Response.Body.WriteAsync(BuildDetailErrorJson("Invalid field type or value in JSON payload."), ctx.RequestAborted).ConfigureAwait(false);
+                    return;
+                }
+
+                var clean = bars.Where(b => b.Close > 0 && b.High > 0 && b.Low > 0 && b.Open > 0).OrderBy(b => b.UnixSeconds).ToList();
+                if (clean.Count < 60)
+                {
+                    ctx.Response.StatusCode = 400;
+                    ctx.Response.ContentType = "application/json";
+                    await ctx.Response.Body.WriteAsync(BuildDetailErrorJson("Need at least 60 valid OHLC bars"), ctx.RequestAborted).ConfigureAwait(false);
+                    return;
+                }
+
+                if (clean.Count > 256) clean = clean.GetRange(clean.Count - 256, 256);
+                long lastTs = clean[^1].UnixSeconds;
+                long minTs = DateTimeOffset.MinValue.ToUnixTimeSeconds();
+                long maxTs = DateTimeOffset.MaxValue.ToUnixTimeSeconds();
+                if (lastTs < minTs || lastTs > maxTs)
+                {
+                    ctx.Response.StatusCode = 400;
+                    ctx.Response.ContentType = "application/json";
+                    await ctx.Response.Body.WriteAsync(BuildDetailErrorJson("Bar timestamp out of range."), ctx.RequestAborted).ConfigureAwait(false);
+                    return;
+                }
+
+                string asOfDate = DateTimeOffset.FromUnixTimeSeconds(lastTs).UtcDateTime.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                string cacheKey = $"{ticker}|{asOfDate}:{lastTs}|{predLen}|{kPaths}";
+
+                if (!forceRefresh && cache.TryGetValue(cacheKey, out var hit) && (DateTime.UtcNow - hit.CachedAt) < cacheTtl)
+                {
+                    ctx.Response.ContentType = "application/json";
+                    await ctx.Response.Body.WriteAsync(BuildForecastJson(hit.Summary, cached: true, latencyOverride: 0.2), ctx.RequestAborted).ConfigureAwait(false);
+                    return;
+                }
+
+                var summary = await Task.Run(
+                    () => predictor.Forecast(ticker, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(clean), predLen, kPaths, temp, topP, modelId),
+                    ctx.RequestAborted).ConfigureAwait(false);
+
+                DateTime now = DateTime.UtcNow;
+                if (cache.Count >= MaxCacheEntries)
+                {
+                    foreach (var kv in cache)
+                    {
+                        if ((now - kv.Value.CachedAt) >= cacheTtl) cache.TryRemove(kv.Key, out _);
+                    }
+                    if (cache.Count >= MaxCacheEntries)
+                    {
+                        var oldest = cache.OrderBy(kv => kv.Value.CachedAt).FirstOrDefault();
+                        if (oldest.Key != null) cache.TryRemove(oldest.Key, out _);
+                    }
+                }
+                cache[cacheKey] = (now, summary);
+
                 ctx.Response.ContentType = "application/json";
-                await ctx.Response.Body.WriteAsync(BuildDetailErrorJson("Need at least 60 valid OHLC bars"), ctx.RequestAborted).ConfigureAwait(false);
-                return;
+                await ctx.Response.Body.WriteAsync(BuildForecastJson(summary, cached: false, latencyOverride: null), ctx.RequestAborted).ConfigureAwait(false);
             }
-
-            if (clean.Count > 256) clean = clean.GetRange(clean.Count - 256, 256);
-            string asOfDate = DateTimeOffset.FromUnixTimeSeconds(clean[^1].UnixSeconds).UtcDateTime.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-            string cacheKey = $"{ticker}|{asOfDate}:{clean[^1].UnixSeconds}|{predLen}|{kPaths}";
-
-            if (!forceRefresh && cache.TryGetValue(cacheKey, out var hit) && (DateTime.UtcNow - hit.CachedAt) < cacheTtl)
-            {
-                ctx.Response.ContentType = "application/json";
-                await ctx.Response.Body.WriteAsync(BuildForecastJson(hit.Summary, cached: true, latencyOverride: 0.2), ctx.RequestAborted).ConfigureAwait(false);
-                return;
-            }
-
-            var summary = await Task.Run(
-                () => predictor.Forecast(ticker, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(clean), predLen, kPaths, temp, topP, modelId),
-                ctx.RequestAborted).ConfigureAwait(false);
-            cache[cacheKey] = (DateTime.UtcNow, summary);
-
-            ctx.Response.ContentType = "application/json";
-            await ctx.Response.Body.WriteAsync(BuildForecastJson(summary, cached: false, latencyOverride: null), ctx.RequestAborted).ConfigureAwait(false);
         });
 
         Console.WriteLine($"[Kronos] Listening on http://{host}:{port}");

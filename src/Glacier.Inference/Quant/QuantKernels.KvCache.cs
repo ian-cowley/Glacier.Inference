@@ -80,8 +80,8 @@ public static unsafe partial class QuantKernels
             {
                 float v0 = l < count ? src[baseIdx + l] : 0f;
                 float v1 = (l + 16) < count ? src[baseIdx + l + 16] : 0f;
-                int q0 = float.IsNaN(v0) ? 8 : (float.IsPositiveInfinity(v0) ? 15 : (float.IsNegativeInfinity(v0) ? 0 : (dQuant > 0f ? Math.Clamp((int)MathF.Round(v0 * invD) + 8, 0, 15) : 8)));
-                int q1 = float.IsNaN(v1) ? 8 : (float.IsPositiveInfinity(v1) ? 15 : (float.IsNegativeInfinity(v1) ? 0 : (dQuant > 0f ? Math.Clamp((int)MathF.Round(v1 * invD) + 8, 0, 15) : 8)));
+                int q0 = float.IsNaN(v0) ? 8 : (float.IsPositiveInfinity(v0) ? 15 : (float.IsNegativeInfinity(v0) ? 0 : (dQuant > 0f ? (int)Math.Clamp(MathF.Round(v0 * invD) + 8f, 0f, 15f) : 8)));
+                int q1 = float.IsNaN(v1) ? 8 : (float.IsPositiveInfinity(v1) ? 15 : (float.IsNegativeInfinity(v1) ? 0 : (dQuant > 0f ? (int)Math.Clamp(MathF.Round(v1 * invD) + 8f, 0f, 15f) : 8)));
                 blk->Qs[l] = (byte)(q0 | (q1 << 4));
             }
         }

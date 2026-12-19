@@ -465,7 +465,10 @@ internal sealed unsafe class Gemma4AudioTower : IDisposable
     public Gemma4AudioTower(GgufFile mmproj)
     {
         _gguf = mmproj;
-        _layers = (int)mmproj.GetMetadataUInt32("clip.audio.block_count", 12);
+        uint rawLayers = mmproj.GetMetadataUInt32("clip.audio.block_count", 12);
+        if (rawLayers == 0 || rawLayers > 256)
+            throw new InvalidDataException($"Invalid clip.audio.block_count ({rawLayers}): expected 1..256.");
+        _layers = (int)rawLayers;
 
         _w0 = LoadRawFloats(mmproj, "a.conv1d.0.weight", 128 * 1 * 3 * 3);
         _ln0 = Gemma2Tensors.LoadVector(mmproj, "a.conv1d.0.norm.weight", 128);
@@ -1428,8 +1431,12 @@ internal sealed unsafe class Gemma4AudioTower : IDisposable
 
     private static float[] LoadRawFloats(GgufFile gguf, string name, int totalFloats)
     {
+        if (totalFloats < 0)
+            throw new ArgumentOutOfRangeException(nameof(totalFloats));
         if (!gguf.Tensors.TryGetValue(name, out var info))
             throw new InvalidOperationException($"Tensor '{name}' not found.");
+        if (info.ElementCount < (ulong)totalFloats)
+            throw new InvalidDataException($"Tensor '{name}' has {info.ElementCount} elements, need at least {totalFloats}.");
         var res = new float[totalFloats];
         fixed (float* p = res)
             Gemma2Tensors.DequantRow(gguf.GetTensorPointer(info), (uint)info.Type, 0, totalFloats, p);

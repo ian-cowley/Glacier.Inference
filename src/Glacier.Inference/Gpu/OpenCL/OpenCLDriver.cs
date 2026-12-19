@@ -46,7 +46,7 @@ public static unsafe partial class OpenCLDriver
         {
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
             {
-                if (NativeLibrary.TryLoad("OpenCL.dll", out IntPtr handle) && handle != IntPtr.Zero)
+                if (NativeLibrary.TryLoad("OpenCL.dll", typeof(OpenCLDriver).Assembly, DllImportSearchPath.System32, out IntPtr handle) && handle != IntPtr.Zero)
                 {
                     NativeLibrary.Free(handle);
                     return true;

@@ -361,10 +361,16 @@ internal sealed unsafe class Gemma4VisionTower : IDisposable
     public Gemma4VisionTower(GgufFile mmproj)
     {
         _gguf = mmproj;
-        _layers = (int)mmproj.GetMetadataUInt32("clip.vision.block_count", 16);
+        uint rawLayers = mmproj.GetMetadataUInt32("clip.vision.block_count", 16);
+        if (rawLayers == 0 || rawLayers > 256)
+            throw new InvalidDataException($"Invalid clip.vision.block_count ({rawLayers}): expected 1..256.");
+        _layers = (int)rawLayers;
 
         // ggml dims [16,16,3,768] = (px fastest, py, c, out); HF flat order is (py, px, c).
         var pe = Gemma2Tensors.Require(mmproj, "v.patch_embd.weight");
+        if ((uint)pe.Type != Gemma2Tensors.F32) throw new NotSupportedException("Vision patch embedding must be F32.");
+        if (pe.ElementCount < (ulong)Hidden * (ulong)Hidden)
+            throw new InvalidDataException($"Vision patch embedding too small ({pe.ElementCount} < {Hidden * Hidden}).");
         float* raw = (float*)mmproj.GetTensorPointer(pe);
         _patchW = new float[Hidden * Hidden];
         for (int o = 0; o < Hidden; o++)
@@ -375,6 +381,9 @@ internal sealed unsafe class Gemma4VisionTower : IDisposable
 
         var pt = Gemma2Tensors.Require(mmproj, "v.position_embd.weight");
         if ((uint)pt.Type != Gemma2Tensors.F32) throw new NotSupportedException("Vision position table must be F32.");
+        ulong requiredPosElems = checked(2UL * (ulong)PosTable * (ulong)Hidden);
+        if (pt.ElementCount < requiredPosElems)
+            throw new InvalidDataException($"Vision position table too small ({pt.ElementCount} < {requiredPosElems}).");
         _posX = (float*)mmproj.GetTensorPointer(pt);
         _posY = _posX + (long)PosTable * Hidden;
 

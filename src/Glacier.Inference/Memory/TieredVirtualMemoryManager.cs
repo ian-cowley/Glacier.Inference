@@ -109,7 +109,7 @@ public sealed unsafe class TieredVirtualMemoryManager : IDisposable
 
     private long _totalPcieBytesTransferred;
     private double _totalPcieTransferTimeMs;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public MmapWeightBank WeightBank => _weightBank;
     public PinnedHostBufferPool PinnedPool => _pinnedPool;
@@ -555,7 +555,8 @@ public sealed unsafe class TieredVirtualMemoryManager : IDisposable
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static void CopyHostToCudaDevice(IntPtr devicePtr, IntPtr hostPtr, nuint byteCount)
     {
-        _ = CuDriver.MemcpyHtoD(devicePtr, hostPtr, byteCount);
+        int res = CuDriver.MemcpyHtoD(devicePtr, hostPtr, byteCount);
+        CuDriver.Check(res, "cuMemcpyHtoD (TieredVirtualMemoryManager)");
     }
 
     /// <summary>
@@ -581,18 +582,31 @@ public sealed unsafe class TieredVirtualMemoryManager : IDisposable
                 int expIdx = span[i];
 
                 // 1. Advise OS kernel to pull pages from NVMe into Host RAM working set (gated against thrashing)
-                _storageFaultGate.Wait(cancellationToken);
+                if (_disposed || cancellationToken.IsCancellationRequested) break;
                 try
                 {
+                    _storageFaultGate.Wait(cancellationToken);
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                try
+                {
+                    if (_disposed) break;
                     _weightBank.PrefetchExpertPages(layerIdx, expIdx);
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
                 }
                 finally
                 {
-                    _storageFaultGate.Release();
+                    try { _storageFaultGate.Release(); } catch (ObjectDisposedException) { }
                 }
 
                 // 2. If VRAM staging requested and not already in VRAM, stage in background
-                if (prefetchToVram && _vramManager.ActiveSlotCount > 0)
+                if (!_disposed && prefetchToVram && _vramManager.ActiveSlotCount > 0)
                 {
                     if (!_vramManager.TryGetSlot(layerIdx, expIdx, out _, out _))
                     {

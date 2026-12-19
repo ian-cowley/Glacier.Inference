@@ -154,6 +154,7 @@ public sealed unsafe partial class Gemma2VulkanBackend : IGemma2Backend
 
     private readonly VulkanContext _ctx;
     private readonly VulkanMemoryArena _arena;
+    private VulkanMemoryArena? _activationArena;
     private readonly GgufFile _gguf;
     private readonly Gemma2Config _cfg;
     private readonly List<IDisposable> _owned = [];
@@ -322,7 +323,8 @@ public sealed unsafe partial class Gemma2VulkanBackend : IGemma2Backend
             maxKv = Math.Max(maxKv, _cfg.KvHeads[l] * _cfg.HeadDim[l]);
         }
 
-        VulkanBuffer Buf(long floats) => _arena.CreateBuffer((ulong)Math.Max(256, floats * 4));
+        VulkanBuffer Buf(long floats) => _activationArena!.CreateBuffer((ulong)Math.Max(256, floats * 4));
+        _activationArena = new VulkanMemoryArena(_ctx, initialChunkSize: 64 * 1024 * 1024);
         _x0 = Buf((long)cap * H); _x = Buf((long)cap * H); _normed = Buf((long)cap * H); _tmp = Buf((long)cap * H);
         _q = Buf((long)cap * maxQ); _k = Buf((long)cap * maxKv); _v = Buf((long)cap * maxKv); _attnOut = Buf((long)cap * maxQ);
         _ffnGate = Buf((long)cap * F); _ffnUp = Buf((long)cap * F);
@@ -334,9 +336,13 @@ public sealed unsafe partial class Gemma2VulkanBackend : IGemma2Backend
 
     private void FreeActivations()
     {
+        if (_ctx.DeviceHandle != IntPtr.Zero)
+            _ctx.Synchronize();
         foreach (var r in new[] { _x0, _x, _normed, _tmp, _q, _k, _v, _attnOut, _ffnGate, _ffnUp, _pleIn, _pleG, _pooled })
             r?.Dispose();
         _x0 = _x = _normed = _tmp = _q = _k = _v = _attnOut = _ffnGate = _ffnUp = _pleIn = _pleG = _pooled = null;
+        _activationArena?.Dispose();
+        _activationArena = null;
         _capacity = 0;
     }
 
@@ -737,6 +743,8 @@ public sealed unsafe partial class Gemma2VulkanBackend : IGemma2Backend
         if (!_disposed)
         {
             _disposed = true;
+            if (_ctx.DeviceHandle != IntPtr.Zero)
+                _ctx.Synchronize();
             FreeActivations();
 
             if (_fence != IntPtr.Zero)

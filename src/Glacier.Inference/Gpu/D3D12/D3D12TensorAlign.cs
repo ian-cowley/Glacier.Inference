@@ -15,9 +15,33 @@ public static unsafe class D3D12TensorAlign
 {
     public const int GemvChunkRows = 32768;
 
+    private static int ValidateBlockAlign(int totalBlocks, int srcBlockBytes, int dstBlockBytes, int rawLength, string paramName)
+    {
+        if (totalBlocks < 0)
+            throw new ArgumentOutOfRangeException(nameof(totalBlocks), totalBlocks, "Block count must be non-negative.");
+        long requiredSrc = checked((long)totalBlocks * srcBlockBytes);
+        if (rawLength < requiredSrc)
+            throw new ArgumentException($"Source buffer too small: need {requiredSrc} bytes for {totalBlocks} blocks, got {rawLength}.", paramName);
+        return checked((int)checked((long)totalBlocks * dstBlockBytes));
+    }
+
+    private static int ValidateAndComputeBlocks(int rows, int cols, int blockSize)
+    {
+        if (rows < 0)
+            throw new ArgumentOutOfRangeException(nameof(rows), rows, "Row count must be non-negative.");
+        if (cols < 0)
+            throw new ArgumentOutOfRangeException(nameof(cols), cols, "Column count must be non-negative.");
+        if (blockSize > 0 && cols % blockSize != 0)
+            throw new ArgumentException($"Column count ({cols}) must be a multiple of block size ({blockSize}).", nameof(cols));
+        int nb = blockSize > 0 ? cols / blockSize : cols;
+        return checked(rows * nb);
+    }
+
     public static byte[] AlignQ3K(ReadOnlySpan<byte> rawQ3K, int totalBlocks)
     {
-        byte[] aligned = GC.AllocateUninitializedArray<byte>(totalBlocks * 112);
+        int dstBytes = ValidateBlockAlign(totalBlocks, 110, 112, rawQ3K.Length, nameof(rawQ3K));
+        byte[] aligned = GC.AllocateUninitializedArray<byte>(dstBytes);
+        if (totalBlocks == 0) return aligned;
         fixed (byte* pSrc = rawQ3K, pDst = aligned)
         {
             nint srcAddr = (nint)pSrc;
@@ -45,7 +69,9 @@ public static unsafe class D3D12TensorAlign
 
     public static byte[] AlignQ6K(ReadOnlySpan<byte> rawQ6K, int totalBlocks)
     {
-        byte[] aligned = GC.AllocateUninitializedArray<byte>(totalBlocks * 212);
+        int dstBytes = ValidateBlockAlign(totalBlocks, 210, 212, rawQ6K.Length, nameof(rawQ6K));
+        byte[] aligned = GC.AllocateUninitializedArray<byte>(dstBytes);
+        if (totalBlocks == 0) return aligned;
         fixed (byte* pSrc = rawQ6K, pDst = aligned)
         {
             nint srcAddr = (nint)pSrc;
@@ -73,7 +99,9 @@ public static unsafe class D3D12TensorAlign
 
     public static byte[] AlignQ8_0(ReadOnlySpan<byte> rawQ8_0, int totalBlocks)
     {
-        byte[] aligned = GC.AllocateUninitializedArray<byte>(totalBlocks * 36);
+        int dstBytes = ValidateBlockAlign(totalBlocks, 34, 36, rawQ8_0.Length, nameof(rawQ8_0));
+        byte[] aligned = GC.AllocateUninitializedArray<byte>(dstBytes);
+        if (totalBlocks == 0) return aligned;
         fixed (byte* pSrc = rawQ8_0, pDst = aligned)
         {
             nint srcAddr = (nint)pSrc;
@@ -102,7 +130,9 @@ public static unsafe class D3D12TensorAlign
 
     public static byte[] AlignIQ2_XXS(ReadOnlySpan<byte> rawIq2, int totalBlocks)
     {
-        byte[] aligned = GC.AllocateUninitializedArray<byte>(totalBlocks * 68);
+        int dstBytes = ValidateBlockAlign(totalBlocks, 66, 68, rawIq2.Length, nameof(rawIq2));
+        byte[] aligned = GC.AllocateUninitializedArray<byte>(dstBytes);
+        if (totalBlocks == 0) return aligned;
         fixed (byte* pSrc = rawIq2, pDst = aligned)
         {
             nint srcAddr = (nint)pSrc;
@@ -132,7 +162,9 @@ public static unsafe class D3D12TensorAlign
 
     public static byte[] AlignIQ4_NL(ReadOnlySpan<byte> rawIq4Nl, int totalBlocks)
     {
-        byte[] aligned = GC.AllocateUninitializedArray<byte>(totalBlocks * 20);
+        int dstBytes = ValidateBlockAlign(totalBlocks, 18, 20, rawIq4Nl.Length, nameof(rawIq4Nl));
+        byte[] aligned = GC.AllocateUninitializedArray<byte>(dstBytes);
+        if (totalBlocks == 0) return aligned;
         fixed (byte* pSrc = rawIq4Nl, pDst = aligned)
         {
             nint srcAddr = (nint)pSrc;
@@ -162,7 +194,9 @@ public static unsafe class D3D12TensorAlign
 
     public static byte[] AlignIQ3_S(ReadOnlySpan<byte> rawIq3S, int totalBlocks)
     {
-        byte[] aligned = GC.AllocateUninitializedArray<byte>(totalBlocks * 112);
+        int dstBytes = ValidateBlockAlign(totalBlocks, 110, 112, rawIq3S.Length, nameof(rawIq3S));
+        byte[] aligned = GC.AllocateUninitializedArray<byte>(dstBytes);
+        if (totalBlocks == 0) return aligned;
         fixed (byte* pSrc = rawIq3S, pDst = aligned)
         {
             nint srcAddr = (nint)pSrc;
@@ -192,10 +226,14 @@ public static unsafe class D3D12TensorAlign
 
     public static ulong GetAlignedTensorBytes(GgufType type, int rows, int cols)
     {
+        if (rows < 0)
+            throw new ArgumentOutOfRangeException(nameof(rows), rows, "Row count must be non-negative.");
+        if (cols < 0)
+            throw new ArgumentOutOfRangeException(nameof(cols), cols, "Column count must be non-negative.");
         if (type == GgufType.Q3_K)
         {
             int nb = cols / 256;
-            return (ulong)rows * (ulong)nb * 112UL;
+            return checked((ulong)rows * (ulong)nb * 112UL);
         }
         if (type == GgufType.Q6_K)
         {
@@ -502,11 +540,16 @@ public static unsafe class D3D12TensorAlign
 
     public static ID3D12Resource UploadAlignedTensor(D3D12Context ctx, GgufType type, IntPtr hostPtr, int rows, int cols)
     {
+        ArgumentNullException.ThrowIfNull(ctx);
+        if (rows < 0) throw new ArgumentOutOfRangeException(nameof(rows));
+        if (cols < 0) throw new ArgumentOutOfRangeException(nameof(cols));
+        if (rows > 0 && cols > 0 && hostPtr == IntPtr.Zero)
+            throw new ArgumentNullException(nameof(hostPtr));
         if (type == GgufType.Q3_K)
         {
-            int nb = cols / 256;
-            int totalBlocks = rows * nb;
-            var raw = new ReadOnlySpan<byte>((void*)hostPtr, totalBlocks * 110);
+            int totalBlocks = ValidateAndComputeBlocks(rows, cols, 256);
+            int srcBytes = checked(totalBlocks * 110);
+            var raw = new ReadOnlySpan<byte>((void*)hostPtr, srcBytes);
             byte[] aligned = AlignQ3K(raw, totalBlocks);
             var buf = ctx.CreateDeviceBuffer((ulong)aligned.Length);
             ctx.CopyToDevice(buf, aligned);
@@ -514,9 +557,9 @@ public static unsafe class D3D12TensorAlign
         }
         if (type == GgufType.Q6_K)
         {
-            int nb = cols / 256;
-            int totalBlocks = rows * nb;
-            var raw = new ReadOnlySpan<byte>((void*)hostPtr, totalBlocks * 210);
+            int totalBlocks = ValidateAndComputeBlocks(rows, cols, 256);
+            int srcBytes = checked(totalBlocks * 210);
+            var raw = new ReadOnlySpan<byte>((void*)hostPtr, srcBytes);
             byte[] aligned = AlignQ6K(raw, totalBlocks);
             var buf = ctx.CreateDeviceBuffer((ulong)aligned.Length);
             ctx.CopyToDevice(buf, aligned);
@@ -524,9 +567,9 @@ public static unsafe class D3D12TensorAlign
         }
         if (type == GgufType.Q8_0)
         {
-            int nb = cols / 32;
-            int totalBlocks = rows * nb;
-            var raw = new ReadOnlySpan<byte>((void*)hostPtr, totalBlocks * 34);
+            int totalBlocks = ValidateAndComputeBlocks(rows, cols, 32);
+            int srcBytes = checked(totalBlocks * 34);
+            var raw = new ReadOnlySpan<byte>((void*)hostPtr, srcBytes);
             byte[] aligned = AlignQ8_0(raw, totalBlocks);
             var buf = ctx.CreateDeviceBuffer((ulong)aligned.Length);
             ctx.CopyToDevice(buf, aligned);
@@ -534,9 +577,9 @@ public static unsafe class D3D12TensorAlign
         }
         if (type == GgufType.IQ2_XXS)
         {
-            int nb = cols / 256;
-            int totalBlocks = rows * nb;
-            var raw = new ReadOnlySpan<byte>((void*)hostPtr, totalBlocks * 66);
+            int totalBlocks = ValidateAndComputeBlocks(rows, cols, 256);
+            int srcBytes = checked(totalBlocks * 66);
+            var raw = new ReadOnlySpan<byte>((void*)hostPtr, srcBytes);
             byte[] aligned = AlignIQ2_XXS(raw, totalBlocks);
             var buf = ctx.CreateDeviceBuffer((ulong)aligned.Length);
             ctx.CopyToDevice(buf, aligned);
@@ -596,9 +639,9 @@ public static unsafe class D3D12TensorAlign
         }
         if (type == GgufType.IQ4_NL)
         {
-            int nb = cols / 32;
-            int totalBlocks = rows * nb;
-            var raw = new ReadOnlySpan<byte>((void*)hostPtr, totalBlocks * 18);
+            int totalBlocks = ValidateAndComputeBlocks(rows, cols, 32);
+            int srcBytes = checked(totalBlocks * 18);
+            var raw = new ReadOnlySpan<byte>((void*)hostPtr, srcBytes);
             byte[] aligned = AlignIQ4_NL(raw, totalBlocks);
             var buf = ctx.CreateDeviceBuffer((ulong)aligned.Length);
             ctx.CopyToDevice(buf, aligned);
@@ -620,9 +663,9 @@ public static unsafe class D3D12TensorAlign
         }
         if (type == GgufType.IQ3_S)
         {
-            int nb = cols / 256;
-            int totalBlocks = rows * nb;
-            var raw = new ReadOnlySpan<byte>((void*)hostPtr, totalBlocks * 110);
+            int totalBlocks = ValidateAndComputeBlocks(rows, cols, 256);
+            int srcBytes = checked(totalBlocks * 110);
+            var raw = new ReadOnlySpan<byte>((void*)hostPtr, srcBytes);
             byte[] aligned = AlignIQ3_S(raw, totalBlocks);
             var buf = ctx.CreateDeviceBuffer((ulong)aligned.Length);
             ctx.CopyToDevice(buf, aligned);
@@ -708,7 +751,7 @@ public static unsafe class D3D12TensorAlign
             return buf;
         }
 
-        ulong totalBytes = (ulong)rows * (ulong)GgufTypes.GetRowBytes(type, cols);
+        ulong totalBytes = checked((ulong)rows * (ulong)GgufTypes.GetRowBytes(type, cols));
         var buffer = ctx.CreateDeviceBuffer(totalBytes);
         ctx.CopyToDevice(buffer, hostPtr, totalBytes);
         return buffer;
@@ -719,10 +762,15 @@ public static unsafe class D3D12TensorAlign
     /// </summary>
     public static ID3D12Resource UploadCompactBf16Tensor(D3D12Context ctx, IntPtr hostPtr, int rows, int cols)
     {
+        ArgumentNullException.ThrowIfNull(ctx);
+        if (rows < 0) throw new ArgumentOutOfRangeException(nameof(rows));
+        if (cols < 0) throw new ArgumentOutOfRangeException(nameof(cols));
+        if (rows > 0 && cols > 0 && hostPtr == IntPtr.Zero)
+            throw new ArgumentNullException(nameof(hostPtr));
         if ((cols & 1) != 0)
             return UploadAlignedTensor(ctx, GgufType.BF16, hostPtr, rows, cols);
 
-        ulong totalBytes = (ulong)rows * (ulong)cols * 2UL;
+        ulong totalBytes = checked((ulong)rows * (ulong)cols * 2UL);
         var buffer = ctx.CreateDeviceBuffer(totalBytes);
         ctx.CopyToDevice(buffer, hostPtr, totalBytes);
         return buffer;

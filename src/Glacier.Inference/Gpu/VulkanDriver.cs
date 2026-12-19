@@ -92,7 +92,12 @@ public static unsafe partial class VulkanDriver
         {
             if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
             {
-                return NativeLibrary.TryLoad("vulkan-1.dll", out IntPtr handle) && handle != IntPtr.Zero;
+                if (NativeLibrary.TryLoad("vulkan-1.dll", typeof(VulkanDriver).Assembly, DllImportSearchPath.System32, out IntPtr handle) && handle != IntPtr.Zero)
+                {
+                    NativeLibrary.Free(handle);
+                    return true;
+                }
+                return false;
             }
             else
             {
@@ -828,6 +833,9 @@ public static unsafe partial class VulkanDriver
 
     [LibraryImport(VulkanLib, EntryPoint = "vkDestroyDescriptorPool")]
     public static partial void DestroyDescriptorPool(IntPtr device, IntPtr descriptorPool, IntPtr pAllocator);
+
+    [LibraryImport(VulkanLib, EntryPoint = "vkResetDescriptorPool")]
+    public static partial int ResetDescriptorPool(IntPtr device, IntPtr descriptorPool, uint flags);
 
     [LibraryImport(VulkanLib, EntryPoint = "vkAllocateDescriptorSets")]
     public static partial int AllocateDescriptorSets(IntPtr device, ref VkDescriptorSetAllocateInfo pAllocateInfo, IntPtr* pDescriptorSets);

@@ -3,18 +3,32 @@ namespace Glacier.Inference.Gpu;
 using System;
 using System.IO;
 using System.Reflection;
+using System.Text.RegularExpressions;
 
 /// <summary>
 /// Manages loading and on-demand JIT compilation of native GPU CUBIN binaries.
 /// </summary>
-public static class KernelCompiler
+public static partial class KernelCompiler
 {
     private static readonly string CacheDir = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "Glacier", "Inference", "Kernels");
 
+    [GeneratedRegex("^(sm|gfx)_?[0-9a-z]+$", RegexOptions.CultureInvariant)]
+    private static partial Regex ValidTargetArchRegex();
+
+    private static string ValidateTargetArch(string targetArch, bool allowAuto)
+    {
+        if (allowAuto && string.Equals(targetArch, "auto", StringComparison.Ordinal))
+            return targetArch;
+        if (string.IsNullOrWhiteSpace(targetArch) || !ValidTargetArchRegex().IsMatch(targetArch))
+            throw new ArgumentException($"Invalid GPU target architecture '{targetArch}'. Expected '^(sm|gfx)_?[0-9a-z]+$'.", nameof(targetArch));
+        return targetArch;
+    }
+
     public static byte[] GetOrCompileKernels(string targetArch = "auto")
     {
+        targetArch = ValidateTargetArch(targetArch, allowAuto: true);
         // 1. Try to load embedded universal fatbinary resource (supports sm_75, sm_80, sm_86, sm_89, sm_90, and PTX compute_75)
         var asm = Assembly.GetExecutingAssembly();
         using var stream = asm.GetManifestResourceStream("Glacier.Inference.Gpu.Kernels.kernels.cubin");
@@ -46,6 +60,7 @@ public static class KernelCompiler
     public static byte[] GetHipKernels(string targetArch = "gfx1150")
     {
         string normalized = string.IsNullOrWhiteSpace(targetArch) ? "gfx1150" : targetArch.Split(':')[0].Trim();
+        normalized = ValidateTargetArch(normalized, allowAuto: false);
         var asm = Assembly.GetExecutingAssembly();
 
         foreach (string resName in new[]
