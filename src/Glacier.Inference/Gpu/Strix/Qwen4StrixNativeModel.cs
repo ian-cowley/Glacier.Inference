@@ -2,6 +2,7 @@ namespace Glacier.Inference.Gpu.Strix;
 
 using System;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using Glacier.Inference.Gpu.D3D12;
@@ -367,9 +368,20 @@ public sealed unsafe partial class Qwen4StrixNativeModel : ID3D12Model
         NativeReset(_handle);
     }
 
+    internal static void ValidateLogitsBuffer(int vocabSize, int logitsLength, bool computeLogits)
+    {
+        if (computeLogits && logitsLength > 0 && logitsLength < vocabSize)
+        {
+            throw new ArgumentException(
+                $"Logits buffer length ({logitsLength}) must be at least VocabSize ({vocabSize}) when computeLogits is true.",
+                "logits");
+        }
+    }
+
     public void Forward(int token, int pos, Span<float> logits, bool computeLogits = true)
     {
         ThrowIfDisposed();
+        ValidateLogitsBuffer(_vocabSize, logits.Length, computeLogits);
         NativeGenParams gp = default;
         NativeDefaultGenParams(&gp);
         gp.Temperature = 0.0f;
@@ -400,6 +412,7 @@ public sealed unsafe partial class Qwen4StrixNativeModel : ID3D12Model
     {
         ThrowIfDisposed();
         if (tokens.IsEmpty) return;
+        ValidateLogitsBuffer(_vocabSize, logits.Length, computeLogits);
 
         fixed (int* pToks = tokens)
         {
@@ -518,13 +531,15 @@ public sealed unsafe partial class Qwen4StrixNativeModel : ID3D12Model
 
         NativeMetrics metrics = default;
         GCHandle cbHandle = default;
+        TokenCallbackState? cbState = null;
         try
         {
             void* userData = null;
             delegate* unmanaged[Cdecl]<int, byte*, void*, int> cbPtr = null;
             if (onToken is not null)
             {
-                cbHandle = GCHandle.Alloc(onToken);
+                cbState = new TokenCallbackState(onToken);
+                cbHandle = GCHandle.Alloc(cbState);
                 userData = (void*)GCHandle.ToIntPtr(cbHandle);
                 cbPtr = &NativeTokenTrampoline;
             }
@@ -532,6 +547,7 @@ public sealed unsafe partial class Qwen4StrixNativeModel : ID3D12Model
             fixed (int* pPrompt = promptTokens)
             {
                 int rc = NativeGenerate(_handle, pPrompt, promptTokens.Length, &gp, cbPtr, userData, &metrics);
+                cbState?.CapturedException?.Throw();
                 if (rc < 0)
                     throw new InvalidOperationException($"strix_generate failed with status {rc}.");
             }
@@ -587,14 +603,51 @@ public sealed unsafe partial class Qwen4StrixNativeModel : ID3D12Model
         }
     }
 
+    private sealed class TokenCallbackState(Func<int, string, bool> callback)
+    {
+        public Func<int, string, bool> Callback { get; } = callback;
+        public ExceptionDispatchInfo? CapturedException { get; set; }
+    }
+
+    internal static Exception? InvokeNativeTokenTrampolineForTest(
+        Func<int, string, bool> callback,
+        int tokenId,
+        ReadOnlySpan<byte> nullTerminatedUtf8,
+        out int returnCode)
+    {
+        var state = new TokenCallbackState(callback);
+        GCHandle handle = GCHandle.Alloc(state);
+        try
+        {
+            fixed (byte* pUtf8 = nullTerminatedUtf8)
+            {
+                delegate* unmanaged[Cdecl]<int, byte*, void*, int> fn = &NativeTokenTrampoline;
+                returnCode = fn(tokenId, pUtf8, (void*)GCHandle.ToIntPtr(handle));
+            }
+        }
+        finally
+        {
+            if (handle.IsAllocated) handle.Free();
+        }
+        return state.CapturedException?.SourceException;
+    }
+
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static int NativeTokenTrampoline(int tokenId, byte* utf8Piece, void* userData)
     {
         if (userData == null) return 0;
         var handle = GCHandle.FromIntPtr((IntPtr)userData);
-        if (handle.Target is not Func<int, string, bool> cb) return 0;
-        string piece = utf8Piece != null ? (Marshal.PtrToStringUTF8((IntPtr)utf8Piece) ?? string.Empty) : string.Empty;
-        return cb(tokenId, piece) ? 0 : 1;
+        if (handle.Target is not TokenCallbackState state) return 0;
+        try
+        {
+            string piece = utf8Piece != null ? (Marshal.PtrToStringUTF8((IntPtr)utf8Piece) ?? string.Empty) : string.Empty;
+            return state.Callback(tokenId, piece) ? 0 : 1;
+        }
+        catch (Exception ex)
+        {
+            state.CapturedException = ExceptionDispatchInfo.Capture(ex);
+            return 1;
+        }
     }
 
     internal static byte[]? ToNullTerminatedUtf8(string? s)

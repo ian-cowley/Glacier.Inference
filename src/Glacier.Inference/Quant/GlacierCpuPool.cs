@@ -2,6 +2,7 @@ namespace Glacier.Inference.Quant;
 
 using System;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -28,6 +29,7 @@ public static unsafe class GlacierCpuPool
     private static nint _ctx;
     private static int _totalItems;
     private static int _activeWorkers;
+    private static Exception? _workerException;
 
     /// <summary>
     /// Number of threads used by <see cref="GlacierCpuPool"/> (calling thread + persistent workers).
@@ -118,22 +120,31 @@ public static unsafe class GlacierCpuPool
 
             seenGen = nextGen;
 
-            int active = Volatile.Read(ref _activeWorkers);
-            if (workerId < active)
+            try
             {
-                int total = _totalItems;
-                var fn = _fn;
-                nint ctx = _ctx;
-                int chunk = (total + active - 1) / active;
-                int start = workerId * chunk;
-                int end = Math.Min(start + chunk, total);
-                if (start < end && fn != null)
+                int active = Volatile.Read(ref _activeWorkers);
+                if (workerId < active)
                 {
-                    fn(start, end, ctx);
+                    int total = _totalItems;
+                    var fn = _fn;
+                    nint ctx = _ctx;
+                    int chunk = (total + active - 1) / active;
+                    int start = workerId * chunk;
+                    int end = Math.Min(start + chunk, total);
+                    if (start < end && fn != null)
+                    {
+                        fn(start, end, ctx);
+                    }
                 }
             }
-
-            Interlocked.Increment(ref _completed);
+            catch (Exception ex)
+            {
+                Interlocked.CompareExchange(ref _workerException, ex, null);
+            }
+            finally
+            {
+                Interlocked.Increment(ref _completed);
+            }
         }
     }
 
@@ -175,15 +186,20 @@ public static unsafe class GlacierCpuPool
             return;
         }
 
+        bool dispatched = false;
+        Exception? callerException = null;
+        Exception? workerException = null;
         try
         {
             _fn = body;
             _ctx = ctx;
             _totalItems = totalItems;
             _activeWorkers = active;
+            Volatile.Write(ref _workerException, null);
             Volatile.Write(ref _completed, 1);
 
             Interlocked.Increment(ref _generation);
+            dispatched = true;
             if (Volatile.Read(ref _sleepingCount) > 0)
             {
                 lock (_sleepGate)
@@ -193,17 +209,35 @@ public static unsafe class GlacierCpuPool
             int chunk = (totalItems + active - 1) / active;
             int end0 = Math.Min(chunk, totalItems);
             if (end0 > 0)
-                body(0, end0, ctx);
-
-            while (Volatile.Read(ref _completed) < _workerCount)
-                Thread.SpinWait(4);
+            {
+                try
+                {
+                    body(0, end0, ctx);
+                }
+                catch (Exception ex)
+                {
+                    callerException = ex;
+                }
+            }
         }
         finally
         {
+            if (dispatched)
+            {
+                while (Volatile.Read(ref _completed) < _workerCount)
+                    Thread.SpinWait(4);
+                workerException = Interlocked.Exchange(ref _workerException, null);
+            }
             _fn = null;
             _ctx = 0;
+            Volatile.Write(ref _workerException, null);
             Volatile.Write(ref _inUse, 0);
         }
+
+        if (callerException is not null)
+            ExceptionDispatchInfo.Capture(callerException).Throw();
+        if (workerException is not null)
+            ExceptionDispatchInfo.Capture(workerException).Throw();
     }
 
     private static void LegacyParallelFor(
