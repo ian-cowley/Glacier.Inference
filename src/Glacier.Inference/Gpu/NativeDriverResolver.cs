@@ -34,6 +34,13 @@ public static class NativeDriverResolver
         }
     }
 
+    internal static string[] GetStrixLibraryCandidates(bool isWindows, bool isMacOS)
+        => isWindows
+            ? ["glacier_strix.dll", "libglacier_strix.dll"]
+            : isMacOS
+                ? ["libglacier_strix.dylib", "libglacier_strix"]
+                : ["libglacier_strix.so", "libglacier_strix"];
+
     private static IntPtr Resolve(string libraryName, Assembly assembly, DllImportSearchPath? searchPath)
     {
         // On Windows, enforce System32 search path to prevent DLL hijacking from current working directory
@@ -102,6 +109,18 @@ public static class NativeDriverResolver
                     NativeLibrary.TryLoad("libOpenCL.so.1", out handle) ||
                     NativeLibrary.TryLoad("/vendor/lib64/libOpenCL.so", out handle) ||
                     NativeLibrary.TryLoad("/system/vendor/lib64/libOpenCL.so", assembly, searchPath, out handle))
+                    return handle;
+            }
+        }
+        else if (libraryName == "libglacier_strix" || libraryName == "glacier_strix")
+        {
+            DllImportSearchPath appPath = searchPath ?? DllImportSearchPath.ApplicationDirectory;
+            string[] candidates = GetStrixLibraryCandidates(
+                RuntimeInformation.IsOSPlatform(OSPlatform.Windows),
+                RuntimeInformation.IsOSPlatform(OSPlatform.OSX));
+            foreach (string candidate in candidates)
+            {
+                if (NativeLibrary.TryLoad(candidate, assembly, appPath, out IntPtr handle))
                     return handle;
             }
         }
