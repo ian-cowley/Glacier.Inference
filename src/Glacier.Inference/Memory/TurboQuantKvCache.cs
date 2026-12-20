@@ -171,6 +171,88 @@ public sealed class TurboQuantKvCache
         if (_rotate) TurboQuantKernels.HadamardInPlace(acc);
     }
 
+    /// <summary>
+    /// Fused single-pass online-softmax TurboQuant attention: computes
+    /// <c>output = softmax(scale * Q K^T) V</c> over the first <paramref name="length"/> cached positions,
+    /// accumulating directly in the rotated domain and applying a single inverse Walsh-Hadamard transform at the end.
+    /// When <paramref name="scale"/> is <see cref="float.NaN"/>, defaults to <c>1 / sqrt(headDim)</c>.
+    /// </summary>
+    public void AttentionForward(
+        int layer,
+        int head,
+        ReadOnlySpan<float> query,
+        int length,
+        Span<float> output,
+        float scale = float.NaN)
+    {
+        int h = HeadIndex(layer, head);
+        if (query.Length != _headDim)
+            throw new ArgumentException($"Query length must equal headDim ({_headDim}).", nameof(query));
+        if ((uint)length > (uint)_lengths[h])
+            throw new ArgumentOutOfRangeException(nameof(length), length, "Length exceeds cached positions.");
+        if (output.Length < _headDim)
+            throw new ArgumentException($"Output must hold {_headDim} elements.", nameof(output));
+        if (query.Overlaps(output.Slice(0, _headDim)))
+            throw new ArgumentException("Query and output spans must not overlap.", nameof(output));
+
+        float effScale = float.IsNaN(scale) ? (1.0f / MathF.Sqrt(_headDim)) : scale;
+        if (!float.IsFinite(effScale))
+            throw new ArgumentOutOfRangeException(nameof(scale), scale, "Attention scale must be finite (or NaN for default).");
+
+        Span<float> acc = output.Slice(0, _headDim);
+        acc.Clear();
+        if (length == 0) return;
+
+        Span<float> qRot = _headDim <= 1024 ? stackalloc float[_headDim] : new float[_headDim];
+        TurboQuantKernels.PrepareQuery(query, qRot, _rotate);
+
+        float m = float.NegativeInfinity;
+        float l = 0f;
+        long baseSlot = (long)h * _maxSeqLen;
+
+        for (int t = 0; t < length; t++)
+        {
+            long slot = baseSlot + t;
+            float s = effScale * TurboQuantKernels.DotRotated(
+                qRot,
+                _keyPacked.AsSpan((int)(slot * _keyBytesPerVec), _keyBytesPerVec),
+                _keyScales.AsSpan((int)(slot * _blocksPerVec), _blocksPerVec),
+                _keyBits);
+
+            if (!float.IsFinite(s))
+                continue;
+
+            float mNew = MathF.Max(m, s);
+            float alpha = float.IsNegativeInfinity(m) ? 0f : MathF.Exp(m - mNew);
+            float w = MathF.Exp(s - mNew);
+
+            if (alpha != 1f)
+            {
+                for (int d = 0; d < _headDim; d++) acc[d] *= alpha;
+            }
+            l = l * alpha + w;
+            m = mNew;
+
+            TurboQuantKernels.AccumulateRotated(
+                _valuePacked.AsSpan((int)(slot * _valueBytesPerVec), _valueBytesPerVec),
+                _valueScales.AsSpan((int)(slot * _blocksPerVec), _blocksPerVec),
+                w,
+                acc,
+                _valueBits);
+        }
+
+        if (l > 0f && float.IsFinite(l))
+        {
+            float invL = 1.0f / l;
+            for (int d = 0; d < _headDim; d++) acc[d] *= invL;
+            if (_rotate) TurboQuantKernels.HadamardInPlace(acc);
+        }
+        else
+        {
+            acc.Clear();
+        }
+    }
+
     private int HeadIndex(int layer, int head)
     {
         if ((uint)layer >= (uint)_layers)

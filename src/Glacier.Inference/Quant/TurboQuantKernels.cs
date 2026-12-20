@@ -2,6 +2,9 @@ namespace Glacier.Inference.Quant;
 
 using System;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 
 /// <summary>Scalar KV/weight quantization formats that influence the rotation policy.</summary>
 public enum KvQuantFormat
@@ -55,7 +58,8 @@ public static class TurboQuantKernels
         return checked(length / BlockSize * PackedBytesPerBlock(bits));
     }
 
-    /// <summary>In-place orthonormal 64-point Walsh-Hadamard transform (self-inverse).</summary>
+    /// <summary>In-place orthonormal 64-point Walsh-Hadamard transform (self-inverse, AVX2/SIMD accelerated).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void HadamardBlock64(Span<float> block)
     {
         if (block.Length != BlockSize)
@@ -73,6 +77,111 @@ public static class TurboQuantKernels
         // Pre-scale extreme finite inputs so 6 butterfly stages (up to 64x growth)
         // cannot overflow intermediate sums to ±Infinity before the 1/8 scale.
         bool prescale = maxAbs > 1e35f;
+        float finalScale = prescale ? HadamardScale * maxAbs : HadamardScale;
+
+        if (Avx2.IsSupported && Vector256.IsHardwareAccelerated)
+        {
+            ref float r = ref MemoryMarshal.GetReference(block);
+            var v0 = Vector256.LoadUnsafe(ref r, 0);
+            var v1 = Vector256.LoadUnsafe(ref r, 8);
+            var v2 = Vector256.LoadUnsafe(ref r, 16);
+            var v3 = Vector256.LoadUnsafe(ref r, 24);
+            var v4 = Vector256.LoadUnsafe(ref r, 32);
+            var v5 = Vector256.LoadUnsafe(ref r, 40);
+            var v6 = Vector256.LoadUnsafe(ref r, 48);
+            var v7 = Vector256.LoadUnsafe(ref r, 56);
+
+            if (prescale)
+            {
+                // Divide directly by maxAbs (never multiply by 1/maxAbs, which is subnormal for maxAbs > 8.5e37f).
+                var vMax = Vector256.Create(maxAbs);
+                v0 = Avx.Divide(v0, vMax);
+                v1 = Avx.Divide(v1, vMax);
+                v2 = Avx.Divide(v2, vMax);
+                v3 = Avx.Divide(v3, vMax);
+                v4 = Avx.Divide(v4, vMax);
+                v5 = Avx.Divide(v5, vMax);
+                v6 = Avx.Divide(v6, vMax);
+                v7 = Avx.Divide(v7, vMax);
+            }
+
+            var sign1 = Vector256.Create(0f, -0.0f, 0f, -0.0f, 0f, -0.0f, 0f, -0.0f);
+            var sign2 = Vector256.Create(0f, 0f, -0.0f, -0.0f, 0f, 0f, -0.0f, -0.0f);
+            var sign4 = Vector256.Create(0f, 0f, 0f, 0f, -0.0f, -0.0f, -0.0f, -0.0f);
+
+            // h = 1, 2, 4 in-register per 8-float lane.
+            v0 = Fwht8Avx2(v0, sign1, sign2, sign4);
+            v1 = Fwht8Avx2(v1, sign1, sign2, sign4);
+            v2 = Fwht8Avx2(v2, sign1, sign2, sign4);
+            v3 = Fwht8Avx2(v3, sign1, sign2, sign4);
+            v4 = Fwht8Avx2(v4, sign1, sign2, sign4);
+            v5 = Fwht8Avx2(v5, sign1, sign2, sign4);
+            v6 = Fwht8Avx2(v6, sign1, sign2, sign4);
+            v7 = Fwht8Avx2(v7, sign1, sign2, sign4);
+
+            // h = 8
+            var a0 = Avx.Add(v0, v1); var a1 = Avx.Subtract(v0, v1);
+            var a2 = Avx.Add(v2, v3); var a3 = Avx.Subtract(v2, v3);
+            var a4 = Avx.Add(v4, v5); var a5 = Avx.Subtract(v4, v5);
+            var a6 = Avx.Add(v6, v7); var a7 = Avx.Subtract(v6, v7);
+
+            // h = 16
+            var b0 = Avx.Add(a0, a2); var b1 = Avx.Add(a1, a3);
+            var b2 = Avx.Subtract(a0, a2); var b3 = Avx.Subtract(a1, a3);
+            var b4 = Avx.Add(a4, a6); var b5 = Avx.Add(a5, a7);
+            var b6 = Avx.Subtract(a4, a6); var b7 = Avx.Subtract(a5, a7);
+
+            // h = 32 + scale
+            var vScale = Vector256.Create(finalScale);
+            Avx.Multiply(Avx.Add(b0, b4), vScale).StoreUnsafe(ref r, 0);
+            Avx.Multiply(Avx.Add(b1, b5), vScale).StoreUnsafe(ref r, 8);
+            Avx.Multiply(Avx.Add(b2, b6), vScale).StoreUnsafe(ref r, 16);
+            Avx.Multiply(Avx.Add(b3, b7), vScale).StoreUnsafe(ref r, 24);
+            Avx.Multiply(Avx.Subtract(b0, b4), vScale).StoreUnsafe(ref r, 32);
+            Avx.Multiply(Avx.Subtract(b1, b5), vScale).StoreUnsafe(ref r, 40);
+            Avx.Multiply(Avx.Subtract(b2, b6), vScale).StoreUnsafe(ref r, 48);
+            Avx.Multiply(Avx.Subtract(b3, b7), vScale).StoreUnsafe(ref r, 56);
+            return;
+        }
+
+        HadamardBlock64ScalarCore(block, prescale, maxAbs, finalScale);
+    }
+
+    /// <summary>Scalar reference implementation of <see cref="HadamardBlock64"/>.</summary>
+    internal static void HadamardBlock64Scalar(Span<float> block)
+    {
+        if (block.Length != BlockSize)
+            throw new ArgumentException($"Block must contain exactly {BlockSize} elements.", nameof(block));
+
+        float maxAbs = 0f;
+        for (int i = 0; i < BlockSize; i++)
+        {
+            float a = MathF.Abs(block[i]);
+            if (a > maxAbs) maxAbs = a;
+        }
+        if (maxAbs == 0f || !float.IsFinite(maxAbs))
+            return;
+
+        bool prescale = maxAbs > 1e35f;
+        float finalScale = prescale ? HadamardScale * maxAbs : HadamardScale;
+        HadamardBlock64ScalarCore(block, prescale, maxAbs, finalScale);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector256<float> Fwht8Avx2(
+        Vector256<float> v,
+        Vector256<float> sign1,
+        Vector256<float> sign2,
+        Vector256<float> sign4)
+    {
+        v = Avx.Add(Avx.Xor(v, sign1), Avx.Permute(v, 0xB1));
+        v = Avx.Add(Avx.Xor(v, sign2), Avx.Permute(v, 0x4E));
+        v = Avx.Add(Avx.Xor(v, sign4), Avx2.Permute2x128(v, v, 0x01));
+        return v;
+    }
+
+    private static void HadamardBlock64ScalarCore(Span<float> block, bool prescale, float maxAbs, float finalScale)
+    {
         if (prescale)
         {
             for (int i = 0; i < BlockSize; i++)
@@ -93,7 +202,6 @@ public static class TurboQuantKernels
             }
         }
 
-        float finalScale = prescale ? HadamardScale * maxAbs : HadamardScale;
         for (int i = 0; i < BlockSize; i++)
             block[i] *= finalScale;
     }
@@ -218,8 +326,66 @@ public static class TurboQuantKernels
 
     /// <summary>
     /// Dot product between a (pre-rotated, see <see cref="PrepareQuery"/>) query and a quantized vector without materializing it.
+    /// Uses portable <see cref="Vector256"/> / <see cref="Vector128"/> SIMD accumulation.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static float DotRotated(ReadOnlySpan<float> queryPrepared, ReadOnlySpan<byte> packed, ReadOnlySpan<float> scales, int bits)
+    {
+        ValidateBits(bits);
+        ValidateLength(queryPrepared.Length);
+        int blocks = queryPrepared.Length / BlockSize;
+        int bytesPerBlock = PackedBytesPerBlock(bits);
+        if (packed.Length < checked(blocks * bytesPerBlock))
+            throw new ArgumentException("Packed buffer too small.", nameof(packed));
+        if (scales.Length < blocks)
+            throw new ArgumentException("Scale buffer too small.", nameof(scales));
+
+        int offset = bits == 4 ? 8 : 4;
+        Span<int> codes = stackalloc int[BlockSize];
+        ref int rCodes = ref MemoryMarshal.GetReference(codes);
+        float total = 0f;
+
+        if (Vector256.IsHardwareAccelerated)
+        {
+            var vOffset = Vector256.Create(offset);
+            for (int b = 0; b < blocks; b++)
+            {
+                UnpackBlock(packed.Slice(b * bytesPerBlock, bytesPerBlock), bits, codes);
+                ref float rQ = ref MemoryMarshal.GetReference(queryPrepared.Slice(b * BlockSize, BlockSize));
+                var vAcc = Vector256<float>.Zero;
+                for (int i = 0; i < BlockSize; i += 8)
+                {
+                    var vCode = Vector256.ConvertToSingle(Vector256.Subtract(Vector256.LoadUnsafe(ref rCodes, (nuint)i), vOffset));
+                    vAcc += Vector256.LoadUnsafe(ref rQ, (nuint)i) * vCode;
+                }
+                total += Vector256.Sum(vAcc) * scales[b];
+            }
+            return total;
+        }
+
+        if (Vector128.IsHardwareAccelerated)
+        {
+            var vOffset = Vector128.Create(offset);
+            for (int b = 0; b < blocks; b++)
+            {
+                UnpackBlock(packed.Slice(b * bytesPerBlock, bytesPerBlock), bits, codes);
+                ref float rQ = ref MemoryMarshal.GetReference(queryPrepared.Slice(b * BlockSize, BlockSize));
+                var vAcc = Vector128<float>.Zero;
+                for (int i = 0; i < BlockSize; i += 4)
+                {
+                    var vCode = Vector128.ConvertToSingle(Vector128.Subtract(Vector128.LoadUnsafe(ref rCodes, (nuint)i), vOffset));
+                    vAcc += Vector128.LoadUnsafe(ref rQ, (nuint)i) * vCode;
+                }
+                total += Vector128.Sum(vAcc) * scales[b];
+            }
+            return total;
+        }
+
+        return DotRotatedScalar(queryPrepared, packed, scales, bits);
+    }
+
+    /// <summary>Scalar reference implementation for <see cref="DotRotated"/>.</summary>
+    internal static float DotRotatedScalar(ReadOnlySpan<float> queryPrepared, ReadOnlySpan<byte> packed, ReadOnlySpan<float> scales, int bits)
     {
         ValidateBits(bits);
         ValidateLength(queryPrepared.Length);
@@ -247,8 +413,63 @@ public static class TurboQuantKernels
 
     /// <summary>
     /// Accumulates <c>weight * dequant_rotated(vector)</c> into <paramref name="accumulatorRotated"/> (still in the rotated domain).
+    /// Uses portable <see cref="Vector256"/> / <see cref="Vector128"/> SIMD accumulation.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void AccumulateRotated(ReadOnlySpan<byte> packed, ReadOnlySpan<float> scales, float weight, Span<float> accumulatorRotated, int bits)
+    {
+        ValidateBits(bits);
+        ValidateLength(accumulatorRotated.Length);
+        int blocks = accumulatorRotated.Length / BlockSize;
+        int bytesPerBlock = PackedBytesPerBlock(bits);
+        if (packed.Length < checked(blocks * bytesPerBlock))
+            throw new ArgumentException("Packed buffer too small.", nameof(packed));
+        if (scales.Length < blocks)
+            throw new ArgumentException("Scale buffer too small.", nameof(scales));
+
+        int offset = bits == 4 ? 8 : 4;
+        Span<int> codes = stackalloc int[BlockSize];
+        ref int rCodes = ref MemoryMarshal.GetReference(codes);
+
+        if (Vector256.IsHardwareAccelerated)
+        {
+            var vOffset = Vector256.Create(offset);
+            for (int b = 0; b < blocks; b++)
+            {
+                UnpackBlock(packed.Slice(b * bytesPerBlock, bytesPerBlock), bits, codes);
+                var vWs = Vector256.Create(weight * scales[b]);
+                ref float rAcc = ref MemoryMarshal.GetReference(accumulatorRotated.Slice(b * BlockSize, BlockSize));
+                for (int i = 0; i < BlockSize; i += 8)
+                {
+                    var vCode = Vector256.ConvertToSingle(Vector256.Subtract(Vector256.LoadUnsafe(ref rCodes, (nuint)i), vOffset));
+                    (Vector256.LoadUnsafe(ref rAcc, (nuint)i) + vWs * vCode).StoreUnsafe(ref rAcc, (nuint)i);
+                }
+            }
+            return;
+        }
+
+        if (Vector128.IsHardwareAccelerated)
+        {
+            var vOffset = Vector128.Create(offset);
+            for (int b = 0; b < blocks; b++)
+            {
+                UnpackBlock(packed.Slice(b * bytesPerBlock, bytesPerBlock), bits, codes);
+                var vWs = Vector128.Create(weight * scales[b]);
+                ref float rAcc = ref MemoryMarshal.GetReference(accumulatorRotated.Slice(b * BlockSize, BlockSize));
+                for (int i = 0; i < BlockSize; i += 4)
+                {
+                    var vCode = Vector128.ConvertToSingle(Vector128.Subtract(Vector128.LoadUnsafe(ref rCodes, (nuint)i), vOffset));
+                    (Vector128.LoadUnsafe(ref rAcc, (nuint)i) + vWs * vCode).StoreUnsafe(ref rAcc, (nuint)i);
+                }
+            }
+            return;
+        }
+
+        AccumulateRotatedScalar(packed, scales, weight, accumulatorRotated, bits);
+    }
+
+    /// <summary>Scalar reference implementation for <see cref="AccumulateRotated"/>.</summary>
+    internal static void AccumulateRotatedScalar(ReadOnlySpan<byte> packed, ReadOnlySpan<float> scales, float weight, Span<float> accumulatorRotated, int bits)
     {
         ValidateBits(bits);
         ValidateLength(accumulatorRotated.Length);
