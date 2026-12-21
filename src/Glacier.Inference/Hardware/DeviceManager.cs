@@ -36,6 +36,13 @@ public static partial class DeviceManager
     public static DeviceInfo GetOptimalDevice()
     {
         var list = GetDevices();
+        // 0. Prefer Apple Silicon Metal on macOS
+        foreach (var dev in list)
+        {
+            if (!dev.IsNpu && dev.Vendor == GpuVendor.Apple && dev.SupportedEngines.Contains(InferenceEngineType.Metal))
+                return dev;
+        }
+
         // 1. Prefer NVIDIA discrete GPU with Bare-Metal SASS if available
         foreach (var dev in list)
         {
@@ -120,6 +127,11 @@ public static partial class DeviceManager
             foreach (var dev in list)
                 if (dev.IsNpu) return dev;
         }
+        if (q is "metal" or "apple" or "apple-silicon" or "m1" or "m2" or "m3" or "m4" or "m5" or "m6")
+        {
+            foreach (var dev in list)
+                if (!dev.IsNpu && dev.Vendor == GpuVendor.Apple) return dev;
+        }
         if (q is "nvidia" or "geforce" or "rtx" or "gtx" or "cuda" or "baremetal" or "sass")
         {
             foreach (var dev in list)
@@ -192,6 +204,49 @@ public static partial class DeviceManager
 
     private static unsafe void EnumerateNativeGpuDrivers(List<DeviceInfo> results)
     {
+        // 0. Apple Silicon Metal devices (macOS / iOS)
+        if (MetalDriver.IsAvailable())
+        {
+            try
+            {
+                int metalCount = MetalDriver.GetDeviceCount();
+                for (int i = 0; i < metalCount; i++)
+                {
+                    IntPtr dev = MetalDriver.CreateDevice(i);
+                    try
+                    {
+                        string name = MetalDriver.GetDeviceName(dev);
+                        ulong mem = MetalDriver.GetRecommendedMaxWorkingSetSize(dev);
+                        var (arch, cores) = MetalDriver.ResolveFamilyInfo(name, dev);
+                        bool hasMetal4 = MetalDriver.SupportsFamily(dev, MetalGpuFamily.Metal4);
+                        string slug = GenerateSlug(name, GpuVendor.Apple, results.Count);
+                        var engines = new List<InferenceEngineType> { InferenceEngineType.Metal, InferenceEngineType.Cpu };
+                        results.Add(new DeviceInfo
+                        {
+                            Id = slug,
+                            Index = results.Count,
+                            Name = name,
+                            Vendor = GpuVendor.Apple,
+                            DedicatedVramBytes = mem,
+                            SharedVramBytes = 0,
+                            IsDisplayDevice = true,
+                            SupportedEngines = engines,
+                            RecommendedEngine = InferenceEngineType.Metal,
+                            SafetyNotes = $"{arch} ({cores} GPU cores, Metal 4={hasMetal4}, zero-copy UMA)."
+                        });
+                    }
+                    finally
+                    {
+                        MetalDriver.ReleaseObject(dev);
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore Metal probe failure
+            }
+        }
+
         // 1. AMD ROCm / HIP devices
         if (HipDriver.IsAvailable())
         {

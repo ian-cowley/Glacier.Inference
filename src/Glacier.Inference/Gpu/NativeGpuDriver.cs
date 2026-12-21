@@ -15,14 +15,19 @@ public abstract class NativeGpuDriver : IDisposable
 {
     public static bool IsCudaSupported => GpuContext.IsSupported;
     public static bool IsHipSupported => HipContext.IsSupported;
+    public static bool IsMetalSupported => MetalContext.IsSupported;
     public static NativeGpuDriver CreateCuda(int deviceOrdinal = 0) => new CudaGpuDriver(new GpuContext(deviceOrdinal), ownsContext: true);
     public static NativeGpuDriver WrapCuda(GpuContext cuda) => new CudaGpuDriver(cuda, ownsContext: false);
     public static NativeGpuDriver CreateHip(int deviceOrdinal = 0) => new HipGpuDriver(new HipContext(deviceOrdinal), ownsContext: true);
     [Experimental("GLACIER_EXP001")]
     public static NativeGpuDriver WrapHip(HipContext hip) => new HipGpuDriver(hip, ownsContext: false);
+    public static NativeGpuDriver CreateMetal(int deviceOrdinal = 0) => new MetalGpuDriver(new MetalContext(deviceOrdinal), ownsContext: true);
+    public static NativeGpuDriver WrapMetal(MetalContext metal) => new MetalGpuDriver(metal, ownsContext: false);
 
     public abstract bool IsHip { get; }
+    public virtual bool IsMetal => false;
     public abstract GpuContext? CudaContext { get; }
+    public virtual MetalContext? MetalContext => null;
     public abstract IntPtr Handle { get; }
     public abstract string DeviceName { get; }
     public abstract string ArchString { get; }
@@ -223,6 +228,100 @@ public abstract class NativeGpuDriver : IDisposable
         public override int GraphLaunch(IntPtr hGraphExec, IntPtr hStream) => HipDriver.GraphLaunch(hGraphExec, hStream);
         public override int GraphExecDestroy(IntPtr hGraphExec) => HipDriver.GraphExecDestroy(hGraphExec);
         public override int GraphDestroy(IntPtr hGraph) => HipDriver.GraphDestroy(hGraph);
+
+        public override void Dispose()
+        {
+            if (ownsContext) _ctx.Dispose();
+        }
+    }
+
+    private sealed class MetalGpuDriver(MetalContext ctx, bool ownsContext) : NativeGpuDriver
+    {
+        private readonly MetalContext _ctx = ctx ?? throw new ArgumentNullException(nameof(ctx));
+
+        public override bool IsHip => false;
+        public override bool IsMetal => true;
+        public override GpuContext? CudaContext => null;
+        public override MetalContext? MetalContext => _ctx;
+        public override IntPtr Handle => _ctx.Handle;
+        public override string DeviceName => _ctx.DeviceName;
+        public override string ArchString => _ctx.ArchString;
+        public override ulong TotalVramBytes => _ctx.TotalVramBytes;
+        public override int WarpSize => _ctx.WarpSize;
+        public override int MultiprocessorCount => _ctx.MultiprocessorCount;
+
+        public override void MakeCurrent() { }
+        public override void Synchronize() => _ctx.Synchronize();
+        public override IntPtr AllocateDevice(nuint bytes) => _ctx.AllocateDevice(bytes);
+        public override void FreeDevice(IntPtr ptr) => _ctx.FreeDevice(ptr);
+        public override void CopyToDevice(IntPtr dstDevice, IntPtr srcHost, nuint bytes) => _ctx.CopyToDevice(dstDevice, srcHost, bytes);
+        public override void CopyToHost(IntPtr dstHost, IntPtr srcDevice, nuint bytes) => _ctx.CopyToHost(dstHost, srcDevice, bytes);
+        public override (ulong FreeBytes, ulong TotalBytes) GetMemoryInfo() => _ctx.GetMemoryInfo();
+        public override void Check(int res, string op)
+        {
+            if (res != 0) throw new InvalidOperationException($"{op} failed on Metal backend with code {res}.");
+        }
+
+        public override int ModuleLoadData(out IntPtr module, byte[] image)
+        {
+            try
+            {
+                string msl = System.Text.Encoding.UTF8.GetString(image);
+                module = _ctx.CompileLibrary(msl);
+                return module != IntPtr.Zero ? 0 : -1;
+            }
+            catch
+            {
+                module = IntPtr.Zero;
+                return -1;
+            }
+        }
+
+        public override int ModuleUnload(IntPtr hmod)
+        {
+            MetalDriver.ReleaseObject(hmod);
+            return 0;
+        }
+
+        public override int ModuleGetFunction(out IntPtr hfunc, IntPtr hmod, string name)
+        {
+            try
+            {
+                hfunc = _ctx.CreatePipeline(hmod, name, out _, out _);
+                return hfunc != IntPtr.Zero ? 0 : -1;
+            }
+            catch
+            {
+                hfunc = IntPtr.Zero;
+                return -1;
+            }
+        }
+
+        public override int LaunchKernel(IntPtr f, uint gx, uint gy, uint gz, uint bx, uint by, uint bz, uint shmem, IntPtr stream, IntPtr kp, IntPtr extra) => -1;
+        public override int MemsetD8(IntPtr dst, byte uc, nuint count) { _ctx.Memset(dst, uc, count); return 0; }
+        public override int MemHostAlloc(out IntPtr pp, nuint bytesize, uint flags) { pp = _ctx.AllocateDevice(bytesize); return 0; }
+        public override int MemFreeHost(IntPtr p) { _ctx.FreeDevice(p); return 0; }
+        public override int MemcpyHtoD(IntPtr dst, IntPtr src, nuint bytes) { _ctx.CopyToDevice(dst, src, bytes); return 0; }
+        public override int MemcpyHtoDAsync(IntPtr dst, IntPtr src, nuint bytes, IntPtr stream) { _ctx.CopyToDevice(dst, src, bytes); return 0; }
+        public override int MemcpyDtoH(IntPtr dst, IntPtr src, nuint bytes) { _ctx.CopyToHost(dst, src, bytes); return 0; }
+        public override int MemcpyDtoHAsync(IntPtr dst, IntPtr src, nuint bytes, IntPtr stream) { _ctx.CopyToHost(dst, src, bytes); return 0; }
+        public override int MemcpyDtoD(IntPtr dst, IntPtr src, nuint bytes) { _ctx.CopyDeviceToDevice(dst, src, bytes); return 0; }
+        public override int MemcpyDtoDAsync(IntPtr dst, IntPtr src, nuint bytes, IntPtr stream) { _ctx.CopyDeviceToDevice(dst, src, bytes); return 0; }
+        public override int StreamCreate(out IntPtr phStream, uint flags) { phStream = _ctx.CommandQueueHandle; return 0; }
+        public override int StreamSynchronize(IntPtr hStream) { _ctx.Synchronize(); return 0; }
+        public override int StreamDestroy(IntPtr hStream) => 0;
+        public override int StreamWaitEvent(IntPtr hStream, IntPtr hEvent, uint flags) => 0;
+        public override int EventCreate(out IntPtr phEvent, uint flags) { phEvent = IntPtr.Zero; return 0; }
+        public override int EventRecord(IntPtr hEvent, IntPtr hStream) => 0;
+        public override int EventSynchronize(IntPtr hEvent) => 0;
+        public override int EventElapsedTime(out float pMilliseconds, IntPtr hStart, IntPtr hEnd) { pMilliseconds = 0f; return 0; }
+        public override int EventDestroy(IntPtr hEvent) => 0;
+        public override int StreamBeginCapture(IntPtr hStream, uint mode) => -1;
+        public override int StreamEndCapture(IntPtr hStream, out IntPtr phGraph) { phGraph = IntPtr.Zero; return -1; }
+        public override int GraphInstantiateWithFlags(out IntPtr phGraphExec, IntPtr hGraph, ulong flags) { phGraphExec = IntPtr.Zero; return -1; }
+        public override int GraphLaunch(IntPtr hGraphExec, IntPtr hStream) => -1;
+        public override int GraphExecDestroy(IntPtr hGraphExec) => 0;
+        public override int GraphDestroy(IntPtr hGraph) => 0;
 
         public override void Dispose()
         {

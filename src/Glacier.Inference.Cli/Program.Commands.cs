@@ -175,7 +175,7 @@ public static partial class Program
         {
             if (args[i] == "--device" && i + 1 < args.Length)
                 targetDev = args[++i];
-            else if (args[i] == "--engine" && i + 1 < args.Length)
+            else if (args[i] is "--engine" or "--backend" && i + 1 < args.Length)
                 targetEng = args[++i];
         }
 
@@ -206,6 +206,7 @@ public static partial class Program
     internal static string FormatEngineName(InferenceEngineType engine) => engine switch
     {
         InferenceEngineType.BareMetal => "Native Driver (SASS/HIP)",
+        InferenceEngineType.Metal => "Apple Metal 4 (Zero-Copy UMA)",
         InferenceEngineType.Vulkan => "Vulkan (CoopMat / WMMA)",
         InferenceEngineType.DirectML => "DirectML",
         InferenceEngineType.NpuSidecar => "NPU Sidecar (FLM / Lemonade)",

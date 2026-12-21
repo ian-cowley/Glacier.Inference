@@ -13,6 +13,7 @@ public enum GpuVendor
     Nvidia,
     Amd,
     Intel,
+    Apple,
     Microsoft,
     Cpu,
     Unknown
