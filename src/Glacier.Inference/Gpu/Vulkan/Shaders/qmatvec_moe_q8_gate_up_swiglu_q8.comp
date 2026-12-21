@@ -7,7 +7,7 @@
 #extension GL_EXT_control_flow_attributes : require
 
 // Fused B=1 Routed MoE Gate + Up + SwiGLU + In-Register Q8_1 Emission (32 rows/WG = 4 Wave32 subgroups):
-//   Ported from Glacier.Strix moe_fused_gate_up_swiglu.comp (MODE 5).
+//   Ported from Glacier.Engine moe_fused_gate_up_swiglu.comp (MODE 5).
 //   Emits Q8_1 (outXQ, outXDS) directly, skipping FP32 y[] write + global barrier + quantize_q8_1.
 //   For K == 2048 and Q4_K / Q5_K, caches Q8_1 activations (xq[16], ds0, ds1) in registers ONCE per wave
 //   across all 8 rows computed by that wave!

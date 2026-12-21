@@ -164,7 +164,7 @@ Measured on **EVO-X1 (Fedora Linux 45, Radeon 890M `gfx1150`, Mesa RADV `STRIX1`
 | **Machine B Win11 — `VK[0]` RTX 4060 (`Vulkan`)** | `456.5 ms` | `0.911 ms/tok` (`1,097.7 tok/s`) | `4.110 ms` (`15,571.8 tok/s`) | **`2.170 ms`** (`0.163 ms` restore) | `3.372 ms` (`0.160 ms` restore) |
 | **Machine B Win11 — `HIP[0]` Radeon 890M (`amdhip64_7`)** | `426.6 ms` | `3.930 ms/tok` (`254.5 tok/s`) | `10.735 ms` (`5,961.6 tok/s`) | `5.139 ms` (**`0.011 ms`** restore) | `7.350 ms` (**`0.010 ms`** restore) |
 
-- **Why `Glacier.Strix` keeps Vulkan 1.4 RADV on Linux APUs:** On identical EVO-X1 hardware, Vulkan 1.4 RADV beats ROCm HIP by **`1.57x`** on single-token decode (`1.268` vs `1.993 ms/tok`) and **`2.26x`** on `L=64` prefill (`4.275` vs `9.647 ms`).
+- **Why `Glacier.Engine` (formerly `Glacier.Strix`) keeps Vulkan 1.4 RADV on Linux APUs:** On identical EVO-X1 hardware, Vulkan 1.4 RADV beats ROCm HIP by **`1.57x`** on single-token decode (`1.268` vs `1.993 ms/tok`) and **`2.26x`** on `L=64` prefill (`4.275` vs `9.647 ms`).
 - **Where AMD HIP excels:** HIP cuts cold kernel load **`30.2x`** on Linux (`45.0` vs `1,358.3 ms`), speeds D2D verification/prefix restore **`9.7x–10.4x`** (`0.015–0.018 ms` vs `0.156–0.175 ms`; `L=256` prefix restore `0.344 ms` on Linux / `0.346 ms` on Windows), avoids the Windows AMDVLK LLPC pipeline crash on `qmatmat_wmma_q8`, runs CDNA (`gfx90a`/`gfx942`) GPUs, and shares `NativeGpuDriver` with `Glacier.Tune`.
 
 ### Cache-Blocked FP32 `SgemmNT` & `Gemma 4` Multimodal SIMD (`v1.15.0`, Machine B)

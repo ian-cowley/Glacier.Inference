@@ -16,7 +16,7 @@
     <!-- NuGet Package Properties -->
     <PackageId>Glacier.Inference</PackageId>
     <Version>1.15.1</Version>
-    <PackageReleaseNotes>v1.15.1: Added Mistral5StrixNativeModel wrapper (Forward/ForwardBatch/device-sampling delegation, recursive control-token sanitization including tool markers, strict reasoning_effort allowlist), NativeAOT-safe Mistral5StrixMoeInterop (STRIXM5 HTQ3+HTQ2 MoE bridge matching Glacier.Strix C ABI v2), and cross-OS libglacier_strix resolution (glacier_strix.dll / libglacier_strix.so / libglacier_strix.dylib) in NativeDriverResolver.</PackageReleaseNotes>
+    <PackageReleaseNotes>v1.15.1: Added Mistral5StrixNativeModel wrapper (Forward/ForwardBatch/device-sampling delegation, recursive control-token sanitization including tool markers, strict reasoning_effort allowlist), NativeAOT-safe Mistral5StrixMoeInterop (STRIXM5 HTQ3+HTQ2 MoE bridge matching Glacier.Engine C ABI v2, formerly Glacier.Strix), and cross-OS libglacier_engine / legacy libglacier_strix resolution (glacier_engine.dll / libglacier_engine.so / libglacier_engine.dylib with glacier_strix fallback) in NativeDriverResolver.</PackageReleaseNotes>
 
     <Authors>Ian Cowley</Authors>
     <Company>Glacier High-Performance Ecosystem</Company>

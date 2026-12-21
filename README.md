@@ -82,7 +82,7 @@ Every full model table (`TwIL-8B`, `Gemma-4-31B`, `NariQ`, `v1.15.0` `SgemmNT` &
 | :--- | :--- |
 | **[Glacier.Ecosystem](https://github.com/ian-cowley/Glacier.Ecosystem)** | Catalog, Rosetta Stone, architecture blueprint, and multi-package tutorials across all Glacier repos |
 | **[Glacier.Serve](https://github.com/ian-cowley/Glacier.Serve)** | Native AOT HTTP server with continuous batching, OpenAI, and KServe v2 endpoints |
-| **[Glacier.Strix](https://github.com/ian-cowley/Glacier.Strix)** | Bare-metal C++20/Vulkan engine bound by `Qwen4StrixNativeModel` on AMD Strix Point |
+| **[Glacier.Engine](https://github.com/ian-cowley/Glacier.Engine)** | Bare-metal C++20/Vulkan engine (formerly `Glacier.Strix`) bound by `Qwen4StrixNativeModel` on AMD Strix Point |
 | **[Glacier.Quant](https://github.com/ian-cowley/Glacier.Quant)** | Supplies `GLTRIA01` TriAttention sidecars, `STXCSV64` LM heads, and block kernels |
 | **[Glacier.Tune](https://github.com/ian-cowley/Glacier.Tune)** | Fine-tunes LoRA/DPO adapters and merges standalone GGUFs over shared `NativeGpuDriver` |
 

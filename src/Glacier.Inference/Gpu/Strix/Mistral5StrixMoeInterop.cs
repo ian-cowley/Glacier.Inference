@@ -4,7 +4,7 @@ using System;
 using System.Runtime.InteropServices;
 
 /// <summary>
-/// NativeAOT-safe P/Invoke bridge into <c>libglacier_strix</c>'s Mistral 5 Nano
+/// NativeAOT-safe P/Invoke bridge into <c>Glacier.Engine</c>'s (<c>libglacier_engine</c> / legacy <c>libglacier_strix</c>) Mistral 5 Nano
 /// (<c>nemochonk</c>) ForwardHybrid <c>STRIXM5</c> MoE runtime.
 /// </summary>
 public static unsafe partial class Mistral5StrixMoeInterop

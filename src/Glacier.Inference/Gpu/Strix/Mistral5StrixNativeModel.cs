@@ -6,7 +6,7 @@ namespace Glacier.Inference.Gpu.Strix;
 
 /// <summary>
 /// Safe managed wrapper for Mistral 5 Nano / NemoChonk-95B-A7B native inference over the
-/// unified libglacier_strix C ABI v2 (3-stream HC + Householder-3 GDP + Sparse MQA + STRIXM5 MoE + blk.40 MTP).
+/// unified Glacier.Engine C ABI v2 (<c>libglacier_engine</c> / legacy <c>libglacier_strix</c>; 3-stream HC + Householder-3 GDP + Sparse MQA + STRIXM5 MoE + blk.40 MTP).
 /// </summary>
 public sealed class Mistral5StrixNativeModel : IDisposable
 {

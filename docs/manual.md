@@ -114,7 +114,7 @@ Supports full RoPE, partial RoPE (Qwen 3.5/3.6), decoupled MLA (DeepSeek), and p
 
 ### Native Strix Bridge (`Qwen4StrixNativeModel`)
 
-On Linux AMD Strix Point APUs, `Qwen4StrixNativeModel` (`Glacier.Inference.Gpu.Strix`) wraps `libglacier_strix.so` (`strix_load`, `strix_prefill`, `strix_step`, `strix_generate`) through NativeAOT `[LibraryImport]` P/Invoke configured by `StrixLoadOptions` (`ModelGgufPath`, `EngramGgufPath`, `MtpGgufPath`, `ShortlistPath`, `CsvSvdPath`, `UseMtp`, `UseCsvSvd`) and returning `StrixGenerationMetrics`.
+On Linux AMD Strix Point APUs, `Qwen4StrixNativeModel` (`Glacier.Inference.Gpu.Strix`) wraps `libglacier_engine.so` (falling back to legacy `libglacier_strix.so`) (`strix_load`, `strix_prefill`, `strix_step`, `strix_generate`) through NativeAOT `[LibraryImport]` P/Invoke configured by `StrixLoadOptions` (`ModelGgufPath`, `EngramGgufPath`, `MtpGgufPath`, `ShortlistPath`, `CsvSvdPath`, `UseMtp`, `UseCsvSvd`) and returning `StrixGenerationMetrics`.
 
 ---
 

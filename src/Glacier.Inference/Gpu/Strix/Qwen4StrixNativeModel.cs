@@ -10,7 +10,7 @@ using Glacier.Inference.Memory;
 using Glacier.Inference.Sampling;
 
 /// <summary>
-/// Load configuration passed across the C ABI into <c>libglacier_strix.so</c>.
+/// Load configuration passed across the C ABI into <c>Glacier.Engine</c> (<c>libglacier_engine</c> / legacy <c>libglacier_strix</c>).
 /// </summary>
 public sealed class StrixLoadOptions
 {
@@ -99,7 +99,7 @@ public readonly record struct StrixGenerationMetrics(
 
 /// <summary>
 /// Thin NativeAOT-compatible <c>[LibraryImport]</c> wrapper bridging <c>Glacier.Inference</c>
-/// to the bare-metal C++20 + Vulkan 1.4 RADV + Zen 5 AVX-512 <c>libglacier_strix.so</c> engine.
+/// to the bare-metal C++20 + Vulkan 1.4 RADV + Zen 5 AVX-512 <c>Glacier.Engine</c> (<c>libglacier_engine</c> / legacy <c>libglacier_strix</c>) engine.
 /// </summary>
 public sealed unsafe partial class Qwen4StrixNativeModel : ID3D12Model
 {
@@ -248,9 +248,9 @@ public sealed unsafe partial class Qwen4StrixNativeModel : ID3D12Model
         if (actualAbiVersion != ExpectedAbiVersion)
         {
             throw new InvalidOperationException(
-                $"Glacier.Strix ABI version mismatch: managed wrapper expects ABI v{ExpectedAbiVersion}, " +
+                $"Glacier.Engine ABI version mismatch: managed wrapper expects ABI v{ExpectedAbiVersion}, " +
                 $"but native library '{NativeLib}' (version '{nativeVersion ?? "unknown"}') reported ABI v{actualAbiVersion}. " +
-                "Rebuild libglacier_strix and Glacier.Inference from matching commits.");
+                "Rebuild Glacier.Engine (libglacier_engine / libglacier_strix) and Glacier.Inference from matching commits.");
         }
     }
 
@@ -351,7 +351,7 @@ public sealed unsafe partial class Qwen4StrixNativeModel : ID3D12Model
             if (_handle == IntPtr.Zero)
             {
                 string msg = Marshal.PtrToStringUTF8((IntPtr)pErr) ?? "Unknown strix_load error.";
-                throw new InvalidOperationException($"Failed to initialize Glacier.Strix native engine: {msg}");
+                throw new InvalidOperationException($"Failed to initialize Glacier.Engine native engine: {msg}");
             }
         }
 
