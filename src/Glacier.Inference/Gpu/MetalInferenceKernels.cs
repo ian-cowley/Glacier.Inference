@@ -55,7 +55,7 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
             uint simdId [[simdgroup_index_in_threadgroup]],
             uint numSimds [[simdgroups_per_threadgroup]])
         {
-            if (row >= p.rows) return;
+            if (row >= p.rows || p.dim == 0u) return;
             threadgroup float shared[32];
             uint baseIdx = row * p.dim;
 
@@ -169,7 +169,7 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
             uint h [[threadgroup_position_in_grid]],
             uint lane [[thread_index_in_simdgroup]])
         {
-            if (h >= p.nHeadsQ || p.headDim > 256u) return;
+            if (h >= p.nHeadsQ || p.nHeadsKv == 0u || p.nHeadsQ < p.nHeadsKv || p.headDim > 256u) return;
             uint headsPerKv = p.nHeadsQ / p.nHeadsKv;
             uint hKv = h / headsPerKv;
 
@@ -198,8 +198,11 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
                 float score = simd_sum(partial) * p.scale;
 
                 float mNew = fmax(mPrev, score);
-                float alpha = isinf(mPrev) ? 0.0f : exp(mPrev - mNew);
-                float w = exp(score - mNew);
+                bool prevNegInf = (!isfinite(mPrev) && mPrev < 0.0f);
+                bool newNegInf = (!isfinite(mNew) && mNew < 0.0f);
+                bool scoreNegInf = (!isfinite(score) && score < 0.0f);
+                float alpha = (prevNegInf || newNegInf) ? 0.0f : exp(mPrev - mNew);
+                float w = (scoreNegInf || newNegInf) ? 0.0f : exp(score - mNew);
                 lPrev = lPrev * alpha + w;
                 mPrev = mNew;
 
@@ -463,6 +466,8 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
 
     public void Rope(IntPtr xPtr, IntPtr yPtr, uint nHeads, uint headDim, uint rotaryDim, uint pos, float theta = 10000f, bool neox = true)
     {
+        if (rotaryDim > headDim)
+            throw new ArgumentOutOfRangeException(nameof(rotaryDim), rotaryDim, $"rotaryDim ({rotaryDim}) must be <= headDim ({headDim}).");
         var p = new RopeParams(nHeads, headDim, rotaryDim, pos, theta, neox ? 1u : 0u);
         uint total = Math.Max(nHeads * (rotaryDim >> 1) + nHeads * (headDim - rotaryDim), nHeads * (rotaryDim >> 1));
         uint tg = 128;
