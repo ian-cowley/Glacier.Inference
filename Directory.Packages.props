@@ -12,9 +12,9 @@
     <PackageVersion Include="BenchmarkDotNet" Version="0.15.8" />
     <PackageVersion Include="coverlet.collector" Version="10.0.1" />
     <PackageVersion Include="Glacier.Codec" Version="1.8.0" />
-    <PackageVersion Include="Glacier.Media" Version="1.2.0" />
-    <PackageVersion Include="Glacier.MemEx" Version="1.6.1" />
-    <PackageVersion Include="Glacier.Serve" Version="1.11.0" />
+    <PackageVersion Include="Glacier.Media" Version="1.3.0" />
+    <PackageVersion Include="Glacier.MemEx" Version="1.6.3" />
+    <PackageVersion Include="Glacier.Serve" Version="1.12.0" />
     <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
     <PackageVersion Include="Vortice.D3DCompiler" Version="3.9.0" />
     <PackageVersion Include="Vortice.Direct3D12" Version="3.9.0" />

@@ -227,6 +227,7 @@ public sealed unsafe class MetalContext : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         IntPtr cb = MetalDriver.CreateCommandBuffer(_commandQueue);
         IntPtr enc = IntPtr.Zero;
+        bool ended = false;
         try
         {
             enc = MetalDriver.CreateComputeCommandEncoder(cb);
@@ -242,10 +243,25 @@ public sealed unsafe class MetalContext : IDisposable
             }
             MetalDriver.DispatchThreadgroups(enc, threadgroups, threadsPerGroup);
             MetalDriver.EndEncoding(enc);
+            ended = true;
         }
         finally
         {
-            if (enc != IntPtr.Zero) MetalDriver.ReleaseObject(enc);
+            if (enc != IntPtr.Zero)
+            {
+                if (!ended)
+                {
+                    try
+                    {
+                        MetalDriver.EndEncoding(enc);
+                    }
+                    catch
+                    {
+                        // Defensive cleanup before releasing the un-ended encoder.
+                    }
+                }
+                MetalDriver.ReleaseObject(enc);
+            }
         }
 
         MetalDriver.Commit(cb);
