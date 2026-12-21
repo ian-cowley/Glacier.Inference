@@ -33,6 +33,11 @@ public enum InferenceEngineType
     Vulkan,
 
     /// <summary>
+    /// Bare-metal Apple Silicon Metal 3/4 compute engine leveraging zero-copy unified memory.
+    /// </summary>
+    Metal,
+
+    /// <summary>
     /// SIMD-vectorized CPU execution engine (AVX-512 / AVX2 / ARM Neon).
     /// </summary>
     Cpu,

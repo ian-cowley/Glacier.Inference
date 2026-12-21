@@ -131,7 +131,7 @@ public static partial class Program
                 if (!TryRequireFlagValue(args, ref i, flag, out string val)) return 1;
                 device = val;
             }
-            else if (flag == "--engine")
+            else if (flag is "--engine" or "--backend")
             {
                 if (!TryRequireFlagValue(args, ref i, flag, out string val)) return 1;
                 engineStr = val;
@@ -521,6 +521,10 @@ public static partial class Program
             {
                 engine = InferenceEngineType.BareMetal;
             }
+            else if (trimmed is "metal" or "apple" or "mps")
+            {
+                engine = InferenceEngineType.Metal;
+            }
             else if (Enum.TryParse<InferenceEngineType>(engineStr, ignoreCase: true, out var parsedEngine))
             {
                 engine = parsedEngine;
@@ -528,7 +532,7 @@ public static partial class Program
             else
             {
                 Console.ForegroundColor = ConsoleColor.Red;
-                Console.WriteLine($"Error: Unknown engine '{engineStr}'. Valid values: Auto, Cpu, BareMetal (or rocm/hip), Vulkan, DirectML.");
+                Console.WriteLine($"Error: Unknown engine '{engineStr}'. Valid values: Auto, Cpu, BareMetal (or cuda/hip/rocm), Metal, Vulkan, DirectML.");
                 Console.ResetColor();
                 return 1;
             }

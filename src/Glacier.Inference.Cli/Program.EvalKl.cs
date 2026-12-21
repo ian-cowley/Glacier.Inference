@@ -121,7 +121,7 @@ public static partial class Program
                 if (!TryRequireFlagValue(args, ref i, flag, out string val)) return 1;
                 device = val;
             }
-            else if (flag == "--engine")
+            else if (flag is "--engine" or "--backend")
             {
                 if (!TryRequireFlagValue(args, ref i, flag, out string val)) return 1;
                 engineStr = val;
@@ -159,6 +159,8 @@ public static partial class Program
             string trimmed = engineStr.Trim().ToLowerInvariant();
             if (trimmed is "rocm" or "hip" or "cuda" or "sass")
                 engine = InferenceEngineType.BareMetal;
+            else if (trimmed is "metal" or "apple" or "mps")
+                engine = InferenceEngineType.Metal;
             else if (Enum.TryParse<InferenceEngineType>(engineStr, ignoreCase: true, out var parsedEngine))
                 engine = parsedEngine;
         }

@@ -125,7 +125,7 @@ public static partial class Program
                 if (!TryRequireFlagValue(args, ref i, flag, out string val)) return 1;
                 device = val;
             }
-            else if (flag == "--engine")
+            else if (flag is "--engine" or "--backend")
             {
                 if (!TryRequireFlagValue(args, ref i, flag, out string val)) return 1;
                 engineStr = val;
@@ -264,7 +264,7 @@ public static partial class Program
                 if (!TryRequireFlagValue(args, ref i, flag, out string val)) return 1;
                 device = val;
             }
-            else if (flag == "--engine")
+            else if (flag is "--engine" or "--backend")
             {
                 if (!TryRequireFlagValue(args, ref i, flag, out string val)) return 1;
                 engineStr = val;
@@ -398,7 +398,7 @@ public static partial class Program
                 if (!TryRequireFlagValue(args, ref i, flag, out string val)) return 1;
                 device = val;
             }
-            else if (flag == "--engine")
+            else if (flag is "--engine" or "--backend")
             {
                 if (!TryRequireFlagValue(args, ref i, flag, out string val)) return 1;
                 engineStr = val;
@@ -476,7 +476,8 @@ public static partial class Program
         return engineStr.ToLowerInvariant() switch
         {
             "auto" => InferenceEngineType.Auto,
-            "baremetal" or "cuda" => InferenceEngineType.BareMetal,
+            "baremetal" or "cuda" or "hip" or "rocm" => InferenceEngineType.BareMetal,
+            "metal" or "apple" or "mps" => InferenceEngineType.Metal,
             "vulkan" => InferenceEngineType.Vulkan,
             "directml" or "d3d12" => InferenceEngineType.DirectML,
             "cpu" => InferenceEngineType.Cpu,
