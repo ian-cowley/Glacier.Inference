@@ -296,16 +296,22 @@ public sealed unsafe class StrixNativeBridgeTests
     }
 
     [Fact]
-    public void Mistral5_AbiConstants_And_CrossOsNativeResolver_MatchGlacierStrix()
+    public void Mistral5_AbiConstants_And_CrossOsNativeResolver_PreferEngineWithStrixFallback()
     {
         Assert.Equal(768, Mistral5StrixMoeInterop.LatentDim);
         Assert.Equal(512, Mistral5StrixMoeInterop.NumExperts);
 
-        Assert.Equal(["glacier_strix.dll", "libglacier_strix.dll"],
+        Assert.True(Glacier.Inference.Gpu.NativeDriverResolver.IsEngineLibraryName("libglacier_engine"));
+        Assert.True(Glacier.Inference.Gpu.NativeDriverResolver.IsEngineLibraryName("glacier_engine"));
+        Assert.True(Glacier.Inference.Gpu.NativeDriverResolver.IsEngineLibraryName("libglacier_strix"));
+        Assert.True(Glacier.Inference.Gpu.NativeDriverResolver.IsEngineLibraryName("glacier_strix"));
+        Assert.False(Glacier.Inference.Gpu.NativeDriverResolver.IsEngineLibraryName("other_lib"));
+
+        Assert.Equal(["glacier_engine.dll", "libglacier_engine.dll", "glacier_strix.dll", "libglacier_strix.dll"],
             Glacier.Inference.Gpu.NativeDriverResolver.GetStrixLibraryCandidates(isWindows: true, isMacOS: false));
-        Assert.Equal(["libglacier_strix.so", "libglacier_strix"],
+        Assert.Equal(["libglacier_engine.so", "libglacier_engine", "libglacier_strix.so", "libglacier_strix"],
             Glacier.Inference.Gpu.NativeDriverResolver.GetStrixLibraryCandidates(isWindows: false, isMacOS: false));
-        Assert.Equal(["libglacier_strix.dylib", "libglacier_strix"],
+        Assert.Equal(["libglacier_engine.dylib", "libglacier_engine", "libglacier_strix.dylib", "libglacier_strix"],
             Glacier.Inference.Gpu.NativeDriverResolver.GetStrixLibraryCandidates(isWindows: false, isMacOS: true));
     }
 

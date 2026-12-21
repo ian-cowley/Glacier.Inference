@@ -4,7 +4,7 @@ using System;
 using Glacier.Inference.Sampling;
 
 /// <summary>
-/// Strix-style two-stage hybrid speculative draft provider (<c>Glacier.Strix/src/mtp_speculator.cpp</c>):
+/// Strix-style two-stage hybrid speculative draft provider (<c>Glacier.Engine/src/mtp_speculator.cpp</c>):
 /// <list type="number">
 /// <item>Queries <see cref="PromptLookupDraftProvider"/> first using O(1) LZ77 hash chains with a strict
 /// 4-gram cold-probe guard, streak-unlocked 3-gram fallback, and confidence-scaled draft length.</item>

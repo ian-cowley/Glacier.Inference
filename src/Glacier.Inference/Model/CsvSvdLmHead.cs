@@ -32,7 +32,7 @@ public readonly record struct CsvSvdSelectionResult(
 
 /// <summary>
 /// Pure C# SIMD port of Strix's Exact CSV-SVD Branch-and-Bound <c>lm_head</c>
-/// (<c>Glacier.Strix/src/csv_svd_lmhead.cpp</c> and <c>avx512_kernels.cpp</c>).
+/// (<c>Glacier.Engine/src/csv_svd_lmhead.cpp</c> and <c>avx512_kernels.cpp</c>).
 /// Computes exact Cauchy-Schwarz + SVD subspace + clustered centroid upper bounds over the full vocabulary
 /// using ceiling-rounded FP16 residual norms (<see cref="FloatToHalfCeil"/>) and certifies exact argmax
 /// with 0.0 logit/argmax error while reading only ~1-2% of the output projection matrix.

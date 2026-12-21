@@ -34,12 +34,15 @@ public static class NativeDriverResolver
         }
     }
 
+    internal static bool IsEngineLibraryName(string libraryName)
+        => libraryName is "libglacier_engine" or "glacier_engine" or "libglacier_strix" or "glacier_strix";
+
     internal static string[] GetStrixLibraryCandidates(bool isWindows, bool isMacOS)
         => isWindows
-            ? ["glacier_strix.dll", "libglacier_strix.dll"]
+            ? ["glacier_engine.dll", "libglacier_engine.dll", "glacier_strix.dll", "libglacier_strix.dll"]
             : isMacOS
-                ? ["libglacier_strix.dylib", "libglacier_strix"]
-                : ["libglacier_strix.so", "libglacier_strix"];
+                ? ["libglacier_engine.dylib", "libglacier_engine", "libglacier_strix.dylib", "libglacier_strix"]
+                : ["libglacier_engine.so", "libglacier_engine", "libglacier_strix.so", "libglacier_strix"];
 
     private static IntPtr Resolve(string libraryName, Assembly assembly, DllImportSearchPath? searchPath)
     {
@@ -112,7 +115,7 @@ public static class NativeDriverResolver
                     return handle;
             }
         }
-        else if (libraryName == "libglacier_strix" || libraryName == "glacier_strix")
+        else if (IsEngineLibraryName(libraryName))
         {
             DllImportSearchPath appPath = searchPath ?? DllImportSearchPath.ApplicationDirectory;
             string[] candidates = GetStrixLibraryCandidates(

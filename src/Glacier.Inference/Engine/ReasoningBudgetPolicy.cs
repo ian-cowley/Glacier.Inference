@@ -30,7 +30,7 @@ public static class ReasoningBudgetPolicy
     public const int AutoBudgetSentinel = -1;
 
     /// <summary>
-    /// Canonical Verified Chain-of-Draft system directive shared across Glacier.Strix, Glacier.Inference, and Glacier.Serve.
+    /// Canonical Verified Chain-of-Draft system directive shared across Glacier.Engine, Glacier.Inference, and Glacier.Serve.
     /// </summary>
     public const string VerifiedDraftSystemDirective =
         "During internal reasoning, use ultra-concise symbolic steps or terse bullet points (<=8 words per step), " +

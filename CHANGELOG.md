@@ -3,6 +3,8 @@
 All notable changes to Glacier.Inference are recorded here. Versions follow the package version in
 `src/Glacier.Inference/Glacier.Inference.csproj` (with CLI-only tool releases noted on `Glacier.Inference.Cli`).
 
+> **Note:** `ian-cowley/Glacier.Strix` has been renamed in-place to `ian-cowley/Glacier.Engine` (historical entries below retain the name used at release time).
+
 ## [1.15.1] - 2026-12-14
 
 ### Added & Changed (`Glacier.Inference.Cli`)
