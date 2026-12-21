@@ -5,6 +5,25 @@ All notable changes to Glacier.Inference are recorded here. Versions follow the 
 
 > **Note:** `ian-cowley/Glacier.Strix` has been renamed in-place to `ian-cowley/Glacier.Engine` (historical entries below retain the name used at release time).
 
+## [1.16.0] - 2026-12-21
+
+### Added
+- Bare-metal Apple Silicon Metal 4 driver and LLM inference kernels (`MetalDriver.cs`, `MetalContext.cs`, `MetalInferenceKernels.cs`, `NativeGpuDriver.cs`, `DeviceManager.cs`, `DeviceInfo.cs`, `InferenceEngineType.cs`, CLI wiring, and `MetalInferenceBackendTests.cs`) covering `matvec_fp16`, `matvec_q8_0`, `matvec_q4_k`, `gemm_f16_simdgroup_f32`, `rmsnorm_f32`, and `gqa_decode_attention_f32`.
+- Since `v1.15.1`: SIMD TurboQuant attention (`TurboQuantKernels.cs`, `TurboQuantKvCache.cs`), SageAttention2/3 prefill (`SageAttentionKernels.cs`), and D3D12 shaders (`D3D12Shaders.SageAndTurboQuant.cs`).
+
+### Changed
+- Updated `Glacier.Strix` references to `Glacier.Engine` across docs, source files, and tests; `NativeDriverResolver` now adds `IsEngineLibraryName` and probes `glacier_engine`/`libglacier_engine` before legacy `glacier_strix`/`libglacier_strix` candidates.
+- Bumped `Glacier.Codec` dependency `1.7.0 -> 1.8.0`.
+
+### Verified Apple M6 Benchmarks
+Measured on `MTLGPUFamilyApple11`, `macOS 27.3.0`, `.NET 10.0.16`, Release, warm UMA resident (`DOTNET_GCHeapHardLimit=0x200000000`):
+- `matvec_fp16` (`4096x4096`): `83.49 GB/s` (median `0.4023 ms`).
+- `matvec_q8_0` (`4096x4096`): `58.33 GB/s` (median `0.3061 ms`).
+- `matvec_q4_k` (`4096x4096`): `39.26 GB/s` (median `0.2412 ms`).
+- `gemm_f16_simdgroup_f32` (`512x512x512`): `1.070 TFLOPS` (median `0.2509 ms`).
+- `rmsnorm_f32` (`16x4096`): `4.637 GB/s` (median `0.1166 ms`).
+- `gqa_decode_attention_f32` (`H_q=32,H_kv=8,D=128,seq=512`): `4.725 GB/s` (median `0.8945 ms`).
+
 ## [1.15.1] - 2026-12-14
 
 ### Added & Changed (`Glacier.Inference.Cli`)
