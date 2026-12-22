@@ -247,12 +247,31 @@ public static unsafe class GlacierCpuPool
         nint ctx)
     {
         int chunk = (totalItems + active - 1) / active;
+        Exception? callerException = null;
+        Exception? workerException = null;
         Parallel.For(0, active, t =>
         {
             int start = t * chunk;
             int end = Math.Min(start + chunk, totalItems);
             if (start < end)
-                body(start, end, ctx);
+            {
+                try
+                {
+                    body(start, end, ctx);
+                }
+                catch (Exception ex)
+                {
+                    if (t == 0)
+                        Volatile.Write(ref callerException, ex);
+                    else
+                        Interlocked.CompareExchange(ref workerException, ex, null);
+                }
+            }
         });
+
+        if (callerException is not null)
+            ExceptionDispatchInfo.Capture(callerException).Throw();
+        if (workerException is not null)
+            ExceptionDispatchInfo.Capture(workerException).Throw();
     }
 }

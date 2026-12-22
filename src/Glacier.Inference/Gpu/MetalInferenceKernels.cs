@@ -479,7 +479,28 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
             }
         }
 
-        // 9. GGML Q4_K matvec: 2 output rows per simdgroup, reusing x activations in registers.
+        // 9. GGML Q4_K matvec: 2 output rows per simdgroup. Each lane reads one packed uint (4 bytes = 8 nibbles)
+        //    covering 128 B of qs in a single coalesced transaction and reuses float4 x loads across both rows.
+        //    Because 144 B/superblock is 16-byte aligned, d/dmin (ushort2 @ +0), scales (3x uint @ +4), and qs (uint[32] @ +16)
+        //    are all naturally aligned when W is >= 16-byte aligned.
+        inline void decode_scale_min_pair_k4(uint g, uint s0, uint s1, uint s2, thread uint& scA, thread uint& mA, thread uint& scB, thread uint& mB) {
+            uint sh = (g & 1u) << 4;
+            uint t0 = s0 >> sh;
+            uint t1 = s1 >> sh;
+            if (g < 2u) {
+                scA = t0 & 63u;
+                scB = (t0 >> 8) & 63u;
+                mA  = t1 & 63u;
+                mB  = (t1 >> 8) & 63u;
+            } else {
+                uint t2 = s2 >> sh;
+                scA = (t2 & 0x0Fu) | ((t0 >> 2) & 0x30u);
+                scB = ((t2 >> 8) & 0x0Fu) | ((t0 >> 10) & 0x30u);
+                mA  = ((t2 >> 4) & 0x0Fu) | ((t1 >> 2) & 0x30u);
+                mB  = ((t2 >> 12) & 0x0Fu) | ((t1 >> 10) & 0x30u);
+            }
+        }
+
         kernel void dequant_matvec_q4_k_f32(
             device const uchar* W [[buffer(0)]],
             device const float* x [[buffer(1)]],
@@ -500,51 +521,50 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
             device const uchar* wRow0 = W + ulong(row0) * rowBytes;
             device const uchar* wRow1 = hasRow1 ? (wRow0 + rowBytes) : wRow0;
 
+            uint g = lane >> 3;          // 0..3 (which 64-weight group)
+            uint sub = (lane & 7u) << 2; // 0, 4, ..., 28
+            uint xOff = (g << 6) + sub;
+
             float acc0 = 0.0f;
             float acc1 = 0.0f;
 
             for (uint b = 0; b < nb; ++b) {
+                device const float* xBase = x + b * 256u + xOff;
+                float4 xLo = *(device const float4*)(xBase);
+                float4 xHi = *(device const float4*)(xBase + 32u);
+                float sumXLo = (xLo.x + xLo.y) + (xLo.z + xLo.w);
+                float sumXHi = (xHi.x + xHi.y) + (xHi.z + xHi.w);
+
                 device const uchar* blk0 = wRow0 + ulong(b) * 144ul;
-                float d0 = float(as_type<half>(ushort(ushort(blk0[0]) | (ushort(blk0[1]) << 8))));
-                float dmin0 = float(as_type<half>(ushort(ushort(blk0[2]) | (ushort(blk0[3]) << 8))));
-                device const uchar* scales0 = blk0 + 4u;
-                device const uchar* qs0 = blk0 + 16u;
+                ushort2 dm0 = *(device const ushort2*)(blk0);
+                float d0 = float(as_type<half>(dm0.x));
+                float dmin0 = float(as_type<half>(dm0.y));
+                device const uint* sc0p = (device const uint*)(blk0 + 4u);
+                uint sc0A, m0A, sc0B, m0B;
+                decode_scale_min_pair_k4(g, sc0p[0], sc0p[1], sc0p[2], sc0A, m0A, sc0B, m0B);
+                uint q0 = ((device const uint*)(blk0 + 16u))[lane];
+                float4 q0Lo = float4(float(q0 & 0x0Fu), float((q0 >> 8) & 0x0Fu), float((q0 >> 16) & 0x0Fu), float((q0 >> 24) & 0x0Fu));
+                float4 q0Hi = float4(float((q0 >> 4) & 0x0Fu), float((q0 >> 12) & 0x0Fu), float((q0 >> 20) & 0x0Fu), float((q0 >> 28) & 0x0Fu));
+                float dot0Lo = dot(q0Lo, xLo);
+                float dot0Hi = dot(q0Hi, xHi);
+                acc0 = fma(d0 * float(sc0A), dot0Lo, fma(-dmin0 * float(m0A), sumXLo, acc0));
+                acc0 = fma(d0 * float(sc0B), dot0Hi, fma(-dmin0 * float(m0B), sumXHi, acc0));
 
-                device const uchar* blk1 = wRow1 + ulong(b) * 144ul;
-                float d1 = 0.0f, dmin1 = 0.0f;
-                device const uchar* scales1 = blk1 + 4u;
-                device const uchar* qs1 = blk1 + 16u;
                 if (hasRow1) {
-                    d1 = float(as_type<half>(ushort(ushort(blk1[0]) | (ushort(blk1[1]) << 8))));
-                    dmin1 = float(as_type<half>(ushort(ushort(blk1[2]) | (ushort(blk1[3]) << 8))));
-                }
-
-                device const float* xBlk = x + b * 256u;
-                uint isIdx = 0u;
-                for (uint j = 0u; j < 256u; j += 64u) {
-                    float xv1 = xBlk[j + lane];
-                    float xv2 = xBlk[j + 32u + lane];
-
-                    uchar sc0a, m0a, sc0b, m0b;
-                    get_scale_min_k4(isIdx, scales0, sc0a, m0a);
-                    get_scale_min_k4(isIdx + 1u, scales0, sc0b, m0b);
-                    uchar qb0 = qs0[(j >> 1) + lane];
-                    float w0a = (d0 * float(sc0a)) * float(qb0 & 0x0Fu) - (dmin0 * float(m0a));
-                    float w0b = (d0 * float(sc0b)) * float(qb0 >> 4) - (dmin0 * float(m0b));
-                    acc0 = fma(w0a, xv1, acc0);
-                    acc0 = fma(w0b, xv2, acc0);
-
-                    if (hasRow1) {
-                        uchar sc1a, m1a, sc1b, m1b;
-                        get_scale_min_k4(isIdx, scales1, sc1a, m1a);
-                        get_scale_min_k4(isIdx + 1u, scales1, sc1b, m1b);
-                        uchar qb1 = qs1[(j >> 1) + lane];
-                        float w1a = (d1 * float(sc1a)) * float(qb1 & 0x0Fu) - (dmin1 * float(m1a));
-                        float w1b = (d1 * float(sc1b)) * float(qb1 >> 4) - (dmin1 * float(m1b));
-                        acc1 = fma(w1a, xv1, acc1);
-                        acc1 = fma(w1b, xv2, acc1);
-                    }
-                    isIdx += 2u;
+                    device const uchar* blk1 = wRow1 + ulong(b) * 144ul;
+                    ushort2 dm1 = *(device const ushort2*)(blk1);
+                    float d1 = float(as_type<half>(dm1.x));
+                    float dmin1 = float(as_type<half>(dm1.y));
+                    device const uint* sc1p = (device const uint*)(blk1 + 4u);
+                    uint sc1A, m1A, sc1B, m1B;
+                    decode_scale_min_pair_k4(g, sc1p[0], sc1p[1], sc1p[2], sc1A, m1A, sc1B, m1B);
+                    uint q1 = ((device const uint*)(blk1 + 16u))[lane];
+                    float4 q1Lo = float4(float(q1 & 0x0Fu), float((q1 >> 8) & 0x0Fu), float((q1 >> 16) & 0x0Fu), float((q1 >> 24) & 0x0Fu));
+                    float4 q1Hi = float4(float((q1 >> 4) & 0x0Fu), float((q1 >> 12) & 0x0Fu), float((q1 >> 20) & 0x0Fu), float((q1 >> 28) & 0x0Fu));
+                    float dot1Lo = dot(q1Lo, xLo);
+                    float dot1Hi = dot(q1Hi, xHi);
+                    acc1 = fma(d1 * float(sc1A), dot1Lo, fma(-dmin1 * float(m1A), sumXLo, acc1));
+                    acc1 = fma(d1 * float(sc1B), dot1Hi, fma(-dmin1 * float(m1B), sumXHi, acc1));
                 }
             }
 
