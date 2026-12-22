@@ -225,54 +225,7 @@ public sealed unsafe class MetalContext : IDisposable
         nuint inlineIndex = 0)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        IntPtr cb = MetalDriver.CreateCommandBuffer(_commandQueue);
-        IntPtr enc = IntPtr.Zero;
-        bool ended = false;
-        try
-        {
-            enc = MetalDriver.CreateComputeCommandEncoder(cb);
-            MetalDriver.SetComputePipelineState(enc, pipelineState);
-            for (int i = 0; i < bufferBindings.Length; i++)
-            {
-                var (buf, off, idx) = bufferBindings[i];
-                MetalDriver.SetBuffer(enc, buf, off, idx);
-            }
-            if (!inlineBytes.IsEmpty)
-            {
-                MetalDriver.SetBytes(enc, inlineBytes, inlineIndex);
-            }
-            MetalDriver.DispatchThreadgroups(enc, threadgroups, threadsPerGroup);
-            MetalDriver.EndEncoding(enc);
-            ended = true;
-        }
-        finally
-        {
-            if (enc != IntPtr.Zero)
-            {
-                if (!ended)
-                {
-                    try
-                    {
-                        MetalDriver.EndEncoding(enc);
-                    }
-                    catch
-                    {
-                        // Defensive cleanup before releasing the un-ended encoder.
-                    }
-                }
-                MetalDriver.ReleaseObject(enc);
-            }
-        }
-
-        MetalDriver.Commit(cb);
-        try
-        {
-            MetalDriver.WaitUntilCompleted(cb);
-        }
-        finally
-        {
-            MetalDriver.ReleaseObject(cb);
-        }
+        MetalDriver.DispatchComputeSync(_commandQueue, pipelineState, threadgroups, threadsPerGroup, bufferBindings, inlineBytes, inlineIndex);
     }
 
     public void Synchronize()
