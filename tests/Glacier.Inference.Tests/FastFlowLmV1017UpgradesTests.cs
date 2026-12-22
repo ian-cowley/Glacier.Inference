@@ -352,4 +352,113 @@ public sealed class FastFlowLmV1017UpgradesTests
         Assert.False(string.IsNullOrWhiteSpace(status.Summary));
         Assert.Equal(XdnaRuntimeProbe.IsXrtLibraryLoaded(), status.IsXrtLibraryLoaded);
     }
+
+    [Fact]
+    public async Task LiveFlmV1017Contracts_NullDeviceMetrics_PrefixCacheHitMiss_AndInstalledModels_ParseCleanly()
+    {
+        // Exact raw idle JSON from Win11 & Fedora 45 FLM v1.0.17 (all numeric fields null)
+        const string idleDevicesJson = """
+            {"devices":[{"device":"npu","name":null,"utilization_percent":null,"own_utilization_percent":null,"memory_shared_bytes":null,"memory_dedicated_bytes":null},{"device":"gpu","name":null,"utilization_percent":null,"own_utilization_percent":null,"memory_shared_bytes":null,"memory_dedicated_bytes":null}],"system_memory_available_bytes":null,"sampled_at":null,"server":{"accelerator_busy":false,"queued_requests":0}}
+            """;
+
+        // Exact raw busy JSON from Win11 FLM v1.0.17 (NPU populated, GPU still null)
+        const string busyDevicesJson = """
+            {"devices":[{"device":"npu","name":"NPU Compute Accelerator Device","utilization_percent":40.67737063301182,"own_utilization_percent":40.67737063301182,"memory_shared_bytes":6653059072,"memory_dedicated_bytes":0},{"device":"gpu","name":null,"utilization_percent":null,"own_utilization_percent":null,"memory_shared_bytes":null,"memory_dedicated_bytes":null}],"system_memory_available_bytes":6210830336,"sampled_at":"2026-12-22T07:47:31.103Z","server":{"accelerator_busy":true,"queued_requests":0}}
+            """;
+
+        // Exact raw v1.0.17 chat usage payload with flm_prefix_cache miss + saved array + server timings
+        const string realMissSse =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"prompt_tokens_details\":{\"cached_tokens\":0},\"completion_tokens\":16,\"total_tokens\":28,\"kv_token_occupancy_rate_percentage\":0.08544921875,\"load_duration\":2.5538e-05,\"prefill_duration_ttft\":0.280529504,\"decoding_duration\":0.340435,\"prefill_speed_tps\":42.776,\"decoding_speed_tps\":46.998,\"flm_prefix_cache\":{\"lookup\":\"miss\",\"prompt_tokens\":12,\"miss_reason\":\"no snapshots saved yet\",\"saved\":[{\"slot\":4,\"slot_type\":\"end\",\"tokens\":12,\"kv_from\":0,\"bytes\":19685376}],\"dropped\":0,\"slots_used\":1,\"slots_max\":8,\"bytes_used\":19685376,\"bytes_budget\":4294967296,\"end_snapshots\":false}}}\n\n" +
+            "data: [DONE]\n\n";
+
+        // Exact raw v1.0.17 /v1/models payload with installed + capabilities metadata
+        const string modelsJson = """
+            {
+              "object": "list",
+              "data": [
+                { "id": "qwen3-reranker:8b", "installed": false, "capabilities": ["rerank"], "context_length": 8192, "device": "npu" },
+                { "id": "cohere-transcribe2:nano", "installed": false, "capabilities": ["audio"], "device": "npu" },
+                { "id": "r2t2:1.7b", "installed": false, "capabilities": ["audio"], "device": "npu" },
+                { "id": "bonsai:8b", "installed": true, "capabilities": ["completion"], "context_length": 16384, "device": "npu" },
+                { "id": "embed-gemma2:740m", "installed": true, "capabilities": ["embedding", "vision"], "device": "npu" }
+              ]
+            }
+            """;
+
+        int devicesCall = 0;
+        using var handler = new StubHttpHandler((req, _) =>
+        {
+            return req.RequestUri?.AbsolutePath switch
+            {
+                "/v1/flm/devices" => new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(devicesCall++ == 0 ? idleDevicesJson : busyDevicesJson, Encoding.UTF8, "application/json")
+                },
+                "/v1/chat/completions" => new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(realMissSse, Encoding.UTF8, "text/event-stream")
+                },
+                "/v1/models" => new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(modelsJson, Encoding.UTF8, "application/json")
+                },
+                _ => new HttpResponseMessage(HttpStatusCode.NotFound)
+            };
+        });
+
+        using var http = new HttpClient(handler);
+        using var client = new NpuSidecarClient("http://127.0.0.1:52625", NpuSidecarRuntime.FastFlowLM, http);
+
+        // 1. Idle all-null /v1/flm/devices must NOT return null and must keep co-scheduler offload enabled
+        NpuDeviceTelemetrySnapshot? idle = await client.GetDeviceTelemetryAsync();
+        Assert.NotNull(idle);
+        Assert.Equal(2, idle.Devices.Count);
+        Assert.False(idle.Devices[0].HasMetrics);
+        Assert.False(idle.AcceleratorBusy);
+        Assert.Equal(0, idle.QueuedRequests);
+        Assert.Equal(0L, idle.SystemMemoryAvailableBytes);
+
+        var scheduler = new BandwidthCoScheduler();
+        scheduler.RecordNpuSidecarTelemetry(idle);
+        Assert.True(scheduler.ShouldOffloadToNpu());
+
+        // 2. Busy mixed NPU/null-GPU /v1/flm/devices must parse NPU utilization & available RAM accurately
+        NpuDeviceTelemetrySnapshot? busy = await client.GetDeviceTelemetryAsync();
+        Assert.NotNull(busy);
+        Assert.True(busy.Devices[0].HasMetrics);
+        Assert.False(busy.Devices[1].HasMetrics);
+        Assert.Equal(40.677, busy.NpuUtilizationPercent, precision: 2);
+        Assert.Equal(6210830336L, busy.SystemMemoryAvailableBytes);
+        Assert.True(busy.AcceleratorBusy);
+
+        // 3. Real flm_prefix_cache miss + end_snapshots:false bool + server timings
+        NpuSidecarResult chat = await client.GenerateChatAsync("bonsai:8b", "Hello", maxTokens: 16);
+        Assert.NotNull(chat.PrefixCache);
+        Assert.False(chat.PrefixCache.IsHit);
+        Assert.Equal(0, chat.PrefixCache.HitTokens);
+        Assert.Equal(12, chat.PrefixCache.TotalTokens);
+        Assert.Equal(1, chat.PrefixCache.EndSnapshots);
+        Assert.Equal(1, chat.PrefixCache.SlotsUsed);
+        Assert.Equal(8, chat.PrefixCache.SlotsMax);
+        Assert.Equal(19685376L, chat.PrefixCache.BytesUsed);
+        Assert.Equal("no snapshots saved yet", chat.PrefixCache.MissReason);
+
+        Assert.NotNull(chat.ServerTiming);
+        Assert.Equal(42.776, chat.ServerTiming.PrefillSpeedTps!.Value, precision: 3);
+        Assert.Equal(46.998, chat.ServerTiming.DecodingSpeedTps!.Value, precision: 3);
+        Assert.Equal(0.2805, chat.ServerTiming.PrefillDurationTtftSeconds!.Value, precision: 4);
+
+        // 4. Real /v1/models installed + capabilities filtering & ASR classification
+        NpuSidecarEndpoint? endpoint = await NpuSidecarDiscovery.ProbeSingleAsync(http, "http://127.0.0.1:52625", NpuSidecarRuntime.FastFlowLM);
+        Assert.NotNull(endpoint);
+        Assert.Equal("bonsai:8b", endpoint.PrimaryModel); // Prefers first installed model over uninstalled catalog entry
+        Assert.Equal(["bonsai:8b", "embed-gemma2:740m"], endpoint.InstalledModels);
+        Assert.Null(endpoint.FindModelWithCapability(NpuModelCapabilities.Rerank, requireInstalled: true));
+        Assert.Equal("qwen3-reranker:8b", endpoint.FindModelWithCapability(NpuModelCapabilities.Rerank, requireInstalled: false));
+        Assert.Equal("embed-gemma2:740m", endpoint.FindModelWithCapability(NpuModelCapabilities.Embedding, requireInstalled: true));
+
+        // Verify audio models classify cleanly as Asr both from server capabilities and name fallback
+        Assert.Equal(NpuModelCapabilities.Asr, NpuModelCatalog.ClassifyModel("cohere-transcribe2:nano").Capabilities);
+        Assert.Equal(NpuModelCapabilities.Asr, NpuModelCatalog.ClassifyModel("r2t2:1.7b").Capabilities);
+    }
 }
