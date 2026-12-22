@@ -460,6 +460,17 @@ All Wave 15c/15b runs used `glacier-ai serve --ctx 8192 --reasoning off` evaluat
 | **Apple M6 Mac Mini — ARM64 CPU NEON** *(12 threads, `--engine cpu`)* | `48 / 47 ms` | `8,663.7 ms` | `7.73 tok/s` | `4.46 tok/s` *(`28,705.4 ms`)* | `37.37 s` | **100% character-for-character greedy match** across all `128` tokens with M6 Metal 4 GPU |
 | **Win11 Host Laptop — NVIDIA RTX 4060 Laptop GPU** *(8 GB GDDR6, CUDA SASS, FP16 KV)* | `2,778 / 940 ms` | **`56.0 ms`** *(`68.9 ms` cold)* | **`1,196.56 tok/s`** | **`85.93 tok/s`** *(`1,489.5 ms`)* | **`1.55 s`** | **`203.1 GB/s`** sustained (`79.3%` of RTX 4060 Laptop `256 GB/s` GDDR6 peak) |
 
+Isolated Apple M6 Metal 4 (`Apple11`) resident kernel medians (`Glacier.Inference v1.16.0`, `macOS 27.3.0`, `.NET 10.0.16` Arm64, `MTLResourceStorageModeShared` zero-copy UMA):
+
+| Metal 4 Kernel | Shape | Warmup / Iters | Median | p95 | Throughput | vs Port Base |
+| :--- | :--- | :---: | ---: | ---: | ---: | ---: |
+| `matvec_fp16` | `4096x4096` | `5 / 40` | `363.30 us` | `391.90 us` | **`92.45 GB/s`** | `1.11x` |
+| `matvec_q8_0` | `4096x4096` | `5 / 40` | `253.60 us` | `286.90 us` | **`70.42 GB/s`** | `1.21x` |
+| `matvec_q4_k` *(packed 128B/simdgroup `uint`)* | `4096x4096` | `5 / 40` | `185.25 us` | `191.60 us` | **`51.12 GB/s`** | **`1.30x`** |
+| `gemm_f16_simdgroup_f32` | `512x512x512` | `5 / 40` | `197.75 us` | `215.40 us` | **`1.357 TFLOPS`** | **`1.27x`** |
+| `gqa_decode_attention_f32` *(`simd_sum` Flash-Decoding)* | `Hq=32, Hkv=8, D=128, seq=512` | `5 / 40` | `141.75 us` | `169.30 us` | **`29.82 GB/s`** | **`6.31x`** |
+| `rmsnorm_f32` | `16x4096` | `5 / 50` | `109.55 us` | `141.40 us` | **`4.935 GB/s`** | `1.06x` |
+
 ### 5.2 AMD Ryzen AI 9 HX 370 XDNA 2 NPU Sidecar Runs (`FastFlowLM v1.0.17`, Windows 11 & Fedora 45 Linux)
 
 Measured via `NpuSidecarClient` (`127.0.0.1:52625`, `Release` harness) paired with `XdnaRuntimeProbe.Probe()` (Windows XRT `2.21.0.8679` / driver `32.0.20102.4480` `aie2p`; Fedora 45 Linux kernel `7.3.8-300.fc45.x86_64` `/dev/accel/accel0` `DRM_IOCTL_AMDXDNA_GET_INFO` `8x6` AIE2P tiles, FW `1.1.2.64`, `1267 MHz` MP-NPU / `1800 MHz` H-Clock, XRT `2.28.0.9187`):
