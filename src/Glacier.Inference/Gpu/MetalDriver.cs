@@ -211,6 +211,8 @@ public static unsafe partial class MetalDriver
         public static readonly IntPtr EndEncoding = SelRegisterNameNative("endEncoding");
         public static readonly IntPtr Commit = SelRegisterNameNative("commit");
         public static readonly IntPtr WaitUntilCompleted = SelRegisterNameNative("waitUntilCompleted");
+        public static readonly IntPtr Status = SelRegisterNameNative("status");
+        public static readonly IntPtr Error = SelRegisterNameNative("error");
         public static readonly IntPtr StringWithUtf8String = SelRegisterNameNative("stringWithUTF8String:");
         public static readonly IntPtr Utf8String = SelRegisterNameNative("UTF8String");
         public static readonly IntPtr NsStringClass = ObjcGetClassNative("NSString");
@@ -507,6 +509,35 @@ public static unsafe partial class MetalDriver
         throw new PlatformNotSupportedException("Apple Metal is only supported on macOS and iOS.");
     }
 
+    internal static void EncodeCompute(
+        IntPtr encoder,
+        IntPtr pso,
+        MetalSize groups,
+        MetalSize threadsPerGroup,
+        ReadOnlySpan<(IntPtr Buffer, nuint Offset, nuint Index)> bindings,
+        ReadOnlySpan<byte> inlineBytes,
+        nuint inlineIndex)
+    {
+        if (inlineBytes.Length > 4096)
+            throw new ArgumentOutOfRangeException(nameof(inlineBytes), "Metal setBytes inline buffer cannot exceed 4096 bytes.");
+        if (OperatingSystem.IsMacOS() || OperatingSystem.IsIOS())
+        {
+            EncodeComputeApple(encoder, pso, groups, threadsPerGroup, bindings, inlineBytes, inlineIndex);
+            return;
+        }
+        throw new PlatformNotSupportedException("Apple Metal is only supported on macOS and iOS.");
+    }
+
+    internal static void FinishCommandBuffer(IntPtr cmdBuf, IntPtr encoder)
+    {
+        if (OperatingSystem.IsMacOS() || OperatingSystem.IsIOS())
+        {
+            FinishCommandBufferApple(cmdBuf, encoder);
+            return;
+        }
+        throw new PlatformNotSupportedException("Apple Metal is only supported on macOS and iOS.");
+    }
+
     internal static void DispatchComputeSync(
         IntPtr queue,
         IntPtr pso,
@@ -524,6 +555,73 @@ public static unsafe partial class MetalDriver
             return;
         }
         throw new PlatformNotSupportedException("Apple Metal is only supported on macOS and iOS.");
+    }
+
+    [SupportedOSPlatform("macos"), SupportedOSPlatform("ios"), MethodImpl(MethodImplOptions.NoInlining)]
+    private static void EncodeComputeApple(
+        IntPtr enc,
+        IntPtr pso,
+        MetalSize groups,
+        MetalSize threadsPerGroup,
+        ReadOnlySpan<(IntPtr Buffer, nuint Offset, nuint Index)> bindings,
+        ReadOnlySpan<byte> inlineBytes,
+        nuint inlineIndex)
+    {
+        IntPtr pool = AutoreleasePoolPushNative();
+        try
+        {
+            MsgSend_Void_IntPtr(enc, AppleSelectors.SetComputePipelineState, pso);
+            for (int i = 0; i < bindings.Length; i++)
+            {
+                var (buf, off, idx) = bindings[i];
+                MsgSend_Void_IntPtr_NUInt_NUInt(enc, AppleSelectors.SetBufferOffsetAtIndex, buf, off, idx);
+            }
+            if (!inlineBytes.IsEmpty)
+            {
+                fixed (byte* p = inlineBytes)
+                    MsgSend_Void_IntPtr_NUInt_NUInt(enc, AppleSelectors.SetBytesLengthAtIndex, (IntPtr)p, (nuint)inlineBytes.Length, inlineIndex);
+            }
+            MsgSend_Void_MetalSize_MetalSize(enc, AppleSelectors.DispatchThreadgroupsThreadsPerThreadgroup, groups, threadsPerGroup);
+        }
+        finally
+        {
+            AutoreleasePoolPopNative(pool);
+        }
+    }
+
+    [SupportedOSPlatform("macos"), SupportedOSPlatform("ios"), MethodImpl(MethodImplOptions.NoInlining)]
+    private static void FinishCommandBufferApple(IntPtr cb, IntPtr enc)
+    {
+        IntPtr pool = AutoreleasePoolPushNative();
+        try
+        {
+            MsgSend_Void(enc, AppleSelectors.EndEncoding);
+            MsgSend_Void(cb, AppleSelectors.Commit);
+            MsgSend_Void(cb, AppleSelectors.WaitUntilCompleted);
+            ThrowIfCommandBufferFailed(cb);
+        }
+        finally
+        {
+            AutoreleasePoolPopNative(pool);
+        }
+    }
+
+    [SupportedOSPlatform("macos"), SupportedOSPlatform("ios"), MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowIfCommandBufferFailed(IntPtr cb)
+    {
+        // MTLCommandBufferStatusError == 5
+        nuint status = MsgSend_NUInt(cb, AppleSelectors.Status);
+        if (status == 5)
+        {
+            string? errDesc = null;
+            IntPtr nsErr = MsgSend_IntPtr(cb, AppleSelectors.Error);
+            if (nsErr != IntPtr.Zero)
+            {
+                IntPtr desc = MsgSend_IntPtr(nsErr, AppleSelectors.LocalizedDescription);
+                errDesc = ReadNsString(desc);
+            }
+            throw new InvalidOperationException($"Metal command buffer execution failed (status=Error): {errDesc ?? "unknown GPU fault"}");
+        }
     }
 
     [SupportedOSPlatform("macos"), SupportedOSPlatform("ios"), MethodImpl(MethodImplOptions.NoInlining)]
@@ -563,6 +661,7 @@ public static unsafe partial class MetalDriver
 
             MsgSend_Void(cb, AppleSelectors.Commit);
             MsgSend_Void(cb, AppleSelectors.WaitUntilCompleted);
+            ThrowIfCommandBufferFailed(cb);
         }
         finally
         {

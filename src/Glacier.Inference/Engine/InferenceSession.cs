@@ -99,6 +99,7 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
     public InferenceEngineType Engine { get; private set; }
     public string ActiveDevice { get; private set; }
     public string ActiveBackend =>
+        Engine == InferenceEngineType.Metal ? "Metal" :
         Engine == InferenceEngineType.Vulkan ? "Vulkan" :
         _gpuModel != null ? "Cuda" :
         (_d3d12Model != null
@@ -110,6 +111,7 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
             ? (_pipelineSession.Stages[0].Engine == InferenceEngineType.BareMetal ? "Cuda"
                : _pipelineSession.Stages[0].Engine == InferenceEngineType.DirectML ? "Direct3D12"
                : _pipelineSession.Stages[0].Engine == InferenceEngineType.Vulkan ? "Vulkan"
+               : _pipelineSession.Stages[0].Engine == InferenceEngineType.Metal ? "Metal"
                : "Cpu")
             : "Cpu");
     public Exception? FallbackException { get; private set; }
@@ -120,7 +122,8 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
 #if !ANDROID
         || _cpuModel is Gpu.D3D12.Inkling2D3D12Model
 #endif
-        || Engine == InferenceEngineType.DirectML;
+        || Engine == InferenceEngineType.DirectML
+        || Engine == InferenceEngineType.Metal;
     public bool IsPipelineAccelerated => _pipelineSession != null;
     public PipelineSession? PipelineSession => _pipelineSession;
 
@@ -311,6 +314,15 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
                 && Qwen35CudaModel.IsSupported(_weights, out _, allowHip: true);
 #pragma warning restore GLACIER_EXP001
 
+            if ((OperatingSystem.IsMacOS() || OperatingSystem.IsIOS()) &&
+                targetDevice.Vendor == GpuVendor.Apple &&
+                targetEngine != InferenceEngineType.Cpu &&
+                MetalContext.IsSupported &&
+                !Qwen2MetalModel.IsSupported(_weights, out string metalWhyNot))
+            {
+                GlacierDiagnostics.LogInformation($"[Metal GPU] Not used for this model: {metalWhyNot}. Falling back to the CPU engine.");
+            }
+
             if (!OperatingSystem.IsWindows() && !willRouteHip && targetDevice.Vendor != GpuVendor.Cpu && targetEngine != InferenceEngineType.Cpu && VulkanContext.IsSupported)
             {
                 if (_weights.ArchitectureFamily == UniversalArchitecture.Mamba2)
@@ -384,6 +396,39 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
                     Device = DeviceManager.ResolveDevice("cpu");
                     Engine = InferenceEngineType.Cpu;
                     ActiveDevice = $"{Device.Name} [Engine: Pure C# SIMD AVX2/AVX-512 (Inkling 2 Mini 3-Pass Looped MoE + NVFP4)]";
+                }
+            }
+            else if ((OperatingSystem.IsMacOS() || OperatingSystem.IsIOS()) &&
+                     targetDevice.Vendor == GpuVendor.Apple &&
+                     targetEngine != InferenceEngineType.Cpu &&
+                     MetalContext.IsSupported &&
+                     Qwen2MetalModel.IsSupported(_weights, out _))
+            {
+                try
+                {
+                    var metalModel = new Qwen2MetalModel(_weights, maxSeqLen, targetDevice.Index, kvPrecision);
+                    _d3d12Model = metalModel;
+                    _kvCache = null;
+                    Engine = InferenceEngineType.Metal;
+                    string metalVer = metalModel.SupportsMetal4 ? "Metal 4" : "Metal 3";
+                    ActiveDevice = $"{metalModel.DeviceName} [Engine: Pure C# Bare-Metal Apple {metalVer} UMA ({metalModel.ArchString}) | KV: {metalModel.KvPrecision.ToDisplayName()} | Arch: {_weights.ArchitectureFamily}]";
+                }
+                catch (Exception ex)
+                {
+                    GlacierDiagnostics.LogWarning($"Metal GPU init failed: {ex.GetType().FullName}: {ex.Message}", ex);
+                    FallbackException = ex;
+                    var settings = GlacierSettings.Load();
+                    if (!settings.FallbackToCpu)
+                        throw new InvalidOperationException($"Failed to initialize Apple Metal inference on {targetDevice.Name}: {ex.Message}", ex);
+
+                    _d3d12Model?.Dispose();
+                    _d3d12Model = null;
+                    EnsureHostExpertArenaIfNeeded();
+                    _kvCache = new KVCache(_weights.BlockCount, _weights.HeadCountKv, _weights.HeadDim, maxSeqLen, _weights.ValueDim, precision: kvPrecision);
+                    _cpuModel = CpuModelFactory.Create(_weights, maxSeqLen, pleIoMode: resolvedPleIo, kvPrecision: kvPrecision);
+                    Device = DeviceManager.ResolveDevice("cpu");
+                    Engine = InferenceEngineType.Cpu;
+                    ActiveDevice = $"{Device.Name} [Fallback from Apple Metal | Arch: {_weights.ArchitectureFamily}]";
                 }
             }
             else if (!_weights.IsHybridSsm && !_weights.IsMoe && !_weights.IsMla && !_weights.Layers[0].HasFusedQkv && targetEngine == InferenceEngineType.BareMetal && GpuContext.IsSupported && targetDevice.Vendor == GpuVendor.Nvidia)
@@ -691,7 +736,7 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
             _ => "auto"
         }, device switch
         {
-            InferenceDevice.Gpu => InferenceEngineType.BareMetal,
+            InferenceDevice.Gpu => (OperatingSystem.IsMacOS() || OperatingSystem.IsIOS()) ? InferenceEngineType.Metal : InferenceEngineType.BareMetal,
             InferenceDevice.Cpu => InferenceEngineType.Cpu,
             _ => InferenceEngineType.Auto
         }, kvPrecision: kvPrecision, split: split, pleIoMode: pleIoMode)
@@ -1230,6 +1275,10 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
         {
             vkGemma4Verify.VerifyBatch(tokens, startPos, predictedTokens);
         }
+        else if (_d3d12Model is Qwen2MetalModel mtlVerify)
+        {
+            mtlVerify.VerifyBatch(tokens, startPos, predictedTokens);
+        }
         else if (_d3d12Model is Qwen35CudaModel cudaVerify)
         {
             cudaVerify.VerifyBatch(tokens, startPos, predictedTokens, perStepSnapshots);
@@ -1302,6 +1351,10 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
         else if (_d3d12Model is Gemma4VulkanModel vkGemma4Logits && vkGemma4Logits.SupportsBatchVerification)
         {
             vkGemma4Logits.VerifyBatchLogits(tokens, startPos, batchLogitsOut, _weights.VocabSize);
+        }
+        else if (_d3d12Model is Qwen2MetalModel mtlLogits)
+        {
+            mtlLogits.VerifyBatchLogits(tokens, startPos, batchLogitsOut);
         }
         else if (_d3d12Model is Qwen35CudaModel cudaLogits)
         {
@@ -1482,6 +1535,10 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
         if (_gpuModel != null)
         {
             _gpuModel.ExtractEmbedding(tokens, destination, strategy);
+        }
+        else if (_d3d12Model is Qwen2MetalModel mtlEmbed)
+        {
+            mtlEmbed.ExtractEmbedding(tokens, destination, strategy);
         }
         else if (_cpuModel != null && _kvCache != null)
         {

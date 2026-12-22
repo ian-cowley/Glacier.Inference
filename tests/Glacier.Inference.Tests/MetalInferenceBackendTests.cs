@@ -6,11 +6,18 @@
 namespace Glacier.Inference.Tests;
 
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading.Tasks;
+using Glacier.Inference.Engine;
+using Glacier.Inference.Gguf;
 using Glacier.Inference.Gpu;
 using Glacier.Inference.Hardware;
 using Glacier.Inference.Quant;
+using Glacier.Inference.Sampling;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -414,6 +421,556 @@ public unsafe class MetalInferenceBackendTests(ITestOutputHelper output)
             sw.Stop();
             CopyBack(ctx, dC.Ptr, actGemm);
             AssertParity("gemm_f16_simdgroup_f32", refGemm, actGemm, maxAbsTol: 1e-3f, minCosSim: 0.9999, $"{sw.Elapsed.TotalMilliseconds:F3} ms");
+        }
+    }
+
+    [Fact]
+    [Trait("Hardware", "Metal")]
+    public void MetalHardware_BatchedCommandEncoding_AmortizesDispatchOverheadAndMatchesSingleDispatch()
+    {
+        if (!OperatingSystem.IsMacOS() && !OperatingSystem.IsIOS())
+            return;
+
+        using var ctx = new MetalContext();
+        using var kernels = new MetalInferenceKernels(ctx);
+        var rng = new Random(4242);
+
+        const int dim = 1024;
+        const int dispatches = 200;
+        float[] xInit = RandomFloats(rng, dim, 0.5f);
+        float[] wNorm = RandomFloats(rng, dim, 1.0f);
+        for (int i = 0; i < dim; i++) wNorm[i] = 0.8f + MathF.Abs(wNorm[i]) * 0.4f;
+
+        float[] singleOut = new float[dim];
+        float[] batchOut = new float[dim];
+
+        using var dA = AllocAndCopy(ctx, xInit);
+        using var dB = Alloc(ctx, dim * sizeof(float));
+        using var dW = AllocAndCopy(ctx, wNorm);
+
+        // Warmup
+        kernels.RmsNorm(dA.Ptr, dW.Ptr, dB.Ptr, 1, dim, 1e-5f);
+
+        // 1. Unbatched: 200 individual Commit+Wait dispatches
+        fixed (float* pX = xInit) ctx.CopyToDevice(dA.Ptr, (IntPtr)pX, dim * sizeof(float));
+        var swSingle = Stopwatch.StartNew();
+        for (int i = 0; i < dispatches; i++)
+        {
+            if ((i & 1) == 0) kernels.RmsNorm(dA.Ptr, dW.Ptr, dB.Ptr, 1, dim, 1e-5f);
+            else kernels.RmsNorm(dB.Ptr, dW.Ptr, dA.Ptr, 1, dim, 1e-5f);
+        }
+        swSingle.Stop();
+        CopyBack(ctx, dA.Ptr, singleOut);
+
+        // 2. Batched: 200 dispatches encoded into ONE MTLCommandBuffer + ONE Commit+Wait
+        fixed (float* pX = xInit) ctx.CopyToDevice(dA.Ptr, (IntPtr)pX, dim * sizeof(float));
+        Assert.False(ctx.IsBatchActive);
+        var swBatch = Stopwatch.StartNew();
+        ctx.BeginBatch();
+        Assert.True(ctx.IsBatchActive);
+        Assert.Throws<InvalidOperationException>(() => ctx.BeginBatch());
+        for (int i = 0; i < dispatches; i++)
+        {
+            if ((i & 1) == 0) kernels.RmsNorm(dA.Ptr, dW.Ptr, dB.Ptr, 1, dim, 1e-5f);
+            else kernels.RmsNorm(dB.Ptr, dW.Ptr, dA.Ptr, 1, dim, 1e-5f);
+        }
+        Assert.Equal(dispatches, ctx.ActiveBatchDispatchCount);
+        ctx.EndBatchAndWait();
+        swBatch.Stop();
+        Assert.False(ctx.IsBatchActive);
+        CopyBack(ctx, dA.Ptr, batchOut);
+
+        // CancelBatch unwind safety
+        ctx.BeginBatch();
+        kernels.RmsNorm(dA.Ptr, dW.Ptr, dB.Ptr, 1, dim, 1e-5f);
+        ctx.CancelBatch();
+        Assert.False(ctx.IsBatchActive);
+
+        double speedup = swSingle.Elapsed.TotalMilliseconds / Math.Max(0.001, swBatch.Elapsed.TotalMilliseconds);
+        output.WriteLine($"[BATCH] {dispatches} dispatches: single={swSingle.Elapsed.TotalMilliseconds:F2} ms ({swSingle.Elapsed.TotalMicroseconds / dispatches:F1} us/disp) -> batched={swBatch.Elapsed.TotalMilliseconds:F2} ms ({swBatch.Elapsed.TotalMicroseconds / dispatches:F2} us/disp, {speedup:F1}x speedup)");
+        AssertParity("batched_vs_single_200x", singleOut, batchOut, maxAbsTol: 1e-6f, minCosSim: 0.999999);
+        Assert.True(swBatch.Elapsed < swSingle.Elapsed, $"Expected batched execution ({swBatch.Elapsed.TotalMilliseconds:F2} ms) to beat per-kernel commit+wait ({swSingle.Elapsed.TotalMilliseconds:F2} ms).");
+    }
+
+    [Fact]
+    [Trait("Hardware", "Metal")]
+    public void MetalHardware_ExtendedQuantMatvecGemmAndArgmax_MatchCpuReference()
+    {
+        if (!OperatingSystem.IsMacOS() && !OperatingSystem.IsIOS())
+            return;
+
+        using var ctx = new MetalContext();
+        using var kernels = new MetalInferenceKernels(ctx);
+        var rng = new Random(7777);
+
+        const int rows = 67, cols = 512, batchM = 19; // intentionally non-multiple of 32 for M and rows edge-tile coverage!
+        float[] xSingle = RandomFloats(rng, cols, 0.5f);
+        float[] xBatch = RandomFloats(rng, batchM * cols, 0.5f);
+        float[] bias = RandomFloats(rng, rows, 0.25f);
+        float[] resInit = RandomFloats(rng, batchM * rows, 0.3f);
+
+        // 1. Q6_K matvec + batched simdgroup_matrix GEMM (with bias + residual accumulate)
+        int nbK = cols / 256;
+        byte[] wQ6 = CreateRandomQ6K(rng, rows, nbK, out float[] wQ6Dequant);
+        float[] refQ6Vec = CpuMatvec(wQ6Dequant, xSingle, rows, cols);
+        float[] refQ6Gemm = CpuGemmNt(wQ6Dequant, xBatch, bias, resInit, batchM, rows, cols, scale: 0.75f);
+
+        var sWQ6 = AllocSliceAndCopy(ctx, wQ6);
+        var sX1 = AllocSliceAndCopy(ctx, MemoryMarshal.AsBytes(xSingle.AsSpan()));
+        var sXB = AllocSliceAndCopy(ctx, MemoryMarshal.AsBytes(xBatch.AsSpan()));
+        var sBias = AllocSliceAndCopy(ctx, MemoryMarshal.AsBytes(bias.AsSpan()));
+        var sY1 = ctx.AllocateSlice(rows * sizeof(float));
+        var sYB = AllocSliceAndCopy(ctx, MemoryMarshal.AsBytes(resInit.AsSpan()));
+        try
+        {
+            ctx.BeginBatch();
+            kernels.LinearMatvec(GgufType.Q6_K, sWQ6, sX1, ctx.DummySlice, sY1, rows, cols);
+            kernels.LinearGemm(GgufType.Q6_K, sWQ6, sXB, sBias, sYB, batchM, rows, cols, hasBias: true, accumulate: true, scale: 0.75f);
+            ctx.EndBatchAndWait();
+
+            float[] actVec = new float[rows];
+            float[] actGemm = new float[batchM * rows];
+            CopyBack(ctx, sY1.ContentsPtr, actVec);
+            CopyBack(ctx, sYB.ContentsPtr, actGemm);
+            AssertParity("linear_matvec_q6_k", refQ6Vec, actVec, maxAbsTol: 1e-3f, minCosSim: 0.9999);
+            AssertParity("linear_gemm_q6_k_bias_accum", refQ6Gemm, actGemm, maxAbsTol: 1e-3f, minCosSim: 0.9999);
+        }
+        finally
+        {
+            ctx.FreeDevice(sWQ6.ContentsPtr);
+            ctx.FreeDevice(sX1.ContentsPtr);
+            ctx.FreeDevice(sXB.ContentsPtr);
+            ctx.FreeDevice(sBias.ContentsPtr);
+            ctx.FreeDevice(sY1.ContentsPtr);
+            ctx.FreeDevice(sYB.ContentsPtr);
+        }
+
+        // 2. Q5_K & Q4_0 matvec + batched GEMM
+        byte[] wQ5 = CreateRandomQ5K(rng, rows, nbK, out float[] wQ5Dequant);
+        VerifyQuantLinearPair(ctx, kernels, "q5_k", GgufType.Q5_K, wQ5, wQ5Dequant, xSingle, xBatch, rows, cols, batchM);
+
+        byte[] wQ4_0 = CreateRandomQ4_0(rng, rows, cols / 32, out float[] wQ4_0Dequant);
+        VerifyQuantLinearPair(ctx, kernels, "q4_0", GgufType.Q4_0, wQ4_0, wQ4_0Dequant, xSingle, xBatch, rows, cols, batchM);
+
+        float[] wF32 = RandomFloats(rng, rows * cols, 0.25f);
+        VerifyQuantLinearPair(ctx, kernels, "f32", GgufType.F32, MemoryMarshal.AsBytes(wF32.AsSpan()).ToArray(), wF32, xSingle, xBatch, rows, cols, batchM);
+
+        // 3. Argmax with tie-breaking + NaN/Inf sanitization matching Sampler
+        float[] logits = RandomFloats(rng, 4099, 5f);
+        logits[17] = float.NaN;
+        logits[99] = float.NegativeInfinity;
+        logits[1234] = 42.5f;
+        logits[2345] = 42.5f; // tie: lowest index 1234 must win!
+        using var dLogits = AllocAndCopy(ctx, logits);
+        using var dIdx = Alloc(ctx, 16);
+        kernels.Argmax(dLogits.Ptr, dIdx.Ptr, (uint)logits.Length);
+        int gpuBest = *(int*)dIdx.Ptr;
+        int cpuBest = new Sampler(0).Sample((float[])logits.Clone(), SamplingOptions.Greedy);
+        Assert.Equal(1234, cpuBest);
+        Assert.Equal(cpuBest, gpuBest);
+    }
+
+    [Fact]
+    [Trait("Hardware", "Metal")]
+    public async Task MetalHardware_Qwen2MetalModel_Qwen3EndToEndSession_MatchesCpuGreedyParityAndFallback()
+    {
+        if (!OperatingSystem.IsMacOS() && !OperatingSystem.IsIOS())
+            return;
+
+        string tmpDir = Path.Combine(Path.GetTempPath(), $"glacier_metal_qwen3_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmpDir);
+        string ggufPath = Path.Combine(tmpDir, "tiny_qwen3_q4k_q6k.gguf");
+        string unsupportedPath = Path.Combine(tmpDir, "tiny_qwen3_mxfp4.gguf");
+
+        try
+        {
+            BuildSyntheticQwen3Gguf(ggufPath, matrixType: GgufType.Q4_K, embdType: GgufType.Q6_K);
+
+            using var gpuSession = new InferenceSession(ggufPath, maxSeqLen: 128, InferenceDevice.Auto);
+            using var explicitGpuSession = new InferenceSession(ggufPath, maxSeqLen: 128, InferenceDevice.Gpu);
+            using var cpuSession = new InferenceSession(ggufPath, maxSeqLen: 128, InferenceDevice.Cpu);
+
+            Assert.Equal("Metal", gpuSession.ActiveBackend);
+            Assert.True(gpuSession.IsGpuAccelerated);
+            Assert.Equal(InferenceEngineType.Metal, gpuSession.Engine);
+
+            Assert.Equal("Metal", explicitGpuSession.ActiveBackend);
+            Assert.True(explicitGpuSession.IsGpuAccelerated);
+
+            Assert.Equal("Cpu", cpuSession.ActiveBackend);
+            Assert.False(cpuSession.IsGpuAccelerated);
+
+            // 1. Batched Prefill Logits Numerical Parity (11 prompt tokens)
+            int[] promptTokens = [1, 5, 9, 12, 3, 18, 22, 7, 14, 27, 4];
+            gpuSession.Prefill(promptTokens);
+            cpuSession.Prefill(promptTokens);
+
+            float[] gpuLogits = new float[gpuSession.VocabSize];
+            float[] cpuLogits = new float[cpuSession.VocabSize];
+            gpuSession.CopyCurrentLogits(gpuLogits);
+            cpuSession.CopyCurrentLogits(cpuLogits);
+            AssertParity("qwen3_prefill_logits_metal_vs_cpu", cpuLogits, gpuLogits, maxAbsTol: 5e-3f, minCosSim: 0.9995);
+
+            // 2. Multi-step Autoregressive Greedy Token-for-Token Parity (GenerateAsync)
+            gpuSession.ResetKvCache();
+            cpuSession.ResetKvCache();
+            gpuSession.ClearPrefixCache();
+            cpuSession.ClearPrefixCache();
+
+            var greedyOpts = new SamplingOptions
+            {
+                MaxTokens = 16,
+                Temperature = 0f,
+                TopK = 1,
+                TopP = 1.0f,
+                RepetitionPenalty = 1.0f,
+                EnableReasoningLoopGuard = false
+            };
+
+            var gpuRes = await gpuSession.GenerateAsync("alpha beta gamma delta", greedyOpts, formatChat: false);
+            var cpuRes = await cpuSession.GenerateAsync("alpha beta gamma delta", greedyOpts, formatChat: false);
+
+            output.WriteLine($"[E2E PARITY] ActiveDevice={gpuSession.ActiveDevice}");
+            output.WriteLine($"[E2E PARITY] CPU text='{cpuRes.Text}' ({cpuRes.Metrics.GeneratedTokens} tok) | Metal text='{gpuRes.Text}' ({gpuRes.Metrics.GeneratedTokens} tok)");
+            Assert.Equal(cpuRes.Metrics.GeneratedTokens, gpuRes.Metrics.GeneratedTokens);
+            Assert.Equal(cpuRes.Text, gpuRes.Text);
+
+            // 3. VerifyBatch & ExtractEmbedding Parity
+            gpuSession.ResetKvCache();
+            cpuSession.ResetKvCache();
+            int[] verifyIn = [2, 6, 10, 15];
+            int[] gpuPred = new int[verifyIn.Length];
+            int[] cpuPred = new int[verifyIn.Length];
+            gpuSession.VerifyBatch(verifyIn, 0, gpuPred);
+            cpuSession.VerifyBatch(verifyIn, 0, cpuPred);
+            Assert.Equal(cpuPred, gpuPred);
+
+            float[] gpuEmb = new float[gpuSession.Weights.EmbeddingLength];
+            float[] cpuEmb = new float[cpuSession.Weights.EmbeddingLength];
+            gpuSession.ExtractEmbedding(verifyIn, gpuEmb, PoolingStrategy.MeanPooling);
+            cpuSession.ExtractEmbedding(verifyIn, cpuEmb, PoolingStrategy.MeanPooling);
+            AssertParity("qwen3_extract_embedding_mean", cpuEmb, gpuEmb, maxAbsTol: 2e-3f, minCosSim: 0.9999);
+
+            // 4. Unsupported Quantization Clean CPU Fallback
+            BuildSyntheticQwen3Gguf(unsupportedPath, matrixType: GgufType.MXFP4, embdType: GgufType.Q6_K);
+            using var fallbackSession = new InferenceSession(unsupportedPath, maxSeqLen: 64, InferenceDevice.Auto);
+            Assert.Equal("Cpu", fallbackSession.ActiveBackend);
+            Assert.False(fallbackSession.IsGpuAccelerated);
+        }
+        finally
+        {
+            try { Directory.Delete(tmpDir, recursive: true); }
+            catch { /* best-effort temp cleanup */ }
+        }
+    }
+
+    private void VerifyQuantLinearPair(
+        MetalContext ctx,
+        MetalInferenceKernels kernels,
+        string tag,
+        GgufType type,
+        byte[] rawWeights,
+        float[] dequantWeights,
+        float[] xSingle,
+        float[] xBatch,
+        int rows,
+        int cols,
+        int batchM)
+    {
+        float[] refVec = CpuMatvec(dequantWeights, xSingle, rows, cols);
+        float[] refGemm = CpuGemmNt(dequantWeights, xBatch, null, null, batchM, rows, cols, scale: 1.0f);
+
+        var sW = AllocSliceAndCopy(ctx, rawWeights);
+        var sX1 = AllocSliceAndCopy(ctx, MemoryMarshal.AsBytes(xSingle.AsSpan()));
+        var sXB = AllocSliceAndCopy(ctx, MemoryMarshal.AsBytes(xBatch.AsSpan()));
+        var sY1 = ctx.AllocateSlice((nuint)(rows * sizeof(float)));
+        var sYB = ctx.AllocateSlice((nuint)(batchM * rows * sizeof(float)));
+        try
+        {
+            ctx.BeginBatch();
+            kernels.LinearMatvec(type, sW, sX1, ctx.DummySlice, sY1, (uint)rows, (uint)cols);
+            kernels.LinearGemm(type, sW, sXB, ctx.DummySlice, sYB, (uint)batchM, (uint)rows, (uint)cols);
+            ctx.EndBatchAndWait();
+
+            float[] actVec = new float[rows];
+            float[] actGemm = new float[batchM * rows];
+            CopyBack(ctx, sY1.ContentsPtr, actVec);
+            CopyBack(ctx, sYB.ContentsPtr, actGemm);
+            AssertParity($"linear_matvec_{tag}", refVec, actVec, maxAbsTol: 1e-3f, minCosSim: 0.9999);
+            AssertParity($"linear_gemm_{tag}", refGemm, actGemm, maxAbsTol: 1e-3f, minCosSim: 0.9999);
+        }
+        finally
+        {
+            ctx.FreeDevice(sW.ContentsPtr);
+            ctx.FreeDevice(sX1.ContentsPtr);
+            ctx.FreeDevice(sXB.ContentsPtr);
+            ctx.FreeDevice(sY1.ContentsPtr);
+            ctx.FreeDevice(sYB.ContentsPtr);
+        }
+    }
+
+    private static MetalBufferSlice AllocSliceAndCopy(MetalContext ctx, ReadOnlySpan<byte> data)
+    {
+        var s = ctx.AllocateSlice((nuint)data.Length);
+        fixed (byte* src = data) Buffer.MemoryCopy(src, (void*)s.ContentsPtr, (nuint)data.Length, (nuint)data.Length);
+        return s;
+    }
+
+    private static float[] CpuMatvec(float[] w, float[] x, int rows, int cols)
+    {
+        float[] y = new float[rows];
+        for (int r = 0; r < rows; r++)
+        {
+            double acc = 0;
+            int b = r * cols;
+            for (int c = 0; c < cols; c++) acc += (double)w[b + c] * x[c];
+            y[r] = (float)acc;
+        }
+        return y;
+    }
+
+    private static float[] CpuGemmNt(float[] w, float[] xBatch, float[]? bias, float[]? residual, int m, int rows, int cols, float scale)
+    {
+        float[] y = new float[m * rows];
+        for (int t = 0; t < m; t++)
+        {
+            for (int r = 0; r < rows; r++)
+            {
+                double acc = 0;
+                int xOff = t * cols, wOff = r * cols;
+                for (int c = 0; c < cols; c++) acc += (double)xBatch[xOff + c] * w[wOff + c];
+                float val = (float)acc * scale;
+                if (bias != null) val += bias[r];
+                if (residual != null) val += residual[t * rows + r];
+                y[t * rows + r] = val;
+            }
+        }
+        return y;
+    }
+
+    private static byte[] CreateRandomQ6K(Random rng, int rows, int nbK, out float[] dequant)
+    {
+        int cols = nbK * 256;
+        byte[] raw = new byte[rows * nbK * 210];
+        dequant = new float[rows * cols];
+        fixed (byte* pRaw = raw)
+        fixed (float* pDeq = dequant)
+        {
+            for (int r = 0; r < rows; r++)
+            {
+                for (int b = 0; b < nbK; b++)
+                {
+                    int off = (r * nbK + b) * 210;
+                    for (int i = 0; i < 192; i++) raw[off + i] = (byte)rng.Next(0, 256);
+                    for (int i = 0; i < 16; i++) raw[off + 192 + i] = unchecked((byte)(sbyte)rng.Next(-32, 33));
+                    ushort dBits = BitConverter.HalfToUInt16Bits((Half)(0.005f + (float)rng.NextDouble() * 0.01f));
+                    raw[off + 208] = (byte)(dBits & 0xFF);
+                    raw[off + 209] = (byte)(dBits >> 8);
+                }
+                QuantKernels.DequantizeQ6_K((BlockQ6_K*)(pRaw + r * nbK * 210), pDeq + r * cols, cols);
+            }
+        }
+        return raw;
+    }
+
+    private static byte[] CreateRandomQ5K(Random rng, int rows, int nbK, out float[] dequant)
+    {
+        int cols = nbK * 256;
+        byte[] raw = new byte[rows * nbK * 176];
+        dequant = new float[rows * cols];
+        fixed (byte* pRaw = raw)
+        fixed (float* pDeq = dequant)
+        {
+            for (int r = 0; r < rows; r++)
+            {
+                for (int b = 0; b < nbK; b++)
+                {
+                    int off = (r * nbK + b) * 176;
+                    ushort db = BitConverter.HalfToUInt16Bits((Half)(0.01f + (float)rng.NextDouble() * 0.02f));
+                    ushort mb = BitConverter.HalfToUInt16Bits((Half)(0.005f + (float)rng.NextDouble() * 0.01f));
+                    raw[off] = (byte)(db & 0xFF); raw[off + 1] = (byte)(db >> 8);
+                    raw[off + 2] = (byte)(mb & 0xFF); raw[off + 3] = (byte)(mb >> 8);
+                    for (int i = 4; i < 176; i++) raw[off + i] = (byte)rng.Next(0, 256);
+                }
+                QuantKernels.DequantizeQ5_K((BlockQ5_K*)(pRaw + r * nbK * 176), pDeq + r * cols, cols);
+            }
+        }
+        return raw;
+    }
+
+    private static byte[] CreateRandomQ4_0(Random rng, int rows, int nb32, out float[] dequant)
+    {
+        int cols = nb32 * 32;
+        byte[] raw = new byte[rows * nb32 * 18];
+        dequant = new float[rows * cols];
+        fixed (byte* pRaw = raw)
+        fixed (float* pDeq = dequant)
+        {
+            for (int r = 0; r < rows; r++)
+            {
+                for (int b = 0; b < nb32; b++)
+                {
+                    int off = (r * nb32 + b) * 18;
+                    ushort db = BitConverter.HalfToUInt16Bits((Half)(0.02f + (float)rng.NextDouble() * 0.03f));
+                    raw[off] = (byte)(db & 0xFF); raw[off + 1] = (byte)(db >> 8);
+                    for (int i = 2; i < 18; i++) raw[off + i] = (byte)rng.Next(0, 256);
+                }
+                QuantKernels.DequantizeQ4_0((BlockQ4_0*)(pRaw + r * nb32 * 18), pDeq + r * cols, cols);
+            }
+        }
+        return raw;
+    }
+
+    private static void BuildSyntheticQwen3Gguf(string path, GgufType matrixType, GgufType embdType)
+    {
+        // Dense qwen3 topology with qDim (512) != dim (256), QK-norm (headDim=64), 2 layers, tied Q6_K embeddings!
+        const int dim = 256;
+        const int ffnDim = 512;
+        const int nHeads = 8;     // qDim = 8 * 64 = 512 != dim (256)
+        const int nHeadsKv = 2;   // kvDim = 2 * 64 = 128
+        const int headDim = 64;
+        const int qDim = nHeads * headDim;
+        const int kvDim = nHeadsKv * headDim;
+        const int layers = 2;
+
+        string[] vocab =
+        [
+            "<pad>", "<s>", "</s>", " ", "a", "b", "c", "d", "e", "g", "h", "l", "m", "p", "t",
+            "al", "pha", "alpha", "be", "ta", "beta", "gam", "ma", "gamma", "del", "delta",
+            " code", " cache", " fast", " metal", "uma", "token"
+        ];
+        int vocabSize = vocab.Length;
+        var rng = new Random(20261222);
+
+        byte[] MakeMatrix(GgufType t, int rows, int cols)
+        {
+            if (t == GgufType.Q4_K)
+            {
+                int nb = cols / 256;
+                byte[] b = new byte[rows * nb * 144];
+                for (int r = 0; r < rows; r++)
+                {
+                    for (int sb = 0; sb < nb; sb++)
+                    {
+                        int off = (r * nb + sb) * 144;
+                        ushort d = BitConverter.HalfToUInt16Bits((Half)(0.008f + (float)rng.NextDouble() * 0.012f));
+                        ushort m = BitConverter.HalfToUInt16Bits((Half)(0.003f + (float)rng.NextDouble() * 0.006f));
+                        b[off] = (byte)(d & 0xFF); b[off + 1] = (byte)(d >> 8);
+                        b[off + 2] = (byte)(m & 0xFF); b[off + 3] = (byte)(m >> 8);
+                        for (int i = 4; i < 16; i++) b[off + i] = (byte)rng.Next(1, 32);
+                        for (int i = 16; i < 144; i++) b[off + i] = (byte)rng.Next(0, 256);
+                    }
+                }
+                return b;
+            }
+            if (t == GgufType.Q6_K)
+            {
+                return CreateRandomQ6K(rng, rows, cols / 256, out _);
+            }
+            if (t == GgufType.MXFP4)
+            {
+                int nb = cols / 32;
+                byte[] b = new byte[rows * nb * 17];
+                for (int i = 0; i < b.Length; i++) b[i] = (byte)(i % 127 + 1);
+                return b;
+            }
+            throw new NotSupportedException(t.ToString());
+        }
+
+        byte[] MakeNormF32(int len)
+        {
+            float[] f = new float[len];
+            for (int i = 0; i < len; i++) f[i] = 0.85f + (float)rng.NextDouble() * 0.3f;
+            return MemoryMarshal.AsBytes(f.AsSpan()).ToArray();
+        }
+
+        var tensors = new List<(string Name, ulong[] Dims, GgufType Type, byte[] Data)>
+        {
+            ("token_embd.weight", [(ulong)dim, (ulong)vocabSize], embdType, MakeMatrix(embdType, vocabSize, dim)),
+            ("output_norm.weight", [(ulong)dim], GgufType.F32, MakeNormF32(dim))
+        };
+
+        for (int l = 0; l < layers; l++)
+        {
+            tensors.Add(($"blk.{l}.attn_norm.weight", [(ulong)dim], GgufType.F32, MakeNormF32(dim)));
+            tensors.Add(($"blk.{l}.attn_q.weight", [(ulong)dim, (ulong)qDim], matrixType, MakeMatrix(matrixType, qDim, dim)));
+            tensors.Add(($"blk.{l}.attn_k.weight", [(ulong)dim, (ulong)kvDim], matrixType, MakeMatrix(matrixType, kvDim, dim)));
+            tensors.Add(($"blk.{l}.attn_v.weight", [(ulong)dim, (ulong)kvDim], matrixType, MakeMatrix(matrixType, kvDim, dim)));
+            tensors.Add(($"blk.{l}.attn_q_norm.weight", [(ulong)headDim], GgufType.F32, MakeNormF32(headDim)));
+            tensors.Add(($"blk.{l}.attn_k_norm.weight", [(ulong)headDim], GgufType.F32, MakeNormF32(headDim)));
+            tensors.Add(($"blk.{l}.attn_output.weight", [(ulong)qDim, (ulong)dim], matrixType, MakeMatrix(matrixType, dim, qDim)));
+            tensors.Add(($"blk.{l}.ffn_norm.weight", [(ulong)dim], GgufType.F32, MakeNormF32(dim)));
+            tensors.Add(($"blk.{l}.ffn_gate.weight", [(ulong)dim, (ulong)ffnDim], matrixType, MakeMatrix(matrixType, ffnDim, dim)));
+            tensors.Add(($"blk.{l}.ffn_up.weight", [(ulong)dim, (ulong)ffnDim], matrixType, MakeMatrix(matrixType, ffnDim, dim)));
+            tensors.Add(($"blk.{l}.ffn_down.weight", [(ulong)ffnDim, (ulong)dim], matrixType, MakeMatrix(matrixType, dim, ffnDim)));
+        }
+
+        using var fs = new FileStream(path, FileMode.Create, FileAccess.Write);
+        using var bw = new BinaryWriter(fs, Encoding.UTF8);
+
+        static void WriteGgufStr(BinaryWriter w, string s)
+        {
+            byte[] utf8 = Encoding.UTF8.GetBytes(s);
+            w.Write((ulong)utf8.Length);
+            w.Write(utf8);
+        }
+
+        var kvWrites = new List<Action<BinaryWriter>>
+        {
+            w => { WriteGgufStr(w, "general.architecture"); w.Write((uint)GgufValueType.String); WriteGgufStr(w, "qwen3"); },
+            w => { WriteGgufStr(w, "general.alignment"); w.Write((uint)GgufValueType.Uint32); w.Write(32u); },
+            w => { WriteGgufStr(w, "qwen3.block_count"); w.Write((uint)GgufValueType.Uint32); w.Write((uint)layers); },
+            w => { WriteGgufStr(w, "qwen3.context_length"); w.Write((uint)GgufValueType.Uint32); w.Write(256u); },
+            w => { WriteGgufStr(w, "qwen3.embedding_length"); w.Write((uint)GgufValueType.Uint32); w.Write((uint)dim); },
+            w => { WriteGgufStr(w, "qwen3.feed_forward_length"); w.Write((uint)GgufValueType.Uint32); w.Write((uint)ffnDim); },
+            w => { WriteGgufStr(w, "qwen3.attention.head_count"); w.Write((uint)GgufValueType.Uint32); w.Write((uint)nHeads); },
+            w => { WriteGgufStr(w, "qwen3.attention.head_count_kv"); w.Write((uint)GgufValueType.Uint32); w.Write((uint)nHeadsKv); },
+            w => { WriteGgufStr(w, "qwen3.attention.key_length"); w.Write((uint)GgufValueType.Uint32); w.Write((uint)headDim); },
+            w => { WriteGgufStr(w, "qwen3.attention.value_length"); w.Write((uint)GgufValueType.Uint32); w.Write((uint)headDim); },
+            w => { WriteGgufStr(w, "qwen3.rope.freq_base"); w.Write((uint)GgufValueType.Float32); w.Write(1000000.0f); },
+            w => { WriteGgufStr(w, "qwen3.attention.layer_norm_rms_epsilon"); w.Write((uint)GgufValueType.Float32); w.Write(1e-6f); },
+            w => { WriteGgufStr(w, "tokenizer.ggml.model"); w.Write((uint)GgufValueType.String); WriteGgufStr(w, "gpt2"); },
+            w => { WriteGgufStr(w, "tokenizer.ggml.bos_token_id"); w.Write((uint)GgufValueType.Uint32); w.Write(1u); },
+            w => { WriteGgufStr(w, "tokenizer.ggml.eos_token_id"); w.Write((uint)GgufValueType.Uint32); w.Write(2u); },
+            w =>
+            {
+                WriteGgufStr(w, "tokenizer.ggml.tokens");
+                w.Write((uint)GgufValueType.Array);
+                w.Write((uint)GgufValueType.String);
+                w.Write((ulong)vocab.Length);
+                foreach (string tok in vocab) WriteGgufStr(w, tok);
+            }
+        };
+
+        bw.Write(0x46554747u); // GGUF
+        bw.Write(3u);
+        bw.Write((ulong)tensors.Count);
+        bw.Write((ulong)kvWrites.Count);
+        foreach (var writeKv in kvWrites) writeKv(bw);
+
+        ulong runningOffset = 0;
+        var offsets = new ulong[tensors.Count];
+        for (int i = 0; i < tensors.Count; i++)
+        {
+            runningOffset = (runningOffset + 31ul) & ~31ul;
+            offsets[i] = runningOffset;
+            var t = tensors[i];
+            WriteGgufStr(bw, t.Name);
+            bw.Write((uint)t.Dims.Length);
+            for (int d = 0; d < t.Dims.Length; d++) bw.Write(t.Dims[d]);
+            bw.Write((uint)t.Type);
+            bw.Write(offsets[i]);
+            runningOffset += (ulong)t.Data.Length;
+        }
+
+        long dataBase = (fs.Position + 31L) & ~31L;
+        while (fs.Position < dataBase) bw.Write((byte)0);
+
+        for (int i = 0; i < tensors.Count; i++)
+        {
+            long targetPos = dataBase + (long)offsets[i];
+            while (fs.Position < targetPos) bw.Write((byte)0);
+            bw.Write(tensors[i].Data);
         }
     }
 

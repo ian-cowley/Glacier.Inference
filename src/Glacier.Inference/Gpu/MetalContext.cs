@@ -7,20 +7,46 @@ namespace Glacier.Inference.Gpu;
 
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 /// <summary>
+/// Pre-resolved zero-copy UMA buffer slice storing both the native <c>id&lt;MTLBuffer&gt;</c> handle,
+/// byte offset, and shared CPU/GPU virtual address for zero-lookup command encoding.
+/// </summary>
+public readonly record struct MetalBufferSlice(IntPtr MtlBuffer, nuint Offset, IntPtr ContentsPtr, nuint ByteLength)
+{
+    public bool IsEmpty => MtlBuffer == IntPtr.Zero;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public (IntPtr Buffer, nuint Offset, nuint Index) Bind(nuint index) => (MtlBuffer, Offset, index);
+
+    public MetalBufferSlice SubSlice(nuint relativeOffset, nuint byteLength)
+    {
+        if (relativeOffset > ByteLength || byteLength > ByteLength - relativeOffset)
+            throw new ArgumentOutOfRangeException(nameof(relativeOffset), $"SubSlice [{relativeOffset}, {relativeOffset + byteLength}) exceeds slice length {ByteLength}.");
+        return new MetalBufferSlice(MtlBuffer, Offset + relativeOffset, (IntPtr)((nuint)ContentsPtr + relativeOffset), byteLength);
+    }
+}
+
+/// <summary>
 /// Standalone bare-metal Apple Silicon Metal 3/4 UMA compute context using zero-copy
-/// <c>MTLResourceStorageModeShared</c> buffers.
+/// <c>MTLResourceStorageModeShared</c> buffers and scoped single-command-buffer batch encoding.
 /// </summary>
 public sealed unsafe class MetalContext : IDisposable
 {
+    private static readonly IComparer<IntPtr> s_ptrComparer = Comparer<IntPtr>.Create(static (a, b) => ((ulong)a).CompareTo((ulong)b));
+
     private readonly object _sync = new();
     private readonly Dictionary<IntPtr, (IntPtr BufferHandle, nuint Length)> _allocations = [];
     private readonly List<IntPtr> _sortedBases = [];
     private readonly IntPtr _device;
     private readonly IntPtr _commandQueue;
     private readonly IntPtr _dummyBuffer;
+
+    private IntPtr _activeCommandBuffer;
+    private IntPtr _activeEncoder;
+    private int _batchDispatchCount;
     private bool _disposed;
 
     public string DeviceName { get; }
@@ -33,6 +59,18 @@ public sealed unsafe class MetalContext : IDisposable
     public IntPtr Handle => _device;
     public IntPtr CommandQueueHandle => _commandQueue;
     public IntPtr DummyBufferHandle => _dummyBuffer;
+    public MetalBufferSlice DummySlice => new(_dummyBuffer, 0, IntPtr.Zero, 16);
+
+    /// <summary>
+    /// True when <see cref="BeginBatch"/> is active and dispatches are being encoded into a single
+    /// persistent <c>MTLCommandBuffer</c> and <c>MTLComputeCommandEncoder</c>.
+    /// </summary>
+    public bool IsBatchActive => _activeEncoder != IntPtr.Zero;
+
+    /// <summary>
+    /// Number of compute dispatches encoded into the currently active batch (or the most recently completed batch).
+    /// </summary>
+    public int ActiveBatchDispatchCount => _batchDispatchCount;
 
     public static bool IsSupported => MetalDriver.IsAvailable() && MetalDriver.GetDeviceCount() > 0;
 
@@ -79,9 +117,9 @@ public sealed unsafe class MetalContext : IDisposable
     }
 
     /// <summary>
-    /// Allocates a zero-copy <c>MTLResourceStorageModeShared</c> buffer and returns its CPU/GPU shared virtual address.
+    /// Allocates a zero-copy <c>MTLResourceStorageModeShared</c> buffer and returns its pre-resolved <see cref="MetalBufferSlice"/>.
     /// </summary>
-    public IntPtr AllocateDevice(nuint bytes)
+    public MetalBufferSlice AllocateSlice(nuint bytes)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         nuint allocLen = bytes < 16 ? 16 : bytes;
@@ -96,21 +134,33 @@ public sealed unsafe class MetalContext : IDisposable
         lock (_sync)
         {
             _allocations[contents] = (mtlBuffer, allocLen);
-            _sortedBases.Add(contents);
+            int idx = _sortedBases.BinarySearch(contents, s_ptrComparer);
+            if (idx < 0) idx = ~idx;
+            _sortedBases.Insert(idx, contents);
         }
-        return contents;
+        return new MetalBufferSlice(mtlBuffer, 0, contents, allocLen);
     }
+
+    /// <summary>
+    /// Allocates a zero-copy <c>MTLResourceStorageModeShared</c> buffer and returns its CPU/GPU shared virtual address.
+    /// </summary>
+    public IntPtr AllocateDevice(nuint bytes) => AllocateSlice(bytes).ContentsPtr;
 
     public void FreeDevice(IntPtr ptr)
     {
         if (ptr == IntPtr.Zero || _disposed) return;
+        if (_activeEncoder != IntPtr.Zero)
+            EndBatchAndWait();
+
         IntPtr mtlBuffer = IntPtr.Zero;
         lock (_sync)
         {
             if (_allocations.Remove(ptr, out var entry))
             {
                 mtlBuffer = entry.BufferHandle;
-                _sortedBases.Remove(ptr);
+                int idx = _sortedBases.BinarySearch(ptr, s_ptrComparer);
+                if (idx >= 0) _sortedBases.RemoveAt(idx);
+                else _sortedBases.Remove(ptr);
             }
         }
         if (mtlBuffer != IntPtr.Zero)
@@ -138,10 +188,12 @@ public sealed unsafe class MetalContext : IDisposable
                 return true;
             }
 
-            ulong addr = (ulong)ptr;
-            for (int i = 0; i < _sortedBases.Count; i++)
+            int idx = _sortedBases.BinarySearch(ptr, s_ptrComparer);
+            int candidate = idx >= 0 ? idx : (~idx - 1);
+            if (candidate >= 0 && candidate < _sortedBases.Count)
             {
-                IntPtr b = _sortedBases[i];
+                IntPtr b = _sortedBases[candidate];
+                ulong addr = (ulong)ptr;
                 ulong baseAddr = (ulong)b;
                 var info = _allocations[b];
                 if (addr >= baseAddr && addr < baseAddr + info.Length)
@@ -158,10 +210,93 @@ public sealed unsafe class MetalContext : IDisposable
         return false;
     }
 
+    /// <summary>
+    /// Opens a scoped Metal command batch backed by a single retained <c>MTLCommandBuffer</c>
+    /// and serial <c>MTLComputeCommandEncoder</c>. Subsequent <see cref="DispatchCompute"/> calls
+    /// encode into this buffer with zero per-kernel commit/wait round-trips until <see cref="EndBatchAndWait"/>.
+    /// </summary>
+    public void BeginBatch()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_activeEncoder != IntPtr.Zero)
+            throw new InvalidOperationException("A Metal command batch is already active on this MetalContext.");
+
+        IntPtr cb = MetalDriver.CreateCommandBuffer(_commandQueue);
+        try
+        {
+            IntPtr enc = MetalDriver.CreateComputeCommandEncoder(cb);
+            _activeCommandBuffer = cb;
+            _activeEncoder = enc;
+            _batchDispatchCount = 0;
+        }
+        catch
+        {
+            MetalDriver.ReleaseObject(cb);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Ends encoding on the active batch encoder, commits the single <c>MTLCommandBuffer</c>,
+    /// waits for GPU completion, checks for execution faults, and releases the retained handles.
+    /// </summary>
+    public void EndBatchAndWait()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        IntPtr enc = _activeEncoder;
+        IntPtr cb = _activeCommandBuffer;
+        if (enc == IntPtr.Zero || cb == IntPtr.Zero)
+            throw new InvalidOperationException("No active Metal command batch to finish.");
+
+        _activeEncoder = IntPtr.Zero;
+        _activeCommandBuffer = IntPtr.Zero;
+        try
+        {
+            if (_batchDispatchCount > 0)
+            {
+                MetalDriver.FinishCommandBuffer(cb, enc);
+            }
+            else
+            {
+                MetalDriver.EndEncoding(enc);
+            }
+        }
+        finally
+        {
+            MetalDriver.ReleaseObject(enc);
+            MetalDriver.ReleaseObject(cb);
+        }
+    }
+
+    /// <summary>
+    /// Cancels and releases an active Metal command batch without committing it to the GPU
+    /// (used for exception unwind and context disposal).
+    /// </summary>
+    public void CancelBatch()
+    {
+        IntPtr enc = _activeEncoder;
+        IntPtr cb = _activeCommandBuffer;
+        _activeEncoder = IntPtr.Zero;
+        _activeCommandBuffer = IntPtr.Zero;
+
+        if (enc != IntPtr.Zero)
+        {
+            try { MetalDriver.EndEncoding(enc); }
+            catch { /* Best-effort encoder closure on unwind */ }
+            MetalDriver.ReleaseObject(enc);
+        }
+        if (cb != IntPtr.Zero)
+        {
+            MetalDriver.ReleaseObject(cb);
+        }
+    }
+
     public void CopyToDevice(IntPtr dstDevice, IntPtr srcHost, nuint bytes)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (bytes == 0) return;
+        if (_activeEncoder != IntPtr.Zero)
+            EndBatchAndWait();
         Buffer.MemoryCopy((void*)srcHost, (void*)dstDevice, bytes, bytes);
     }
 
@@ -169,6 +304,8 @@ public sealed unsafe class MetalContext : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (bytes == 0) return;
+        if (_activeEncoder != IntPtr.Zero)
+            EndBatchAndWait();
         Buffer.MemoryCopy((void*)srcDevice, (void*)dstHost, bytes, bytes);
     }
 
@@ -176,6 +313,8 @@ public sealed unsafe class MetalContext : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (bytes == 0 || dstDevice == srcDevice) return;
+        if (_activeEncoder != IntPtr.Zero)
+            EndBatchAndWait();
         Buffer.MemoryCopy((void*)srcDevice, (void*)dstDevice, bytes, bytes);
     }
 
@@ -183,6 +322,8 @@ public sealed unsafe class MetalContext : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (bytes == 0) return;
+        if (_activeEncoder != IntPtr.Zero)
+            EndBatchAndWait();
         NativeMemory.Fill((void*)dstDevice, bytes, value);
     }
 
@@ -225,18 +366,26 @@ public sealed unsafe class MetalContext : IDisposable
         nuint inlineIndex = 0)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_activeEncoder != IntPtr.Zero)
+        {
+            MetalDriver.EncodeCompute(_activeEncoder, pipelineState, threadgroups, threadsPerGroup, bufferBindings, inlineBytes, inlineIndex);
+            _batchDispatchCount++;
+            return;
+        }
         MetalDriver.DispatchComputeSync(_commandQueue, pipelineState, threadgroups, threadsPerGroup, bufferBindings, inlineBytes, inlineIndex);
     }
 
     public void Synchronize()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        // Current dispatch path commits and waits synchronously per command buffer.
+        if (_activeEncoder != IntPtr.Zero)
+            EndBatchAndWait();
     }
 
     public void Dispose()
     {
         if (_disposed) return;
+        CancelBatch();
         _disposed = true;
 
         List<IntPtr> toFree;
