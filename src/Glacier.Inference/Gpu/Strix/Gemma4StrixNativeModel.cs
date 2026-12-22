@@ -231,6 +231,15 @@ public sealed class Gemma4StrixNativeModel : ID3D12Model
     public void CopyDeviceLogitsToHost(Span<float> destination)
         => _inner.CopyDeviceLogitsToHost(destination);
 
+    public void PrefillEmbeddings(ReadOnlySpan<float> embeddings, int nTokens, int startPos, Span<float> logits = default)
+        => _inner.PrefillEmbeddings(embeddings, nTokens, startPos, logits);
+
+    public void EncodeImageTokens(ReadOnlySpan<float> softTokens, int nTokens, int startPos)
+        => _inner.EncodeImageTokens(softTokens, nTokens, startPos);
+
+    public void EncodeAudioTokens(ReadOnlySpan<float> softTokens, int nTokens, int startPos)
+        => _inner.EncodeAudioTokens(softTokens, nTokens, startPos);
+
     public int[] Encode(string text, bool parseSpecial = true) => _inner.Encode(text, parseSpecial);
 
     public string Decode(ReadOnlySpan<int> tokenIds) => _inner.Decode(tokenIds);
