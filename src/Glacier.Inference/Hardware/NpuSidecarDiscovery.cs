@@ -31,43 +31,132 @@ public sealed record NpuSidecarEndpoint(
     string BaseUrl,
     NpuSidecarRuntime Runtime,
     IReadOnlyList<string> Models,
-    double LatencyMs)
+    double LatencyMs,
+    IReadOnlyList<NpuModelDescriptor>? ModelDescriptors = null)
 {
-    public string? PrimaryModel => Models.Count > 0 ? Models[0] : null;
+    /// <summary>
+    /// Primary model ID, preferring the first locally installed model when the server advertises
+    /// FastFlowLM v1.0.17 <c>installed</c> flags, otherwise falling back to <c>Models[0]</c>.
+    /// </summary>
+    public string? PrimaryModel
+    {
+        get
+        {
+            if (ModelDescriptors is { Count: > 0 })
+            {
+                for (int i = 0; i < ModelDescriptors.Count; i++)
+                {
+                    if (ModelDescriptors[i].IsInstalled == true)
+                        return ModelDescriptors[i].ModelId;
+                }
+            }
+            return Models.Count > 0 ? Models[0] : null;
+        }
+    }
 
     /// <summary>
-    /// Classifies all advertised models on this endpoint into FastFlowLM v1.0.17 capability descriptors.
+    /// Returns the subset of model IDs reported as locally installed by the sidecar (empty if none installed or not reported).
+    /// </summary>
+    public IReadOnlyList<string> InstalledModels
+    {
+        get
+        {
+            if (ModelDescriptors is not { Count: > 0 })
+                return Array.Empty<string>();
+
+            List<string>? installed = null;
+            for (int i = 0; i < ModelDescriptors.Count; i++)
+            {
+                if (ModelDescriptors[i].IsInstalled == true)
+                {
+                    installed ??= [];
+                    installed.Add(ModelDescriptors[i].ModelId);
+                }
+            }
+            return installed != null ? installed.AsReadOnly() : Array.Empty<string>();
+        }
+    }
+
+    /// <summary>
+    /// Classifies all advertised models on this endpoint into FastFlowLM v1.0.17 capability descriptors,
+    /// preserving server-reported <c>installed</c>/<c>capabilities</c>/<c>context_length</c>/<c>device</c> metadata when available.
     /// </summary>
     public IReadOnlyList<NpuModelDescriptor> GetClassifiedModels(bool? isLinuxOverride = null)
     {
+        if (ModelDescriptors is { Count: > 0 } && isLinuxOverride == null)
+            return ModelDescriptors;
+
         if (Models.Count == 0)
             return Array.Empty<NpuModelDescriptor>();
 
         var result = new NpuModelDescriptor[Models.Count];
         for (int i = 0; i < Models.Count; i++)
-            result[i] = NpuModelCatalog.ClassifyModel(Models[i], isLinuxOverride);
+        {
+            NpuModelDescriptor? existing = (ModelDescriptors != null && i < ModelDescriptors.Count) ? ModelDescriptors[i] : null;
+            if (existing != null)
+            {
+                if (existing.ModelId.Contains("parakeet-tdt", StringComparison.OrdinalIgnoreCase))
+                {
+                    bool isLinux = isLinuxOverride!.Value;
+                    result[i] = existing with
+                    {
+                        SupportsNpuOnCurrentOs = isLinux,
+                        PlatformNotes = isLinux
+                            ? "Parakeet-TDT runs natively on XDNA 2 NPU under Linux XRT."
+                            : "Parakeet-TDT runs on NPU under Linux XRT only; falls back to CPU on Windows/HRX."
+                    };
+                }
+                else
+                {
+                    result[i] = existing;
+                }
+            }
+            else
+            {
+                result[i] = NpuModelCatalog.ClassifyModel(Models[i], isLinuxOverride);
+            }
+        }
         return result;
     }
 
     /// <summary>
-    /// Finds the first advertised model matching all <paramref name="required"/> capability flags
-    /// (optionally requiring native NPU support on the current OS).
+    /// Finds the first advertised model matching all <paramref name="required"/> capability flags.
+    /// When the server advertises <c>installed</c> metadata, locally installed models are strictly prioritized
+    /// (and if <paramref name="requireInstalled"/> is true, uninstalled catalog entries are never returned).
     /// </summary>
     public string? FindModelWithCapability(
         NpuModelCapabilities required,
         bool requireNpuOnCurrentOs = false,
-        bool? isLinuxOverride = null)
+        bool? isLinuxOverride = null,
+        bool requireInstalled = false)
     {
-        for (int i = 0; i < Models.Count; i++)
+        IReadOnlyList<NpuModelDescriptor> descriptors = GetClassifiedModels(isLinuxOverride);
+        bool serverReportsInstalled = false;
+        for (int i = 0; i < descriptors.Count; i++)
         {
-            NpuModelDescriptor desc = NpuModelCatalog.ClassifyModel(Models[i], isLinuxOverride);
-            if ((desc.Capabilities & required) == required &&
-                (!requireNpuOnCurrentOs || desc.SupportsNpuOnCurrentOs))
+            if (descriptors[i].IsInstalled.HasValue)
             {
-                return desc.ModelId;
+                serverReportsInstalled = true;
+                break;
             }
         }
-        return null;
+
+        string? fallbackUninstalled = null;
+        for (int i = 0; i < descriptors.Count; i++)
+        {
+            NpuModelDescriptor desc = descriptors[i];
+            if ((desc.Capabilities & required) != required)
+                continue;
+            if (requireNpuOnCurrentOs && !desc.SupportsNpuOnCurrentOs)
+                continue;
+
+            if (desc.IsInstalled == true || !serverReportsInstalled)
+                return desc.ModelId;
+
+            if (!requireInstalled && fallbackUninstalled == null)
+                fallbackUninstalled = desc.ModelId;
+        }
+        return fallbackUninstalled;
     }
 }
 
@@ -81,6 +170,18 @@ internal sealed class OpenAiModelEntry
 {
     [JsonPropertyName("id")]
     public string? Id { get; set; }
+
+    [JsonPropertyName("installed")]
+    public bool? Installed { get; set; }
+
+    [JsonPropertyName("capabilities")]
+    public List<string>? Capabilities { get; set; }
+
+    [JsonPropertyName("context_length")]
+    public int? ContextLength { get; set; }
+
+    [JsonPropertyName("device")]
+    public string? Device { get; set; }
 }
 
 [JsonSourceGenerationOptions(PropertyNameCaseInsensitive = true)]
@@ -391,13 +492,29 @@ public static class NpuSidecarDiscovery
                 return null;
 
             var models = new List<string>(parsed.Data.Count);
+            var descriptors = new List<NpuModelDescriptor>(parsed.Data.Count);
             foreach (var entry in parsed.Data)
             {
                 if (!string.IsNullOrWhiteSpace(entry?.Id))
-                    models.Add(entry.Id.Trim());
+                {
+                    string modelId = entry.Id.Trim();
+                    models.Add(modelId);
+                    descriptors.Add(NpuModelCatalog.ClassifyModel(
+                        modelId,
+                        isLinuxOverride: null,
+                        serverCapabilities: entry.Capabilities,
+                        isInstalled: entry.Installed,
+                        contextLength: entry.ContextLength,
+                        device: entry.Device));
+                }
             }
 
-            return new NpuSidecarEndpoint(normalized, runtime, models.AsReadOnly(), sw.Elapsed.TotalMilliseconds);
+            return new NpuSidecarEndpoint(
+                normalized,
+                runtime,
+                models.AsReadOnly(),
+                sw.Elapsed.TotalMilliseconds,
+                descriptors.AsReadOnly());
         }
         catch (OperationCanceledException) when (!callerCancellationToken.IsCancellationRequested)
         {

@@ -26,7 +26,8 @@ public sealed record NpuSidecarResult(
     TimeSpan PromptEvalDuration,
     TimeSpan GenerationDuration,
     TimeSpan TotalDuration,
-    FlmPrefixCacheMetrics? PrefixCache = null)
+    FlmPrefixCacheMetrics? PrefixCache = null,
+    NpuServerTimingMetrics? ServerTiming = null)
 {
     public double PromptTokensPerSecond =>
         PromptTokens > 0 && PromptEvalDuration.TotalSeconds > 0
@@ -100,19 +101,74 @@ internal sealed class NpuCompletionRequest
     public bool Stream { get; set; }
 }
 
+internal sealed class NpuFlmPrefixSavedSlotDto
+{
+    [JsonPropertyName("slot")]
+    public int Slot { get; set; }
+
+    [JsonPropertyName("slot_type")]
+    public string? SlotType { get; set; }
+
+    [JsonPropertyName("tokens")]
+    public int Tokens { get; set; }
+
+    [JsonPropertyName("kv_from")]
+    public int KvFrom { get; set; }
+
+    [JsonPropertyName("bytes")]
+    public long Bytes { get; set; }
+}
+
 internal sealed class NpuFlmPrefixCacheDto
 {
+    [JsonPropertyName("lookup")]
+    public string? Lookup { get; set; }
+
+    [JsonPropertyName("prompt_tokens")]
+    public int PromptTokens { get; set; }
+
+    [JsonPropertyName("matched_tokens")]
+    public int MatchedTokens { get; set; }
+
+    [JsonPropertyName("miss_reason")]
+    public string? MissReason { get; set; }
+
+    [JsonPropertyName("saved")]
+    public List<NpuFlmPrefixSavedSlotDto>? Saved { get; set; }
+
+    [JsonPropertyName("dropped")]
+    public int Dropped { get; set; }
+
+    [JsonPropertyName("slots_used")]
+    public int SlotsUsed { get; set; }
+
+    [JsonPropertyName("slots_max")]
+    public int SlotsMax { get; set; }
+
+    [JsonPropertyName("bytes_used")]
+    public long BytesUsed { get; set; }
+
+    [JsonPropertyName("bytes_budget")]
+    public long BytesBudget { get; set; }
+
+    [JsonPropertyName("end_snapshots")]
+    public JsonElement? EndSnapshots { get; set; }
+
+    [JsonPropertyName("hint")]
+    public string? Hint { get; set; }
+
+    // Legacy fallback field names
     [JsonPropertyName("hit_tokens")]
     public int HitTokens { get; set; }
 
     [JsonPropertyName("total_tokens")]
     public int TotalTokens { get; set; }
+}
 
-    [JsonPropertyName("end_snapshots")]
-    public int EndSnapshots { get; set; }
-
-    [JsonPropertyName("hint")]
-    public string? Hint { get; set; }
+internal sealed class NpuPromptTokensDetailsDto
+{
+    [JsonPropertyName("cached_tokens")]
+    public int CachedTokens { get; set; }
 }
 
 internal sealed class NpuUsageInfo
@@ -120,11 +176,32 @@ internal sealed class NpuUsageInfo
     [JsonPropertyName("prompt_tokens")]
     public int PromptTokens { get; set; }
 
+    [JsonPropertyName("prompt_tokens_details")]
+    public NpuPromptTokensDetailsDto? PromptTokensDetails { get; set; }
+
     [JsonPropertyName("completion_tokens")]
     public int CompletionTokens { get; set; }
 
     [JsonPropertyName("total_tokens")]
     public int TotalTokens { get; set; }
+
+    [JsonPropertyName("load_duration")]
+    public double? LoadDuration { get; set; }
+
+    [JsonPropertyName("prefill_duration_ttft")]
+    public double? PrefillDurationTtft { get; set; }
+
+    [JsonPropertyName("decoding_duration")]
+    public double? DecodingDuration { get; set; }
+
+    [JsonPropertyName("prefill_speed_tps")]
+    public double? PrefillSpeedTps { get; set; }
+
+    [JsonPropertyName("decoding_speed_tps")]
+    public double? DecodingSpeedTps { get; set; }
+
+    [JsonPropertyName("kv_token_occupancy_rate_percentage")]
+    public double? KvTokenOccupancyRatePercentage { get; set; }
 
     [JsonPropertyName("flm_prefix_cache")]
     public NpuFlmPrefixCacheDto? FlmPrefixCache { get; set; }
@@ -286,16 +363,16 @@ internal sealed class NpuFlmDeviceEntryDto
     public string? Name { get; set; }
 
     [JsonPropertyName("utilization_percent")]
-    public double UtilizationPercent { get; set; }
+    public double? UtilizationPercent { get; set; }
 
     [JsonPropertyName("own_utilization_percent")]
-    public double OwnUtilizationPercent { get; set; }
+    public double? OwnUtilizationPercent { get; set; }
 
     [JsonPropertyName("memory_shared_bytes")]
-    public long MemorySharedBytes { get; set; }
+    public long? MemorySharedBytes { get; set; }
 
     [JsonPropertyName("memory_dedicated_bytes")]
-    public long MemoryDedicatedBytes { get; set; }
+    public long? MemoryDedicatedBytes { get; set; }
 }
 
 internal sealed class NpuFlmServerStateDto
@@ -313,7 +390,7 @@ internal sealed class NpuFlmDevicesResponse
     public List<NpuFlmDeviceEntryDto>? Devices { get; set; }
 
     [JsonPropertyName("system_memory_available_bytes")]
-    public long SystemMemoryAvailableBytes { get; set; }
+    public long? SystemMemoryAvailableBytes { get; set; }
 
     [JsonPropertyName("sampled_at")]
     public string? SampledAt { get; set; }
@@ -497,6 +574,7 @@ public sealed class NpuSidecarClient : IDisposable
         bool inReasoning = false;
         long? firstTokenTimestamp = null;
         FlmPrefixCacheMetrics? prefixCache = null;
+        NpuServerTimingMetrics? serverTiming = null;
 
         await using Stream stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
         using var reader = new StreamReader(stream, Encoding.UTF8);
@@ -529,7 +607,9 @@ public sealed class NpuSidecarClient : IDisposable
                 if (chunk.Usage.PromptTokens > 0) promptTokens = chunk.Usage.PromptTokens;
                 if (chunk.Usage.CompletionTokens > 0) completionTokens = chunk.Usage.CompletionTokens;
                 if (chunk.Usage.FlmPrefixCache is { } pc)
-                    prefixCache = new FlmPrefixCacheMetrics(pc.HitTokens, pc.TotalTokens, pc.EndSnapshots, pc.Hint);
+                    prefixCache = MapPrefixCacheMetrics(pc, chunk.Usage.PromptTokensDetails?.CachedTokens ?? 0);
+                if (TryMapServerTiming(chunk.Usage) is { } timing)
+                    serverTiming = timing;
             }
 
             if (chunk.Choices is not { Count: > 0 })
@@ -596,7 +676,8 @@ public sealed class NpuSidecarClient : IDisposable
             PromptEvalDuration: promptDuration,
             GenerationDuration: genDuration,
             TotalDuration: totalDuration,
-            PrefixCache: prefixCache);
+            PrefixCache: prefixCache,
+            ServerTiming: serverTiming);
     }
 
     /// <summary>
@@ -644,8 +725,9 @@ public sealed class NpuSidecarClient : IDisposable
         int pTok = parsed?.Usage?.PromptTokens > 0 ? parsed.Usage.PromptTokens : Math.Max(1, prompt.Length / 4);
         int gTok = parsed?.Usage?.CompletionTokens > 0 ? parsed.Usage.CompletionTokens : Math.Max(1, Math.Min(maxTokens, (text.Length + 3) / 4));
         FlmPrefixCacheMetrics? prefixCache = parsed?.Usage?.FlmPrefixCache is { } pc
-            ? new FlmPrefixCacheMetrics(pc.HitTokens, pc.TotalTokens, pc.EndSnapshots, pc.Hint)
+            ? MapPrefixCacheMetrics(pc, parsed.Usage.PromptTokensDetails?.CachedTokens ?? 0)
             : null;
+        NpuServerTimingMetrics? serverTiming = parsed?.Usage != null ? TryMapServerTiming(parsed.Usage) : null;
 
         return new NpuSidecarResult(
             Text: text,
@@ -658,7 +740,8 @@ public sealed class NpuSidecarClient : IDisposable
             PromptEvalDuration: TimeSpan.Zero,
             GenerationDuration: sw.Elapsed,
             TotalDuration: sw.Elapsed,
-            PrefixCache: prefixCache);
+            PrefixCache: prefixCache,
+            ServerTiming: serverTiming);
     }
 
     /// <summary>
@@ -871,19 +954,22 @@ public sealed class NpuSidecarClient : IDisposable
                 for (int i = 0; i < parsed.Devices.Count; i++)
                 {
                     var d = parsed.Devices[i];
+                    bool hasMetrics = d.UtilizationPercent.HasValue || d.OwnUtilizationPercent.HasValue ||
+                                      d.MemorySharedBytes.HasValue || d.MemoryDedicatedBytes.HasValue;
                     devices.Add(new NpuDeviceMetric(
                         DeviceKind: d.Device ?? "unknown",
                         Name: d.Name ?? string.Empty,
-                        UtilizationPercent: d.UtilizationPercent,
-                        OwnUtilizationPercent: d.OwnUtilizationPercent,
-                        MemorySharedBytes: d.MemorySharedBytes,
-                        MemoryDedicatedBytes: d.MemoryDedicatedBytes));
+                        UtilizationPercent: d.UtilizationPercent ?? 0.0,
+                        OwnUtilizationPercent: d.OwnUtilizationPercent ?? 0.0,
+                        MemorySharedBytes: d.MemorySharedBytes ?? 0L,
+                        MemoryDedicatedBytes: d.MemoryDedicatedBytes ?? 0L,
+                        HasMetrics: hasMetrics));
                 }
             }
 
             return new NpuDeviceTelemetrySnapshot(
                 Devices: devices,
-                SystemMemoryAvailableBytes: parsed.SystemMemoryAvailableBytes,
+                SystemMemoryAvailableBytes: parsed.SystemMemoryAvailableBytes ?? 0L,
                 SampledAt: parsed.SampledAt,
                 AcceleratorBusy: parsed.Server?.AcceleratorBusy ?? false,
                 QueuedRequests: parsed.Server?.QueuedRequests ?? 0);
@@ -958,6 +1044,68 @@ public sealed class NpuSidecarClient : IDisposable
         {
             return null;
         }
+    }
+
+    private static FlmPrefixCacheMetrics MapPrefixCacheMetrics(NpuFlmPrefixCacheDto pc, int cachedTokensFallback)
+    {
+        bool isHit = string.Equals(pc.Lookup, "hit", StringComparison.OrdinalIgnoreCase) ||
+                     pc.MatchedTokens > 0 ||
+                     pc.HitTokens > 0;
+        int hitTokens = pc.MatchedTokens > 0
+            ? pc.MatchedTokens
+            : (pc.HitTokens > 0 ? pc.HitTokens : (isHit ? cachedTokensFallback : 0));
+        int totalTokens = pc.PromptTokens > 0 ? pc.PromptTokens : pc.TotalTokens;
+
+        int endSnapshots = 0;
+        if (pc.Saved is { Count: > 0 })
+        {
+            for (int i = 0; i < pc.Saved.Count; i++)
+            {
+                if (string.Equals(pc.Saved[i].SlotType, "end", StringComparison.OrdinalIgnoreCase))
+                    endSnapshots++;
+            }
+        }
+        else if (pc.EndSnapshots is { ValueKind: JsonValueKind.Number } num && num.TryGetInt32(out int legacyEnd))
+        {
+            endSnapshots = legacyEnd;
+        }
+
+        return new FlmPrefixCacheMetrics(
+            HitTokens: hitTokens,
+            TotalTokens: totalTokens,
+            EndSnapshots: endSnapshots,
+            Hint: pc.Hint,
+            IsHit: isHit,
+            MissReason: pc.MissReason,
+            SlotsUsed: pc.SlotsUsed,
+            SlotsMax: pc.SlotsMax,
+            BytesUsed: pc.BytesUsed,
+            BytesBudget: pc.BytesBudget,
+            SavedCount: pc.Saved?.Count ?? 0);
+    }
+
+    private static NpuServerTimingMetrics? TryMapServerTiming(NpuUsageInfo usage)
+    {
+        int cached = usage.PromptTokensDetails?.CachedTokens ?? 0;
+        if (!usage.LoadDuration.HasValue &&
+            !usage.PrefillDurationTtft.HasValue &&
+            !usage.DecodingDuration.HasValue &&
+            !usage.PrefillSpeedTps.HasValue &&
+            !usage.DecodingSpeedTps.HasValue &&
+            !usage.KvTokenOccupancyRatePercentage.HasValue &&
+            cached <= 0)
+        {
+            return null;
+        }
+
+        return new NpuServerTimingMetrics(
+            LoadDurationSeconds: usage.LoadDuration,
+            PrefillDurationTtftSeconds: usage.PrefillDurationTtft,
+            DecodingDurationSeconds: usage.DecodingDuration,
+            PrefillSpeedTps: usage.PrefillSpeedTps,
+            DecodingSpeedTps: usage.DecodingSpeedTps,
+            KvOccupancyPercent: usage.KvTokenOccupancyRatePercentage,
+            CachedPromptTokens: cached);
     }
 
     private static void EmitChunk(string piece, StringBuilder sb, Action<string>? onToken)

@@ -30,7 +30,10 @@ public sealed record NpuModelDescriptor(
     string ModelId,
     NpuModelCapabilities Capabilities,
     bool SupportsNpuOnCurrentOs,
-    string? PlatformNotes = null);
+    string? PlatformNotes = null,
+    bool? IsInstalled = null,
+    int? ContextLength = null,
+    string? Device = null);
 
 /// <summary>
 /// Version and capability negotiation metadata from <c>GET /v1/version</c>.
@@ -49,7 +52,8 @@ public sealed record NpuDeviceMetric(
     double UtilizationPercent,
     double OwnUtilizationPercent,
     long MemorySharedBytes,
-    long MemoryDedicatedBytes);
+    long MemoryDedicatedBytes,
+    bool HasMetrics = true);
 
 /// <summary>
 /// Real-time NPU/GPU utilization, unified memory availability, and queue depth from
@@ -98,13 +102,33 @@ public sealed record NpuStatusInfo(
     string? Message);
 
 /// <summary>
-/// FastFlowLM v1.0.17 KV prefix-cache hit/spill telemetry parsed from <c>usage.flm_prefix_cache</c>.
+/// FastFlowLM v1.0.17 KV prefix-cache hit/miss and slot telemetry parsed from <c>usage.flm_prefix_cache</c>
+/// (<c>src/server/prefix_cache_usage.hpp</c>).
 /// </summary>
 public sealed record FlmPrefixCacheMetrics(
     int HitTokens,
     int TotalTokens,
     int EndSnapshots,
-    string? Hint);
+    string? Hint,
+    bool IsHit = false,
+    string? MissReason = null,
+    int SlotsUsed = 0,
+    int SlotsMax = 0,
+    long BytesUsed = 0,
+    long BytesBudget = 0,
+    int SavedCount = 0);
+
+/// <summary>
+/// Authoritative server-side timing and KV occupancy metrics reported in FastFlowLM v1.0.17 <c>usage</c>.
+/// </summary>
+public sealed record NpuServerTimingMetrics(
+    double? LoadDurationSeconds,
+    double? PrefillDurationTtftSeconds,
+    double? DecodingDurationSeconds,
+    double? PrefillSpeedTps,
+    double? DecodingSpeedTps,
+    double? KvOccupancyPercent,
+    int CachedPromptTokens);
 
 /// <summary>
 /// Result from an NPU sidecar <c>POST /v1/embeddings</c> request (e.g. <c>embed-gemma2:740m</c> Matryoshka).
@@ -154,7 +178,13 @@ public static class NpuModelCatalog
     /// covering FastFlowLM v1.0.17's 95-model catalog (Gemma 4 26B, EmbeddingGemma 2, Qwen3-Reranker,
     /// Parakeet-TDT, Flint 1.1, Muse-Glimmer 1.5, Ornith 1.5, Bonsai Q1_0, Sweep-Next-Edit, D1-Omni, OGA-HIPEP).
     /// </summary>
-    public static NpuModelDescriptor ClassifyModel(string modelId, bool? isLinuxOverride = null)
+    public static NpuModelDescriptor ClassifyModel(
+        string modelId,
+        bool? isLinuxOverride = null,
+        IReadOnlyList<string>? serverCapabilities = null,
+        bool? isInstalled = null,
+        int? contextLength = null,
+        string? device = null)
     {
         if (string.IsNullOrWhiteSpace(modelId))
             return new NpuModelDescriptor(string.Empty, NpuModelCapabilities.None, SupportsNpuOnCurrentOs: false);
@@ -163,6 +193,44 @@ public static class NpuModelCatalog
         string trimmed = modelId.Trim();
         string lower = trimmed.ToLowerInvariant();
 
+        // Parse authoritative capabilities advertised by FastFlowLM v1.0.17 GET /v1/models when available
+        NpuModelCapabilities serverCaps = ParseServerCapabilities(serverCapabilities);
+        if (serverCaps != NpuModelCapabilities.None)
+        {
+            if (lower.Contains("dflash", StringComparison.Ordinal))
+                serverCaps |= NpuModelCapabilities.DFlashSpeculative;
+            if (lower.Contains("bonsai", StringComparison.Ordinal))
+                serverCaps |= NpuModelCapabilities.Q1_0Binary;
+            if (lower.Contains("oga-hipep", StringComparison.Ordinal) ||
+                string.Equals(device, "gpu", StringComparison.OrdinalIgnoreCase))
+            {
+                serverCaps |= NpuModelCapabilities.OgaHipEpGpu;
+            }
+
+            bool supportsNpuFromServer = !serverCaps.HasFlag(NpuModelCapabilities.OgaHipEpGpu);
+            string? serverNotes = null;
+            if (lower.Contains("parakeet-tdt", StringComparison.Ordinal))
+            {
+                supportsNpuFromServer = isLinux;
+                serverNotes = isLinux
+                    ? "Parakeet-TDT runs natively on XDNA 2 NPU under Linux XRT."
+                    : "Parakeet-TDT runs on NPU under Linux XRT only; falls back to CPU on Windows/HRX.";
+            }
+            else if (string.Equals(device, "cpu", StringComparison.OrdinalIgnoreCase))
+            {
+                supportsNpuFromServer = false;
+            }
+
+            return new NpuModelDescriptor(
+                trimmed,
+                serverCaps,
+                supportsNpuFromServer,
+                serverNotes,
+                isInstalled,
+                contextLength,
+                device);
+        }
+
         // 1. Reranking models (e.g. qwen3-reranker:8b)
         if (lower.Contains("rerank", StringComparison.Ordinal))
         {
@@ -170,7 +238,10 @@ public static class NpuModelCatalog
                 trimmed,
                 NpuModelCapabilities.Rerank,
                 SupportsNpuOnCurrentOs: true,
-                PlatformNotes: "Standalone rerank model via POST /v1/rerank.");
+                PlatformNotes: "Standalone rerank model via POST /v1/rerank.",
+                IsInstalled: isInstalled,
+                ContextLength: contextLength,
+                Device: device);
         }
 
         // 2. Embedding models (e.g. embed-gemma2:740m, embeddinggemma)
@@ -183,10 +254,10 @@ public static class NpuModelCatalog
                 caps |= NpuModelCapabilities.Vision;
                 note = "EmbeddingGemma 2 supports 768-d Matryoshka (512/256/128) text/image/audio embeddings.";
             }
-            return new NpuModelDescriptor(trimmed, caps, SupportsNpuOnCurrentOs: true, PlatformNotes: note);
+            return new NpuModelDescriptor(trimmed, caps, SupportsNpuOnCurrentOs: true, note, isInstalled, contextLength, device);
         }
 
-        // 3. ASR models (Parakeet-TDT, Whisper, Qwen3-ASR)
+        // 3. ASR / Audio transcription models (Parakeet-TDT, Whisper, Qwen3-ASR, Cohere Transcribe, R2T2)
         if (lower.Contains("parakeet-tdt", StringComparison.Ordinal))
         {
             return new NpuModelDescriptor(
@@ -195,15 +266,24 @@ public static class NpuModelCatalog
                 SupportsNpuOnCurrentOs: isLinux,
                 PlatformNotes: isLinux
                     ? "Parakeet-TDT runs natively on XDNA 2 NPU under Linux XRT."
-                    : "Parakeet-TDT runs on NPU under Linux XRT only; falls back to CPU on Windows/HRX.");
+                    : "Parakeet-TDT runs on NPU under Linux XRT only; falls back to CPU on Windows/HRX.",
+                IsInstalled: isInstalled,
+                ContextLength: contextLength,
+                Device: device);
         }
 
-        if (lower.Contains("whisper", StringComparison.Ordinal) || lower.Contains("-asr", StringComparison.Ordinal))
+        if (lower.Contains("whisper", StringComparison.Ordinal) ||
+            lower.Contains("-asr", StringComparison.Ordinal) ||
+            lower.Contains("transcribe", StringComparison.Ordinal) ||
+            lower.StartsWith("r2t2", StringComparison.Ordinal))
         {
             return new NpuModelDescriptor(
                 trimmed,
                 NpuModelCapabilities.Asr,
-                SupportsNpuOnCurrentOs: true);
+                SupportsNpuOnCurrentOs: true,
+                IsInstalled: isInstalled,
+                ContextLength: contextLength,
+                Device: device);
         }
 
         // 4. Decision / SystemOne models
@@ -212,7 +292,10 @@ public static class NpuModelCatalog
             return new NpuModelDescriptor(
                 trimmed,
                 NpuModelCapabilities.Decision,
-                SupportsNpuOnCurrentOs: true);
+                SupportsNpuOnCurrentOs: true,
+                IsInstalled: isInstalled,
+                ContextLength: contextLength,
+                Device: device);
         }
 
         // 5. Generative LLMs / VLMs / Speculative DFlash / Bonsai Q1_0 / OGA-HIPEP GPU companions
@@ -248,7 +331,36 @@ public static class NpuModelCatalog
             llmCaps |= NpuModelCapabilities.Vision;
         }
 
-        return new NpuModelDescriptor(trimmed, llmCaps, supportsNpu, notes);
+        return new NpuModelDescriptor(trimmed, llmCaps, supportsNpu, notes, isInstalled, contextLength, device);
+    }
+
+    private static NpuModelCapabilities ParseServerCapabilities(IReadOnlyList<string>? serverCapabilities)
+    {
+        if (serverCapabilities is not { Count: > 0 })
+            return NpuModelCapabilities.None;
+
+        NpuModelCapabilities caps = NpuModelCapabilities.None;
+        for (int i = 0; i < serverCapabilities.Count; i++)
+        {
+            string? token = serverCapabilities[i]?.Trim();
+            if (string.IsNullOrEmpty(token)) continue;
+
+            if (token.Equals("chat", StringComparison.OrdinalIgnoreCase))
+                caps |= NpuModelCapabilities.Chat;
+            else if (token.Equals("completion", StringComparison.OrdinalIgnoreCase) || token.Equals("completions", StringComparison.OrdinalIgnoreCase))
+                caps |= NpuModelCapabilities.Chat | NpuModelCapabilities.Completion;
+            else if (token.Equals("embedding", StringComparison.OrdinalIgnoreCase) || token.Equals("embeddings", StringComparison.OrdinalIgnoreCase))
+                caps |= NpuModelCapabilities.Embedding;
+            else if (token.Equals("rerank", StringComparison.OrdinalIgnoreCase) || token.Equals("reranking", StringComparison.OrdinalIgnoreCase))
+                caps |= NpuModelCapabilities.Rerank;
+            else if (token.Equals("audio", StringComparison.OrdinalIgnoreCase) || token.Equals("asr", StringComparison.OrdinalIgnoreCase) || token.Equals("transcription", StringComparison.OrdinalIgnoreCase))
+                caps |= NpuModelCapabilities.Asr;
+            else if (token.Equals("vision", StringComparison.OrdinalIgnoreCase))
+                caps |= NpuModelCapabilities.Vision;
+            else if (token.Equals("decision", StringComparison.OrdinalIgnoreCase) || token.Equals("systemone", StringComparison.OrdinalIgnoreCase))
+                caps |= NpuModelCapabilities.Decision;
+        }
+        return caps;
     }
 
     /// <summary>
