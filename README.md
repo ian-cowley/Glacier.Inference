@@ -11,7 +11,7 @@
 
 `Glacier.Inference` is a local AI inference runtime, standalone CLI (`glacier-ai`), and OpenAI/Ollama-compatible HTTP server written in pure C# for `.NET 10+`.
 
-It runs open-weight LLMs (Llama 3, DeepSeek-V2/V3/R1, Qwen 2.5–3.8 including `TRL1..TRL6`, Gemma 4, Phi-3/4, Mistral), `EmbeddingGemma 2` multimodal embeddings, `FLUX.1` / `Wan 2.1` diffusion media, and `Kokoro` / `KittenTTS` / `Whisper` audio directly on Windows, Linux, and Android. Model weights memory-map via unmanaged `NativeMemory` spans and dispatch onto installed OS GPU drivers (`nvcuda.dll`, `d3d12.dll`, Vulkan 1.1/1.3, AMD HIP) or multi-core CPU SIMD (`AVX-512`, `AVX2`, `NEON`) with zero Python or CUDA Toolkit installs.
+It runs open-weight LLMs (Llama 3, DeepSeek-V2/V3/R1, Qwen 2.5–3.8 including `TRL1..TRL6`, Gemma 4, Phi-3/4, Mistral), `EmbeddingGemma 2` multimodal embeddings, `FLUX.1` / `Wan 2.1` diffusion media, and `Kokoro` / `KittenTTS` / `Whisper` audio directly on Windows, Linux, macOS, and Android. Model weights memory-map via unmanaged `NativeMemory` spans and dispatch onto installed OS GPU/NPU drivers (`nvcuda.dll`, `d3d12.dll`, Vulkan 1.1/1.3, AMD HIP, Apple Silicon Metal 4 `MTLGPUFamilyApple11` zero-copy UMA, and AMD XDNA 2 NPU sidecars) or multi-core CPU SIMD (`AVX-512`, `AVX2`, `NEON`) with zero Python or CUDA Toolkit installs.
 
 ![Glacier.Inference Overview](assets/overview.jpg)
 
@@ -50,21 +50,26 @@ glacier-ai video query frames_dir "Describe motion" --compress divprune --keep-r
 
 ## Highlights
 
-Measured with greedy decoding (`--temp 0`, `--ctx 4096`) and BenchmarkDotNet (`ShortRun`) across physical machines:
+### Performance at a Glance (One Line Per Machine)
 
-| Model / Kernel | Hardware & Backend | Prompt Read (`pp`) / Latency | Typing Speed (`tg`) / Speedup | Notes |
-| :--- | :--- | :---: | :---: | :--- |
-| **`Qwen3.6-35B-A3B`** (`Q4_K_M`, MTP-3) | Radeon 890M 64 GB Linux (Vulkan) | `305.5–411.7` (`622.3` pk) | **39.1–43.2 tok/s** | V2 **`171/200`** (`20/20` tools, `403.3 s` vs `llama.cpp` `158/200`) |
-| **`Gemma-4-26B-A4B-it`** (`UD-Q4_K_M`) | Radeon 890M 64 GB Linux (Vulkan) | `313.6–360.0 tok/s` | **13.5–15.7 tok/s** (`21.9` pk) | V2 **`182/200`**, V3 **`135/180`** (beats `llama.cpp` `120/180`) |
-| **`Qwen3.5-35B-A3B`** (`Q4_K_M`, MoE) | Radeon 680M 64 GB Win (Vulkan) | `73.1–130.8 tok/s` | **23.8–24.4 tok/s** | Beats `llama.cpp` V2 (**`143/200`**), V3 (**`90/180`**), & `tg` |
-| **`Ternary-Bonsai-2.5`** (`Q2_0`, 27B, MTP-4) | RTX 3060 12 GB Win (CUDA) | `326.1–405.1 tok/s` | **56.7–59.4 tok/s** | Matches `llama.cpp` MTP-4 (`59.4`); V2 **`157/200`** vs `145` |
-| **`Qwen2.5-7B-Instruct`** (`Q4_K_M`) | RTX 4060 8 GB Win (`MMA_Q8K`) | `1,317.6 tok/s` | **51.1 tok/s** | `+11.6%` decode vs FP32 (`45.8`); `Qwen3-4B` RTX 3060: **71.0 tok/s** |
-| **`RamTieredQsaKvPool`** (`Q8_0` QSA KV) | RTX 4060 8 GB Win (D3D12) | `87.13 MiB` VRAM (`32K–1M`) | **1.666 ms/L** (`524K`), **1.720** (`1M`) | `3/3` needles at `1M` (`235.1x` VRAM saved vs FP16 OOM) |
-| **`TieredMoe` & D3D12 Hosted MoE** | RTX 4060 8 GB Win (Vk / D3D12) | `2.26x pp` / `4.87x pp` | **1.95x tg** (`212.31` synthetic) | `VkMegaArena` `101.3x` `AllocStorm`, `9.17x` `qsa_flash_attn`, `4.30x` prefix switch |
-| **CPU `R4` & Kernels (`Dim=3584`)** | Ryzen AI 9 HX 370 (`.NET 10.0.15`) | `VecDotF32` `137.6 ns` (`0 B`) | **1.56x** `Q8_0_R4`, **83.5x** O(1) lookup | **9.3x** `VecDotF16`/`Ternary256`, **1.50x** `CsvSvdLmHead` exact argmax |
-| **FP32 `SgemmNT` & `Gemma 4` SIMD (`v1.15.0`)** | Ryzen AI 9 HX 370 (AVX-512) | `155.1–178.8 GFLOPS` (`0 B`) | **7.77x** Subsample, **4.02x** LogMel | **1.78x** Bicubic; Vision HF golden **`0.999942`**, Audio `0.988144` |
+Measured on physical hardware with deterministic greedy decoding (`--temp 0`, `--ctx 4096`):
 
-Every full model table (`TwIL-8B`, `Gemma-4-31B`, `NariQ`, `v1.15.0` `SgemmNT` & `Gemma 4` multimodal SIMD, AMD HIP vs Vulkan `v1.14.0`, V2/V3 4-host sweeps, `FLUX.1`, `EmbeddingGemma 2`, `Kokoro`, and CLI reproduction flags) is preserved in [docs/benchmarks.md](docs/benchmarks.md).
+![Glacier.Inference Local LLM Fleet Speed at a Glance](assets/llm-fleet-at-a-glance.svg)
+
+| Model | Machine & Accelerator | Time to First Token (`TTFT`) | Tokens/sec (`tok/s`) | Time to Complete |
+| :--- | :--- | ---: | ---: | :--- |
+| **`Qwen3-4B-Instruct`** (`Q4_K_M`, `2.37 GB`) | **Win11 Laptop** · NVIDIA RTX 4060 8 GB (CUDA) | **`56.0 ms`** *(`1,196.6 pp`)* | **`85.9 tok/s`** | **`1.55 s`** *(128-token C# answer)* |
+| **`Qwen3-4B`** / **`TwIL-8B`** (`Q4_K_M`) | **Beast Desktop** · NVIDIA RTX 3060 12 GB (CUDA) | **`90.0 ms`** *(`494.6 ms` @ `516`p)* | **`71.0`** / **`48.2 tok/s`** | **`3.23 s`** *(128-token `8B` answer)* |
+| **`Ternary-Bonsai-2.5`** (`27B Q2_0`, MTP-4) | **Beast Desktop** · NVIDIA RTX 3060 12 GB (CUDA) | **`140.6 ms`** *(`405.1 pp`)* | **`59.4 tok/s`** | **`4.83 s`** *(256-token answer · V2 `157/200`)* |
+| **`Qwen3-4B-Instruct`** (`Q4_K_M`, `2.37 GB`) | **Apple M6 Mac Mini** · Metal 4 GPU (`Apple11`, 32 GiB UMA) | **`237.3 ms`** *(`282.4 pp`)* | **`45.6 tok/s`** | **`3.05 s`** *(128-token C# answer · `80.5%` UMA BW)* |
+| **`Qwen3.6-35B-A3B`** (`Q4_K_M` MoE, MTP-3) | **EVO-X1 Workstation** · AMD Radeon 890M 64 GB (Linux Vulkan) | **`239.1 ms`** *(`280.2 pp`)* | **`43.4 tok/s`** *(`33.5` plain)* | **`403.3 s`** *(full 30-task V2 suite · `171/200`)* |
+| **`bonsai:8b`** (`Q1_0`) / **`qwen3:0.6b`** (`Q4NX`) | **Ryzen AI 9 HX 370** · AMD XDNA 2 NPU (`FastFlowLM v1.0.17`) | **`322.8 ms`** / **`414.0 ms`** | **`39.2`** / **`101.4 tok/s`** | **`41.4 ms`** *(Linux) / **`53.7 ms`** (Win11) `256d` embed* |
+| **`Qwen3.5-35B-A3B`** (MoE) / **`Qwen3-4B`** | **MinisForum64** · AMD Radeon 680M 64 GB (Win11 Vulkan / D3D12) | `130.8` / `92.5 tok/s` prefill | **`24.4`** / **`20.0 tok/s`** | **`441.9 s`** *(12-task V3 suite · beats `llama.cpp`)* |
+
+- **Long-Context & Tiered MoE Efficiency:** `RamTieredQsaKvPool` (`Q8_0` sparse KV) holds **1M-token context** inside **`87.13 MiB` VRAM** (`1.72 ms/layer`, `235.1x` VRAM saved vs FP16 OOM), while `TieredMoe` and 4-slot D2D GPU prefix caching cut multi-turn context switches up to **`4.30x`**.
+- **Zero-Allocation Hot Paths:** Batched Metal 4 single-`MTLCommandBuffer` forward passes (`8.0x` lower dispatch overhead), CUDA Graph replay + device-side sampling, `VkMegaArena` sub-allocation, and AVX-512 / ARM64 NEON SIMD kernels (`0 B` steady managed allocations).
+
+Full model matrices (`Gemma-4-26B`/`31B`, `NariQ`, AMD HIP vs Vulkan `v1.14.0`, `v1.15.0` `Gemma 4` multimodal SIMD, `FLUX.1`, `EmbeddingGemma 2`, `Kokoro`, and CLI reproduction commands) live in [docs/benchmarks.md](docs/benchmarks.md).
 
 ## Go Deeper
 
