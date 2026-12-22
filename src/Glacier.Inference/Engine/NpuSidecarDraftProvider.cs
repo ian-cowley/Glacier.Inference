@@ -4,6 +4,7 @@ using System;
 using System.Diagnostics;
 using System.Threading;
 using Glacier.Inference.Hardware;
+using Glacier.Inference.Scheduling;
 using Glacier.Inference.Tokenizer;
 
 /// <summary>
@@ -21,6 +22,7 @@ public sealed class NpuSidecarDraftProvider : IDraftProvider
     private readonly double _maxLatencyMs;
     private readonly int _cooldownRoundsOnFailure;
     private readonly TimeSpan _perCallTimeout;
+    private readonly BandwidthCoScheduler? _coScheduler;
 
     private int _cooldownRemaining;
     private int _recentRounds;
@@ -37,6 +39,7 @@ public sealed class NpuSidecarDraftProvider : IDraftProvider
     public long TotalDraftedTokens { get; private set; }
     public long TotalAcceptedTokens { get; private set; }
     public long CircuitBreakerTrips { get; private set; }
+    public long CoSchedulerSkippedRounds { get; private set; }
     public double AverageDraftLatencyMs => TotalRounds > 0 ? _totalDraftLatencyMs / TotalRounds : 0.0;
 
     public NpuSidecarDraftProvider(
@@ -46,7 +49,8 @@ public sealed class NpuSidecarDraftProvider : IDraftProvider
         bool ownsClient = false,
         int maxContextTokens = 256,
         double maxLatencyMs = 600.0,
-        int cooldownRoundsOnFailure = 8)
+        int cooldownRoundsOnFailure = 8,
+        BandwidthCoScheduler? coScheduler = null)
     {
         _client = client ?? throw new ArgumentNullException(nameof(client));
         if (string.IsNullOrWhiteSpace(draftModelName))
@@ -58,6 +62,7 @@ public sealed class NpuSidecarDraftProvider : IDraftProvider
         _maxLatencyMs = maxLatencyMs;
         _cooldownRoundsOnFailure = Math.Max(1, cooldownRoundsOnFailure);
         _perCallTimeout = TimeSpan.FromMilliseconds(Math.Max(3000.0, maxLatencyMs));
+        _coScheduler = coScheduler;
     }
 
     /// <inheritdoc />
@@ -80,6 +85,12 @@ public sealed class NpuSidecarDraftProvider : IDraftProvider
         if (_cooldownRemaining > 0)
         {
             _cooldownRemaining--;
+            return 0;
+        }
+
+        if (_coScheduler != null && !_coScheduler.ShouldOffloadToNpu())
+        {
+            CoSchedulerSkippedRounds++;
             return 0;
         }
 

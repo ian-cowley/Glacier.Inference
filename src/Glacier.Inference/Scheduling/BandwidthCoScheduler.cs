@@ -5,7 +5,21 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Threading;
+using Glacier.Inference.Hardware;
 using Glacier.Inference.Memory;
+
+/// <summary>
+/// Real-time NPU/GPU co-scheduling telemetry snapshot ingested from FastFlowLM v1.0.17 <c>/v1/flm/devices</c>.
+/// </summary>
+public sealed record NpuCoSchedulingTelemetry(
+    bool HasTelemetry,
+    double NpuUtilizationPercent,
+    double GpuUtilizationPercent,
+    long SystemMemoryAvailableBytes,
+    bool AcceleratorBusy,
+    int QueuedRequests,
+    long SamplesRecorded,
+    double ContentionFactor);
 
 /// <summary>
 /// Dynamic bandwidth-adaptive CPU/GPU co-scheduling policy engine and profiler.
@@ -23,6 +37,12 @@ public sealed class BandwidthCoScheduler
     private long _cpuSamplesRecorded;
     private long _totalPcieBytes;
     private long _totalCpuBytes;
+    private double _npuUtilizationPercent;
+    private double _npuReportedGpuUtilizationPercent;
+    private long _npuReportedAvailableMemoryBytes = -1;
+    private bool _npuAcceleratorBusy;
+    private int _npuQueuedRequests;
+    private long _npuTelemetrySamples;
     private readonly Lock _telemetryLock = new();
 
     public double PcieBandwidthGBps => Volatile.Read(ref _pcieBandwidthGBps);
@@ -285,5 +305,114 @@ public sealed class BandwidthCoScheduler
                 TotalPcieTransferredGB: _totalPcieBytes / (1024.0 * 1024.0 * 1024.0),
                 TotalCpuProcessedGB: _totalCpuBytes / (1024.0 * 1024.0 * 1024.0));
         }
+    }
+
+    /// <summary>
+    /// Ingests real-time NPU/GPU utilization and unified system memory availability from
+    /// FastFlowLM v1.0.17 <c>GET /v1/flm/devices</c> to coordinate NPU speculative drafting and
+    /// concurrent GPU execution without UMA bandwidth starvation.
+    /// </summary>
+    public void RecordNpuSidecarTelemetry(NpuDeviceTelemetrySnapshot snapshot)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+
+        double npuUtil = double.IsFinite(snapshot.NpuUtilizationPercent)
+            ? Math.Clamp(snapshot.NpuUtilizationPercent, 0.0, 100.0)
+            : 0.0;
+        double gpuUtil = double.IsFinite(snapshot.GpuUtilizationPercent)
+            ? Math.Clamp(snapshot.GpuUtilizationPercent, 0.0, 100.0)
+            : 0.0;
+
+        lock (_telemetryLock)
+        {
+            _npuUtilizationPercent = _npuTelemetrySamples == 0
+                ? npuUtil
+                : (_ewmaAlpha * npuUtil) + ((1.0 - _ewmaAlpha) * _npuUtilizationPercent);
+            _npuReportedGpuUtilizationPercent = _npuTelemetrySamples == 0
+                ? gpuUtil
+                : (_ewmaAlpha * gpuUtil) + ((1.0 - _ewmaAlpha) * _npuReportedGpuUtilizationPercent);
+            _npuReportedAvailableMemoryBytes = snapshot.SystemMemoryAvailableBytes > 0
+                ? snapshot.SystemMemoryAvailableBytes
+                : -1L;
+            _npuAcceleratorBusy = snapshot.AcceleratorBusy;
+            _npuQueuedRequests = Math.Max(0, snapshot.QueuedRequests);
+            _npuTelemetrySamples++;
+        }
+    }
+
+    /// <summary>
+    /// Computes a normalized [0.0, 1.0] NPU contention score combining smoothed NPU utilization,
+    /// queued sidecar requests, and low unified system memory pressure (&lt; 4 GiB available).
+    /// Returns 0.0 when no sidecar telemetry has been recorded.
+    /// </summary>
+    public double GetNpuContentionFactor()
+    {
+        lock (_telemetryLock)
+        {
+            return ComputeNpuContentionFactorLocked();
+        }
+    }
+
+    /// <summary>
+    /// Determines whether speculative drafting or auxiliary workloads should currently offload to the
+    /// local NPU sidecar given live utilization, queue depth, and unified RAM availability.
+    /// Defaults to true when no sidecar telemetry has been recorded yet.
+    /// </summary>
+    public bool ShouldOffloadToNpu(
+        double maxNpuUtilizationPercent = 85.0,
+        int maxQueuedRequests = 2,
+        long minAvailableSystemMemoryBytes = 2L * 1024 * 1024 * 1024)
+    {
+        lock (_telemetryLock)
+        {
+            if (_npuTelemetrySamples == 0)
+                return true;
+            if (_npuQueuedRequests > maxQueuedRequests)
+                return false;
+            if (_npuUtilizationPercent > maxNpuUtilizationPercent && _npuAcceleratorBusy)
+                return false;
+            if (_npuReportedAvailableMemoryBytes > 0 &&
+                _npuReportedAvailableMemoryBytes < minAvailableSystemMemoryBytes)
+            {
+                return false;
+            }
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Returns the latest NPU+GPU co-scheduling telemetry snapshot.
+    /// </summary>
+    public NpuCoSchedulingTelemetry GetNpuTelemetry()
+    {
+        lock (_telemetryLock)
+        {
+            return new NpuCoSchedulingTelemetry(
+                HasTelemetry: _npuTelemetrySamples > 0,
+                NpuUtilizationPercent: _npuUtilizationPercent,
+                GpuUtilizationPercent: _npuReportedGpuUtilizationPercent,
+                SystemMemoryAvailableBytes: Math.Max(0L, _npuReportedAvailableMemoryBytes),
+                AcceleratorBusy: _npuAcceleratorBusy,
+                QueuedRequests: _npuQueuedRequests,
+                SamplesRecorded: _npuTelemetrySamples,
+                ContentionFactor: ComputeNpuContentionFactorLocked());
+        }
+    }
+
+    private double ComputeNpuContentionFactorLocked()
+    {
+        if (_npuTelemetrySamples == 0)
+            return 0.0;
+
+        double utilTerm = Math.Clamp(_npuUtilizationPercent / 100.0, 0.0, 1.0);
+        double queueTerm = Math.Clamp(_npuQueuedRequests / 4.0, 0.0, 1.0);
+        double memTerm = 0.0;
+        const double fourGiB = 4.0 * 1024.0 * 1024.0 * 1024.0;
+        if (_npuReportedAvailableMemoryBytes > 0 && _npuReportedAvailableMemoryBytes < fourGiB)
+        {
+            memTerm = 1.0 - (_npuReportedAvailableMemoryBytes / fourGiB);
+        }
+
+        return Math.Clamp(Math.Max(utilTerm, Math.Max(queueTerm, memTerm)), 0.0, 1.0);
     }
 }

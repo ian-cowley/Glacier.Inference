@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -24,7 +25,8 @@ public sealed record NpuSidecarResult(
     int GeneratedTokens,
     TimeSpan PromptEvalDuration,
     TimeSpan GenerationDuration,
-    TimeSpan TotalDuration)
+    TimeSpan TotalDuration,
+    FlmPrefixCacheMetrics? PrefixCache = null)
 {
     public double PromptTokensPerSecond =>
         PromptTokens > 0 && PromptEvalDuration.TotalSeconds > 0
@@ -98,6 +100,21 @@ internal sealed class NpuCompletionRequest
     public bool Stream { get; set; }
 }
 
+internal sealed class NpuFlmPrefixCacheDto
+{
+    [JsonPropertyName("hit_tokens")]
+    public int HitTokens { get; set; }
+
+    [JsonPropertyName("total_tokens")]
+    public int TotalTokens { get; set; }
+
+    [JsonPropertyName("end_snapshots")]
+    public int EndSnapshots { get; set; }
+
+    [JsonPropertyName("hint")]
+    public string? Hint { get; set; }
+}
+
 internal sealed class NpuUsageInfo
 {
     [JsonPropertyName("prompt_tokens")]
@@ -108,6 +125,9 @@ internal sealed class NpuUsageInfo
 
     [JsonPropertyName("total_tokens")]
     public int TotalTokens { get; set; }
+
+    [JsonPropertyName("flm_prefix_cache")]
+    public NpuFlmPrefixCacheDto? FlmPrefixCache { get; set; }
 }
 
 internal sealed class NpuDeltaMessage
@@ -158,11 +178,184 @@ internal sealed class NpuCompletionResponse
     public NpuUsageInfo? Usage { get; set; }
 }
 
+internal sealed class NpuEmbeddingRequest
+{
+    [JsonPropertyName("model")]
+    public string Model { get; set; } = string.Empty;
+
+    [JsonPropertyName("input")]
+    public List<string> Input { get; set; } = [];
+
+    [JsonPropertyName("dimensions")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? Dimensions { get; set; }
+}
+
+internal sealed class NpuEmbeddingItemDto
+{
+    [JsonPropertyName("index")]
+    public int Index { get; set; }
+
+    [JsonPropertyName("embedding")]
+    public float[]? Embedding { get; set; }
+}
+
+internal sealed class NpuEmbeddingResponse
+{
+    [JsonPropertyName("model")]
+    public string? Model { get; set; }
+
+    [JsonPropertyName("data")]
+    public List<NpuEmbeddingItemDto>? Data { get; set; }
+
+    [JsonPropertyName("usage")]
+    public NpuUsageInfo? Usage { get; set; }
+}
+
+internal sealed class NpuRerankRequest
+{
+    [JsonPropertyName("model")]
+    public string Model { get; set; } = string.Empty;
+
+    [JsonPropertyName("query")]
+    public string Query { get; set; } = string.Empty;
+
+    [JsonPropertyName("documents")]
+    public List<string> Documents { get; set; } = [];
+
+    [JsonPropertyName("top_n")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? TopN { get; set; }
+
+    [JsonPropertyName("return_documents")]
+    public bool ReturnDocuments { get; set; }
+
+    [JsonPropertyName("instruction")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Instruction { get; set; }
+}
+
+internal sealed class NpuRerankDocumentDto
+{
+    [JsonPropertyName("text")]
+    public string? Text { get; set; }
+}
+
+internal sealed class NpuRerankItemDto
+{
+    [JsonPropertyName("index")]
+    public int Index { get; set; }
+
+    [JsonPropertyName("relevance_score")]
+    public double RelevanceScore { get; set; }
+
+    [JsonPropertyName("document")]
+    public NpuRerankDocumentDto? Document { get; set; }
+}
+
+internal sealed class NpuRerankResponse
+{
+    [JsonPropertyName("model")]
+    public string? Model { get; set; }
+
+    [JsonPropertyName("results")]
+    public List<NpuRerankItemDto>? Results { get; set; }
+
+    [JsonPropertyName("usage")]
+    public NpuUsageInfo? Usage { get; set; }
+}
+
+internal sealed class NpuTranscriptionResponse
+{
+    [JsonPropertyName("text")]
+    public string? Text { get; set; }
+
+    [JsonPropertyName("language")]
+    public string? Language { get; set; }
+
+    [JsonPropertyName("duration")]
+    public double? Duration { get; set; }
+}
+
+internal sealed class NpuFlmDeviceEntryDto
+{
+    [JsonPropertyName("device")]
+    public string? Device { get; set; }
+
+    [JsonPropertyName("name")]
+    public string? Name { get; set; }
+
+    [JsonPropertyName("utilization_percent")]
+    public double UtilizationPercent { get; set; }
+
+    [JsonPropertyName("own_utilization_percent")]
+    public double OwnUtilizationPercent { get; set; }
+
+    [JsonPropertyName("memory_shared_bytes")]
+    public long MemorySharedBytes { get; set; }
+
+    [JsonPropertyName("memory_dedicated_bytes")]
+    public long MemoryDedicatedBytes { get; set; }
+}
+
+internal sealed class NpuFlmServerStateDto
+{
+    [JsonPropertyName("accelerator_busy")]
+    public bool AcceleratorBusy { get; set; }
+
+    [JsonPropertyName("queued_requests")]
+    public int QueuedRequests { get; set; }
+}
+
+internal sealed class NpuFlmDevicesResponse
+{
+    [JsonPropertyName("devices")]
+    public List<NpuFlmDeviceEntryDto>? Devices { get; set; }
+
+    [JsonPropertyName("system_memory_available_bytes")]
+    public long SystemMemoryAvailableBytes { get; set; }
+
+    [JsonPropertyName("sampled_at")]
+    public string? SampledAt { get; set; }
+
+    [JsonPropertyName("server")]
+    public NpuFlmServerStateDto? Server { get; set; }
+}
+
+internal sealed class NpuStatusResponse
+{
+    [JsonPropertyName("npu_available")]
+    public bool NpuAvailable { get; set; }
+
+    [JsonPropertyName("active_requests")]
+    public int ActiveRequests { get; set; }
+
+    [JsonPropertyName("message")]
+    public string? Message { get; set; }
+}
+
+internal sealed class NpuVersionResponse
+{
+    [JsonPropertyName("version")]
+    public string? Version { get; set; }
+
+    [JsonPropertyName("runtime")]
+    public string? Runtime { get; set; }
+}
+
 [JsonSourceGenerationOptions(PropertyNameCaseInsensitive = true)]
 [JsonSerializable(typeof(NpuChatRequest))]
 [JsonSerializable(typeof(NpuCompletionRequest))]
 [JsonSerializable(typeof(NpuChatResponse))]
 [JsonSerializable(typeof(NpuCompletionResponse))]
+[JsonSerializable(typeof(NpuEmbeddingRequest))]
+[JsonSerializable(typeof(NpuEmbeddingResponse))]
+[JsonSerializable(typeof(NpuRerankRequest))]
+[JsonSerializable(typeof(NpuRerankResponse))]
+[JsonSerializable(typeof(NpuTranscriptionResponse))]
+[JsonSerializable(typeof(NpuFlmDevicesResponse))]
+[JsonSerializable(typeof(NpuStatusResponse))]
+[JsonSerializable(typeof(NpuVersionResponse))]
 internal partial class NpuSidecarClientJsonContext : JsonSerializerContext
 {
 }
@@ -238,10 +431,25 @@ public sealed class NpuSidecarClient : IDisposable
 
     /// <summary>
     /// Runs an SSE-streamed chat completion against <c>/v1/chat/completions</c> so prompt TTFT and decode tok/s are measured directly.
+    /// FastFlowLM v1.0.17 note: chat-templated prompts MUST use <c>/v1/chat/completions</c>; <c>/v1/completions</c> is strictly raw prompt continuation.
+    /// </summary>
+    public Task<NpuSidecarResult> GenerateChatAsync(
+        string model,
+        string prompt,
+        int maxTokens,
+        float temperature = 0f,
+        float topP = 0.9f,
+        Action<string>? onToken = null,
+        CancellationToken ct = default) =>
+        GenerateChatAsync(model, systemPrompt: null, userPrompt: prompt, maxTokens, temperature, topP, onToken, ct);
+
+    /// <summary>
+    /// Runs an SSE-streamed chat completion with an optional system message against <c>/v1/chat/completions</c>.
     /// </summary>
     public async Task<NpuSidecarResult> GenerateChatAsync(
         string model,
-        string prompt,
+        string? systemPrompt,
+        string userPrompt,
         int maxTokens,
         float temperature = 0f,
         float topP = 0.9f,
@@ -250,10 +458,15 @@ public sealed class NpuSidecarClient : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
+        var messages = new List<NpuChatMessage>(2);
+        if (!string.IsNullOrWhiteSpace(systemPrompt))
+            messages.Add(new NpuChatMessage { Role = "system", Content = systemPrompt });
+        messages.Add(new NpuChatMessage { Role = "user", Content = userPrompt });
+
         var reqPayload = new NpuChatRequest
         {
             Model = model,
-            Messages = [new NpuChatMessage { Role = "user", Content = prompt }],
+            Messages = messages,
             MaxTokens = Math.Max(1, maxTokens),
             Temperature = temperature,
             TopP = topP,
@@ -283,6 +496,7 @@ public sealed class NpuSidecarClient : IDisposable
         int streamedChunks = 0;
         bool inReasoning = false;
         long? firstTokenTimestamp = null;
+        FlmPrefixCacheMetrics? prefixCache = null;
 
         await using Stream stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
         using var reader = new StreamReader(stream, Encoding.UTF8);
@@ -314,6 +528,8 @@ public sealed class NpuSidecarClient : IDisposable
             {
                 if (chunk.Usage.PromptTokens > 0) promptTokens = chunk.Usage.PromptTokens;
                 if (chunk.Usage.CompletionTokens > 0) completionTokens = chunk.Usage.CompletionTokens;
+                if (chunk.Usage.FlmPrefixCache is { } pc)
+                    prefixCache = new FlmPrefixCacheMetrics(pc.HitTokens, pc.TotalTokens, pc.EndSnapshots, pc.Hint);
             }
 
             if (chunk.Choices is not { Count: > 0 })
@@ -366,7 +582,7 @@ public sealed class NpuSidecarClient : IDisposable
         if (genDuration < TimeSpan.Zero)
             genDuration = TimeSpan.Zero;
 
-        int resolvedPromptTokens = promptTokens > 0 ? promptTokens : Math.Max(1, prompt.Length / 4);
+        int resolvedPromptTokens = promptTokens > 0 ? promptTokens : Math.Max(1, userPrompt.Length / 4);
         int resolvedGenTokens = completionTokens > 0 ? completionTokens : streamedChunks;
 
         return new NpuSidecarResult(
@@ -379,7 +595,8 @@ public sealed class NpuSidecarClient : IDisposable
             GeneratedTokens: resolvedGenTokens,
             PromptEvalDuration: promptDuration,
             GenerationDuration: genDuration,
-            TotalDuration: totalDuration);
+            TotalDuration: totalDuration,
+            PrefixCache: prefixCache);
     }
 
     /// <summary>
@@ -426,6 +643,9 @@ public sealed class NpuSidecarClient : IDisposable
 
         int pTok = parsed?.Usage?.PromptTokens > 0 ? parsed.Usage.PromptTokens : Math.Max(1, prompt.Length / 4);
         int gTok = parsed?.Usage?.CompletionTokens > 0 ? parsed.Usage.CompletionTokens : Math.Max(1, Math.Min(maxTokens, (text.Length + 3) / 4));
+        FlmPrefixCacheMetrics? prefixCache = parsed?.Usage?.FlmPrefixCache is { } pc
+            ? new FlmPrefixCacheMetrics(pc.HitTokens, pc.TotalTokens, pc.EndSnapshots, pc.Hint)
+            : null;
 
         return new NpuSidecarResult(
             Text: text,
@@ -437,7 +657,8 @@ public sealed class NpuSidecarClient : IDisposable
             GeneratedTokens: gTok,
             PromptEvalDuration: TimeSpan.Zero,
             GenerationDuration: sw.Elapsed,
-            TotalDuration: sw.Elapsed);
+            TotalDuration: sw.Elapsed,
+            PrefixCache: prefixCache);
     }
 
     /// <summary>
@@ -452,6 +673,291 @@ public sealed class NpuSidecarClient : IDisposable
     {
         NpuSidecarResult res = await CompleteAsync(model, prompt, maxTokens, temperature, ct).ConfigureAwait(false);
         return res.Text;
+    }
+
+    /// <summary>
+    /// Computes dense vector embeddings via <c>POST /v1/embeddings</c> (e.g. FastFlowLM v1.0.17
+    /// <c>embed-gemma2:740m</c> with optional Matryoshka <paramref name="dimensions"/> = 768/512/256/128).
+    /// </summary>
+    public async Task<NpuEmbeddingResult> EmbedAsync(
+        string model,
+        IReadOnlyList<string> inputs,
+        int? dimensions = null,
+        CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentException.ThrowIfNullOrWhiteSpace(model);
+        ArgumentNullException.ThrowIfNull(inputs);
+        if (inputs.Count == 0)
+            throw new ArgumentException("At least one input text is required for embedding.", nameof(inputs));
+        if (dimensions.HasValue && dimensions.Value <= 0)
+            throw new ArgumentOutOfRangeException(nameof(dimensions), "Embedding dimensions must be positive.");
+
+        var req = new NpuEmbeddingRequest
+        {
+            Model = model,
+            Input = new List<string>(inputs),
+            Dimensions = dimensions
+        };
+
+        string reqJson = JsonSerializer.Serialize(req, NpuSidecarClientJsonContext.Default.NpuEmbeddingRequest);
+        using var msg = new HttpRequestMessage(HttpMethod.Post, $"{BaseUrl}/v1/embeddings")
+        {
+            Content = new StringContent(reqJson, Encoding.UTF8, "application/json")
+        };
+
+        var sw = Stopwatch.StartNew();
+        using var resp = await _http.SendAsync(msg, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
+        string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        sw.Stop();
+
+        if (!resp.IsSuccessStatusCode)
+            throw new HttpRequestException($"NPU sidecar /v1/embeddings returned HTTP {(int)resp.StatusCode} ({resp.ReasonPhrase}): {body}");
+
+        var parsed = JsonSerializer.Deserialize(body, NpuSidecarClientJsonContext.Default.NpuEmbeddingResponse);
+        var items = parsed?.Data ?? [];
+        items.Sort(static (a, b) => a.Index.CompareTo(b.Index));
+
+        var vectors = new List<float[]>(items.Count);
+        for (int i = 0; i < items.Count; i++)
+        {
+            vectors.Add(items[i].Embedding ?? Array.Empty<float>());
+        }
+
+        return new NpuEmbeddingResult(
+            Model: parsed?.Model ?? model,
+            Embeddings: vectors,
+            PromptTokens: parsed?.Usage?.PromptTokens ?? 0,
+            TotalTokens: parsed?.Usage?.TotalTokens ?? 0,
+            Duration: sw.Elapsed);
+    }
+
+    /// <summary>
+    /// Reranks candidate documents against a query via FastFlowLM v1.0.17 <c>POST /v1/rerank</c>
+    /// (e.g. <c>qwen3-reranker:8b</c>), returning items sorted by descending relevance score.
+    /// </summary>
+    public async Task<NpuRerankResult> RerankAsync(
+        string model,
+        string query,
+        IReadOnlyList<string> documents,
+        int? topN = null,
+        bool returnDocuments = false,
+        string? instruction = null,
+        CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentException.ThrowIfNullOrWhiteSpace(model);
+        ArgumentException.ThrowIfNullOrWhiteSpace(query);
+        ArgumentNullException.ThrowIfNull(documents);
+        if (documents.Count == 0)
+            throw new ArgumentException("At least one document is required for reranking.", nameof(documents));
+        if (topN.HasValue && topN.Value <= 0)
+            throw new ArgumentOutOfRangeException(nameof(topN), "topN must be positive.");
+
+        var req = new NpuRerankRequest
+        {
+            Model = model,
+            Query = query,
+            Documents = new List<string>(documents),
+            TopN = topN,
+            ReturnDocuments = returnDocuments,
+            Instruction = string.IsNullOrWhiteSpace(instruction) ? null : instruction
+        };
+
+        string reqJson = JsonSerializer.Serialize(req, NpuSidecarClientJsonContext.Default.NpuRerankRequest);
+        using var msg = new HttpRequestMessage(HttpMethod.Post, $"{BaseUrl}/v1/rerank")
+        {
+            Content = new StringContent(reqJson, Encoding.UTF8, "application/json")
+        };
+
+        var sw = Stopwatch.StartNew();
+        using var resp = await _http.SendAsync(msg, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
+        string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        sw.Stop();
+
+        if (!resp.IsSuccessStatusCode)
+            throw new HttpRequestException($"NPU sidecar /v1/rerank returned HTTP {(int)resp.StatusCode} ({resp.ReasonPhrase}): {body}");
+
+        var parsed = JsonSerializer.Deserialize(body, NpuSidecarClientJsonContext.Default.NpuRerankResponse);
+        var rawResults = parsed?.Results ?? [];
+        var mapped = new List<NpuRerankItem>(rawResults.Count);
+        for (int i = 0; i < rawResults.Count; i++)
+        {
+            var entry = rawResults[i];
+            mapped.Add(new NpuRerankItem(entry.Index, entry.RelevanceScore, entry.Document?.Text));
+        }
+
+        mapped.Sort(static (a, b) => b.RelevanceScore.CompareTo(a.RelevanceScore));
+
+        return new NpuRerankResult(
+            Model: parsed?.Model ?? model,
+            Results: mapped,
+            PromptTokens: parsed?.Usage?.PromptTokens ?? 0,
+            TotalTokens: parsed?.Usage?.TotalTokens ?? 0,
+            Duration: sw.Elapsed);
+    }
+
+    /// <summary>
+    /// Transcribes an audio buffer via <c>POST /v1/audio/transcriptions</c> (<c>multipart/form-data</c>),
+    /// supporting FastFlowLM v1.0.17 <c>parakeet-tdt-v2/v3:0.6b</c> and Whisper ASR models.
+    /// </summary>
+    public async Task<NpuTranscriptionResult> TranscribeAudioAsync(
+        string model,
+        ReadOnlyMemory<byte> audioBytes,
+        string fileName = "audio.wav",
+        string? language = null,
+        string? prompt = null,
+        CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentException.ThrowIfNullOrWhiteSpace(model);
+        if (audioBytes.IsEmpty)
+            throw new ArgumentException("Audio payload must not be empty.", nameof(audioBytes));
+
+        using var multipart = new MultipartFormDataContent();
+        using var fileContent = new ByteArrayContent(audioBytes.ToArray());
+        fileContent.Headers.ContentType = new MediaTypeHeaderValue("audio/wav");
+        multipart.Add(fileContent, "file", string.IsNullOrWhiteSpace(fileName) ? "audio.wav" : fileName);
+        multipart.Add(new StringContent(model, Encoding.UTF8), "model");
+        if (!string.IsNullOrWhiteSpace(language))
+            multipart.Add(new StringContent(language, Encoding.UTF8), "language");
+        if (!string.IsNullOrWhiteSpace(prompt))
+            multipart.Add(new StringContent(prompt, Encoding.UTF8), "prompt");
+
+        using var msg = new HttpRequestMessage(HttpMethod.Post, $"{BaseUrl}/v1/audio/transcriptions")
+        {
+            Content = multipart
+        };
+
+        var sw = Stopwatch.StartNew();
+        using var resp = await _http.SendAsync(msg, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
+        string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        sw.Stop();
+
+        if (!resp.IsSuccessStatusCode)
+            throw new HttpRequestException($"NPU sidecar /v1/audio/transcriptions returned HTTP {(int)resp.StatusCode} ({resp.ReasonPhrase}): {body}");
+
+        var parsed = JsonSerializer.Deserialize(body, NpuSidecarClientJsonContext.Default.NpuTranscriptionResponse);
+        return new NpuTranscriptionResult(
+            Model: model,
+            Text: parsed?.Text ?? string.Empty,
+            Language: parsed?.Language,
+            AudioDurationSeconds: parsed?.Duration,
+            Elapsed: sw.Elapsed);
+    }
+
+    /// <summary>
+    /// Queries real-time NPU/GPU utilization, unified memory availability, and queue depth from
+    /// FastFlowLM v1.0.17 <c>GET /v1/flm/devices</c>. Returns null if unsupported or unreachable.
+    /// </summary>
+    public async Task<NpuDeviceTelemetrySnapshot?> GetDeviceTelemetryAsync(CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        try
+        {
+            using var resp = await _http.GetAsync($"{BaseUrl}/v1/flm/devices", ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode)
+                return null;
+
+            string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            var parsed = JsonSerializer.Deserialize(body, NpuSidecarClientJsonContext.Default.NpuFlmDevicesResponse);
+            if (parsed == null)
+                return null;
+
+            var devices = new List<NpuDeviceMetric>(parsed.Devices?.Count ?? 0);
+            if (parsed.Devices != null)
+            {
+                for (int i = 0; i < parsed.Devices.Count; i++)
+                {
+                    var d = parsed.Devices[i];
+                    devices.Add(new NpuDeviceMetric(
+                        DeviceKind: d.Device ?? "unknown",
+                        Name: d.Name ?? string.Empty,
+                        UtilizationPercent: d.UtilizationPercent,
+                        OwnUtilizationPercent: d.OwnUtilizationPercent,
+                        MemorySharedBytes: d.MemorySharedBytes,
+                        MemoryDedicatedBytes: d.MemoryDedicatedBytes));
+                }
+            }
+
+            return new NpuDeviceTelemetrySnapshot(
+                Devices: devices,
+                SystemMemoryAvailableBytes: parsed.SystemMemoryAvailableBytes,
+                SampledAt: parsed.SampledAt,
+                AcceleratorBusy: parsed.Server?.AcceleratorBusy ?? false,
+                QueuedRequests: parsed.Server?.QueuedRequests ?? 0);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Queries FastFlowLM <c>GET /api/npu/status</c>. Returns null if unsupported or unreachable.
+    /// </summary>
+    public async Task<NpuStatusInfo?> GetNpuStatusAsync(CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        try
+        {
+            using var resp = await _http.GetAsync($"{BaseUrl}/api/npu/status", ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode)
+                return null;
+
+            string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            var parsed = JsonSerializer.Deserialize(body, NpuSidecarClientJsonContext.Default.NpuStatusResponse);
+            if (parsed == null)
+                return null;
+
+            return new NpuStatusInfo(parsed.NpuAvailable, parsed.ActiveRequests, parsed.Message);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Queries server version metadata via <c>GET /v1/version</c> and determines whether FastFlowLM v1.0.17+
+    /// capabilities are available. Returns null if unsupported or unreachable.
+    /// </summary>
+    public async Task<NpuServerVersionInfo?> GetServerVersionAsync(CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        try
+        {
+            using var resp = await _http.GetAsync($"{BaseUrl}/v1/version", ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode)
+                return null;
+
+            string body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            var parsed = JsonSerializer.Deserialize(body, NpuSidecarClientJsonContext.Default.NpuVersionResponse);
+            if (parsed == null || string.IsNullOrWhiteSpace(parsed.Version))
+                return null;
+
+            bool supportsV1017 = NpuModelCatalog.IsAtLeastVersion(parsed.Version, 1, 0, 17);
+            return new NpuServerVersionInfo(parsed.Version.Trim(), parsed.Runtime, supportsV1017);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static void EmitChunk(string piece, StringBuilder sb, Action<string>? onToken)

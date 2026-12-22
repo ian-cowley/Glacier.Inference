@@ -34,6 +34,41 @@ public sealed record NpuSidecarEndpoint(
     double LatencyMs)
 {
     public string? PrimaryModel => Models.Count > 0 ? Models[0] : null;
+
+    /// <summary>
+    /// Classifies all advertised models on this endpoint into FastFlowLM v1.0.17 capability descriptors.
+    /// </summary>
+    public IReadOnlyList<NpuModelDescriptor> GetClassifiedModels(bool? isLinuxOverride = null)
+    {
+        if (Models.Count == 0)
+            return Array.Empty<NpuModelDescriptor>();
+
+        var result = new NpuModelDescriptor[Models.Count];
+        for (int i = 0; i < Models.Count; i++)
+            result[i] = NpuModelCatalog.ClassifyModel(Models[i], isLinuxOverride);
+        return result;
+    }
+
+    /// <summary>
+    /// Finds the first advertised model matching all <paramref name="required"/> capability flags
+    /// (optionally requiring native NPU support on the current OS).
+    /// </summary>
+    public string? FindModelWithCapability(
+        NpuModelCapabilities required,
+        bool requireNpuOnCurrentOs = false,
+        bool? isLinuxOverride = null)
+    {
+        for (int i = 0; i < Models.Count; i++)
+        {
+            NpuModelDescriptor desc = NpuModelCatalog.ClassifyModel(Models[i], isLinuxOverride);
+            if ((desc.Capabilities & required) == required &&
+                (!requireNpuOnCurrentOs || desc.SupportsNpuOnCurrentOs))
+            {
+                return desc.ModelId;
+            }
+        }
+        return null;
+    }
 }
 
 internal sealed class OpenAiModelsListResponse
