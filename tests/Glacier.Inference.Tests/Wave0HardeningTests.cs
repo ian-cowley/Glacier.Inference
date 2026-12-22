@@ -111,6 +111,18 @@ public sealed unsafe class Wave0HardeningTests
         Interlocked.Add(ref s_poolHits, end - start);
     }
 
+    private static void ReentrantCallerThrowOuter(int start, int end, nint ctx)
+    {
+        if (start == 0)
+            GlacierCpuPool.ParallelFor(64, &ThrowOnCaller, 0);
+    }
+
+    private static void ReentrantWorkerThrowOuter(int start, int end, nint ctx)
+    {
+        if (start == 0)
+            GlacierCpuPool.ParallelFor(64, &ThrowOnWorker, 0);
+    }
+
     [Fact]
     [Trait("Category", "Smoke")]
     public void GlacierCpuPool_DrainsOnCallerAndWorkerExceptionsAndRemainsReusable()
@@ -118,15 +130,49 @@ public sealed unsafe class Wave0HardeningTests
         if (GlacierCpuPool.WorkerCount <= 1 || GlacierCpuPool.UseLegacyParallelFor)
             return;
 
+        int active = Math.Min(GlacierCpuPool.WorkerCount, 64);
+        int end0 = Math.Min((64 + active - 1) / active, 64);
+        int expectedWorkerItems = 64 - end0;
+
         Interlocked.Exchange(ref s_poolHits, 0);
         InvalidOperationException callerEx = Assert.Throws<InvalidOperationException>(() =>
             GlacierCpuPool.ParallelFor(64, &ThrowOnCaller, 0));
         Assert.Equal("caller-chunk-boom", callerEx.Message);
+        Assert.Equal(expectedWorkerItems, Volatile.Read(ref s_poolHits));
 
         Interlocked.Exchange(ref s_poolHits, 0);
         InvalidOperationException workerEx = Assert.Throws<InvalidOperationException>(() =>
             GlacierCpuPool.ParallelFor(64, &ThrowOnWorker, 0));
         Assert.Equal("worker-chunk-boom", workerEx.Message);
+        Assert.Equal(end0, Volatile.Read(ref s_poolHits));
+
+        Interlocked.Exchange(ref s_poolHits, 0);
+        GlacierCpuPool.ParallelFor(64, &AccumulateItems, 0);
+        Assert.Equal(64, Volatile.Read(ref s_poolHits));
+    }
+
+    [Fact]
+    [Trait("Category", "Smoke")]
+    public void GlacierCpuPool_ReentrantFallbackPropagatesUnwrappedExceptionsAndDrains()
+    {
+        if (GlacierCpuPool.WorkerCount <= 1)
+            return;
+
+        int active = Math.Min(GlacierCpuPool.WorkerCount, 64);
+        int end0 = Math.Min((64 + active - 1) / active, 64);
+        int expectedWorkerItems = 64 - end0;
+
+        Interlocked.Exchange(ref s_poolHits, 0);
+        InvalidOperationException callerEx = Assert.Throws<InvalidOperationException>(() =>
+            GlacierCpuPool.ParallelFor(64, &ReentrantCallerThrowOuter, 0));
+        Assert.Equal("caller-chunk-boom", callerEx.Message);
+        Assert.Equal(expectedWorkerItems, Volatile.Read(ref s_poolHits));
+
+        Interlocked.Exchange(ref s_poolHits, 0);
+        InvalidOperationException workerEx = Assert.Throws<InvalidOperationException>(() =>
+            GlacierCpuPool.ParallelFor(64, &ReentrantWorkerThrowOuter, 0));
+        Assert.Equal("worker-chunk-boom", workerEx.Message);
+        Assert.Equal(end0, Volatile.Read(ref s_poolHits));
 
         Interlocked.Exchange(ref s_poolHits, 0);
         GlacierCpuPool.ParallelFor(64, &AccumulateItems, 0);
