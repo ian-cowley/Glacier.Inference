@@ -104,44 +104,7 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
             else y[r] = val;
         }
 
-        // 1. RMSNorm: 1 threadgroup per row, simd_sum reduction across 32-lane simdgroups.
-        kernel void rmsnorm_f32(
-            device const float* x [[buffer(0)]],
-            device const float* weight [[buffer(1)]],
-            device float* y [[buffer(2)]],
-            constant RmsNormParams& p [[buffer(3)]],
-            uint row [[threadgroup_position_in_grid]],
-            uint tid [[thread_index_in_threadgroup]],
-            uint tgSize [[threads_per_threadgroup]],
-            uint lane [[thread_index_in_simdgroup]],
-            uint simdId [[simdgroup_index_in_threadgroup]],
-            uint numSimds [[simdgroups_per_threadgroup]])
-        {
-            if (row >= p.rows || p.dim == 0u) return;
-            threadgroup float shared[32];
-            ulong baseIdx = ulong(row) * p.dim;
-
-            float ss = 0.0f;
-            for (uint c = tid; c < p.dim; c += tgSize) {
-                float v = x[baseIdx + c];
-                ss = fma(v, v, ss);
-            }
-            float sg = simd_sum(ss);
-            if (lane == 0u) shared[simdId] = sg;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            if (simdId == 0u) {
-                float b = (lane < numSimds) ? shared[lane] : 0.0f;
-                float total = simd_sum(b);
-                if (lane == 0u) shared[0] = rsqrt(total / float(p.dim) + p.eps);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            float invRms = shared[0];
-
-            for (uint c = tid; c < p.dim; c += tgSize) {
-                y[baseIdx + c] = x[baseIdx + c] * invRms * weight[c];
-            }
-        }
+        // 1. RMSNorm is embedded as standalone Gpu/Metal/rmsnorm_f32.metal (metal.rmsnorm_f32.metal) for Pillar 17 hill-climbing.
 
         // 2. RoPE: in-place or out-of-place rotation for Q/K heads (neox=1 split-half, neox=0 interleaved).
         kernel void rope_f32(
@@ -540,81 +503,7 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
             }
         }
 
-        // 9. GGML Q4_K matvec: 2 output rows per simdgroup.
-        kernel void dequant_matvec_q4_k_f32(
-            device const uchar* W [[buffer(0)]],
-            device const float* x [[buffer(1)]],
-            device float* y [[buffer(2)]],
-            constant MatvecParams& p [[buffer(3)]],
-            uint tgid [[threadgroup_position_in_grid]],
-            uint simdId [[simdgroup_index_in_threadgroup]],
-            uint numSimds [[simdgroups_per_threadgroup]],
-            uint lane [[thread_index_in_simdgroup]])
-        {
-            uint row0 = (tgid * numSimds + simdId) * 2u;
-            if (row0 >= p.rows) return;
-            uint row1 = row0 + 1u;
-            bool hasRow1 = (row1 < p.rows);
-
-            uint nb = p.cols / 256u;
-            ulong rowBytes = ulong(nb) * 144ul;
-            device const uchar* wRow0 = W + ulong(row0) * rowBytes;
-            device const uchar* wRow1 = hasRow1 ? (wRow0 + rowBytes) : wRow0;
-
-            uint g = lane >> 3;
-            uint sub = (lane & 7u) << 2;
-            uint xOff = (g << 6) + sub;
-
-            float acc0 = 0.0f;
-            float acc1 = 0.0f;
-
-            for (uint b = 0; b < nb; ++b) {
-                device const float* xBase = x + b * 256u + xOff;
-                float4 xLo = *(device const float4*)(xBase);
-                float4 xHi = *(device const float4*)(xBase + 32u);
-                float sumXLo = (xLo.x + xLo.y) + (xLo.z + xLo.w);
-                float sumXHi = (xHi.x + xHi.y) + (xHi.z + xHi.w);
-
-                device const uchar* blk0 = wRow0 + ulong(b) * 144ul;
-                ushort2 dm0 = *(device const ushort2*)(blk0);
-                float d0 = float(as_type<half>(dm0.x));
-                float dmin0 = float(as_type<half>(dm0.y));
-                device const uint* sc0p = (device const uint*)(blk0 + 4u);
-                uint sc0A, m0A, sc0B, m0B;
-                decode_scale_min_pair_k4(g, sc0p[0], sc0p[1], sc0p[2], sc0A, m0A, sc0B, m0B);
-                uint q0 = ((device const uint*)(blk0 + 16u))[lane];
-                float4 q0Lo = float4(float(q0 & 0x0Fu), float((q0 >> 8) & 0x0Fu), float((q0 >> 16) & 0x0Fu), float((q0 >> 24) & 0x0Fu));
-                float4 q0Hi = float4(float((q0 >> 4) & 0x0Fu), float((q0 >> 12) & 0x0Fu), float((q0 >> 20) & 0x0Fu), float((q0 >> 28) & 0x0Fu));
-                float dot0Lo = dot(q0Lo, xLo);
-                float dot0Hi = dot(q0Hi, xHi);
-                acc0 = fma(d0 * float(sc0A), dot0Lo, fma(-dmin0 * float(m0A), sumXLo, acc0));
-                acc0 = fma(d0 * float(sc0B), dot0Hi, fma(-dmin0 * float(m0B), sumXHi, acc0));
-
-                if (hasRow1) {
-                    device const uchar* blk1 = wRow1 + ulong(b) * 144ul;
-                    ushort2 dm1 = *(device const ushort2*)(blk1);
-                    float d1 = float(as_type<half>(dm1.x));
-                    float dmin1 = float(as_type<half>(dm1.y));
-                    device const uint* sc1p = (device const uint*)(blk1 + 4u);
-                    uint sc1A, m1A, sc1B, m1B;
-                    decode_scale_min_pair_k4(g, sc1p[0], sc1p[1], sc1p[2], sc1A, m1A, sc1B, m1B);
-                    uint q1 = ((device const uint*)(blk1 + 16u))[lane];
-                    float4 q1Lo = float4(float(q1 & 0x0Fu), float((q1 >> 8) & 0x0Fu), float((q1 >> 16) & 0x0Fu), float((q1 >> 24) & 0x0Fu));
-                    float4 q1Hi = float4(float((q1 >> 4) & 0x0Fu), float((q1 >> 12) & 0x0Fu), float((q1 >> 20) & 0x0Fu), float((q1 >> 28) & 0x0Fu));
-                    float dot1Lo = dot(q1Lo, xLo);
-                    float dot1Hi = dot(q1Hi, xHi);
-                    acc1 = fma(d1 * float(sc1A), dot1Lo, fma(-dmin1 * float(m1A), sumXLo, acc1));
-                    acc1 = fma(d1 * float(sc1B), dot1Hi, fma(-dmin1 * float(m1B), sumXHi, acc1));
-                }
-            }
-
-            float sum0 = simd_sum(acc0);
-            float sum1 = simd_sum(acc1);
-            if (lane == 0u) {
-                y[row0] = sum0;
-                if (hasRow1) y[row1] = sum1;
-            }
-        }
+        // 9. GGML Q4_K matvec (dequant_matvec_q4_k_f32) is embedded as standalone Gpu/Metal/matvec_q4_k.metal (metal.matvec_q4_k.metal).
 
         // 10. Tiled 64x64 simdgroup_matrix<half, 8, 8> GEMM with FP32 accumulator (BK=32, 4 simdgroups = 128 threads).
         kernel void gemm_f16_simdgroup_f32(
@@ -1001,60 +890,7 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
             return fma(d * float(scB), dot(qHi, xHi), fma(-dmin * float(mB), sumXHi, res));
         }
 
-        kernel void linear_matvec_q4_k(
-            device const uchar* W [[buffer(0)]],
-            device const float* x [[buffer(1)]],
-            device const float* bias [[buffer(2)]],
-            device float* y [[buffer(3)]],
-            constant LinearMatvecParams& p [[buffer(4)]],
-            uint tgid [[threadgroup_position_in_grid]],
-            uint simdId [[simdgroup_index_in_threadgroup]],
-            uint numSimds [[simdgroups_per_threadgroup]],
-            uint lane [[thread_index_in_simdgroup]])
-        {
-            uint row0 = (tgid * numSimds + simdId) * 4u;
-            if (row0 >= p.rows) return;
-            bool has1 = (row0 + 1u < p.rows);
-            bool has2 = (row0 + 2u < p.rows);
-            bool has3 = (row0 + 3u < p.rows);
-
-            uint nb = p.cols / 256u;
-            ulong rowBytes = ulong(nb) * 144ul;
-            device const uchar* wRow0 = W + ulong(row0) * rowBytes;
-            device const uchar* wRow1 = has1 ? (wRow0 + rowBytes) : wRow0;
-            device const uchar* wRow2 = has2 ? (wRow0 + 2ul * rowBytes) : wRow0;
-            device const uchar* wRow3 = has3 ? (wRow0 + 3ul * rowBytes) : wRow0;
-
-            uint g = lane >> 3;
-            uint sub = (lane & 7u) << 2;
-            uint xOff = (g << 6) + sub;
-
-            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-            for (uint b = 0; b < nb; ++b) {
-                device const float* xBase = x + b * 256u + xOff;
-                float4 xLo = *(device const float4*)(xBase);
-                float4 xHi = *(device const float4*)(xBase + 32u);
-                float sumXLo = (xLo.x + xLo.y) + (xLo.z + xLo.w);
-                float sumXHi = (xHi.x + xHi.y) + (xHi.z + xHi.w);
-
-                ulong bOff = ulong(b) * 144ul;
-                acc0 += q4_k_block_dot(wRow0 + bOff, g, lane, xLo, xHi, sumXLo, sumXHi);
-                if (has1) acc1 += q4_k_block_dot(wRow1 + bOff, g, lane, xLo, xHi, sumXLo, sumXHi);
-                if (has2) acc2 += q4_k_block_dot(wRow2 + bOff, g, lane, xLo, xHi, sumXLo, sumXHi);
-                if (has3) acc3 += q4_k_block_dot(wRow3 + bOff, g, lane, xLo, xHi, sumXLo, sumXHi);
-            }
-
-            float sum0 = simd_sum(acc0);
-            float sum1 = simd_sum(acc1);
-            float sum2 = simd_sum(acc2);
-            float sum3 = simd_sum(acc3);
-            if (lane == 0u) {
-                write_linear_out(y, bias, row0, sum0, p);
-                if (has1) write_linear_out(y, bias, row0 + 1u, sum1, p);
-                if (has2) write_linear_out(y, bias, row0 + 2u, sum2, p);
-                if (has3) write_linear_out(y, bias, row0 + 3u, sum3, p);
-            }
-        }
+        // linear_matvec_q4_k is embedded as standalone Gpu/Metal/matvec_q4_k.metal (metal.matvec_q4_k.metal).
 
         // Fused Q4_K Gate + Up + SwiGLU decode kernel (2 output rows per simdgroup, zero intermediate gate/up traffic).
         kernel void fused_gate_up_swiglu_q4_k(
@@ -1989,8 +1825,24 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
         }
         """;
 
+    private static readonly Lazy<string> s_rmsNormMsl = new(() => LoadEmbeddedMsl("metal.rmsnorm_f32.metal"));
+    private static readonly Lazy<string> s_matvecQ4KMsl = new(() => LoadEmbeddedMsl("metal.matvec_q4_k.metal"));
+
+    public static string RmsNormMslSource => s_rmsNormMsl.Value;
+    public static string MatvecQ4KMslSource => s_matvecQ4KMsl.Value;
+
+    private static string LoadEmbeddedMsl(string logicalName)
+    {
+        using var stream = typeof(MetalInferenceKernels).Assembly.GetManifestResourceStream(logicalName)
+            ?? throw new InvalidOperationException($"Embedded Metal shader resource '{logicalName}' was not found.");
+        using var reader = new System.IO.StreamReader(stream, System.Text.Encoding.UTF8);
+        return reader.ReadToEnd();
+    }
+
     private readonly MetalContext _ctx;
     private readonly IntPtr _library;
+    private readonly IntPtr _libraryRmsNorm;
+    private readonly IntPtr _libraryMatvecQ4K;
     private readonly IntPtr _psoRmsNorm;
     private readonly IntPtr _psoRope;
     private readonly IntPtr _psoSwiglu;
@@ -2032,12 +1884,20 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
     private bool _disposed;
 
     public MetalInferenceKernels(MetalContext ctx)
+        : this(ctx, rmsNormMslOverride: null, matvecQ4KMslOverride: null)
+    {
+    }
+
+    public MetalInferenceKernels(MetalContext ctx, string? rmsNormMslOverride, string? matvecQ4KMslOverride)
     {
         _ctx = ctx ?? throw new ArgumentNullException(nameof(ctx));
         _library = _ctx.CompileLibrary(MslSource);
         try
         {
-            _psoRmsNorm = _ctx.CreatePipeline(_library, "rmsnorm_f32", out _, out _);
+            _libraryRmsNorm = _ctx.CompileLibrary(rmsNormMslOverride ?? RmsNormMslSource);
+            _libraryMatvecQ4K = _ctx.CompileLibrary(matvecQ4KMslOverride ?? MatvecQ4KMslSource);
+
+            _psoRmsNorm = _ctx.CreatePipeline(_libraryRmsNorm, "rmsnorm_f32", out _, out _);
             _psoRope = _ctx.CreatePipeline(_library, "rope_f32", out _, out _);
             _psoSwiglu = _ctx.CreatePipeline(_library, "swiglu_f32", out _, out _);
             _psoKvUpdate = _ctx.CreatePipeline(_library, "kv_cache_update_f32", out _, out _);
@@ -2045,7 +1905,7 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
             _psoMatvecFp16 = _ctx.CreatePipeline(_library, "dequant_matvec_fp16_f32", out _, out _);
             _psoMatvecBf16 = _ctx.CreatePipeline(_library, "dequant_matvec_bf16_f32", out _, out _);
             _psoMatvecQ8_0 = _ctx.CreatePipeline(_library, "dequant_matvec_q8_0_f32", out _, out _);
-            _psoMatvecQ4K = _ctx.CreatePipeline(_library, "dequant_matvec_q4_k_f32", out _, out _);
+            _psoMatvecQ4K = _ctx.CreatePipeline(_libraryMatvecQ4K, "dequant_matvec_q4_k_f32", out _, out _);
             _psoGemmF16 = _ctx.CreatePipeline(_library, "gemm_f16_simdgroup_f32", out _, out _);
 
             _psoLinearMatvecF32 = _ctx.CreatePipeline(_library, "linear_matvec_f32", out _, out _);
@@ -2053,7 +1913,7 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
             _psoLinearMatvecBf16 = _ctx.CreatePipeline(_library, "linear_matvec_bf16", out _, out _);
             _psoLinearMatvecQ8_0 = _ctx.CreatePipeline(_library, "linear_matvec_q8_0", out _, out _);
             _psoLinearMatvecQ4_0 = _ctx.CreatePipeline(_library, "linear_matvec_q4_0", out _, out _);
-            _psoLinearMatvecQ4K = _ctx.CreatePipeline(_library, "linear_matvec_q4_k", out _, out _);
+            _psoLinearMatvecQ4K = _ctx.CreatePipeline(_libraryMatvecQ4K, "linear_matvec_q4_k", out _, out _);
             _psoLinearMatvecQ5K = _ctx.CreatePipeline(_library, "linear_matvec_q5_k", out _, out _);
             _psoLinearMatvecQ6K = _ctx.CreatePipeline(_library, "linear_matvec_q6_k", out _, out _);
             _psoFusedGateUpSwigluQ4K = _ctx.CreatePipeline(_library, "fused_gate_up_swiglu_q4_k", out _, out _);
@@ -2437,6 +2297,8 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
         MetalDriver.ReleaseObject(_psoVecScale);
         MetalDriver.ReleaseObject(_psoArgmax);
 
+        MetalDriver.ReleaseObject(_libraryMatvecQ4K);
+        MetalDriver.ReleaseObject(_libraryRmsNorm);
         MetalDriver.ReleaseObject(_library);
     }
 

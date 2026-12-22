@@ -37,6 +37,9 @@ v1.15.1: Added Mistral5StrixNativeModel wrapper (Forward/ForwardBatch/device-sam
     <!-- Pre-compiled Vulkan compute shaders (rebuild with Gpu/Vulkan/Shaders/build_shaders.sh) -->
     <EmbeddedResource Include="Gpu\Vulkan\Shaders\*.spv" LogicalName="vkshader.%(Filename)%(Extension)" />
     <None Include="Gpu\Vulkan\Shaders\*.comp;Gpu\Vulkan\Shaders\*.glsl;Gpu\Vulkan\Shaders\*.sh" />
+    <!-- Standalone Apple Metal MSL kernels (runtime-compiled & hill-climbed in Pillar 17) -->
+    <EmbeddedResource Include="Gpu\Metal\rmsnorm_f32.metal" LogicalName="metal.rmsnorm_f32.metal" />
+    <EmbeddedResource Include="Gpu\Metal\matvec_q4_k.metal" LogicalName="metal.matvec_q4_k.metal" />
   </ItemGroup>
 
   <ItemGroup Condition="'$([MSBuild]::GetTargetPlatformIdentifier($(TargetFramework)))' != 'android'">

@@ -168,25 +168,24 @@ __device__ __forceinline__ void q4_5_k_scales(
     uint8_t& sc1,
     uint8_t& m1
 ) {
-    if (chunk < 2) {
-        uint32_t shift = (uint32_t)(chunk * 2) * 8u;
-        sc0 = (uint8_t)((s0 >> shift) & 63u);
-        sc1 = (uint8_t)((s0 >> (shift + 8u)) & 63u);
-        m0 = (uint8_t)((s1 >> shift) & 63u);
-        m1 = (uint8_t)((s1 >> (shift + 8u)) & 63u);
-    } else {
-        uint32_t sh2 = (uint32_t)((chunk - 2) * 2) * 8u;
-        uint32_t b_s0_0 = (s0 >> sh2) & 0xFFu;
-        uint32_t b_s0_1 = (s0 >> (sh2 + 8u)) & 0xFFu;
-        uint32_t b_s1_0 = (s1 >> sh2) & 0xFFu;
-        uint32_t b_s1_1 = (s1 >> (sh2 + 8u)) & 0xFFu;
-        uint32_t b_s2_0 = (s2 >> sh2) & 0xFFu;
-        uint32_t b_s2_1 = (s2 >> (sh2 + 8u)) & 0xFFu;
-        sc0 = (uint8_t)((b_s2_0 & 0x0Fu) | ((b_s0_0 >> 6) << 4));
-        m0 = (uint8_t)((b_s2_0 >> 4) | ((b_s1_0 >> 6) << 4));
-        sc1 = (uint8_t)((b_s2_1 & 0x0Fu) | ((b_s0_1 >> 6) << 4));
-        m1 = (uint8_t)((b_s2_1 >> 4) | ((b_s1_1 >> 6) << 4));
-    }
+    // glacier_q4k_ldg_branchless
+    uint32_t hi = (uint32_t)(chunk >> 1);
+    uint32_t sh = (uint32_t)((chunk & 1) * 16);
+    uint32_t a0 = (s0 >> sh) & 0xFFu;
+    uint32_t a1 = (s0 >> (sh + 8u)) & 0xFFu;
+    uint32_t b0 = (s1 >> sh) & 0xFFu;
+    uint32_t b1 = (s1 >> (sh + 8u)) & 0xFFu;
+    uint32_t c0 = (s2 >> sh) & 0xFFu;
+    uint32_t c1 = (s2 >> (sh + 8u)) & 0xFFu;
+    uint32_t lo_sc0 = a0 & 63u, lo_sc1 = a1 & 63u, lo_m0 = b0 & 63u, lo_m1 = b1 & 63u;
+    uint32_t hi_sc0 = (c0 & 0x0Fu) | ((a0 >> 6) << 4);
+    uint32_t hi_m0  = (c0 >> 4)    | ((b0 >> 6) << 4);
+    uint32_t hi_sc1 = (c1 & 0x0Fu) | ((a1 >> 6) << 4);
+    uint32_t hi_m1  = (c1 >> 4)    | ((b1 >> 6) << 4);
+    sc0 = (uint8_t)(hi ? hi_sc0 : lo_sc0);
+    m0  = (uint8_t)(hi ? hi_m0  : lo_m0);
+    sc1 = (uint8_t)(hi ? hi_sc1 : lo_sc1);
+    m1  = (uint8_t)(hi ? hi_m1  : lo_m1);
 }
 
 __device__ __forceinline__ float q4k_block_dp4a(
@@ -260,11 +259,17 @@ __global__ void __launch_bounds__(128) gemv_q4_k_q8(
 
     #pragma unroll 4
     for (int b = 0; b < nb; b++) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+        int x1 = __ldg((const int*)(xQ + (size_t)b * QK_K + x_offset1));
+        int x2 = __ldg((const int*)(xQ + (size_t)b * QK_K + x_offset2));
+        float2 ds1 = __ldg(&xDS[(size_t)b * 8 + 2 * chunk]);
+        float2 ds2 = __ldg(&xDS[(size_t)b * 8 + 2 * chunk + 1]);
+#else
         int x1 = *(const int*)(xQ + (size_t)b * QK_K + x_offset1);
         int x2 = *(const int*)(xQ + (size_t)b * QK_K + x_offset2);
         float2 ds1 = xDS[(size_t)b * 8 + 2 * chunk];
         float2 ds2 = xDS[(size_t)b * 8 + 2 * chunk + 1];
-
+#endif
         sum += q4k_block_dp4a(&row_w[b], chunk, chunk_lane, lane_id, x1, x2, ds1, ds2);
     }
 
