@@ -13,6 +13,7 @@ using Glacier.Inference.Diagnostics;
 using Glacier.Inference.Gguf;
 using Glacier.Inference.Gpu;
 using Glacier.Inference.Gpu.D3D12;
+using Glacier.Inference.Gpu.Strix;
 using Glacier.Inference.Hardware;
 using Glacier.Inference.Memory;
 using Glacier.Inference.Model;
@@ -355,7 +356,65 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
                 }
             }
 
-            if (_weights.ArchitectureFamily == UniversalArchitecture.Inkling2)
+            ActiveDevice = string.Empty;
+            bool strixLoaded = false;
+#if !ANDROID
+            bool strixAttempted = false;
+            (Gemma4StrixNativeModel? Model, string ActiveDevice) TryCreateGemma4Strix()
+            {
+                strixAttempted = true;
+                if (!Gemma4StrixNativeModel.IsAvailable())
+                {
+                    GlacierDiagnostics.LogInformation("[Strix Native] Native libglacier_engine / libglacier_strix unavailable or disabled for Gemma 4; falling back to managed backends.");
+                    return (null, string.Empty);
+                }
+                try
+                {
+                    int vkDevIdx = Qwen35VulkanModel.FindVulkanDevice(targetDevice.Name);
+                    if (vkDevIdx < 0) vkDevIdx = Math.Max(0, targetDevice.Index);
+                    uint arenaBudgetMb = effectiveArenaBudget > 0
+                        ? (uint)Math.Clamp(effectiveArenaBudget / (1024UL * 1024UL), 1UL, uint.MaxValue)
+                        : 0u;
+                    var strixOptions = Gemma4StrixNativeModel.CreateDefaultOptions(
+                        modelPath,
+                        deviceOrdinal: vkDevIdx,
+                        maxSeqLen: maxSeqLen,
+                        arenaBudgetMb: arenaBudgetMb,
+                        vramExpertBudgetMb: 0u,
+                        enableAsyncPrefetch: true,
+                        gmoeProfilePath: Environment.GetEnvironmentVariable("GLACIER_GMOE_PROFILE"),
+                        useInt8Kv: kvPrecision == KvCachePrecision.Q8_0);
+                    var strixModel = new Gemma4StrixNativeModel(strixOptions);
+                    return (strixModel, $"{targetDevice.Name} [Engine: Glacier.Engine Native Strix Vulkan (Gemma 4) | KV: {strixModel.KvPrecision.ToDisplayName()} | Arch: Gemma4]");
+                }
+                catch (Exception ex)
+                {
+                    GlacierDiagnostics.LogWarning($"Gemma4 native Strix init failed ({ex.GetType().Name}: {ex.Message}); falling back to managed backends.", ex);
+                    FallbackException = ex;
+                    return (null, string.Empty);
+                }
+            }
+
+            if (_weights.ArchitectureFamily == UniversalArchitecture.Gemma4 &&
+                Gemma4StrixNativeModel.ShouldUseForSession(targetEngine, targetDevice))
+            {
+                var (strixModel, strixActiveDevice) = TryCreateGemma4Strix();
+                if (strixModel != null)
+                {
+                    _d3d12Model = strixModel;
+                    _kvCache = null;
+                    Engine = InferenceEngineType.Vulkan;
+                    ActiveDevice = strixActiveDevice;
+                    strixLoaded = true;
+                }
+            }
+#endif
+
+            if (strixLoaded)
+            {
+                // Initialized via Gemma4StrixNativeModel
+            }
+            else if (_weights.ArchitectureFamily == UniversalArchitecture.Inkling2)
             {
                 _kvCache = new KVCache(1, 1, 1, maxSeqLen);
 #if !ANDROID
@@ -653,6 +712,25 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
             }
             else
             {
+#if !ANDROID
+                if (_weights.ArchitectureFamily == UniversalArchitecture.Gemma4 &&
+                    !strixAttempted &&
+                    targetDevice.Vendor != GpuVendor.Cpu &&
+                    targetEngine != InferenceEngineType.Cpu &&
+                    targetEngine != InferenceEngineType.DirectML &&
+                    targetEngine != InferenceEngineType.Metal &&
+                    targetEngine != InferenceEngineType.NpuSidecar &&
+                    Gemma4StrixNativeModel.IsAvailable() &&
+                    TryCreateGemma4Strix() is { Model: { } fallbackStrixModel, ActiveDevice: var fallbackStrixDevice })
+                {
+                    _d3d12Model = fallbackStrixModel;
+                    _kvCache = null;
+                    Engine = InferenceEngineType.Vulkan;
+                    ActiveDevice = fallbackStrixDevice;
+                }
+                else
+                {
+#endif
                 var settings = GlacierSettings.Load();
                 if (!settings.FallbackToCpu && targetDevice.Vendor != GpuVendor.Cpu && targetEngine != InferenceEngineType.Cpu)
                 {
@@ -700,6 +778,9 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
                                 : _weights.IsMoe
                                     ? $"{prefix}Engine: Multi-threaded SIMD AVX2/AVX-512 MoE]"
                                     : $"{prefix}Engine: SIMD AVX2/AVX-512 Optimized ({_weights.ArchitectureFamily})]";
+#if !ANDROID
+                }
+#endif
             }
         }
     }

@@ -80,6 +80,18 @@ public sealed class StrixLoadOptions
 
     /// <summary>Number of tail trunk layers keeping routed MoE experts resident on CPU (0 = all GPU).</summary>
     public int MoeCpuLayers { get; init; } = 0;
+
+    /// <summary>Tier 1/2 host arena budget in MiB (<c>0</c> = auto via OS headroom floor).</summary>
+    public uint ArenaBudgetMb { get; init; } = 0;
+
+    /// <summary>Tier 0 resident GPU/UMA expert pool budget in MiB (<c>0</c> = auto).</summary>
+    public uint VramExpertBudgetMb { get; init; } = 0;
+
+    /// <summary>Enable asynchronous DMA prefetch for Tier 1/2 MoE expert streaming (default <c>true</c>).</summary>
+    public bool EnableAsyncPrefetch { get; init; } = true;
+
+    /// <summary>Optional path to a <c>.gmoe.profile</c> routing histogram file for Tier 0 hot-expert seeding.</summary>
+    public string? GmoeProfilePath { get; init; } = null;
 }
 
 /// <summary>
@@ -104,7 +116,7 @@ public readonly record struct StrixGenerationMetrics(
 public sealed unsafe partial class Qwen4StrixNativeModel : ID3D12Model
 {
     private const string NativeLib = "libglacier_strix";
-    internal const int ExpectedAbiVersion = 2;
+    internal const int ExpectedAbiVersion = 3;
 
     [StructLayout(LayoutKind.Sequential)]
     internal struct NativeLoadParams
@@ -142,6 +154,11 @@ public sealed unsafe partial class Qwen4StrixNativeModel : ID3D12Model
         public int CacheDiskGb;
         public int SteerThinkingOnly;
         public int MoeCpuLayers;
+        public uint ArenaBudgetMb;
+        public uint VramExpertBudgetMb;
+        public uint EnableAsyncPrefetch;
+        public uint ReservedTierFlags;
+        public byte* GmoeProfilePath;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -265,7 +282,8 @@ public sealed unsafe partial class Qwen4StrixNativeModel : ID3D12Model
         byte* pShaderDir,
         byte* pDflash2,
         byte* pCacheDisk,
-        byte* pSteer)
+        byte* pSteer,
+        byte* pGmoeProfile = null)
     {
         nativeParams.StructSize = (uint)sizeof(NativeLoadParams);
         nativeParams.DeviceOrdinal = options.DeviceOrdinal;
@@ -300,6 +318,11 @@ public sealed unsafe partial class Qwen4StrixNativeModel : ID3D12Model
         nativeParams.CacheDiskGb = options.CacheDiskGb;
         nativeParams.SteerThinkingOnly = options.SteerThinkingOnly ? 1 : 0;
         nativeParams.MoeCpuLayers = options.MoeCpuLayers;
+        nativeParams.ArenaBudgetMb = options.ArenaBudgetMb;
+        nativeParams.VramExpertBudgetMb = options.VramExpertBudgetMb;
+        nativeParams.EnableAsyncPrefetch = options.EnableAsyncPrefetch ? 1u : 0u;
+        nativeParams.ReservedTierFlags = 0u;
+        nativeParams.GmoeProfilePath = pGmoeProfile;
     }
 
     public Qwen4StrixNativeModel(StrixLoadOptions options)
@@ -319,6 +342,7 @@ public sealed unsafe partial class Qwen4StrixNativeModel : ID3D12Model
         byte[]? dflash2Bytes = ToNullTerminatedUtf8(options.DFlash2GgufPath);
         byte[]? cacheDiskBytes = ToNullTerminatedUtf8(options.CacheDiskDir);
         byte[]? steerBytes = ToNullTerminatedUtf8(options.SteerPath);
+        byte[]? gmoeProfileBytes = ToNullTerminatedUtf8(options.GmoeProfilePath);
         byte[] errBuf = new byte[1024];
 
         fixed (byte* pModel = modelBytes)
@@ -330,6 +354,7 @@ public sealed unsafe partial class Qwen4StrixNativeModel : ID3D12Model
         fixed (byte* pDflash2 = dflash2Bytes)
         fixed (byte* pCacheDisk = cacheDiskBytes)
         fixed (byte* pSteer = steerBytes)
+        fixed (byte* pGmoeProfile = gmoeProfileBytes)
         fixed (byte* pErr = errBuf)
         {
             NativeLoadParams nativeParams = default;
@@ -345,7 +370,8 @@ public sealed unsafe partial class Qwen4StrixNativeModel : ID3D12Model
                 pShaderDir,
                 pDflash2,
                 pCacheDisk,
-                pSteer);
+                pSteer,
+                pGmoeProfile);
 
             _handle = NativeLoad(&nativeParams, pErr, (nuint)errBuf.Length);
             if (_handle == IntPtr.Zero)
@@ -594,11 +620,32 @@ public sealed unsafe partial class Qwen4StrixNativeModel : ID3D12Model
         if (tokenIds.IsEmpty) return string.Empty;
         byte[] buf = new byte[Math.Max(256, tokenIds.Length * 16)];
         fixed (int* pIds = tokenIds)
-        fixed (byte* pOut = buf)
         {
-            int n = NativeDecode(_handle, pIds, tokenIds.Length, pOut, buf.Length);
-            if (n < 0)
-                throw new InvalidOperationException($"strix_decode failed with status {n}.");
+            int n;
+            fixed (byte* pOut = buf)
+            {
+                n = NativeDecode(_handle, pIds, tokenIds.Length, pOut, buf.Length);
+                if (n < 0)
+                    throw new InvalidOperationException($"strix_decode failed with status {n}.");
+            }
+
+            if (n >= buf.Length - 1)
+            {
+                int totalBytes = NativeDecode(_handle, pIds, tokenIds.Length, null, 0);
+                if (totalBytes < 0)
+                    throw new InvalidOperationException($"strix_decode failed with status {totalBytes}.");
+                if (totalBytes > n)
+                {
+                    buf = new byte[totalBytes + 1];
+                    fixed (byte* pOut = buf)
+                    {
+                        n = NativeDecode(_handle, pIds, tokenIds.Length, pOut, buf.Length);
+                        if (n < 0)
+                            throw new InvalidOperationException($"strix_decode failed with status {n}.");
+                    }
+                }
+            }
+
             return Encoding.UTF8.GetString(buf, 0, n);
         }
     }

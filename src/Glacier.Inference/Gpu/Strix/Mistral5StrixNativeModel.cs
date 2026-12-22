@@ -6,7 +6,7 @@ namespace Glacier.Inference.Gpu.Strix;
 
 /// <summary>
 /// Safe managed wrapper for Mistral 5 Nano / NemoChonk-95B-A7B native inference over the
-/// unified Glacier.Engine C ABI v2 (<c>libglacier_engine</c> / legacy <c>libglacier_strix</c>; 3-stream HC + Householder-3 GDP + Sparse MQA + STRIXM5 MoE + blk.40 MTP).
+/// unified Glacier.Engine C ABI v3 (<c>libglacier_engine</c> / legacy <c>libglacier_strix</c>; 3-stream HC + Householder-3 GDP + Sparse MQA + STRIXM5 MoE + blk.40 MTP).
 /// </summary>
 public sealed class Mistral5StrixNativeModel : IDisposable
 {
@@ -37,11 +37,17 @@ public sealed class Mistral5StrixNativeModel : IDisposable
         int maxSeqLen = 8192,
         int maxBatch = 256,
         bool useMtp = true,
-        int mtpDepth = DefaultMtpDepth)
+        int mtpDepth = DefaultMtpDepth,
+        uint arenaBudgetMb = 0,
+        uint vramExpertBudgetMb = 0,
+        bool enableAsyncPrefetch = true,
+        string? gmoeProfilePath = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(coreGgufPath);
         if (coreGgufPath.Contains('\0'))
             throw new ArgumentException("Model path must not contain embedded NUL characters.", nameof(coreGgufPath));
+        if (gmoeProfilePath is not null && gmoeProfilePath.Contains('\0'))
+            throw new ArgumentException("GmoeProfilePath must not contain embedded NUL characters.", nameof(gmoeProfilePath));
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxSeqLen);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxBatch);
         ArgumentOutOfRangeException.ThrowIfNegative(mtpDepth);
@@ -54,6 +60,10 @@ public sealed class Mistral5StrixNativeModel : IDisposable
             MtpDepth = mtpDepth,
             UseTreeMtp = false,
             LookupMax = 4,
+            ArenaBudgetMb = arenaBudgetMb,
+            VramExpertBudgetMb = vramExpertBudgetMb,
+            EnableAsyncPrefetch = enableAsyncPrefetch,
+            GmoeProfilePath = gmoeProfilePath,
         };
     }
 
