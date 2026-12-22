@@ -517,4 +517,39 @@ public sealed unsafe class Gemma4BridgeTests
             Gemma4StrixNativeModel.IsAvailable(),
             $"Native library exists at '{fullPath}' but Gemma4StrixNativeModel.IsAvailable() returned false (check DllImportSearchPath dependencies such as System32 on Windows).");
     }
+
+    [Fact]
+    public void Gemma4StrixNativeModel_ExposesMultimodalBridgeMethodsAndGuards()
+    {
+        var tGemma = typeof(Gemma4StrixNativeModel);
+        var tQwen  = typeof(Qwen4StrixNativeModel);
+
+        Assert.NotNull(tGemma.GetMethod(nameof(Gemma4StrixNativeModel.PrefillEmbeddings)));
+        Assert.NotNull(tGemma.GetMethod(nameof(Gemma4StrixNativeModel.EncodeImageTokens)));
+        Assert.NotNull(tGemma.GetMethod(nameof(Gemma4StrixNativeModel.EncodeAudioTokens)));
+        Assert.NotNull(tQwen.GetMethod(nameof(Qwen4StrixNativeModel.PrefillEmbeddings)));
+        Assert.NotNull(tQwen.GetMethod(nameof(Qwen4StrixNativeModel.EncodeImageTokens)));
+        Assert.NotNull(tQwen.GetMethod(nameof(Qwen4StrixNativeModel.EncodeAudioTokens)));
+
+        if (!Gemma4StrixNativeModel.IsAvailable())
+            return;
+
+        using var denseScope = new TempGgufScope("gemma4_strix_mm");
+        BuildDenseDirectPleCrossKvGguf(denseScope.Path);
+        var opts = Gemma4StrixNativeModel.CreateDefaultOptions(denseScope.Path, maxSeqLen: 64, maxBatch: 16, useMtp: false);
+        using var native = new Gemma4StrixNativeModel(opts);
+
+        float[] emb = new float[16];
+        Array.Fill(emb, 0.05f);
+        Assert.Throws<ArgumentOutOfRangeException>(() => native.PrefillEmbeddings(emb, 0, 0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => native.EncodeImageTokens(emb, 0, 0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => native.EncodeAudioTokens(emb, 0, 0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => native.EncodeImageTokens(emb, 1, -1));
+
+        float[] logits = new float[native.VocabSize];
+        native.ResetKvCache();
+        native.PrefillEmbeddings(emb, 1, 0, logits);
+        native.EncodeImageTokens(emb, 1, 1);
+        native.EncodeAudioTokens(emb, 1, 2);
+    }
 }

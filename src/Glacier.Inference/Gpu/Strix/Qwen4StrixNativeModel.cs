@@ -232,6 +232,15 @@ public sealed unsafe partial class Qwen4StrixNativeModel : ID3D12Model
         void* userData,
         NativeMetrics* outMetrics);
 
+    [LibraryImport(NativeLib, EntryPoint = "strix_prefill_embeddings")]
+    private static partial int NativePrefillEmbeddings(IntPtr engine, float* embeddings, int nTokens, int startPos, float* outLogits);
+
+    [LibraryImport(NativeLib, EntryPoint = "strix_encode_image_tokens")]
+    private static partial int NativeEncodeImageTokens(IntPtr engine, float* softTokens, int nTokens, int startPos);
+
+    [LibraryImport(NativeLib, EntryPoint = "strix_encode_audio_tokens")]
+    private static partial int NativeEncodeAudioTokens(IntPtr engine, float* softTokens, int nTokens, int startPos);
+
     [LibraryImport(NativeLib, EntryPoint = "strix_vocab_size")]
     private static partial int NativeVocabSize(IntPtr engine);
 
@@ -594,6 +603,71 @@ public sealed unsafe partial class Qwen4StrixNativeModel : ID3D12Model
             metrics.MtpMeanAcceptLen,
             metrics.MtpRounds,
             metrics.MtpAcceptedTokens);
+    }
+
+    /// <summary>
+    /// Prefills pre-projected multimodal soft-token embeddings (<c>[nTokens, d_model]</c>, row-major FP32)
+    /// into a native Gemma 4 engine via C ABI v3.
+    /// </summary>
+    public void PrefillEmbeddings(ReadOnlySpan<float> embeddings, int nTokens, int startPos, Span<float> logits = default)
+    {
+        ThrowIfDisposed();
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(nTokens);
+        ArgumentOutOfRangeException.ThrowIfNegative(startPos);
+        if (embeddings.Length < nTokens)
+            throw new ArgumentException($"Embeddings span length ({embeddings.Length}) is smaller than nTokens ({nTokens}).", nameof(embeddings));
+        if (!logits.IsEmpty && logits.Length < _vocabSize)
+            throw new ArgumentException($"Logits span length ({logits.Length}) is smaller than vocab size ({_vocabSize}).", nameof(logits));
+
+        fixed (float* pEmb = embeddings)
+        fixed (float* pLogits = logits)
+        {
+            int rc = NativePrefillEmbeddings(_handle, pEmb, nTokens, startPos, logits.IsEmpty ? null : pLogits);
+            if (rc < 0)
+                throw new InvalidOperationException($"strix_prefill_embeddings failed with status {rc}.");
+        }
+        if (!logits.IsEmpty)
+        {
+            logits[.._vocabSize].CopyTo(_lastLogits);
+        }
+    }
+
+    /// <summary>
+    /// Encodes and prefills vision tower soft tokens (<c>[nTokens, d_model]</c>, row-major FP32) into Gemma 4.
+    /// </summary>
+    public void EncodeImageTokens(ReadOnlySpan<float> softTokens, int nTokens, int startPos)
+    {
+        ThrowIfDisposed();
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(nTokens);
+        ArgumentOutOfRangeException.ThrowIfNegative(startPos);
+        if (softTokens.Length < nTokens)
+            throw new ArgumentException($"softTokens span length ({softTokens.Length}) is smaller than nTokens ({nTokens}).", nameof(softTokens));
+
+        fixed (float* pTok = softTokens)
+        {
+            int rc = NativeEncodeImageTokens(_handle, pTok, nTokens, startPos);
+            if (rc < 0)
+                throw new InvalidOperationException($"strix_encode_image_tokens failed with status {rc}.");
+        }
+    }
+
+    /// <summary>
+    /// Encodes and prefills audio conformer soft tokens (<c>[nTokens, d_model]</c>, row-major FP32) into Gemma 4.
+    /// </summary>
+    public void EncodeAudioTokens(ReadOnlySpan<float> softTokens, int nTokens, int startPos)
+    {
+        ThrowIfDisposed();
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(nTokens);
+        ArgumentOutOfRangeException.ThrowIfNegative(startPos);
+        if (softTokens.Length < nTokens)
+            throw new ArgumentException($"softTokens span length ({softTokens.Length}) is smaller than nTokens ({nTokens}).", nameof(softTokens));
+
+        fixed (float* pTok = softTokens)
+        {
+            int rc = NativeEncodeAudioTokens(_handle, pTok, nTokens, startPos);
+            if (rc < 0)
+                throw new InvalidOperationException($"strix_encode_audio_tokens failed with status {rc}.");
+        }
     }
 
     public int[] Encode(string text, bool parseSpecial = true)
