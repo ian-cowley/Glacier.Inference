@@ -44,8 +44,18 @@ if %ERRORLEVEL% NEQ 0 (
 
 :FoundVcVars
     if defined VS_VCVARS (
-        echo [INFO] Initializing MSVC environment from: !VS_VCVARS!
-        call "!VS_VCVARS!"
+        set "VCVARS_ARGS="
+        if /I "!VS_VCVARS!"=="C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" if exist "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.44.*" set "VCVARS_ARGS=-vcvars_ver=14.44"
+        if not defined VCVARS_ARGS (
+            for /d %%D in ("C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.44.*" "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Tools\MSVC\14.44.*" "C:\Program Files\Microsoft Visual Studio\18\Professional\VC\Tools\MSVC\14.44.*") do (
+                if exist "%%~fD\bin\Hostx64\x64\cl.exe" (
+                    echo !VS_VCVARS! | find /I "18" >nul 2>&1
+                    if !ERRORLEVEL! EQU 0 set "VCVARS_ARGS=-vcvars_ver=14.44"
+                )
+            )
+        )
+        echo [INFO] Initializing MSVC environment from: !VS_VCVARS! !VCVARS_ARGS!
+        call "!VS_VCVARS!" !VCVARS_ARGS!
     ) else (
         echo [WARNING] vcvars64.bat not found automatically. nvcc will use default system PATH.
     )

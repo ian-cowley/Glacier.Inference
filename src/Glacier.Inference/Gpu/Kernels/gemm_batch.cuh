@@ -12,101 +12,223 @@ extern "C" {
 // Model weights W are read from VRAM ONCE!
 // Warp-cooperative shared-memory accumulation: STACK: 0, 100% occupancy
 // =========================================================================
-__global__ void gemm_q4_k_batch(
-    float* __restrict__ Y,          // [batch_size, m_rows]
-    const float* __restrict__ X,    // [batch_size, k_cols]
-    const BlockQ4_K* __restrict__ W,// [m_rows, k_cols / 256]
+__global__ void __launch_bounds__(128) gemm_q4_k_batch(
+    float* __restrict__ Y,
+    const float* __restrict__ X,
+    const BlockQ4_K* __restrict__ W,
     int k_cols,
     int m_rows,
     int batch_size,
-    const float* __restrict__ bias,     // optional [m_rows]
-    float* __restrict__ residual    // optional [batch_size, m_rows]
+    const float* __restrict__ bias,
+    float* __restrict__ residual
 ) {
-    int warp_id = threadIdx.x / WARP_SIZE; // 0..3
-    int lane_id = threadIdx.x % WARP_SIZE; // 0..31
+    // glacier_gemm_q4k_remspec
+    int warp_id = threadIdx.x / WARP_SIZE;
+    int lane_id = threadIdx.x % WARP_SIZE;
     int row = blockIdx.x * 4 + warp_id;
     int tile = blockIdx.y;
-
     if (row >= m_rows) return;
-
     int t_base = tile * 16;
-    if (t_base >= batch_size) return;
+    int rem = batch_size - t_base;
+    if (rem <= 0) return;
+    if (rem > 16) rem = 16;
 
     int nb = k_cols / QK_K;
     const BlockQ4_K* row_w = W + (size_t)row * nb;
-
-    int chunk = lane_id / 8;
-    int chunk_lane = lane_id % 8;
-    int is_idx = chunk * 2;
+    int chunk = lane_id >> 3;
+    int chunk_lane = lane_id & 7;
     int x_offset1 = chunk * 64 + chunk_lane * 4;
     int x_offset2 = x_offset1 + 32;
+    const float* x_base = X + (size_t)t_base * k_cols;
+
+    if (rem == 3) {
+        float acc[3] = { 0.0f, 0.0f, 0.0f };
+        for (int b = 0; b < nb; b++) {
+            const uint32_t* w32 = (const uint32_t*)&row_w[b];
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+            uint4 hdr = __ldg((const uint4*)w32);
+            uint32_t dm_u = hdr.x, s0 = hdr.y, s1 = hdr.z, s2 = hdr.w;
+            uint32_t q = __ldg(&w32[4 + lane_id]);
+#else
+            uint32_t dm_u = w32[0], s0 = w32[1], s1 = w32[2], s2 = w32[3];
+            uint32_t q = w32[4 + lane_id];
+#endif
+            __half2 dm_h; memcpy(&dm_h, &dm_u, sizeof(uint32_t));
+            float2 dm_f = __half22float2(dm_h);
+            uint32_t hi = (uint32_t)(chunk >> 1);
+            uint32_t sh = (uint32_t)((chunk & 1) * 16);
+            uint32_t a0 = (s0 >> sh) & 0xFFu, a1 = (s0 >> (sh + 8u)) & 0xFFu;
+            uint32_t b0 = (s1 >> sh) & 0xFFu, b1 = (s1 >> (sh + 8u)) & 0xFFu;
+            uint32_t c0 = (s2 >> sh) & 0xFFu, c1 = (s2 >> (sh + 8u)) & 0xFFu;
+            uint32_t sc0 = hi ? ((c0 & 0x0Fu) | ((a0 >> 6) << 4)) : (a0 & 63u);
+            uint32_t m0  = hi ? ((c0 >> 4)    | ((b0 >> 6) << 4)) : (b0 & 63u);
+            uint32_t sc1 = hi ? ((c1 & 0x0Fu) | ((a1 >> 6) << 4)) : (a1 & 63u);
+            uint32_t m1  = hi ? ((c1 >> 4)    | ((b1 >> 6) << 4)) : (b1 & 63u);
+            float d1 = dm_f.x * (float)sc0, min1 = dm_f.y * (float)m0;
+            float d2 = dm_f.x * (float)sc1, min2 = dm_f.y * (float)m1;
+                float w0 = d1 * (float)(q & 0x0Fu) - min1;
+    float w1 = d1 * (float)((q >> 8) & 0x0Fu) - min1;
+    float w2 = d1 * (float)((q >> 16) & 0x0Fu) - min1;
+    float w3 = d1 * (float)((q >> 24) & 0x0Fu) - min1;
+    float w4 = d2 * (float)((q >> 4) & 0x0Fu) - min2;
+    float w5 = d2 * (float)((q >> 12) & 0x0Fu) - min2;
+    float w6 = d2 * (float)((q >> 20) & 0x0Fu) - min2;
+    float w7 = d2 * (float)((q >> 28) & 0x0Fu) - min2;
+            #pragma unroll
+            for (int i = 0; i < 3; i++) {
+                const float* x_t = x_base + (size_t)i * k_cols + b * QK_K;
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+                float4 x1 = __ldg((const float4*)(x_t + x_offset1));
+                float4 x2 = __ldg((const float4*)(x_t + x_offset2));
+#else
+                float4 x1 = *((const float4*)(x_t + x_offset1));
+                float4 x2 = *((const float4*)(x_t + x_offset2));
+#endif
+                    acc[i] = fmaf(w0, x1.x, fmaf(w1, x1.y, fmaf(w2, x1.z, fmaf(w3, x1.w,
+             fmaf(w4, x2.x, fmaf(w5, x2.y, fmaf(w6, x2.z, fmaf(w7, x2.w, acc[i]))))))));
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < 3; i++) {
+            float sum = warp_reduce_sum(acc[i]);
+            if (lane_id == 0) {
+                int t = t_base + i;
+                if (bias != nullptr) sum += bias[row];
+                if (residual != nullptr) residual[(size_t)t * m_rows + row] += sum;
+                if (Y != nullptr) Y[(size_t)t * m_rows + row] = sum;
+            }
+        }
+        return;
+    }
+
+    if (rem <= 8) {
+        float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+        for (int b = 0; b < nb; b++) {
+            const uint32_t* w32 = (const uint32_t*)&row_w[b];
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+            uint4 hdr = __ldg((const uint4*)w32);
+            uint32_t dm_u = hdr.x, s0 = hdr.y, s1 = hdr.z, s2 = hdr.w;
+            uint32_t q = __ldg(&w32[4 + lane_id]);
+#else
+            uint32_t dm_u = w32[0], s0 = w32[1], s1 = w32[2], s2 = w32[3];
+            uint32_t q = w32[4 + lane_id];
+#endif
+            __half2 dm_h; memcpy(&dm_h, &dm_u, sizeof(uint32_t));
+            float2 dm_f = __half22float2(dm_h);
+            uint32_t hi = (uint32_t)(chunk >> 1);
+            uint32_t sh = (uint32_t)((chunk & 1) * 16);
+            uint32_t a0 = (s0 >> sh) & 0xFFu, a1 = (s0 >> (sh + 8u)) & 0xFFu;
+            uint32_t b0 = (s1 >> sh) & 0xFFu, b1 = (s1 >> (sh + 8u)) & 0xFFu;
+            uint32_t c0 = (s2 >> sh) & 0xFFu, c1 = (s2 >> (sh + 8u)) & 0xFFu;
+            uint32_t sc0 = hi ? ((c0 & 0x0Fu) | ((a0 >> 6) << 4)) : (a0 & 63u);
+            uint32_t m0  = hi ? ((c0 >> 4)    | ((b0 >> 6) << 4)) : (b0 & 63u);
+            uint32_t sc1 = hi ? ((c1 & 0x0Fu) | ((a1 >> 6) << 4)) : (a1 & 63u);
+            uint32_t m1  = hi ? ((c1 >> 4)    | ((b1 >> 6) << 4)) : (b1 & 63u);
+            float d1 = dm_f.x * (float)sc0, min1 = dm_f.y * (float)m0;
+            float d2 = dm_f.x * (float)sc1, min2 = dm_f.y * (float)m1;
+                float w0 = d1 * (float)(q & 0x0Fu) - min1;
+    float w1 = d1 * (float)((q >> 8) & 0x0Fu) - min1;
+    float w2 = d1 * (float)((q >> 16) & 0x0Fu) - min1;
+    float w3 = d1 * (float)((q >> 24) & 0x0Fu) - min1;
+    float w4 = d2 * (float)((q >> 4) & 0x0Fu) - min2;
+    float w5 = d2 * (float)((q >> 12) & 0x0Fu) - min2;
+    float w6 = d2 * (float)((q >> 20) & 0x0Fu) - min2;
+    float w7 = d2 * (float)((q >> 28) & 0x0Fu) - min2;
+            if (rem == 8) {
+                #pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    const float* x_t = x_base + (size_t)i * k_cols + b * QK_K;
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+                    float4 x1 = __ldg((const float4*)(x_t + x_offset1));
+                    float4 x2 = __ldg((const float4*)(x_t + x_offset2));
+#else
+                    float4 x1 = *((const float4*)(x_t + x_offset1));
+                    float4 x2 = *((const float4*)(x_t + x_offset2));
+#endif
+                        acc[i] = fmaf(w0, x1.x, fmaf(w1, x1.y, fmaf(w2, x1.z, fmaf(w3, x1.w,
+             fmaf(w4, x2.x, fmaf(w5, x2.y, fmaf(w6, x2.z, fmaf(w7, x2.w, acc[i]))))))));
+                }
+            } else {
+                for (int i = 0; i < rem; i++) {
+                    const float* x_t = x_base + (size_t)i * k_cols + b * QK_K;
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+                    float4 x1 = __ldg((const float4*)(x_t + x_offset1));
+                    float4 x2 = __ldg((const float4*)(x_t + x_offset2));
+#else
+                    float4 x1 = *((const float4*)(x_t + x_offset1));
+                    float4 x2 = *((const float4*)(x_t + x_offset2));
+#endif
+                        acc[i] = fmaf(w0, x1.x, fmaf(w1, x1.y, fmaf(w2, x1.z, fmaf(w3, x1.w,
+             fmaf(w4, x2.x, fmaf(w5, x2.y, fmaf(w6, x2.z, fmaf(w7, x2.w, acc[i]))))))));
+                }
+            }
+        }
+        for (int i = 0; i < rem; i++) {
+            float sum = warp_reduce_sum(acc[i]);
+            if (lane_id == 0) {
+                int t = t_base + i;
+                if (bias != nullptr) sum += bias[row];
+                if (residual != nullptr) residual[(size_t)t * m_rows + row] += sum;
+                if (Y != nullptr) Y[(size_t)t * m_rows + row] = sum;
+            }
+        }
+        return;
+    }
 
     float acc[16];
     #pragma unroll
-    for (int i = 0; i < 16; i++) {
-        acc[i] = 0.0f;
-    }
-
+    for (int i = 0; i < 16; i++) acc[i] = 0.0f;
     for (int b = 0; b < nb; b++) {
-        const BlockQ4_K* blk = &row_w[b];
-        float d = __half2float(blk->d);
-        float min_val = __half2float(blk->dmin);
-
-        uint8_t sc0, m0, sc1, m1;
-        get_scale_min_k4(is_idx + 0, blk->scales, &sc0, &m0);
-        get_scale_min_k4(is_idx + 1, blk->scales, &sc1, &m1);
-
-        float d1 = d * sc0;
-        float min1 = min_val * m0;
-        float d2 = d * sc1;
-        float min2 = min_val * m1;
-
-        uint32_t q = ((const uint32_t*)blk->qs)[lane_id];
-        uint8_t q0 = (uint8_t)(q & 0xFF);
-        uint8_t q1 = (uint8_t)((q >> 8) & 0xFF);
-        uint8_t q2 = (uint8_t)((q >> 16) & 0xFF);
-        uint8_t q3 = (uint8_t)(q >> 24);
-
-        float w0 = d1 * (float)(q0 & 0x0F) - min1;
-        float w1 = d1 * (float)(q1 & 0x0F) - min1;
-        float w2 = d1 * (float)(q2 & 0x0F) - min1;
-        float w3 = d1 * (float)(q3 & 0x0F) - min1;
-
-        float w4 = d2 * (float)(q0 >> 4) - min2;
-        float w5 = d2 * (float)(q1 >> 4) - min2;
-        float w6 = d2 * (float)(q2 >> 4) - min2;
-        float w7 = d2 * (float)(q3 >> 4) - min2;
-
-        #pragma unroll
-        for (int i = 0; i < 16; i++) {
-            int t = t_base + i;
-            if (t < batch_size) {
-                const float* x_t = X + (size_t)t * k_cols + b * QK_K;
-                float4 x1 = *((const float4*)(x_t + x_offset1));
-                float4 x2 = *((const float4*)(x_t + x_offset2));
-
-                acc[i] += w0 * x1.x + w1 * x1.y + w2 * x1.z + w3 * x1.w
-                        + w4 * x2.x + w5 * x2.y + w6 * x2.z + w7 * x2.w;
-            }
+        const uint32_t* w32 = (const uint32_t*)&row_w[b];
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+        uint4 hdr = __ldg((const uint4*)w32);
+        uint32_t dm_u = hdr.x, s0 = hdr.y, s1 = hdr.z, s2 = hdr.w;
+        uint32_t q = __ldg(&w32[4 + lane_id]);
+#else
+        uint32_t dm_u = w32[0], s0 = w32[1], s1 = w32[2], s2 = w32[3];
+        uint32_t q = w32[4 + lane_id];
+#endif
+        __half2 dm_h; memcpy(&dm_h, &dm_u, sizeof(uint32_t));
+        float2 dm_f = __half22float2(dm_h);
+        uint32_t hi = (uint32_t)(chunk >> 1);
+        uint32_t sh = (uint32_t)((chunk & 1) * 16);
+        uint32_t a0 = (s0 >> sh) & 0xFFu, a1 = (s0 >> (sh + 8u)) & 0xFFu;
+        uint32_t b0 = (s1 >> sh) & 0xFFu, b1 = (s1 >> (sh + 8u)) & 0xFFu;
+        uint32_t c0 = (s2 >> sh) & 0xFFu, c1 = (s2 >> (sh + 8u)) & 0xFFu;
+        uint32_t sc0 = hi ? ((c0 & 0x0Fu) | ((a0 >> 6) << 4)) : (a0 & 63u);
+        uint32_t m0  = hi ? ((c0 >> 4)    | ((b0 >> 6) << 4)) : (b0 & 63u);
+        uint32_t sc1 = hi ? ((c1 & 0x0Fu) | ((a1 >> 6) << 4)) : (a1 & 63u);
+        uint32_t m1  = hi ? ((c1 >> 4)    | ((b1 >> 6) << 4)) : (b1 & 63u);
+        float d1 = dm_f.x * (float)sc0, min1 = dm_f.y * (float)m0;
+        float d2 = dm_f.x * (float)sc1, min2 = dm_f.y * (float)m1;
+            float w0 = d1 * (float)(q & 0x0Fu) - min1;
+    float w1 = d1 * (float)((q >> 8) & 0x0Fu) - min1;
+    float w2 = d1 * (float)((q >> 16) & 0x0Fu) - min1;
+    float w3 = d1 * (float)((q >> 24) & 0x0Fu) - min1;
+    float w4 = d2 * (float)((q >> 4) & 0x0Fu) - min2;
+    float w5 = d2 * (float)((q >> 12) & 0x0Fu) - min2;
+    float w6 = d2 * (float)((q >> 20) & 0x0Fu) - min2;
+    float w7 = d2 * (float)((q >> 28) & 0x0Fu) - min2;
+        for (int i = 0; i < rem; i++) {
+            const float* x_t = x_base + (size_t)i * k_cols + b * QK_K;
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+            float4 x1 = __ldg((const float4*)(x_t + x_offset1));
+            float4 x2 = __ldg((const float4*)(x_t + x_offset2));
+#else
+            float4 x1 = *((const float4*)(x_t + x_offset1));
+            float4 x2 = *((const float4*)(x_t + x_offset2));
+#endif
+                acc[i] = fmaf(w0, x1.x, fmaf(w1, x1.y, fmaf(w2, x1.z, fmaf(w3, x1.w,
+             fmaf(w4, x2.x, fmaf(w5, x2.y, fmaf(w6, x2.z, fmaf(w7, x2.w, acc[i]))))))));
         }
     }
-
-    #pragma unroll
-    for (int i = 0; i < 16; i++) {
-        int t = t_base + i;
-        if (t < batch_size) {
-            float sum = warp_reduce_sum(acc[i]);
-            if (lane_id == 0) {
-                if (bias != nullptr) {
-                    sum += bias[row];
-                }
-                if (residual != nullptr) {
-                    residual[(size_t)t * m_rows + row] += sum;
-                }
-                if (Y != nullptr) {
-                    Y[(size_t)t * m_rows + row] = sum;
-                }
-            }
+    for (int i = 0; i < rem; i++) {
+        float sum = warp_reduce_sum(acc[i]);
+        if (lane_id == 0) {
+            int t = t_base + i;
+            if (bias != nullptr) sum += bias[row];
+            if (residual != nullptr) residual[(size_t)t * m_rows + row] += sum;
+            if (Y != nullptr) Y[(size_t)t * m_rows + row] = sum;
         }
     }
 }
@@ -330,66 +452,99 @@ __global__ void gemm_q4_k_swiglu_batch(
 // Model weights W are read from VRAM ONCE!
 // Warp-cooperative register-tiled accumulation: STACK: 0, 100% occupancy
 // =========================================================================
-__global__ void gemm_q8_0_batch(
-    float* __restrict__ Y,          // [batch_size, m_rows]
-    const float* __restrict__ X,    // [batch_size, k_cols]
-    const BlockQ8_0* __restrict__ W,// [m_rows, k_cols / 32]
+__global__ void __launch_bounds__(128) gemm_q8_0_batch(
+    float* __restrict__ Y,
+    const float* __restrict__ X,
+    const BlockQ8_0* __restrict__ W,
     int k_cols,
     int m_rows,
     int batch_size,
-    const float* __restrict__ bias,     // optional [m_rows]
-    float* __restrict__ residual    // optional [batch_size, m_rows]
+    const float* __restrict__ bias,
+    float* __restrict__ residual
 ) {
-    int warp_id = threadIdx.x / WARP_SIZE; // 0..3
-    int lane_id = threadIdx.x % WARP_SIZE; // 0..31
+    // glacier_gemm_q8_0_ldgremspec
+    int warp_id = threadIdx.x / WARP_SIZE;
+    int lane_id = threadIdx.x % WARP_SIZE;
     int row = blockIdx.x * 4 + warp_id;
     int tile = blockIdx.y;
-
     if (row >= m_rows) return;
-
     int t_base = tile * 8;
-    if (t_base >= batch_size) return;
+    int rem = batch_size - t_base;
+    if (rem <= 0) return;
+    if (rem > 8) rem = 8;
 
     int nb = k_cols / QK8_0;
     const BlockQ8_0* row_w = W + (size_t)row * nb;
+    const float* x_base = X + (size_t)t_base * k_cols;
 
-    float acc[8];
-    #pragma unroll
-    for (int i = 0; i < 8; i++) {
-        acc[i] = 0.0f;
+    if (rem == 3) {
+        float acc[3] = { 0.0f, 0.0f, 0.0f };
+        for (int b = 0; b < nb; b++) {
+            const BlockQ8_0* blk = &row_w[b];
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+            float w_val = __half2float(__ldg(&blk->d)) * (float)__ldg(&blk->qs[lane_id]);
+            float x0 = __ldg(&x_base[(size_t)0 * k_cols + b * QK8_0 + lane_id]);
+            float x1 = __ldg(&x_base[(size_t)1 * k_cols + b * QK8_0 + lane_id]);
+            float x2 = __ldg(&x_base[(size_t)2 * k_cols + b * QK8_0 + lane_id]);
+#else
+            float w_val = __half2float(blk->d) * (float)blk->qs[lane_id];
+            float x0 = x_base[(size_t)0 * k_cols + b * QK8_0 + lane_id];
+            float x1 = x_base[(size_t)1 * k_cols + b * QK8_0 + lane_id];
+            float x2 = x_base[(size_t)2 * k_cols + b * QK8_0 + lane_id];
+#endif
+            acc[0] = fmaf(w_val, x0, acc[0]);
+            acc[1] = fmaf(w_val, x1, acc[1]);
+            acc[2] = fmaf(w_val, x2, acc[2]);
+        }
+        #pragma unroll
+        for (int i = 0; i < 3; i++) {
+            float sum = warp_reduce_sum(acc[i]);
+            if (lane_id == 0) {
+                size_t out_idx = (size_t)(t_base + i) * m_rows + row;
+                if (bias != nullptr) sum += bias[row];
+                if (residual != nullptr) residual[out_idx] += sum;
+                if (Y != nullptr) Y[out_idx] = sum;
+            }
+        }
+        return;
     }
 
+    float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
     for (int b = 0; b < nb; b++) {
         const BlockQ8_0* blk = &row_w[b];
-        float d = __half2float(blk->d);
-        float q = (float)blk->qs[lane_id];
-        float w_val = d * q;
-
-        #pragma unroll
-        for (int i = 0; i < 8; i++) {
-            int t = t_base + i;
-            if (t < batch_size) {
-                float x_val = X[(size_t)t * k_cols + b * QK8_0 + lane_id];
-                acc[i] += w_val * x_val;
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+        float w_val = __half2float(__ldg(&blk->d)) * (float)__ldg(&blk->qs[lane_id]);
+#else
+        float w_val = __half2float(blk->d) * (float)blk->qs[lane_id];
+#endif
+        if (rem == 8) {
+            #pragma unroll
+            for (int i = 0; i < 8; i++) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+                float x_val = __ldg(&x_base[(size_t)i * k_cols + b * QK8_0 + lane_id]);
+#else
+                float x_val = x_base[(size_t)i * k_cols + b * QK8_0 + lane_id];
+#endif
+                acc[i] = fmaf(w_val, x_val, acc[i]);
+            }
+        } else {
+            for (int i = 0; i < rem; i++) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+                float x_val = __ldg(&x_base[(size_t)i * k_cols + b * QK8_0 + lane_id]);
+#else
+                float x_val = x_base[(size_t)i * k_cols + b * QK8_0 + lane_id];
+#endif
+                acc[i] = fmaf(w_val, x_val, acc[i]);
             }
         }
     }
-
-    #pragma unroll
-    for (int i = 0; i < 8; i++) {
-        int t = t_base + i;
-        if (t < batch_size) {
-            float sum = warp_reduce_sum(acc[i]);
-            if (lane_id == 0) {
-                size_t out_idx = (size_t)t * m_rows + row;
-                if (bias != nullptr) sum += bias[row];
-                if (residual != nullptr) {
-                    residual[out_idx] += sum;
-                }
-                if (Y != nullptr) {
-                    Y[out_idx] = sum;
-                }
-            }
+    for (int i = 0; i < rem; i++) {
+        float sum = warp_reduce_sum(acc[i]);
+        if (lane_id == 0) {
+            size_t out_idx = (size_t)(t_base + i) * m_rows + row;
+            if (bias != nullptr) sum += bias[row];
+            if (residual != nullptr) residual[out_idx] += sum;
+            if (Y != nullptr) Y[out_idx] = sum;
         }
     }
 }
