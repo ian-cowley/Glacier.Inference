@@ -10,10 +10,10 @@ using Xunit;
 public sealed unsafe class StrixNativeBridgeTests
 {
     [Fact]
-    public void NativeLoadParams_MatchesCAbiV2SizeAndFieldOffsets()
+    public void NativeLoadParams_MatchesCAbiV3SizeAndFieldOffsets()
     {
-        Assert.Equal(2, Qwen4StrixNativeModel.ExpectedAbiVersion);
-        Assert.Equal(168, Marshal.SizeOf<Qwen4StrixNativeModel.NativeLoadParams>());
+        Assert.Equal(3, Qwen4StrixNativeModel.ExpectedAbiVersion);
+        Assert.Equal(192, Marshal.SizeOf<Qwen4StrixNativeModel.NativeLoadParams>());
         Assert.Equal(32, Marshal.SizeOf<Qwen4StrixNativeModel.NativeGenParams>());
         Assert.Equal(28, (int)Marshal.OffsetOf<Qwen4StrixNativeModel.NativeGenParams>(nameof(Qwen4StrixNativeModel.NativeGenParams.MaxThinkTokens)));
         Assert.Equal(72, Marshal.SizeOf<Qwen4StrixNativeModel.NativeMetrics>());
@@ -51,6 +51,11 @@ public sealed unsafe class StrixNativeBridgeTests
         Assert.Equal(156, (int)Marshal.OffsetOf<Qwen4StrixNativeModel.NativeLoadParams>(nameof(Qwen4StrixNativeModel.NativeLoadParams.CacheDiskGb)));
         Assert.Equal(160, (int)Marshal.OffsetOf<Qwen4StrixNativeModel.NativeLoadParams>(nameof(Qwen4StrixNativeModel.NativeLoadParams.SteerThinkingOnly)));
         Assert.Equal(164, (int)Marshal.OffsetOf<Qwen4StrixNativeModel.NativeLoadParams>(nameof(Qwen4StrixNativeModel.NativeLoadParams.MoeCpuLayers)));
+        Assert.Equal(168, (int)Marshal.OffsetOf<Qwen4StrixNativeModel.NativeLoadParams>(nameof(Qwen4StrixNativeModel.NativeLoadParams.ArenaBudgetMb)));
+        Assert.Equal(172, (int)Marshal.OffsetOf<Qwen4StrixNativeModel.NativeLoadParams>(nameof(Qwen4StrixNativeModel.NativeLoadParams.VramExpertBudgetMb)));
+        Assert.Equal(176, (int)Marshal.OffsetOf<Qwen4StrixNativeModel.NativeLoadParams>(nameof(Qwen4StrixNativeModel.NativeLoadParams.EnableAsyncPrefetch)));
+        Assert.Equal(180, (int)Marshal.OffsetOf<Qwen4StrixNativeModel.NativeLoadParams>(nameof(Qwen4StrixNativeModel.NativeLoadParams.ReservedTierFlags)));
+        Assert.Equal(184, (int)Marshal.OffsetOf<Qwen4StrixNativeModel.NativeLoadParams>(nameof(Qwen4StrixNativeModel.NativeLoadParams.GmoeProfilePath)));
     }
 
     [Fact]
@@ -84,6 +89,10 @@ public sealed unsafe class StrixNativeBridgeTests
         Assert.Null(opts.SteerPath);
         Assert.False(opts.SteerThinkingOnly);
         Assert.Equal(0, opts.MoeCpuLayers);
+        Assert.Equal(0u, opts.ArenaBudgetMb);
+        Assert.Equal(0u, opts.VramExpertBudgetMb);
+        Assert.True(opts.EnableAsyncPrefetch);
+        Assert.Null(opts.GmoeProfilePath);
     }
 
     [Fact]
@@ -122,7 +131,11 @@ public sealed unsafe class StrixNativeBridgeTests
             DrafterLongCtx = 16384,
             CacheDiskGb = 32,
             SteerThinkingOnly = true,
-            MoeCpuLayers = 6
+            MoeCpuLayers = 6,
+            ArenaBudgetMb = 4096u,
+            VramExpertBudgetMb = 2048u,
+            EnableAsyncPrefetch = false,
+            GmoeProfilePath = "/profiles/hot_δ.gmoe.profile"
         };
 
         byte[]? modelBytes = Qwen4StrixNativeModel.ToNullTerminatedUtf8(opts.ModelGgufPath);
@@ -134,6 +147,7 @@ public sealed unsafe class StrixNativeBridgeTests
         byte[]? dflash2Bytes = Qwen4StrixNativeModel.ToNullTerminatedUtf8(opts.DFlash2GgufPath);
         byte[]? cacheDiskBytes = Qwen4StrixNativeModel.ToNullTerminatedUtf8(opts.CacheDiskDir);
         byte[]? steerBytes = Qwen4StrixNativeModel.ToNullTerminatedUtf8(opts.SteerPath);
+        byte[]? gmoeProfileBytes = Qwen4StrixNativeModel.ToNullTerminatedUtf8(opts.GmoeProfilePath);
 
         fixed (byte* pModel = modelBytes)
         fixed (byte* pEngram = engramBytes)
@@ -144,6 +158,7 @@ public sealed unsafe class StrixNativeBridgeTests
         fixed (byte* pDflash2 = dflash2Bytes)
         fixed (byte* pCacheDisk = cacheDiskBytes)
         fixed (byte* pSteer = steerBytes)
+        fixed (byte* pGmoeProfile = gmoeProfileBytes)
         {
             Qwen4StrixNativeModel.NativeLoadParams native = default;
             Qwen4StrixNativeModel.PopulateNativeLoadParams(
@@ -157,9 +172,10 @@ public sealed unsafe class StrixNativeBridgeTests
                 pShader,
                 pDflash2,
                 pCacheDisk,
-                pSteer);
+                pSteer,
+                pGmoeProfile);
 
-            Assert.Equal((uint)168, native.StructSize);
+            Assert.Equal((uint)192, native.StructSize);
             Assert.Equal(1, native.DeviceOrdinal);
             Assert.Equal("/models/qwen4.gguf", Marshal.PtrToStringUTF8((IntPtr)native.ModelGgufPath));
             Assert.Equal("/models/dflash2_α.gguf", Marshal.PtrToStringUTF8((IntPtr)native.DFlash2GgufPath));
@@ -187,32 +203,42 @@ public sealed unsafe class StrixNativeBridgeTests
             Assert.Equal(32, native.CacheDiskGb);
             Assert.Equal(1, native.SteerThinkingOnly);
             Assert.Equal(6, native.MoeCpuLayers);
+            Assert.Equal(4096u, native.ArenaBudgetMb);
+            Assert.Equal(2048u, native.VramExpertBudgetMb);
+            Assert.Equal(0u, native.EnableAsyncPrefetch);
+            Assert.Equal(0u, native.ReservedTierFlags);
+            Assert.Equal("/profiles/hot_δ.gmoe.profile", Marshal.PtrToStringUTF8((IntPtr)native.GmoeProfilePath));
         }
 
-        // Default nullable booleans map to -1 (auto)
+        // Default nullable booleans map to -1 (auto) and ABI v3 defaults
         var autoOpts = new StrixLoadOptions { ModelGgufPath = "m.gguf" };
         Qwen4StrixNativeModel.NativeLoadParams autoNative = default;
         Qwen4StrixNativeModel.PopulateNativeLoadParams(autoOpts, ref autoNative, null, null, null, null, null, null, null, null, null);
         Assert.Equal(-1, autoNative.UseEngramDirect);
         Assert.Equal(-1, autoNative.UsePromptLookup);
         Assert.Equal(-1, autoNative.UseHybridRouter);
+        Assert.Equal(0u, autoNative.ArenaBudgetMb);
+        Assert.Equal(0u, autoNative.VramExpertBudgetMb);
+        Assert.Equal(1u, autoNative.EnableAsyncPrefetch);
+        Assert.Equal(0u, autoNative.ReservedTierFlags);
+        Assert.True(autoNative.GmoeProfilePath == null);
         Assert.Null(Qwen4StrixNativeModel.ToNullTerminatedUtf8(null));
     }
 
     [Fact]
     public void ValidateAbiVersion_ThrowsDiagnosticExceptionOnMismatch()
     {
-        Qwen4StrixNativeModel.ValidateAbiVersion(2, "0.1.0");
+        Qwen4StrixNativeModel.ValidateAbiVersion(3, "0.1.0");
 
-        var exV1 = Assert.Throws<InvalidOperationException>(() =>
-            Qwen4StrixNativeModel.ValidateAbiVersion(1, "0.1.0"));
-        Assert.Contains("ABI v2", exV1.Message);
-        Assert.Contains("ABI v1", exV1.Message);
-        Assert.Contains("0.1.0", exV1.Message);
+        var exV2 = Assert.Throws<InvalidOperationException>(() =>
+            Qwen4StrixNativeModel.ValidateAbiVersion(2, "0.1.0"));
+        Assert.Contains("ABI v3", exV2.Message);
+        Assert.Contains("ABI v2", exV2.Message);
+        Assert.Contains("0.1.0", exV2.Message);
 
         var exNullVer = Assert.Throws<InvalidOperationException>(() =>
             Qwen4StrixNativeModel.ValidateAbiVersion(99, null));
-        Assert.Contains("ABI v2", exNullVer.Message);
+        Assert.Contains("ABI v3", exNullVer.Message);
         Assert.Contains("ABI v99", exNullVer.Message);
         Assert.Contains("unknown", exNullVer.Message);
     }

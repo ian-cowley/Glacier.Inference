@@ -152,6 +152,14 @@ public sealed unsafe class LayerWeights
     public GgufType FfnGateUpExpsType { get; init; }
     public float* FfnDownExpsScaleWeight { get; init; }
     public float* LayerOutputScaleWeight { get; init; }
+    public int SharedKvSourceLayerIndex { get; init; } = -1;
+
+    // Gemma 4 Direct Per-Layer Embedding (PLE) fields
+    public byte* PleInpGateWeight { get; init; }
+    public GgufType PleInpGateType { get; init; }
+    public byte* PleProjWeight { get; init; }
+    public GgufType PleProjType { get; init; }
+    public float* PlePostNormWeight { get; init; }
 
     // Qwen3.8-Flash-Next (qwen4exp): Gated Multi-Stream Hyper-Connections
     public bool HasHyperConnections { get; init; }
@@ -280,6 +288,14 @@ public sealed unsafe class ModelWeights : IDisposable
     public int IndexerKeyLength => Gguf.IndexerKeyLength;
     public int IndexerTopK => Gguf.IndexerTopK;
     public PleHashConfig? PleHashConfig { get; }
+    public int EmbeddingLengthPerLayerInput { get; }
+    public int SharedKvLayers { get; }
+    public byte* PerLayerModelProjWeight { get; }
+    public GgufType PerLayerModelProjType { get; }
+    public float* PerLayerProjNormWeight { get; }
+    public byte* PerLayerTokenEmbdWeight { get; }
+    public GgufType PerLayerTokenEmbdType { get; }
+    public bool HasDirectPle => EmbeddingLengthPerLayerInput > 0 && PerLayerModelProjWeight != null;
     public PrismHadamardConfig? PrismHadamard { get; }
     public int EmbeddedMtpBlockIndex { get; } = -1;
 
@@ -366,7 +382,46 @@ public sealed unsafe class ModelWeights : IDisposable
             if (nLo > 0) HyperConnectionLowRank = nLo;
         }
 
-        if (gguf.PleLayers is { Length: > 0 } || gguf.Tensors.ContainsKey("per_layer_token_embd.weight"))
+        int pleDim = (int)gguf.GetMetadataUInt32($"{gguf.Architecture}.embedding_length_per_layer_input",
+            gguf.GetMetadataUInt32("embedding_length_per_layer_input", 0));
+        SharedKvLayers = (int)gguf.GetMetadataUInt32($"{gguf.Architecture}.attention.shared_kv_layers",
+            gguf.GetMetadataUInt32("attention.shared_kv_layers", 0));
+
+        bool isDirectPle = ArchitectureFamily == UniversalArchitecture.Gemma4 && gguf.PleLayers is not { Length: > 0 };
+        if (isDirectPle)
+        {
+            if (gguf.TryGetTensor("per_layer_model_proj.weight", out var plModelProj) && plModelProj != null)
+            {
+                PerLayerModelProjWeight = gguf.GetTensorPointer(plModelProj);
+                PerLayerModelProjType = plModelProj.Type;
+                if (pleDim <= 0 && blockCount > 0 && plModelProj.Dimensions.Length >= 2)
+                {
+                    int totalOut = (int)plModelProj.Dimensions[1];
+                    if (totalOut % blockCount == 0)
+                        pleDim = totalOut / blockCount;
+                }
+            }
+            if (gguf.TryGetTensor("per_layer_proj_norm.weight", out var plProjNorm) && plProjNorm != null)
+            {
+                PerLayerProjNormWeight = LoadFloat32Pointer(plProjNorm);
+                if (pleDim <= 0 && plProjNorm.Dimensions.Length >= 1)
+                {
+                    pleDim = (int)plProjNorm.Dimensions[0];
+                }
+            }
+            if (gguf.TryGetTensor("per_layer_token_embd.weight", out var plTokEmbd) && plTokEmbd != null)
+            {
+                PerLayerTokenEmbdWeight = gguf.GetTensorPointer(plTokEmbd);
+                PerLayerTokenEmbdType = plTokEmbd.Type;
+                if (pleDim <= 0 && blockCount > 0 && plTokEmbd.Dimensions.Length >= 1)
+                {
+                    int totalPle = (int)plTokEmbd.Dimensions[0];
+                    if (totalPle % blockCount == 0)
+                        pleDim = totalPle / blockCount;
+                }
+            }
+        }
+        else if (gguf.PleLayers is { Length: > 0 } || gguf.Tensors.ContainsKey("per_layer_token_embd.weight"))
         {
             PleHashConfig = new PleHashConfig
             {
@@ -381,6 +436,7 @@ public sealed unsafe class ModelWeights : IDisposable
                 HeadVocabSizes = gguf.PleHeadVocabSizes ?? PleHashConfig.DefaultHeadVocabSizes
             };
         }
+        EmbeddingLengthPerLayerInput = pleDim;
 
         // Precomputed RoPE frequencies (Meta LLaMA 3.1)
         if (gguf.TryGetTensor("rope_freqs.weight", out var ropeFreqs) && ropeFreqs != null)
@@ -946,55 +1002,80 @@ public sealed unsafe class ModelWeights : IDisposable
             // Gemma 4 specific norms and scales
             if (gguf.TryGetTensor($"blk.{l}.ffn_gate_inp.scale", out var ffnGateInpScale) && ffnGateInpScale != null)
             {
-                gateInpScale = (float*)gguf.GetTensorPointer(ffnGateInpScale);
+                gateInpScale = LoadFloat32Pointer(ffnGateInpScale);
             }
             if (gguf.TryGetTensor($"blk.{l}.ffn_down_exps.scale", out var ffnDownExpsScale) && ffnDownExpsScale != null)
             {
-                downExpsScale = (float*)gguf.GetTensorPointer(ffnDownExpsScale);
+                downExpsScale = LoadFloat32Pointer(ffnDownExpsScale);
             }
             if (gguf.TryGetTensor($"blk.{l}.layer_output_scale.weight", out var lOutScale) && lOutScale != null)
             {
-                layerOutScale = (float*)gguf.GetTensorPointer(lOutScale);
+                layerOutScale = LoadFloat32Pointer(lOutScale);
             }
             if (gguf.TryGetTensor($"blk.{l}.post_attention_norm.weight", out var apn) && apn != null)
             {
-                attnPostNormWeight = (float*)gguf.GetTensorPointer(apn);
+                attnPostNormWeight = LoadFloat32Pointer(apn);
             }
             else if (gguf.TryGetTensor($"blk.{l}.attn_post_norm.weight", out apn) && apn != null)
             {
-                attnPostNormWeight = (float*)gguf.GetTensorPointer(apn);
+                attnPostNormWeight = LoadFloat32Pointer(apn);
             }
             if (gguf.TryGetTensor($"blk.{l}.post_ffw_norm.weight", out var fpn) && fpn != null)
             {
-                ffnPostNormWeight = (float*)gguf.GetTensorPointer(fpn);
+                ffnPostNormWeight = LoadFloat32Pointer(fpn);
             }
             else if (gguf.TryGetTensor($"blk.{l}.ffn_post_norm.weight", out fpn) && fpn != null)
             {
-                ffnPostNormWeight = (float*)gguf.GetTensorPointer(fpn);
+                ffnPostNormWeight = LoadFloat32Pointer(fpn);
             }
             if (gguf.TryGetTensor($"blk.{l}.post_ffw_norm_1.weight", out var fpn1) && fpn1 != null)
             {
-                ffnPostNorm1Weight = (float*)gguf.GetTensorPointer(fpn1);
+                ffnPostNorm1Weight = LoadFloat32Pointer(fpn1);
             }
             else if (gguf.TryGetTensor($"blk.{l}.ffn_post_norm_1.weight", out fpn1) && fpn1 != null)
             {
-                ffnPostNorm1Weight = (float*)gguf.GetTensorPointer(fpn1);
+                ffnPostNorm1Weight = LoadFloat32Pointer(fpn1);
             }
             if (gguf.TryGetTensor($"blk.{l}.pre_ffw_norm_2.weight", out var fpn2pre) && fpn2pre != null)
             {
-                ffnPreNorm2Weight = (float*)gguf.GetTensorPointer(fpn2pre);
+                ffnPreNorm2Weight = LoadFloat32Pointer(fpn2pre);
             }
             else if (gguf.TryGetTensor($"blk.{l}.ffn_pre_norm_2.weight", out fpn2pre) && fpn2pre != null)
             {
-                ffnPreNorm2Weight = (float*)gguf.GetTensorPointer(fpn2pre);
+                ffnPreNorm2Weight = LoadFloat32Pointer(fpn2pre);
             }
             if (gguf.TryGetTensor($"blk.{l}.post_ffw_norm_2.weight", out var fpn2post) && fpn2post != null)
             {
-                ffnPostNorm2Weight = (float*)gguf.GetTensorPointer(fpn2post);
+                ffnPostNorm2Weight = LoadFloat32Pointer(fpn2post);
             }
             else if (gguf.TryGetTensor($"blk.{l}.ffn_post_norm_2.weight", out fpn2post) && fpn2post != null)
             {
-                ffnPostNorm2Weight = (float*)gguf.GetTensorPointer(fpn2post);
+                ffnPostNorm2Weight = LoadFloat32Pointer(fpn2post);
+            }
+
+            // Gemma 4 Direct Per-Layer Embedding (PLE) per-layer tensors
+            byte* pleInpGateWeight = null;
+            GgufType pleInpGateType = GgufType.F32;
+            byte* pleProjWeight = null;
+            GgufType pleProjType = GgufType.F32;
+            float* plePostNormWeight = null;
+            if (gguf.TryGetTensor($"blk.{l}.inp_gate.weight", out var pigT) && pigT != null)
+            {
+                pleInpGateWeight = gguf.GetTensorPointer(pigT);
+                pleInpGateType = pigT.Type;
+            }
+            if (gguf.TryGetTensor($"blk.{l}.proj.weight", out var ppT) && ppT != null)
+            {
+                pleProjWeight = gguf.GetTensorPointer(ppT);
+                pleProjType = ppT.Type;
+            }
+            if (gguf.TryGetTensor($"blk.{l}.post_norm.weight", out var ppnT) && ppnT != null)
+            {
+                plePostNormWeight = LoadFloat32Pointer(ppnT);
+            }
+            else if (gguf.TryGetTensor($"blk.{l}.per_layer_post_norm.weight", out ppnT) && ppnT != null)
+            {
+                plePostNormWeight = LoadFloat32Pointer(ppnT);
             }
 
             bool isSwa = true;
@@ -1034,22 +1115,43 @@ public sealed unsafe class ModelWeights : IDisposable
             if ((gguf.TryGetTensor($"blk.{l}.indexer_w.weight", out var iwT) || gguf.TryGetTensor($"blk.{l}.attn_idx_w.weight", out iwT)) && iwT != null)
             { idxWWeight = gguf.GetTensorPointer(iwT); idxWType = iwT.Type; }
 
+            int sharedKvSourceLayerIndex = -1;
+            if (kWeight == null && vWeight == null && qkvWeight == null)
+            {
+                for (int src = l - 1; src >= 0; src--)
+                {
+                    if (Layers[src].KWeight != null && Layers[src].IsSwa == isSwa)
+                    {
+                        sharedKvSourceLayerIndex = src;
+                        break;
+                    }
+                }
+            }
+
             int headsKv = HeadCountKv;
             if (gguf.HeadCountKvPattern != null && l < gguf.HeadCountKvPattern.Length)
             {
                 headsKv = gguf.HeadCountKvPattern[l];
+            }
+            else if (sharedKvSourceLayerIndex >= 0)
+            {
+                headsKv = Layers[sharedKvSourceLayerIndex].HeadsKv;
             }
             else if (gguf.Architecture.StartsWith("gemma", StringComparison.OrdinalIgnoreCase) && HeadCountKv == 0)
             {
                 headsKv = isSwa ? 8 : 2;
             }
 
-            int layerHeadDim = HeadDim;
+            int layerHeadDim = (isSwa && KeyLengthSwa > 0) ? KeyLengthSwa : HeadDim;
             if (qNorm != null && qNorm.Dimensions.Length > 0)
             {
                 layerHeadDim = (int)qNorm.Dimensions[0];
             }
-            else if (gguf.Architecture.StartsWith("gemma", StringComparison.OrdinalIgnoreCase) && HeadDim == 0)
+            else if (sharedKvSourceLayerIndex >= 0 && layerHeadDim == 0)
+            {
+                layerHeadDim = Layers[sharedKvSourceLayerIndex].HeadDim;
+            }
+            else if (gguf.Architecture.StartsWith("gemma", StringComparison.OrdinalIgnoreCase) && layerHeadDim == 0)
             {
                 layerHeadDim = isSwa ? 256 : 512;
             }
@@ -1232,6 +1334,12 @@ public sealed unsafe class ModelWeights : IDisposable
                 FfnGateUpExpsType = gateUpExpsType,
                 FfnDownExpsScaleWeight = downExpsScale,
                 LayerOutputScaleWeight = layerOutScale,
+                SharedKvSourceLayerIndex = sharedKvSourceLayerIndex,
+                PleInpGateWeight = pleInpGateWeight,
+                PleInpGateType = pleInpGateType,
+                PleProjWeight = pleProjWeight,
+                PleProjType = pleProjType,
+                PlePostNormWeight = plePostNormWeight,
                 HasHyperConnections = hcAttnDownWeight != null && hcFfnDownWeight != null,
                 HcAttnNormWeight = hcAttnNormWeight,
                 HcAttnDownWeight = hcAttnDownWeight,

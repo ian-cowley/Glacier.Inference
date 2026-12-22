@@ -258,6 +258,8 @@ public sealed unsafe class Gemma4Model : CpuModelBase
     private readonly float _finalLogitSoftcapping;
     private readonly float _attnLogitSoftcapping;
     private readonly float _embeddingScale;
+    private readonly int _pleDim;
+    private readonly int _totalPleDim;
 
     // Attention scratch buffers
     private float* _attnIn;
@@ -299,6 +301,17 @@ public sealed unsafe class Gemma4Model : CpuModelBase
     private float* _outNorm;
     private float* _outNormSums;
 
+    // Direct Per-Layer Embedding (PLE) scratch buffers
+    private float* _x0;
+    private float* _x0Sums;
+    private float* _xSums;
+    private float* _projPleAll;
+    private float* _tokPleAll;
+    private float* _pleLayer;
+    private float* _pleGate;
+    private float* _pleGateSums;
+    private float* _pleOut;
+
     public Gemma4KvCache GemmaCache => _gemmaKvCache;
 
     public Gemma4Model(
@@ -319,34 +332,45 @@ public sealed unsafe class Gemma4Model : CpuModelBase
         _finalLogitSoftcapping = weights.FinalLogitSoftcapping;
         _attnLogitSoftcapping = weights.AttnLogitSoftcapping;
         _embeddingScale = MathF.Sqrt(_dim);
+        _pleDim = weights.HasDirectPle ? weights.EmbeddingLengthPerLayerInput : 0;
+        _totalPleDim = _pleDim > 0 ? weights.BlockCount * _pleDim : 0;
 
         // Preallocate unmanaged attention buffers
-        int maxQDim = 16 * 512; // 8192
-        int maxKvDim = 8 * 256; // 2048
+        int maxHeadDim = 0;
+        int maxHeadsKv = 0;
+        for (int l = 0; l < weights.BlockCount; l++)
+        {
+            if (weights.Layers[l].HeadDim > maxHeadDim) maxHeadDim = weights.Layers[l].HeadDim;
+            if (weights.Layers[l].HeadsKv > maxHeadsKv) maxHeadsKv = weights.Layers[l].HeadsKv;
+        }
+        int maxQDim = Math.Max(16 * 512, _nHeads * Math.Max(1, maxHeadDim));
+        int maxKvDim = Math.Max(8 * 256, Math.Max(1, maxHeadsKv) * Math.Max(1, maxHeadDim));
+        int dimBlockCount = (_dim + 31) / 32;
+        int sharedBufDim = Math.Max(1, _sharedFfnDim);
 
         _attnIn = (float*)NativeMemory.AllocZeroed((nuint)(_dim * sizeof(float)));
-        _attnNormSums = (float*)NativeMemory.AllocZeroed((nuint)((_dim / 32) * sizeof(float)));
+        _attnNormSums = (float*)NativeMemory.AllocZeroed((nuint)(dimBlockCount * sizeof(float)));
         _q = (float*)NativeMemory.AllocZeroed((nuint)(maxQDim * sizeof(float)));
         _k = (float*)NativeMemory.AllocZeroed((nuint)(maxKvDim * sizeof(float)));
         _v = (float*)NativeMemory.AllocZeroed((nuint)(maxKvDim * sizeof(float)));
         _attnOut = (float*)NativeMemory.AllocZeroed((nuint)(maxQDim * sizeof(float)));
-        _attnOutSums = (float*)NativeMemory.AllocZeroed((nuint)((maxQDim / 32) * sizeof(float)));
+        _attnOutSums = (float*)NativeMemory.AllocZeroed((nuint)(((maxQDim + 31) / 32) * sizeof(float)));
         _attnProjOut = (float*)NativeMemory.AllocZeroed((nuint)(_dim * sizeof(float)));
         _attnOutResidual = (float*)NativeMemory.AllocZeroed((nuint)(_dim * sizeof(float)));
         _headScores = (float*)NativeMemory.AllocZeroed((nuint)(maxSeqLen * sizeof(float)));
 
         // Preallocate unmanaged shared MLP buffers
         _mlpNorm = (float*)NativeMemory.AllocZeroed((nuint)(_dim * sizeof(float)));
-        _mlpNormSums = (float*)NativeMemory.AllocZeroed((nuint)((_dim / 32) * sizeof(float)));
-        _sharedGate = (float*)NativeMemory.AllocZeroed((nuint)(_sharedFfnDim * sizeof(float)));
-        _sharedUp = (float*)NativeMemory.AllocZeroed((nuint)(_sharedFfnDim * sizeof(float)));
-        _mlpAct = (float*)NativeMemory.AllocZeroed((nuint)(_sharedFfnDim * sizeof(float)));
-        _mlpActSums = (float*)NativeMemory.AllocZeroed((nuint)(((_sharedFfnDim + 31) / 32) * sizeof(float)));
+        _mlpNormSums = (float*)NativeMemory.AllocZeroed((nuint)(dimBlockCount * sizeof(float)));
+        _sharedGate = (float*)NativeMemory.AllocZeroed((nuint)(sharedBufDim * sizeof(float)));
+        _sharedUp = (float*)NativeMemory.AllocZeroed((nuint)(sharedBufDim * sizeof(float)));
+        _mlpAct = (float*)NativeMemory.AllocZeroed((nuint)(sharedBufDim * sizeof(float)));
+        _mlpActSums = (float*)NativeMemory.AllocZeroed((nuint)(((sharedBufDim + 31) / 32) * sizeof(float)));
         _mlpOut = (float*)NativeMemory.AllocZeroed((nuint)(_dim * sizeof(float)));
 
         // Preallocate unmanaged MoE buffers (sized for multithreaded concurrent expert execution)
         _moeNorm = (float*)NativeMemory.AllocZeroed((nuint)(_dim * sizeof(float)));
-        _moeNormSums = (float*)NativeMemory.AllocZeroed((nuint)((_dim / 32) * sizeof(float)));
+        _moeNormSums = (float*)NativeMemory.AllocZeroed((nuint)(dimBlockCount * sizeof(float)));
         _routerIn = (float*)NativeMemory.AllocZeroed((nuint)(_dim * sizeof(float)));
         _routerLogits = (float*)NativeMemory.AllocZeroed((nuint)(_expertCount * sizeof(float)));
         _expertScratchFused = (float*)NativeMemory.AllocZeroed((nuint)(_maxTopK * 2 * _expertFfnDim * sizeof(float)));
@@ -360,19 +384,38 @@ public sealed unsafe class Gemma4Model : CpuModelBase
 
         // Output buffers
         _outNorm = (float*)NativeMemory.AllocZeroed((nuint)(_dim * sizeof(float)));
-        _outNormSums = (float*)NativeMemory.AllocZeroed((nuint)((_dim / 32) * sizeof(float)));
+        _outNormSums = (float*)NativeMemory.AllocZeroed((nuint)(dimBlockCount * sizeof(float)));
+
+        if (_pleDim > 0)
+        {
+            int pleBlockCount = (_pleDim + 31) / 32;
+            _x0 = (float*)NativeMemory.AllocZeroed((nuint)(_dim * sizeof(float)));
+            _x0Sums = (float*)NativeMemory.AllocZeroed((nuint)(dimBlockCount * sizeof(float)));
+            _xSums = (float*)NativeMemory.AllocZeroed((nuint)(dimBlockCount * sizeof(float)));
+            _projPleAll = (float*)NativeMemory.AllocZeroed((nuint)(_totalPleDim * sizeof(float)));
+            if (weights.PerLayerTokenEmbdWeight != null)
+            {
+                _tokPleAll = (float*)NativeMemory.AllocZeroed((nuint)(_totalPleDim * sizeof(float)));
+            }
+            _pleLayer = (float*)NativeMemory.AllocZeroed((nuint)(_pleDim * sizeof(float)));
+            _pleGate = (float*)NativeMemory.AllocZeroed((nuint)(_pleDim * sizeof(float)));
+            _pleGateSums = (float*)NativeMemory.AllocZeroed((nuint)(pleBlockCount * sizeof(float)));
+            _pleOut = (float*)NativeMemory.AllocZeroed((nuint)(_dim * sizeof(float)));
+        }
 
         // Dedicated Gemma4 KV cache
         int[] headDimsPattern = new int[weights.BlockCount];
+        int[] headsKvPattern = new int[weights.BlockCount];
         for (int l = 0; l < weights.BlockCount; l++)
         {
             headDimsPattern[l] = weights.Layers[l].HeadDim;
+            headsKvPattern[l] = weights.Layers[l].HeadsKv;
         }
         _gemmaKvCache = new Gemma4KvCache(
             weights.BlockCount,
             maxSeqLen,
             weights.SlidingWindowPattern,
-            weights.HeadCountKvPattern,
+            weights.HeadCountKvPattern ?? headsKvPattern,
             weights.HeadDim,
             kvPrecision,
             headDimsPattern);
@@ -432,6 +475,38 @@ public sealed unsafe class Gemma4Model : CpuModelBase
         int* selectedIndices = stackalloc int[maxTopK];
         float* selectedWeights = stackalloc float[maxTopK];
 
+        // Compute Direct Per-Layer Embedding (PLE) inputs once from x0
+        if (_pleDim > 0 && _weights.PerLayerModelProjWeight != null)
+        {
+            Buffer.MemoryCopy(_x, _x0, (ulong)(_dim * sizeof(float)), (ulong)(_dim * sizeof(float)));
+            QuantKernels.ComputeBlockSums32(_x0, _x0Sums, _dim);
+            QuantKernels.MatVecMul(_weights.PerLayerModelProjType, _weights.PerLayerModelProjWeight, _x0, _projPleAll, _dim, _totalPleDim, _x0Sums);
+
+            float invSqrtDModel = 1.0f / _embeddingScale;
+            for (int l = 0; l < _weights.BlockCount; l++)
+            {
+                float* slice = _projPleAll + (long)l * _pleDim;
+                for (int p = 0; p < _pleDim; p++)
+                {
+                    slice[p] *= invSqrtDModel;
+                }
+                if (_weights.PerLayerProjNormWeight != null)
+                {
+                    QuantKernels.RMSNorm(slice, _weights.PerLayerProjNormWeight, slice, _pleDim, _weights.RmsNormEps);
+                }
+            }
+
+            if (_tokPleAll != null && _weights.PerLayerTokenEmbdWeight != null)
+            {
+                QuantKernels.ExtractEmbedding(_weights.PerLayerTokenEmbdType, _weights.PerLayerTokenEmbdWeight, token, _tokPleAll, _totalPleDim);
+                float sqrtPle = MathF.Sqrt(_pleDim);
+                for (int p = 0; p < _totalPleDim; p++)
+                {
+                    _tokPleAll[p] *= sqrtPle;
+                }
+            }
+        }
+
         // 2. Transformer layers execution
         for (int l = 0; l < LayerCount; l++)
         {
@@ -446,7 +521,10 @@ public sealed unsafe class Gemma4Model : CpuModelBase
             ForwardGemma4Attention(l, modelLayer, pos);
 
             // Post-attention norm and residual connection
-            QuantKernels.RMSNorm(_attnProjOut, layer.AttnPostNormWeight, _attnProjOut, _dim, _weights.RmsNormEps);
+            if (layer.AttnPostNormWeight != null)
+            {
+                QuantKernels.RMSNorm(_attnProjOut, layer.AttnPostNormWeight, _attnProjOut, _dim, _weights.RmsNormEps);
+            }
             for (int i = 0; i < _dim; i++)
             {
                 _attnOutResidual[i] = _x[i] + _attnProjOut[i];
@@ -456,10 +534,46 @@ public sealed unsafe class Gemma4Model : CpuModelBase
             ForwardGemma4DualFfn(modelLayer, selectedIndices, selectedWeights);
 
             // Post-FFN norm and residual connection
-            QuantKernels.RMSNorm(_combinedFfn, layer.FfnPostNormWeight, _combinedFfn, _dim, _weights.RmsNormEps);
+            if (layer.FfnPostNormWeight != null)
+            {
+                QuantKernels.RMSNorm(_combinedFfn, layer.FfnPostNormWeight, _combinedFfn, _dim, _weights.RmsNormEps);
+            }
             for (int i = 0; i < _dim; i++)
             {
                 _x[i] = _attnOutResidual[i] + _combinedFfn[i];
+            }
+
+            // Direct Per-Layer Embedding (PLE) residual injection
+            if (_pleDim > 0 && layer.PleInpGateWeight != null && layer.PleProjWeight != null)
+            {
+                float* projSlice = _projPleAll + (long)modelLayer * _pleDim;
+                if (_tokPleAll != null)
+                {
+                    float* tokSlice = _tokPleAll + (long)modelLayer * _pleDim;
+                    const float invSqrt2 = 0.7071067811865475f;
+                    for (int p = 0; p < _pleDim; p++)
+                    {
+                        _pleLayer[p] = (tokSlice[p] + projSlice[p]) * invSqrt2;
+                    }
+                }
+                else
+                {
+                    Buffer.MemoryCopy(projSlice, _pleLayer, (ulong)(_pleDim * sizeof(float)), (ulong)(_pleDim * sizeof(float)));
+                }
+
+                QuantKernels.ComputeBlockSums32(_x, _xSums, _dim);
+                QuantKernels.MatVecMul(layer.PleInpGateType, layer.PleInpGateWeight, _x, _pleGate, _dim, _pleDim, _xSums);
+                QuantKernels.GeluGLU(_pleGate, _pleLayer, _pleGate, _pleDim);
+                QuantKernels.ComputeBlockSums32(_pleGate, _pleGateSums, _pleDim);
+                QuantKernels.MatVecMul(layer.PleProjType, layer.PleProjWeight, _pleGate, _pleOut, _pleDim, _dim, _pleGateSums);
+                if (layer.PlePostNormWeight != null)
+                {
+                    QuantKernels.RMSNorm(_pleOut, layer.PlePostNormWeight, _pleOut, _dim, _weights.RmsNormEps);
+                }
+                for (int i = 0; i < _dim; i++)
+                {
+                    _x[i] += _pleOut[i];
+                }
             }
 
             // Layer output scalar
@@ -546,44 +660,60 @@ public sealed unsafe class Gemma4Model : CpuModelBase
         float* ropeFreqs = !isSwa ? _weights.RopeFreqsWeight : null;
         QuantKernels.RoPE(_q, null, nHeads, 0, headDim, pos, freqBase, ropeFreqs: ropeFreqs);
 
-        // 2. K & V projections
-        QuantKernels.MatVecMul(layer.KType, layer.KWeight, _attnIn, _k, _dim, totalKvDim, _attnNormSums);
+        // 2. K & V projections (unless cross-layer KV sharing omits K & V)
+        bool isSharedKv = layer.KWeight == null && layer.VWeight == null;
+        int kvCacheLayer = modelLayer;
+        int kvHeadsForCache = headsKv;
 
-        if (layer.VWeight != null)
+        if (!isSharedKv)
         {
-            QuantKernels.MatVecMul(layer.VType, layer.VWeight, _attnIn, _v, _dim, totalKvDim, _attnNormSums);
+            QuantKernels.MatVecMul(layer.KType, layer.KWeight, _attnIn, _k, _dim, totalKvDim, _attnNormSums);
+
+            if (layer.VWeight != null)
+            {
+                QuantKernels.MatVecMul(layer.VType, layer.VWeight, _attnIn, _v, _dim, totalKvDim, _attnNormSums);
+            }
+            else
+            {
+                // Intra-layer K=V: reuse un-normalized K projection as V
+                Buffer.MemoryCopy(_k, _v, (ulong)(totalKvDim * sizeof(float)), (ulong)(totalKvDim * sizeof(float)));
+            }
+
+            // K-norm per KV head
+            for (int h = 0; h < headsKv; h++)
+            {
+                QuantKernels.RMSNorm(_k + h * headDim, layer.AttnKNormWeight, _k + h * headDim, headDim, _weights.RmsNormEps);
+            }
+
+            // V-norm per KV head (unweighted RMSNorm)
+            for (int h = 0; h < headsKv; h++)
+            {
+                QuantKernels.RMSNorm(_v + h * headDim, null, _v + h * headDim, headDim, _weights.RmsNormEps);
+            }
+
+            // K RoPE
+            QuantKernels.RoPE(null, _k, 0, headsKv, headDim, pos, freqBase, ropeFreqs: ropeFreqs);
+
+            // 3. Write K and V to Gemma4 KV Cache
+            for (int hKv = 0; hKv < headsKv; hKv++)
+            {
+                _gemmaKvCache.StoreHead(modelLayer, hKv, pos, _k + hKv * headDim, _v + hKv * headDim);
+            }
         }
         else
         {
-            // Dense layers reuse un-normalized K projection as V
-            Buffer.MemoryCopy(_k, _v, (ulong)(totalKvDim * sizeof(float)), (ulong)(totalKvDim * sizeof(float)));
-        }
-
-        // K-norm per KV head
-        for (int h = 0; h < headsKv; h++)
-        {
-            QuantKernels.RMSNorm(_k + h * headDim, layer.AttnKNormWeight, _k + h * headDim, headDim, _weights.RmsNormEps);
-        }
-
-        // V-norm per KV head (unweighted RMSNorm)
-        for (int h = 0; h < headsKv; h++)
-        {
-            QuantKernels.RMSNorm(_v + h * headDim, null, _v + h * headDim, headDim, _weights.RmsNormEps);
-        }
-
-        // K RoPE
-        QuantKernels.RoPE(null, _k, 0, headsKv, headDim, pos, freqBase, ropeFreqs: ropeFreqs);
-
-        // 3. Write K and V to Gemma4 KV Cache
-        for (int hKv = 0; hKv < headsKv; hKv++)
-        {
-            _gemmaKvCache.StoreHead(modelLayer, hKv, pos, _k + hKv * headDim, _v + hKv * headDim);
+            if (layer.SharedKvSourceLayerIndex < 0)
+            {
+                throw new InvalidOperationException($"Gemma 4 layer {modelLayer} has shared KV (no K/V weights) without a valid prior source layer.");
+            }
+            kvCacheLayer = layer.SharedKvSourceLayerIndex;
+            kvHeadsForCache = _weights.Layers[kvCacheLayer].HeadsKv;
         }
 
         // 4. Attention Context Calculation
         int windowStart = isSwa ? Math.Max(0, pos - _slidingWindow + 1) : 0;
         int seqLen = pos - windowStart + 1;
-        int groupRatio = nHeads / headsKv;
+        int groupRatio = nHeads / kvHeadsForCache;
 
         new Span<float>(_attnOut, totalQDim).Clear();
 
@@ -597,7 +727,7 @@ public sealed unsafe class Gemma4Model : CpuModelBase
             float attnScale = 1.0f;
             for (int p = windowStart; p <= pos; p++)
             {
-                float score = _gemmaKvCache.DotKey(modelLayer, kvHead, p, qHead) * attnScale;
+                float score = _gemmaKvCache.DotKey(kvCacheLayer, kvHead, p, qHead) * attnScale;
                 if (_attnLogitSoftcapping > 0f)
                 {
                     score = _attnLogitSoftcapping * MathF.Tanh(score / _attnLogitSoftcapping);
@@ -613,7 +743,7 @@ public sealed unsafe class Gemma4Model : CpuModelBase
             {
                 float prob = _headScores[p - windowStart];
                 if (prob == 0.0f) continue;
-                _gemmaKvCache.AccumulateValue(modelLayer, kvHead, p, prob, attnOutHead);
+                _gemmaKvCache.AccumulateValue(kvCacheLayer, kvHead, p, prob, attnOutHead);
             }
         }
 
@@ -630,24 +760,34 @@ public sealed unsafe class Gemma4Model : CpuModelBase
         // ---------------------------------------------------------------------
         // Part 1: Shared MLP (Dense GeLU SwiGLU)
         // ---------------------------------------------------------------------
-        QuantKernels.RMSNorm(_attnOutResidual, layer.FfnNormWeight, _mlpNorm, _dim, _weights.RmsNormEps);
-        QuantKernels.ComputeBlockSums32(_mlpNorm, _mlpNormSums, _dim);
+        if (layer.FfnGateWeight != null && layer.FfnUpWeight != null && layer.FfnDownWeight != null && _sharedFfnDim > 0)
+        {
+            QuantKernels.RMSNorm(_attnOutResidual, layer.FfnNormWeight, _mlpNorm, _dim, _weights.RmsNormEps);
+            QuantKernels.ComputeBlockSums32(_mlpNorm, _mlpNormSums, _dim);
 
-        QuantKernels.MatVecMul(layer.FfnGateType, layer.FfnGateWeight, _mlpNorm, _sharedGate, _dim, _sharedFfnDim, _mlpNormSums);
-        QuantKernels.MatVecMul(layer.FfnUpType, layer.FfnUpWeight, _mlpNorm, _sharedUp, _dim, _sharedFfnDim, _mlpNormSums);
+            QuantKernels.MatVecMul(layer.FfnGateType, layer.FfnGateWeight, _mlpNorm, _sharedGate, _dim, _sharedFfnDim, _mlpNormSums);
+            QuantKernels.MatVecMul(layer.FfnUpType, layer.FfnUpWeight, _mlpNorm, _sharedUp, _dim, _sharedFfnDim, _mlpNormSums);
 
-        QuantKernels.GeluGLU(_sharedGate, _sharedUp, _mlpAct, _sharedFfnDim);
-        QuantKernels.ComputeBlockSums32(_mlpAct, _mlpActSums, _sharedFfnDim);
+            QuantKernels.GeluGLU(_sharedGate, _sharedUp, _mlpAct, _sharedFfnDim);
+            QuantKernels.ComputeBlockSums32(_mlpAct, _mlpActSums, _sharedFfnDim);
 
-        QuantKernels.MatVecMul(layer.FfnDownType, layer.FfnDownWeight, _mlpAct, _mlpOut, _sharedFfnDim, _dim, _mlpActSums);
-        QuantKernels.RMSNorm(_mlpOut, layer.FfnPostNorm1Weight, _mlpOut, _dim, _weights.RmsNormEps);
+            QuantKernels.MatVecMul(layer.FfnDownType, layer.FfnDownWeight, _mlpAct, _mlpOut, _sharedFfnDim, _dim, _mlpActSums);
+            if (layer.FfnPostNorm1Weight != null)
+            {
+                QuantKernels.RMSNorm(_mlpOut, layer.FfnPostNorm1Weight, _mlpOut, _dim, _weights.RmsNormEps);
+            }
+        }
+        else
+        {
+            new Span<float>(_mlpOut, _dim).Clear();
+        }
 
         // ---------------------------------------------------------------------
         // Part 2: Sparse MoE (128 Experts, Top-8 routing)
         // ---------------------------------------------------------------------
         if (layer.FfnGateInpWeight != null && _expertCount > 0)
         {
-            QuantKernels.RMSNorm(_attnOutResidual, layer.FfnPreNorm2Weight, _moeNorm, _dim, _weights.RmsNormEps);
+            QuantKernels.RMSNorm(_attnOutResidual, layer.FfnPreNorm2Weight != null ? layer.FfnPreNorm2Weight : layer.FfnNormWeight, _moeNorm, _dim, _weights.RmsNormEps);
             QuantKernels.ComputeBlockSums32(_moeNorm, _moeNormSums, _dim);
 
             // Custom router input: RMSNorm(attn_out) / sqrt(dim) * ffn_gate_inp.scale
@@ -715,7 +855,10 @@ public sealed unsafe class Gemma4Model : CpuModelBase
                 }
             }
 
-            QuantKernels.RMSNorm(_moeOut, layer.FfnPostNorm2Weight, _moeOut, _dim, _weights.RmsNormEps);
+            if (layer.FfnPostNorm2Weight != null)
+            {
+                QuantKernels.RMSNorm(_moeOut, layer.FfnPostNorm2Weight, _moeOut, _dim, _weights.RmsNormEps);
+            }
 
             // ---------------------------------------------------------------------
             // Part 3: Combine Shared MLP + Sparse MoE
@@ -828,6 +971,16 @@ public sealed unsafe class Gemma4Model : CpuModelBase
             if (_combinedFfn != null) { NativeMemory.Free(_combinedFfn); _combinedFfn = null; }
             if (_outNorm != null) { NativeMemory.Free(_outNorm); _outNorm = null; }
             if (_outNormSums != null) { NativeMemory.Free(_outNormSums); _outNormSums = null; }
+
+            if (_x0 != null) { NativeMemory.Free(_x0); _x0 = null; }
+            if (_x0Sums != null) { NativeMemory.Free(_x0Sums); _x0Sums = null; }
+            if (_xSums != null) { NativeMemory.Free(_xSums); _xSums = null; }
+            if (_projPleAll != null) { NativeMemory.Free(_projPleAll); _projPleAll = null; }
+            if (_tokPleAll != null) { NativeMemory.Free(_tokPleAll); _tokPleAll = null; }
+            if (_pleLayer != null) { NativeMemory.Free(_pleLayer); _pleLayer = null; }
+            if (_pleGate != null) { NativeMemory.Free(_pleGate); _pleGate = null; }
+            if (_pleGateSums != null) { NativeMemory.Free(_pleGateSums); _pleGateSums = null; }
+            if (_pleOut != null) { NativeMemory.Free(_pleOut); _pleOut = null; }
 
             base.Dispose(disposing);
             _disposed = true;

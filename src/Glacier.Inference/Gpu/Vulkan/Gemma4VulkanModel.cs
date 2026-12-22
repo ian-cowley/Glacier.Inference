@@ -14,31 +14,34 @@ public sealed unsafe partial class Gemma4VulkanModel : VulkanRunnerBase, Engine.
 {
     private sealed class LayerBatchRef
     {
-        public int HeadDim, HeadsKv, QDim, KvDim;
+        public int HeadDim, HeadsKv, KvSourceHeadsKv, QDim, KvDim;
         public uint HasQkNorm, HasRopeFreqs, SlidingWindow, HasDownScale;
         public float FreqBase, LayerOutputScale;
-        public bool HasMoe, HasLayerOutputScale;
-        public bool NeedsQ8AttnIn, NeedsQ8AttnOut, NeedsQ8FfnIn, NeedsQ8FfnDown, NeedsQ8MoeUp, NeedsQ8MoeDown;
-        public required VulkanCompute.GBuf AttnNorm, FfnNorm, QNorm, KNorm, QW, KW, AttnOutW, GateW, UpW, DownW, KCache, VCache;
-        public VulkanCompute.GBuf? VW, AttnPostNorm, FfnPostNorm1, FfnPreNorm2, RouterScale, Router, GateUpE, GateE, UpE, DownE, DownScale, FfnPostNorm2, FfnPostNorm;
-        public GgufType QType, KType, VType, AttnOutType, GateType, UpType, DownType, GateUpExpsType, GateExpsType, UpExpsType, DownExpsType;
+        public bool IsSharedKv, HasMoe, HasLayerOutputScale, HasPle, HasSeparateQNorm, HasSeparateKNorm;
+        public bool NeedsQ8AttnIn, NeedsQ8AttnOut, NeedsQ8FfnIn, NeedsQ8FfnDown, NeedsQ8MoeUp, NeedsQ8MoeDown, NeedsQ8PleIn, NeedsQ8PleOut;
+        public required VulkanCompute.GBuf AttnNorm, FfnNorm, QNorm, KNorm, QW, AttnOutW, GateW, UpW, DownW, KCache, VCache;
+        public VulkanCompute.GBuf? KW, VW, AttnPostNorm, FfnPostNorm1, FfnPreNorm2, RouterScale, Router, GateUpE, GateE, UpE, DownE, DownScale, FfnPostNorm2, FfnPostNorm;
+        public VulkanCompute.GBuf? PleInpGateW, PleProjW, PlePostNorm;
+        public GgufType QType, KType, VType, AttnOutType, GateType, UpType, DownType, GateUpExpsType, GateExpsType, UpExpsType, DownExpsType, PleInpGateType, PleProjType;
         public uint GateUpSlice, GateSlice, UpSlice, DownSlice;
 
-        public IntPtr AttnNormSet, QSet, KSet, VSet, GqaPrepSet, GqaDecSet, AttnOutSet, AttnPostNormSet;
+        public IntPtr AttnNormSet, QSet, KSet, VSet, PreQNormSet, PreKNormSet, GqaPrepSet, GqaDecSet, AttnOutSet, AttnPostNormSet;
         public IntPtr FfnNormSet, GateSet, UpSet, DownSet, FfnPostNorm1Set;
         public IntPtr MoePreNorm2Set, RouterScaleSet, RouterSet, GateUpExpSet, GateExpSet, UpExpSet, DownExpSet, MoeCombSet, FfnPostNorm2Set, FfnPostNormSet;
+        public IntPtr PleInpGateSet, PleProjSet, PlePostNormSet;
     }
 
     private const int MaxVerifyBatch = 16;
     private static readonly Sampler s_greedyFallbackSampler = new(0);
 
     private readonly VulkanCompute.Kernel _pGeGlu, _pScale, _pGqaPrep, _pGqaDecode;
-    private readonly VulkanCompute.Kernel? _pMoeGeglu;
-    private readonly int _E, _nQ, _ffnDim, _maxHeadDim, _maxQDim, _maxKvDim, _nExp, _topK, _moeF;
+    private readonly VulkanCompute.Kernel? _pMoeGeglu, _pF32;
+    private readonly int _E, _nQ, _ffnDim, _maxHeadDim, _maxQDim, _maxKvDim, _nExp, _topK, _moeF, _pleDim, _totalPleDim;
     private readonly float _eps;
-    private readonly bool _hasAnyMoe, _hasAnyGateUpExps, _hasAnySplitExps, _canBatch;
+    private readonly bool _hasAnyMoe, _hasAnyGateUpExps, _hasAnySplitExps, _canBatch, _hasDirectPle, _hasTokenEmbdPle, _hasF32Ple;
+    private readonly GgufType _pleModelProjType, _tokEmbdPleKernelType;
     private readonly VulkanCompute.GBuf _dX, _dNorm, _dDummyNorm, _dRopeFreqs, _dEmbd, _dOutNorm, _dOutput;
-    private readonly VulkanCompute.GBuf? _dQ8Q, _dQ8D;
+    private readonly VulkanCompute.GBuf? _dQ8Q, _dQ8D, _dPleModelProj, _dPleProjNorm, _dPleTokEmbd, _dProjPleAll, _dTokPleAll, _dPleLayer, _dPleGate, _dPleOut;
     private readonly List<LayerBatchRef> _batchLayers = new();
     private readonly VulkanKvPrefixSlotCache? _prefixCache;
 
@@ -46,29 +49,45 @@ public sealed unsafe partial class Gemma4VulkanModel : VulkanRunnerBase, Engine.
     private int _batchMax;
     private VulkanCompute.Kernel? _pGqaPrepB, _pGqaDecodeB, _pF32Mm, _pTopkB, _pMoeGroup, _pMoeCombB;
     private VulkanCompute.GBuf? _dTokIds, _bX, _bNorm, _bQ, _bK, _bV, _bQOut, _bAttnOut, _bProj, _bGate, _bUp, _bMlpOut, _bQ8Q, _bQ8D, _bVerifyLogits;
+    private VulkanCompute.GBuf? _bProjPleAll, _bTokPleAll, _bPleLayer, _bPleGate, _bPleOut;
     private VulkanCompute.GBuf? _bMoeNorm, _bRouterIn, _bRouterLogits, _bIdx, _bTw, _bSortedPairs, _bSortedToks, _bGroupExpert, _bGroupStart, _bGroupCount, _bGroupMeta;
     private VulkanCompute.GBuf? _bMoeFused, _bMoeGate, _bMoeUp, _bMoeAct, _bMoeDown, _bMoeOut, _bMoeQ8Q, _bMoeQ8D;
     private IntPtr _bEmbedSet, _bEmbedScaleSet, _bCopyLastSet, _bAddProjSet, _bGegluSet, _bAddMoeSet, _bAddMlpSet, _bLayerScaleSet;
-    private IntPtr _bTopkSet, _bMoeGroupSet, _bMoeGegluSet, _bMoeSplitGegluSet, _bNormQ8Set, _bAttnQ8Set, _bGateQ8Set, _bMoeNormQ8Set, _bMoeActQ8Set;
+    private IntPtr _bPleModelProjSet, _bPleProjNormSet, _bPleTokEmbdSet, _bPleTokScaleSet, _bPleAddTokSet, _bPleCopySet, _bPleGegluSet, _bPleAddOutSet, _bPleProjNormInSet, _bPleGateQ8Set;
+    private IntPtr _bTopkSet, _bMoeGroupSet, _bMoeGegluSet, _bMoeSplitGegluSet, _bNormQ8Set, _bAttnQ8Set, _bGateQ8Set, _bMoeNormQ8Set, _bMoeActQ8Set, _bPleXQ8Set;
     private IntPtr _bVerifyOutNormSet, _bVerifyOutSet, _bVerifySoftcapSet;
     private uint[]? _tokUpload;
     private float[]? _hostVerifyLogits;
 
     public bool SupportsBatchVerification => _canBatch;
 
+    private static bool IsPleMatType(GgufType t, int k) =>
+        IsKernelType(t) || (t == GgufType.F32 && (k & 3) == 0);
+
+    private static bool IsPleEmbedType(GgufType t) =>
+        IsEmbedKernelType(t) || t == GgufType.F32;
+
     public static bool IsSupported(ModelWeights w, out string reason)
     {
         reason = "";
         if (w.ArchitectureFamily != UniversalArchitecture.Gemma4) { reason = "not a Gemma 4 model"; return false; }
-        string arch = w.Gguf.Architecture;
-        if (w.Gguf.GetMetadataUInt32($"{arch}.embedding_length_per_layer_input", 0) > 0)
+
+        if (w.HasDirectPle)
         {
-            reason = "per-layer inputs (PLE) are not yet supported on Gemma 4 Vulkan runner";
-            return false;
+            if (!IsPleMatType(w.PerLayerModelProjType, w.EmbeddingLength))
+            {
+                reason = $"tensor 'per_layer_model_proj.weight' uses unsupported weight type {w.PerLayerModelProjType} (K={w.EmbeddingLength})";
+                return false;
+            }
+            if (w.PerLayerTokenEmbdWeight != null && !IsPleEmbedType(w.PerLayerTokenEmbdType))
+            {
+                reason = $"tensor 'per_layer_token_embd.weight' uses unsupported weight type {w.PerLayerTokenEmbdType}";
+                return false;
+            }
         }
-        if (w.Gguf.GetMetadataUInt32($"{arch}.attention.shared_kv_layers", 0) > 0)
+        else if (w.EmbeddingLengthPerLayerInput > 0)
         {
-            reason = "shared KV layers are not yet supported on Gemma 4 Vulkan runner";
+            reason = "Gemma 4 model declares embedding_length_per_layer_input without per_layer_model_proj.weight";
             return false;
         }
 
@@ -77,7 +96,11 @@ public sealed unsafe partial class Gemma4VulkanModel : VulkanRunnerBase, Engine.
             var l = w.Layers[i];
             if (l.HeadDim > 512 || l.HeadDim <= 0) { reason = $"layer {i} unsupported head dim {l.HeadDim}"; return false; }
             if (l.HeadsKv <= 0 || w.HeadCount % l.HeadsKv != 0) { reason = $"layer {i} head count {w.HeadCount} not divisible by KV head count {l.HeadsKv}"; return false; }
-            if (l.KWeight == null) { reason = $"layer {i} has no K projection (shared KV unsupported)"; return false; }
+            if (l.KWeight == null)
+            {
+                if (l.VWeight != null) { reason = $"layer {i} omits K projection but defines V projection"; return false; }
+                if (l.SharedKvSourceLayerIndex < 0) { reason = $"layer {i} has shared KV without a prior matching source layer"; return false; }
+            }
 
             (string Name, bool Present, GgufType T)[] mats =
             {
@@ -91,6 +114,17 @@ public sealed unsafe partial class Gemma4VulkanModel : VulkanRunnerBase, Engine.
             };
             foreach (var (name, present, t) in mats)
                 if (present && !IsKernelType(t)) { reason = $"tensor '{name}' uses unsupported weight type {t}"; return false; }
+
+            if (w.HasDirectPle && l.PleInpGateWeight != null && !IsPleMatType(l.PleInpGateType, w.EmbeddingLength))
+            {
+                reason = $"layer {i} tensor 'inp_gate.weight' uses unsupported weight type {l.PleInpGateType} (K={w.EmbeddingLength})";
+                return false;
+            }
+            if (w.HasDirectPle && l.PleProjWeight != null && !IsPleMatType(l.PleProjType, w.EmbeddingLengthPerLayerInput))
+            {
+                reason = $"layer {i} tensor 'proj.weight' uses unsupported weight type {l.PleProjType} (K={w.EmbeddingLengthPerLayerInput})";
+                return false;
+            }
         }
         if (!IsEmbedKernelType(w.EmbdType)) { reason = $"token embedding uses unsupported weight type {w.EmbdType}"; return false; }
         if (!IsKernelType(w.OutType)) { reason = $"output head uses unsupported weight type {w.OutType}"; return false; }
@@ -106,16 +140,26 @@ public sealed unsafe partial class Gemma4VulkanModel : VulkanRunnerBase, Engine.
         try
         {
             bool hasAnyMoe = _w.IsMoe || _w.Layers.Any(l => l.FfnGateInpWeight != null);
+            bool hasDirectPle = _w.HasDirectPle;
+            int pleDim = hasDirectPle ? _w.EmbeddingLengthPerLayerInput : 0;
+            int totalPleDim = hasDirectPle ? _w.BlockCount * pleDim : 0;
+            bool hasF32Ple = hasDirectPle && (
+                _w.PerLayerModelProjType == GgufType.F32 ||
+                _w.Layers.Any(l => (l.PleInpGateWeight != null && l.PleInpGateType == GgufType.F32) || (l.PleProjWeight != null && l.PleProjType == GgufType.F32)));
+            bool needF32MatVec = hasAnyMoe || hasF32Ple;
+
             LoadBaseKernels(hasAnyMoe);
+            if (hasDirectPle)
+                _pCopyF32 ??= _vk.LoadEmbedded("copy_f32", 2, 12, writeBindingMask: 1u << 1);
             var pGeGlu = _vk.LoadEmbedded("elementwise_geglu", 3, 4, writeBindingMask: 1u << 2);
             var pScale = _vk.LoadEmbedded("gemma4_scale", 2, 12, writeBindingMask: 1u << 1);
             var pGqaPrep = _vk.LoadEmbedded("gemma4_gqa_prep", 9, 48, writeBindingMask: (1u << 6) | (1u << 7) | (1u << 8));
             var pGqaDecode = _vk.LoadEmbedded("gemma4_gqa_decode", 4, 32, writeBindingMask: 1u << 3);
 
-            VulkanCompute.Kernel? pF32 = null, pTopk = null, pMoeGeglu = null, pMoeGateUpGegluQ0 = null, pMoeComb = null;
+            VulkanCompute.Kernel? pF32 = needF32MatVec ? _vk.LoadEmbedded("f32_matvec", 3, 8, writeBindingMask: 1u << 2) : null;
+            VulkanCompute.Kernel? pTopk = null, pMoeGeglu = null, pMoeGateUpGegluQ0 = null, pMoeComb = null;
             if (hasAnyMoe)
             {
-                pF32 = _vk.LoadEmbedded("f32_matvec", 3, 8, writeBindingMask: 1u << 2);
                 pTopk = _vk.LoadEmbedded("moe_topk", 3, 12, writeBindingMask: (1u << 1) | (1u << 2));
                 pMoeGeglu = _vk.LoadEmbedded("gemma4_moe_geglu", 2, 8, writeBindingMask: 1u << 1);
                 if (string.Equals(Environment.GetEnvironmentVariable("GLACIER_ENABLE_FUSED_GEMMA4_MOE"), "1", StringComparison.Ordinal) &&
@@ -173,25 +217,77 @@ public sealed unsafe partial class Gemma4VulkanModel : VulkanRunnerBase, Engine.
             VulkanCompute.GBuf? dQ8Q = null, dQ8D = null;
             if ((_enableVkQ8Gemv || _enableVkQ8Gemm) && _pQuantQ8_1 != null && _ctx.SupportsIntegerDotProduct)
             {
-                int maxQ8Decode = Math.Max(E, Math.Max(maxQDim, ffnDim));
+                int maxQ8Decode = Math.Max(E, Math.Max(maxQDim, Math.Max(ffnDim, pleDim)));
                 if (hasAnyMoe && moeF > 0)
                     maxQ8Decode = Math.Max(maxQ8Decode, Math.Max(1, topK) * moeF);
                 (dQ8Q, dQ8D) = AllocQ8Pair(maxQ8Decode);
             }
 
-            _pGeGlu = pGeGlu; _pScale = pScale; _pGqaPrep = pGqaPrep; _pGqaDecode = pGqaDecode; _pMoeGeglu = pMoeGeglu;
+            VulkanCompute.GBuf? dPleModelProj = null, dPleProjNorm = null, dPleTokEmbd = null;
+            VulkanCompute.GBuf? dProjPleAll = null, dTokPleAll = null, dPleLayer = null, dPleGate = null, dPleOut = null;
+            bool hasTokenEmbdPle = hasDirectPle && _w.PerLayerTokenEmbdWeight != null;
+            GgufType tokEmbdPleKernelType = hasTokenEmbdPle ? _w.PerLayerTokenEmbdType : GgufType.F16;
+            if (hasDirectPle)
+            {
+                dPleModelProj = UploadMatrixBytes(_w.PerLayerModelProjType, _w.PerLayerModelProjWeight, (long)totalPleDim * E);
+                if (_w.PerLayerProjNormWeight != null)
+                    dPleProjNorm = UploadFloats(_w.PerLayerProjNormWeight, pleDim);
+                dProjPleAll = _vk.AllocDeviceOnly((long)totalPleDim * 4);
+                dPleLayer = _vk.AllocDeviceOnly((long)pleDim * 4);
+                dPleGate = _vk.AllocDeviceOnly((long)pleDim * 4);
+                dPleOut = _vk.AllocDeviceOnly((long)E * 4);
+
+                if (hasTokenEmbdPle)
+                {
+                    if (_w.PerLayerTokenEmbdType == GgufType.F32)
+                    {
+                        (dPleTokEmbd, tokEmbdPleKernelType) = UploadF32TableForEmbedKernel((float*)_w.PerLayerTokenEmbdWeight, (long)_vocab * totalPleDim);
+                    }
+                    else
+                    {
+                        dPleTokEmbd = UploadBytes(_w.PerLayerTokenEmbdWeight!, GgufTypeSize(_w.PerLayerTokenEmbdType, (long)_vocab * totalPleDim));
+                    }
+                    dTokPleAll = _vk.AllocDeviceOnly((long)totalPleDim * 4);
+                }
+            }
+
+            _pGeGlu = pGeGlu; _pScale = pScale; _pGqaPrep = pGqaPrep; _pGqaDecode = pGqaDecode; _pMoeGeglu = pMoeGeglu; _pF32 = pF32;
             _E = E; _nQ = nQ; _ffnDim = ffnDim; _maxHeadDim = maxHeadDim; _maxQDim = maxQDim; _maxKvDim = maxKvDim;
             _eps = eps; _nExp = nExp; _topK = topK; _moeF = moeF; _hasAnyMoe = hasAnyMoe;
+            _pleDim = pleDim; _totalPleDim = totalPleDim; _hasDirectPle = hasDirectPle; _hasTokenEmbdPle = hasTokenEmbdPle; _hasF32Ple = hasF32Ple;
+            _pleModelProjType = hasDirectPle ? _w.PerLayerModelProjType : GgufType.F32;
+            _tokEmbdPleKernelType = tokEmbdPleKernelType;
             _hasAnyGateUpExps = dMoeFused != null; _hasAnySplitExps = dMoeGate != null;
             _dX = dX; _dNorm = dNorm; _dDummyNorm = dDummyNorm; _dRopeFreqs = dRopeFreqs; _dEmbd = dEmbd;
             _dOutNorm = dOutNorm; _dOutput = dOutput; _dQ8Q = dQ8Q; _dQ8D = dQ8D;
+            _dPleModelProj = dPleModelProj; _dPleProjNorm = dPleProjNorm; _dPleTokEmbd = dPleTokEmbd;
+            _dProjPleAll = dProjPleAll; _dTokPleAll = dTokPleAll; _dPleLayer = dPleLayer; _dPleGate = dPleGate; _dPleOut = dPleOut;
             _canBatch = _w.BlockCount > 0 && HasEmbeddedShader("gemma4_gqa_prep_batch") &&
-                        HasEmbeddedShader("gemma4_gqa_decode_batch") && HasEmbeddedShader($"embed_batch_q{QIdx(_w.EmbdType)}");
+                        HasEmbeddedShader("gemma4_gqa_decode_batch") && HasEmbeddedShader($"embed_batch_q{QIdx(_w.EmbdType)}") &&
+                        (!hasF32Ple || HasEmbeddedShader("f32_matmat")) &&
+                        (!hasTokenEmbdPle || HasEmbeddedShader($"embed_batch_q{QIdx(tokEmbdPleKernelType)}"));
 
             _embedOps.Add(new Op { K = _pEmbed[QIdx(_w.EmbdType)], Set = _vk.MakeSet(_pEmbed[QIdx(_w.EmbdType)], dEmbd, dX), Push = [(uint)E, 0u], Gx = (uint)((E + 255) / 256), Patch = Patch.Token });
             _embedOps.Add(new Op { K = pScale, Set = _vk.MakeSet(pScale, dX, dX), Push = [(uint)E, 0u, FBits(MathF.Sqrt(E))], Gx = (uint)((E + 255) / 256) });
 
             float invSqrtE = 1.0f / MathF.Sqrt(E);
+            if (hasDirectPle)
+            {
+                AddPleLinear(_embedOps, _pleModelProjType, dPleModelProj!, dX, dProjPleAll!, E, totalPleDim, dQ8Q, dQ8D);
+                _embedOps.Add(new Op { K = pScale, Set = _vk.MakeSet(pScale, dProjPleAll!, dProjPleAll!), Push = [(uint)totalPleDim, 0u, FBits(invSqrtE)], Gx = (uint)((totalPleDim + 255) / 256) });
+                if (dPleProjNorm != null)
+                {
+                    _embedOps.Add(new Op { K = _pRmsNorm, Set = _vk.MakeSet(_pRmsNorm, dProjPleAll!, dPleProjNorm, dProjPleAll!), Push = [(uint)pleDim, (uint)_w.BlockCount, FBits(eps)], Gx = (uint)_w.BlockCount });
+                }
+                if (hasTokenEmbdPle)
+                {
+                    _embedOps.Add(new Op { K = _pEmbed[QIdx(tokEmbdPleKernelType)], Set = _vk.MakeSet(_pEmbed[QIdx(tokEmbdPleKernelType)], dPleTokEmbd!, dTokPleAll!), Push = [(uint)totalPleDim, 0u], Gx = (uint)((totalPleDim + 255) / 256), Patch = Patch.Token });
+                    _embedOps.Add(new Op { K = pScale, Set = _vk.MakeSet(pScale, dTokPleAll!, dTokPleAll!), Push = [(uint)totalPleDim, 0u, FBits(MathF.Sqrt(pleDim))], Gx = (uint)((totalPleDim + 255) / 256) });
+                    AddVec(_embedOps, _pAdd, dProjPleAll!, dTokPleAll!, dProjPleAll!, totalPleDim);
+                    _embedOps.Add(new Op { K = pScale, Set = _vk.MakeSet(pScale, dProjPleAll!, dProjPleAll!), Push = [(uint)totalPleDim, 0u, FBits(1.0f / MathF.Sqrt(2.0f))], Gx = (uint)((totalPleDim + 255) / 256) });
+                }
+            }
+
             float[] routerScaleBuf = new float[E];
 
             for (int i = 0; i < _w.BlockCount; i++)
@@ -201,6 +297,9 @@ public sealed unsafe partial class Gemma4VulkanModel : VulkanRunnerBase, Engine.
                 int nKv = l.HeadsKv;
                 int qDim = nQ * hd;
                 int kvDim = nKv * hd;
+                bool isSharedKv = l.KWeight == null && l.VWeight == null;
+                LayerBatchRef? kvSourceBl = isSharedKv ? _batchLayers[l.SharedKvSourceLayerIndex] : null;
+                int kvSourceHeadsKv = kvSourceBl != null ? kvSourceBl.HeadsKv : nKv;
                 long kvBytes = (long)nKv * _maxSeqLen * hd * 4;
 
                 var dAttnNorm = UploadFloats(l.AttnNormWeight, E);
@@ -208,17 +307,18 @@ public sealed unsafe partial class Gemma4VulkanModel : VulkanRunnerBase, Engine.
                 var dQNorm = l.AttnQNormWeight != null ? UploadFloats(l.AttnQNormWeight, hd) : dDummyNorm;
                 var dKNorm = l.AttnKNormWeight != null ? UploadFloats(l.AttnKNormWeight, hd) : dDummyNorm;
                 var dQW = UploadBytes(l.QWeight, GgufTypeSize(l.QType, (long)qDim * E));
-                var dKW = UploadBytes(l.KWeight, GgufTypeSize(l.KType, (long)kvDim * E));
+                var dKW = isSharedKv ? null : UploadBytes(l.KWeight, GgufTypeSize(l.KType, (long)kvDim * E));
                 var dAttnOutW = UploadBytes(l.AttnOutWeight, GgufTypeSize(l.AttnOutType, (long)E * qDim));
                 var dGateW = UploadBytes(l.FfnGateWeight, GgufTypeSize(l.FfnGateType, (long)ffnDim * E));
                 var dUpW = UploadBytes(l.FfnUpWeight, GgufTypeSize(l.FfnUpType, (long)ffnDim * E));
                 var dDownW = UploadBytes(l.FfnDownWeight, GgufTypeSize(l.FfnDownType, (long)E * ffnDim));
-                var kCache = _vk.AllocDeviceOnly(kvBytes);
-                var vCache = _vk.AllocDeviceOnly(kvBytes);
+                var kCache = kvSourceBl != null ? kvSourceBl.KCache : _vk.AllocDeviceOnly(kvBytes);
+                var vCache = kvSourceBl != null ? kvSourceBl.VCache : _vk.AllocDeviceOnly(kvBytes);
 
                 var bl = new LayerBatchRef
                 {
-                    HeadDim = hd, HeadsKv = nKv, QDim = qDim, KvDim = kvDim,
+                    HeadDim = hd, HeadsKv = nKv, KvSourceHeadsKv = kvSourceHeadsKv, QDim = qDim, KvDim = kvDim,
+                    IsSharedKv = isSharedKv,
                     AttnNorm = dAttnNorm, FfnNorm = dFfnNorm, QNorm = dQNorm, KNorm = dKNorm,
                     QW = dQW, KW = dKW, AttnOutW = dAttnOutW, GateW = dGateW, UpW = dUpW, DownW = dDownW,
                     KCache = kCache, VCache = vCache,
@@ -227,32 +327,51 @@ public sealed unsafe partial class Gemma4VulkanModel : VulkanRunnerBase, Engine.
                 };
 
                 AddRmsNorm(_layerOps, dX, dAttnNorm, dNorm, E, eps);
-                if (CanUseQ8Gemv(l.QType, E) || CanUseQ8Gemv(l.KType, E) || (l.VWeight != null && CanUseQ8Gemv(l.VType, E)))
+                if (CanUseQ8Gemv(l.QType, E) || (!isSharedKv && (CanUseQ8Gemv(l.KType, E) || (l.VWeight != null && CanUseQ8Gemv(l.VType, E)))))
                     AddQuantQ8(_layerOps, dNorm, dQ8Q!, dQ8D!, E);
                 AddQmv(_layerOps, l.QType, dQW, dNorm, dQ, E, qDim, dQ8Q, dQ8D);
-                AddQmv(_layerOps, l.KType, dKW, dNorm, dK, E, kvDim, dQ8Q, dQ8D);
 
-                var vInputBuf = dK;
-                if (l.VWeight != null)
+                var kInputBuf = dDummyNorm;
+                var vInputBuf = dDummyNorm;
+                if (!isSharedKv)
                 {
-                    var dVW = UploadBytes(l.VWeight, GgufTypeSize(l.VType, (long)kvDim * E));
-                    bl.VW = dVW;
-                    AddQmv(_layerOps, l.VType, dVW, dNorm, dV, E, kvDim, dQ8Q, dQ8D);
-                    vInputBuf = dV;
+                    AddQmv(_layerOps, l.KType, dKW!, dNorm, dK, E, kvDim, dQ8Q, dQ8D);
+                    kInputBuf = dK;
+                    vInputBuf = dK;
+                    if (l.VWeight != null)
+                    {
+                        var dVW = UploadBytes(l.VWeight, GgufTypeSize(l.VType, (long)kvDim * E));
+                        bl.VW = dVW;
+                        AddQmv(_layerOps, l.VType, dVW, dNorm, dV, E, kvDim, dQ8Q, dQ8D);
+                        vInputBuf = dV;
+                    }
                 }
 
-                uint hasQkNorm = (l.AttnQNormWeight != null && l.AttnKNormWeight != null) ? 1u : 0u;
+                bool bothQkNorm = l.AttnQNormWeight != null && l.AttnKNormWeight != null;
+                bool hasQNorm = l.AttnQNormWeight != null;
+                bool hasKNorm = !isSharedKv && l.AttnKNormWeight != null;
+                uint hasQkNorm = isSharedKv
+                    ? (hasQNorm ? 1u : 0u)
+                    : (bothQkNorm ? 1u : 0u);
+                bool hasSeparateQNorm = !isSharedKv && !bothQkNorm && hasQNorm;
+                bool hasSeparateKNorm = !isSharedKv && !bothQkNorm && hasKNorm;
                 uint hasRopeFreqs = (!l.IsSwa && _w.RopeFreqsWeight != null) ? 1u : 0u;
                 float freqBase = l.IsSwa && _w.RopeFreqBaseSwa > 0 ? _w.RopeFreqBaseSwa : _w.RopeFreqBase;
                 bl.HasQkNorm = hasQkNorm;
+                bl.HasSeparateQNorm = hasSeparateQNorm;
+                bl.HasSeparateKNorm = hasSeparateKNorm;
                 bl.HasRopeFreqs = hasRopeFreqs;
                 bl.FreqBase = freqBase;
+                if (hasSeparateQNorm)
+                    _layerOps.Add(new Op { K = _pRmsNorm, Set = _vk.MakeSet(_pRmsNorm, dQ, dQNorm, dQ), Push = [(uint)hd, (uint)nQ, FBits(eps)], Gx = (uint)nQ });
+                if (hasSeparateKNorm)
+                    _layerOps.Add(new Op { K = _pRmsNorm, Set = _vk.MakeSet(_pRmsNorm, dK, dKNorm, dK), Push = [(uint)hd, (uint)nKv, FBits(eps)], Gx = (uint)nKv });
                 _layerOps.Add(new Op
                 {
                     K = pGqaPrep,
-                    Set = _vk.MakeSet(pGqaPrep, dQ, dK, vInputBuf, dQNorm, dKNorm, dRopeFreqs, dQOut, kCache, vCache),
-                    Push = [0u, (uint)nQ, (uint)nKv, (uint)_maxSeqLen, (uint)hd, (uint)hd, hasQkNorm, 1u, hasRopeFreqs, FBits(eps), FBits(freqBase), 0u],
-                    Gx = (uint)(nQ + 2 * nKv),
+                    Set = _vk.MakeSet(pGqaPrep, dQ, kInputBuf, vInputBuf, dQNorm, dKNorm, dRopeFreqs, dQOut, kCache, vCache),
+                    Push = [0u, (uint)nQ, (uint)kvSourceHeadsKv, (uint)_maxSeqLen, (uint)hd, (uint)hd, hasQkNorm, 1u, hasRopeFreqs, FBits(eps), FBits(freqBase), 0u],
+                    Gx = isSharedKv ? (uint)nQ : (uint)(nQ + 2 * nKv),
                     Patch = Patch.Pos,
                 });
                 uint slidingWindow = (uint)(l.IsSwa && _w.SlidingWindow > 0 ? _w.SlidingWindow : 0);
@@ -261,7 +380,7 @@ public sealed unsafe partial class Gemma4VulkanModel : VulkanRunnerBase, Engine.
                 {
                     K = pGqaDecode,
                     Set = _vk.MakeSet(pGqaDecode, dQOut, kCache, vCache, dAttnOut),
-                    Push = [0u, (uint)nQ, (uint)nKv, (uint)_maxSeqLen, (uint)hd, slidingWindow, FBits(1.0f), FBits(_w.AttnLogitSoftcapping)],
+                    Push = [0u, (uint)nQ, (uint)kvSourceHeadsKv, (uint)_maxSeqLen, (uint)hd, slidingWindow, FBits(1.0f), FBits(_w.AttnLogitSoftcapping)],
                     Gx = (uint)nQ,
                     Patch = Patch.KvLen,
                 });
@@ -376,6 +495,27 @@ public sealed unsafe partial class Gemma4VulkanModel : VulkanRunnerBase, Engine.
                 }
                 AddVec(_layerOps, _pAdd, dX, dMlpOut, dX, E);
 
+                if (hasDirectPle && l.PleInpGateWeight != null && l.PleProjWeight != null)
+                {
+                    bl.HasPle = true;
+                    bl.PleInpGateType = l.PleInpGateType;
+                    bl.PleProjType = l.PleProjType;
+                    var dPleInpGateW = UploadMatrixBytes(l.PleInpGateType, l.PleInpGateWeight, (long)pleDim * E);
+                    var dPleProjW = UploadMatrixBytes(l.PleProjType, l.PleProjWeight, (long)E * pleDim);
+                    bl.PleInpGateW = dPleInpGateW;
+                    bl.PleProjW = dPleProjW;
+                    if (l.PlePostNormWeight != null)
+                        bl.PlePostNorm = UploadFloats(l.PlePostNormWeight, E);
+
+                    _layerOps.Add(new Op { K = _pCopyF32!, Set = _vk.MakeSet(_pCopyF32!, dProjPleAll!, dPleLayer!), Push = [(uint)pleDim, (uint)(i * pleDim), 0u], Gx = (uint)((pleDim + 255) / 256) });
+                    AddPleLinear(_layerOps, l.PleInpGateType, dPleInpGateW, dX, dPleGate!, E, pleDim, dQ8Q, dQ8D);
+                    AddVec(_layerOps, pGeGlu, dPleGate!, dPleLayer!, dPleGate!, pleDim);
+                    AddPleLinear(_layerOps, l.PleProjType, dPleProjW, dPleGate!, dPleOut!, pleDim, E, dQ8Q, dQ8D);
+                    if (bl.PlePostNorm != null)
+                        AddRmsNorm(_layerOps, dPleOut!, bl.PlePostNorm, dPleOut!, E, eps);
+                    AddVec(_layerOps, _pAdd, dX, dPleOut!, dX, E);
+                }
+
                 if (l.LayerOutputScaleWeight != null)
                 {
                     bl.HasLayerOutputScale = true;
@@ -390,13 +530,14 @@ public sealed unsafe partial class Gemma4VulkanModel : VulkanRunnerBase, Engine.
             AddQmv(_finalOps, _w.OutType, dOutput, dNorm, _dLogits, E, _vocab, dQ8Q, dQ8D);
             if (_w.FinalLogitSoftcapping > 0)
                 _finalOps.Add(new Op { K = pScale, Set = _vk.MakeSet(pScale, _dLogits, _dLogits), Push = [(uint)_vocab, 1u, FBits(_w.FinalLogitSoftcapping)], Gx = (uint)((_vocab + 255) / 256) });
-            var kvDescs = new VulkanKvPrefixSlotCache.LayerKvDesc[_batchLayers.Count];
+            var kvDescs = new List<VulkanKvPrefixSlotCache.LayerKvDesc>(_batchLayers.Count);
             for (int i = 0; i < _batchLayers.Count; i++)
             {
                 var bl = _batchLayers[i];
-                kvDescs[i] = new VulkanKvPrefixSlotCache.LayerKvDesc(bl.KCache, bl.VCache, bl.HeadsKv, (long)bl.HeadDim * 4L);
+                if (!bl.IsSharedKv)
+                    kvDescs.Add(new VulkanKvPrefixSlotCache.LayerKvDesc(bl.KCache, bl.VCache, bl.HeadsKv, (long)bl.HeadDim * 4L));
             }
-            _prefixCache = new VulkanKvPrefixSlotCache(_vk, _maxSeqLen, kvDescs);
+            _prefixCache = new VulkanKvPrefixSlotCache(_vk, _maxSeqLen, kvDescs.ToArray());
         }
         catch
         {
@@ -415,17 +556,31 @@ public sealed unsafe partial class Gemma4VulkanModel : VulkanRunnerBase, Engine.
         LoadBatchKernels(_hasAnyMoe);
         if (_pEmbedBatch[QIdx(_w.EmbdType)] == null)
             return false;
-        if (_hasAnyMoe && (_nExp > 1024 || !HasEmbeddedShader("f32_matmat") || !HasEmbeddedShader("moe_topk_batch") ||
+        if (_hasDirectPle)
+        {
+            if (_pleModelProjType != GgufType.F32 && _pQmm[QIdx(_pleModelProjType)] == null)
+                return false;
+            if (_hasTokenEmbdPle && _pEmbedBatch[QIdx(_tokEmbdPleKernelType)] == null)
+                return false;
+        }
+        if ((_hasAnyMoe || _hasF32Ple) && !HasEmbeddedShader("f32_matmat"))
+            return false;
+        if (_hasAnyMoe && (_nExp > 1024 || !HasEmbeddedShader("moe_topk_batch") ||
             !HasEmbeddedShader("moe_group_tokens") || !HasEmbeddedShader("gemma4_moe_combine_batch")))
             return false;
 
         foreach (var m in _batchLayers)
         {
-            if (_pQmm[QIdx(m.QType)] == null || _pQmm[QIdx(m.KType)] == null ||
+            if (_pQmm[QIdx(m.QType)] == null || (!m.IsSharedKv && _pQmm[QIdx(m.KType)] == null) ||
                 (m.VW != null && _pQmm[QIdx(m.VType)] == null) ||
                 _pQmm[QIdx(m.AttnOutType)] == null || _pQmm[QIdx(m.GateType)] == null ||
                 _pQmm[QIdx(m.UpType)] == null || _pQmm[QIdx(m.DownType)] == null)
                 return false;
+            if (m.HasPle)
+            {
+                if (m.PleInpGateType != GgufType.F32 && _pQmm[QIdx(m.PleInpGateType)] == null) return false;
+                if (m.PleProjType != GgufType.F32 && _pQmm[QIdx(m.PleProjType)] == null) return false;
+            }
             if (m.HasMoe)
             {
                 if (m.GateUpE != null && _pQmmMoe[QIdx(m.GateUpExpsType)] == null) return false;
@@ -452,7 +607,7 @@ public sealed unsafe partial class Gemma4VulkanModel : VulkanRunnerBase, Engine.
         _bMlpOut = _vk.AllocDeviceOnly((long)_batchMax * _E * 4);
         if ((_enableVkQ8Gemm || _enableVkQ8Gemv) && _pQuantQ8_1 != null && (_ctx.HasCooperativeMatrixInt8Rdna3 || _ctx.SupportsIntegerDotProduct))
         {
-            (_bQ8Q, _bQ8D) = AllocQ8Pair((long)_batchMax * Math.Max(_E, Math.Max(_maxQDim, _ffnDim)));
+            (_bQ8Q, _bQ8D) = AllocQ8Pair((long)_batchMax * Math.Max(_E, Math.Max(_maxQDim, Math.Max(_ffnDim, _pleDim))));
             _bNormQ8Set = _vk.MakeSet(_pQuantQ8_1, _bNorm, _bQ8Q, _bQ8D);
             _bAttnQ8Set = _vk.MakeSet(_pQuantQ8_1, _bAttnOut, _bQ8Q, _bQ8D);
             _bGateQ8Set = _vk.MakeSet(_pQuantQ8_1, _bGate, _bQ8Q, _bQ8D);
@@ -467,10 +622,40 @@ public sealed unsafe partial class Gemma4VulkanModel : VulkanRunnerBase, Engine.
         _bGegluSet = _vk.MakeSet(_pGeGlu, _bGate, _bUp, _bGate);
         _bAddMlpSet = _vk.MakeSet(_pAdd, _bX, _bMlpOut, _bX);
 
+        if (_hasAnyMoe || _hasF32Ple)
+        {
+            _pF32Mm = _vk.LoadEmbedded("f32_matmat", 3, 12, writeBindingMask: 1u << 2, requiredSubgroupSize: 32);
+        }
+
+        if (_hasDirectPle)
+        {
+            _bProjPleAll = _vk.AllocDeviceOnly((long)_batchMax * _totalPleDim * 4);
+            _bPleLayer = _vk.AllocDeviceOnly((long)_batchMax * _pleDim * 4);
+            _bPleGate = _vk.AllocDeviceOnly((long)_batchMax * _pleDim * 4);
+            _bPleOut = _vk.AllocDeviceOnly((long)_batchMax * _E * 4);
+            if (_bQ8Q != null && _bQ8D != null)
+            {
+                _bPleXQ8Set = _vk.MakeSet(_pQuantQ8_1!, _bX, _bQ8Q, _bQ8D);
+                _bPleGateQ8Set = _vk.MakeSet(_pQuantQ8_1!, _bPleGate, _bQ8Q, _bQ8D);
+            }
+            _bPleModelProjSet = MakePleBatchSet(_pleModelProjType, _dPleModelProj!, _bX, _bProjPleAll, _bQ8Q, _bQ8D);
+            _bPleProjNormInSet = _vk.MakeSet(_pScale, _bProjPleAll, _bProjPleAll);
+            if (_dPleProjNorm != null) _bPleProjNormSet = _vk.MakeSet(_pRmsNorm, _bProjPleAll, _dPleProjNorm, _bProjPleAll);
+            if (_hasTokenEmbdPle)
+            {
+                _bTokPleAll = _vk.AllocDeviceOnly((long)_batchMax * _totalPleDim * 4);
+                _bPleTokEmbdSet = _vk.MakeSet(_pEmbedBatch[QIdx(_tokEmbdPleKernelType)]!, _dPleTokEmbd!, _bTokPleAll, _dTokIds);
+                _bPleTokScaleSet = _vk.MakeSet(_pScale, _bTokPleAll, _bTokPleAll);
+                _bPleAddTokSet = _vk.MakeSet(_pAdd, _bProjPleAll, _bTokPleAll, _bProjPleAll);
+            }
+            _bPleCopySet = _vk.MakeSet(_pCopyF32!, _bProjPleAll, _bPleLayer);
+            _bPleGegluSet = _vk.MakeSet(_pGeGlu, _bPleGate, _bPleLayer, _bPleGate);
+            _bPleAddOutSet = _vk.MakeSet(_pAdd, _bX, _bPleOut, _bX);
+        }
+
         if (_hasAnyMoe)
         {
             int maxPairs = _batchMax * _topK;
-            _pF32Mm = _vk.LoadEmbedded("f32_matmat", 3, 12, writeBindingMask: 1u << 2, requiredSubgroupSize: 32);
             _pTopkB = _vk.LoadEmbedded("moe_topk_batch", 3, 12, writeBindingMask: (1u << 1) | (1u << 2));
             _pMoeGroup = _vk.LoadEmbedded("moe_group_tokens", 7, 8, writeBindingMask: 0x7Eu);
             _pMoeCombB = _vk.LoadEmbedded("gemma4_moe_combine_batch", 5, 16, writeBindingMask: 1u << 0);
@@ -513,15 +698,21 @@ public sealed unsafe partial class Gemma4VulkanModel : VulkanRunnerBase, Engine.
         foreach (var m in _batchLayers)
         {
             m.AttnNormSet = _vk.MakeSet(_pRmsNorm, _bX, m.AttnNorm, _bNorm);
-            m.NeedsQ8AttnIn = CanUseQ8BatchGemm(m.QType, _E) || CanUseQ8BatchGemm(m.KType, _E) || (m.VW != null && CanUseQ8BatchGemm(m.VType, _E));
+            m.NeedsQ8AttnIn = CanUseQ8BatchGemm(m.QType, _E) || (!m.IsSharedKv && (CanUseQ8BatchGemm(m.KType, _E) || (m.VW != null && CanUseQ8BatchGemm(m.VType, _E))));
             m.NeedsQ8AttnOut = CanUseQ8BatchGemm(m.AttnOutType, m.QDim);
             m.NeedsQ8FfnIn = CanUseQ8BatchGemm(m.GateType, _E) || CanUseQ8BatchGemm(m.UpType, _E);
             m.NeedsQ8FfnDown = CanUseQ8BatchGemm(m.DownType, _ffnDim);
             m.QSet = MakeQmmSet(m.QType, m.QW, _bNorm, _bQ, _bQ8Q, _bQ8D);
-            m.KSet = MakeQmmSet(m.KType, m.KW, _bNorm, _bK, _bQ8Q, _bQ8D);
-            if (m.VW != null) m.VSet = MakeQmmSet(m.VType, m.VW, _bNorm, _bV, _bQ8Q, _bQ8D);
-            var vIn = m.VW != null ? _bV : _bK;
-            m.GqaPrepSet = _vk.MakeSet(_pGqaPrepB, _bQ, _bK, vIn, m.QNorm, m.KNorm, _dRopeFreqs, _bQOut, m.KCache, m.VCache);
+            if (!m.IsSharedKv)
+            {
+                m.KSet = MakeQmmSet(m.KType, m.KW!, _bNorm, _bK, _bQ8Q, _bQ8D);
+                if (m.VW != null) m.VSet = MakeQmmSet(m.VType, m.VW, _bNorm, _bV, _bQ8Q, _bQ8D);
+            }
+            var kIn = m.IsSharedKv ? _dDummyNorm : _bK;
+            var vIn = m.IsSharedKv ? _dDummyNorm : (m.VW != null ? _bV : _bK);
+            if (m.HasSeparateQNorm) m.PreQNormSet = _vk.MakeSet(_pRmsNorm, _bQ, m.QNorm, _bQ);
+            if (m.HasSeparateKNorm) m.PreKNormSet = _vk.MakeSet(_pRmsNorm, _bK!, m.KNorm, _bK!);
+            m.GqaPrepSet = _vk.MakeSet(_pGqaPrepB, _bQ, kIn, vIn, m.QNorm, m.KNorm, _dRopeFreqs, _bQOut, m.KCache, m.VCache);
             m.GqaDecSet = _vk.MakeSet(_pGqaDecodeB, _bQOut, m.KCache, m.VCache, _bAttnOut);
             m.AttnOutSet = MakeQmmSet(m.AttnOutType, m.AttnOutW, _bAttnOut, _bProj, _bQ8Q, _bQ8D);
             if (m.AttnPostNorm != null) m.AttnPostNormSet = _vk.MakeSet(_pRmsNorm, _bProj, m.AttnPostNorm, _bProj);
@@ -552,6 +743,14 @@ public sealed unsafe partial class Gemma4VulkanModel : VulkanRunnerBase, Engine.
                 if (m.FfnPostNorm2 != null) m.FfnPostNorm2Set = _vk.MakeSet(_pRmsNorm, _bMoeOut!, m.FfnPostNorm2, _bMoeOut!);
             }
             if (m.FfnPostNorm != null) m.FfnPostNormSet = _vk.MakeSet(_pRmsNorm, _bMlpOut, m.FfnPostNorm, _bMlpOut);
+            if (m.HasPle)
+            {
+                m.NeedsQ8PleIn = m.PleInpGateType != GgufType.F32 && CanUseQ8BatchGemm(m.PleInpGateType, _E);
+                m.NeedsQ8PleOut = m.PleProjType != GgufType.F32 && CanUseQ8BatchGemm(m.PleProjType, _pleDim);
+                m.PleInpGateSet = MakePleBatchSet(m.PleInpGateType, m.PleInpGateW!, _bX!, _bPleGate!, _bQ8Q, _bQ8D);
+                m.PleProjSet = MakePleBatchSet(m.PleProjType, m.PleProjW!, _bPleGate!, _bPleOut!, _bQ8Q, _bQ8D);
+                if (m.PlePostNorm != null) m.PlePostNormSet = _vk.MakeSet(_pRmsNorm, _bPleOut!, m.PlePostNorm, _bPleOut!);
+            }
         }
         return true;
     }
@@ -588,8 +787,26 @@ public sealed unsafe partial class Gemma4VulkanModel : VulkanRunnerBase, Engine.
         uint gxBE = (uint)((b * _E + 255) / 256);
         _vk.Dispatch(_pScale, _bEmbedScaleSet, [(uint)(b * _E), 0u, embedScaleBits], gxBE);
 
-        uint gxFfn = (uint)((b * _ffnDim + 255) / 256);
         uint gyB16 = (uint)((b + 15) / 16);
+        if (_hasDirectPle)
+        {
+            if (_pleModelProjType != GgufType.F32 && NeedsQ8Batch(_pleModelProjType, _E, b))
+                DispatchQuantQ8(_bPleXQ8Set, _E, b);
+            DispatchPleLinear(_pleModelProjType, _bPleModelProjSet, _E, _totalPleDim, b, gyB16);
+            uint gxBPleAll = (uint)((b * _totalPleDim + 255) / 256);
+            _vk.Dispatch(_pScale, _bPleProjNormInSet, [(uint)(b * _totalPleDim), 0u, FBits(1.0f / MathF.Sqrt(_E))], gxBPleAll);
+            if (_bPleProjNormSet != IntPtr.Zero)
+                _vk.Dispatch(_pRmsNorm, _bPleProjNormSet, [(uint)_pleDim, (uint)(b * _w.BlockCount), epsBits], (uint)(b * _w.BlockCount));
+            if (_hasTokenEmbdPle)
+            {
+                _vk.Dispatch(_pEmbedBatch[QIdx(_tokEmbdPleKernelType)]!, _bPleTokEmbdSet, [(uint)_totalPleDim, (uint)b], (uint)b);
+                _vk.Dispatch(_pScale, _bPleTokScaleSet, [(uint)(b * _totalPleDim), 0u, FBits(MathF.Sqrt(_pleDim))], gxBPleAll);
+                _vk.Dispatch(_pAdd, _bPleAddTokSet, [(uint)(b * _totalPleDim)], gxBPleAll);
+                _vk.Dispatch(_pScale, _bPleProjNormInSet, [(uint)(b * _totalPleDim), 0u, FBits(1.0f / MathF.Sqrt(2.0f))], gxBPleAll);
+            }
+        }
+
+        uint gxFfn = (uint)((b * _ffnDim + 255) / 256);
         uint pairCount = (uint)(b * _topK);
         uint maxGroups = (uint)Math.Min((int)pairCount, Math.Max(1, _nExp));
 
@@ -597,17 +814,25 @@ public sealed unsafe partial class Gemma4VulkanModel : VulkanRunnerBase, Engine.
         {
             var m = _batchLayers[li];
             _vk.Dispatch(_pRmsNorm, m.AttnNormSet, [(uint)_E, (uint)b, epsBits], (uint)b);
-            if (NeedsQ8Batch(m.QType, _E, b) || NeedsQ8Batch(m.KType, _E, b) || (m.VW != null && NeedsQ8Batch(m.VType, _E, b)))
+            if (NeedsQ8Batch(m.QType, _E, b) || (!m.IsSharedKv && (NeedsQ8Batch(m.KType, _E, b) || (m.VW != null && NeedsQ8Batch(m.VType, _E, b)))))
                 DispatchQuantQ8(_bNormQ8Set, _E, b);
             DispatchQmm(m.QType, m.QSet, _E, m.QDim, b);
-            DispatchQmm(m.KType, m.KSet, _E, m.KvDim, b);
-            if (m.VW != null) DispatchQmm(m.VType, m.VSet, _E, m.KvDim, b);
+            if (!m.IsSharedKv)
+            {
+                DispatchQmm(m.KType, m.KSet, _E, m.KvDim, b);
+                if (m.VW != null) DispatchQmm(m.VType, m.VSet, _E, m.KvDim, b);
+            }
+
+            if (m.HasSeparateQNorm)
+                _vk.Dispatch(_pRmsNorm, m.PreQNormSet, [(uint)m.HeadDim, (uint)(b * _nQ), epsBits], (uint)(b * _nQ));
+            if (m.HasSeparateKNorm)
+                _vk.Dispatch(_pRmsNorm, m.PreKNormSet, [(uint)m.HeadDim, (uint)(b * m.HeadsKv), epsBits], (uint)(b * m.HeadsKv));
 
             _vk.Dispatch(_pGqaPrepB!, m.GqaPrepSet,
-                [(uint)chunkPos, (uint)_nQ, (uint)m.HeadsKv, (uint)_maxSeqLen, (uint)m.HeadDim, (uint)m.HeadDim, m.HasQkNorm, 1u, m.HasRopeFreqs, epsBits, FBits(m.FreqBase), (uint)b],
-                (uint)(_nQ + 2 * m.HeadsKv), (uint)b);
+                [(uint)chunkPos, (uint)_nQ, (uint)m.KvSourceHeadsKv, (uint)_maxSeqLen, (uint)m.HeadDim, (uint)m.HeadDim, m.HasQkNorm, 1u, m.HasRopeFreqs, epsBits, FBits(m.FreqBase), (uint)b],
+                m.IsSharedKv ? (uint)_nQ : (uint)(_nQ + 2 * m.HeadsKv), (uint)b);
             _vk.Dispatch(_pGqaDecodeB!, m.GqaDecSet,
-                [(uint)chunkPos, (uint)_nQ, (uint)m.HeadsKv, (uint)_maxSeqLen, (uint)m.HeadDim, m.SlidingWindow, attnScaleBits, softcapBits, (uint)b],
+                [(uint)chunkPos, (uint)_nQ, (uint)m.KvSourceHeadsKv, (uint)_maxSeqLen, (uint)m.HeadDim, m.SlidingWindow, attnScaleBits, softcapBits, (uint)b],
                 (uint)_nQ, (uint)b);
 
             if (NeedsQ8Batch(m.AttnOutType, m.QDim, b)) DispatchQuantQ8(_bAttnQ8Set, m.QDim, b);
@@ -655,6 +880,23 @@ public sealed unsafe partial class Gemma4VulkanModel : VulkanRunnerBase, Engine.
 
             if (m.FfnPostNorm != null) _vk.Dispatch(_pRmsNorm, m.FfnPostNormSet, [(uint)_E, (uint)b, epsBits], (uint)b);
             _vk.Dispatch(_pAdd, _bAddMlpSet, [(uint)(b * _E)], gxBE);
+            if (m.HasPle)
+            {
+                uint gxPle = (uint)((_pleDim + 255) / 256);
+                for (int t = 0; t < b; t++)
+                {
+                    _vk.Dispatch(_pCopyF32!, _bPleCopySet, [(uint)_pleDim, (uint)((t * _w.BlockCount + li) * _pleDim), (uint)(t * _pleDim)], gxPle);
+                }
+                if (m.PleInpGateType != GgufType.F32 && NeedsQ8Batch(m.PleInpGateType, _E, b))
+                    DispatchQuantQ8(_bPleXQ8Set, _E, b);
+                DispatchPleLinear(m.PleInpGateType, m.PleInpGateSet, _E, _pleDim, b, gyB16);
+                _vk.Dispatch(_pGeGlu, _bPleGegluSet, [(uint)(b * _pleDim)], (uint)((b * _pleDim + 255) / 256));
+                if (m.PleProjType != GgufType.F32 && NeedsQ8Batch(m.PleProjType, _pleDim, b))
+                    DispatchQuantQ8(_bPleGateQ8Set, _pleDim, b);
+                DispatchPleLinear(m.PleProjType, m.PleProjSet, _pleDim, _E, b, gyB16);
+                if (m.PlePostNorm != null) _vk.Dispatch(_pRmsNorm, m.PlePostNormSet, [(uint)_E, (uint)b, epsBits], (uint)b);
+                _vk.Dispatch(_pAdd, _bPleAddOutSet, [(uint)(b * _E)], gxBE);
+            }
             if (m.HasLayerOutputScale)
                 _vk.Dispatch(_pScale, _bLayerScaleSet, [(uint)(b * _E), 0u, FBits(m.LayerOutputScale)], gxBE);
 
@@ -804,6 +1046,66 @@ public sealed unsafe partial class Gemma4VulkanModel : VulkanRunnerBase, Engine.
 
     public void ReleaseGpuPrefixSlot(int slotId)
         => _prefixCache?.ReleaseGpuPrefixSlot(slotId);
+
+    private VulkanCompute.GBuf UploadMatrixBytes(GgufType t, byte* ptr, long elements) =>
+        t == GgufType.F32 ? UploadFloats((float*)ptr, checked((int)elements)) : UploadBytes(ptr, GgufTypeSize(t, elements));
+
+    private (VulkanCompute.GBuf Buf, GgufType KernelType) UploadF32TableForEmbedKernel(float* src, long elements)
+    {
+        bool useBf16 = false;
+        for (long i = 0; i < elements; i++)
+        {
+            float v = src[i];
+            if (!float.IsFinite(v) || MathF.Abs(v) > 65500.0f)
+            {
+                useBf16 = true;
+                break;
+            }
+        }
+
+        ushort[] tmp = new ushort[checked((int)elements)];
+        if (useBf16)
+        {
+            for (long i = 0; i < elements; i++)
+            {
+                uint bits = BitConverter.SingleToUInt32Bits(src[i]);
+                tmp[i] = (ushort)(bits >> 16);
+            }
+            fixed (ushort* pTmp = tmp)
+                return (UploadBytes((byte*)pTmp, elements * 2L), GgufType.BF16);
+        }
+
+        for (long i = 0; i < elements; i++)
+            tmp[i] = BitConverter.HalfToUInt16Bits((Half)src[i]);
+        fixed (ushort* pTmp = tmp)
+            return (UploadBytes((byte*)pTmp, elements * 2L), GgufType.F16);
+    }
+
+    private void AddPleLinear(List<Op> list, GgufType t, VulkanCompute.GBuf w, VulkanCompute.GBuf x, VulkanCompute.GBuf y, int k, int n,
+        VulkanCompute.GBuf? q8q, VulkanCompute.GBuf? q8d)
+    {
+        if (t == GgufType.F32)
+        {
+            list.Add(new Op { K = _pF32!, Set = _vk.MakeSet(_pF32!, w, x, y), Push = [(uint)k, (uint)n], Gx = (uint)((n + 3) / 4) });
+            return;
+        }
+        if (q8q != null && q8d != null && CanUseQ8Gemv(t, k))
+            AddQuantQ8(list, x, q8q, q8d, k);
+        AddQmv(list, t, w, x, y, k, n, q8q, q8d);
+    }
+
+    private IntPtr MakePleBatchSet(GgufType t, VulkanCompute.GBuf w, VulkanCompute.GBuf x, VulkanCompute.GBuf y, VulkanCompute.GBuf? q8q, VulkanCompute.GBuf? q8d) =>
+        t == GgufType.F32 ? _vk.MakeSet(_pF32Mm!, w, x, y) : MakeQmmSet(t, w, x, y, q8q, q8d);
+
+    private void DispatchPleLinear(GgufType t, IntPtr set, int k, int n, int b, uint gyB16)
+    {
+        if (t == GgufType.F32)
+        {
+            _vk.Dispatch(_pF32Mm!, set, [(uint)k, (uint)n, (uint)b], (uint)((n + 3) / 4), gyB16);
+            return;
+        }
+        DispatchQmm(t, set, k, n, b);
+    }
 
     protected override void OnAfterSingleTokenLayers(int pos) => RecordGpuHiddenHistorySingle(pos);
     protected override void OnResetKvCache() => ResetGpuMtpState();
