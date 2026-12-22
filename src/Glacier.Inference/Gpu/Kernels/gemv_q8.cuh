@@ -843,6 +843,7 @@ __global__ void __launch_bounds__(128) gemv_q4_k_q8_2r(
     const float* __restrict__ bias,
     float* __restrict__ residual
 ) {
+    // glacier_q4k_2r_ldg
     int row0 = ((int)(blockIdx.x * blockDim.x + threadIdx.x) / WARP_SIZE) * 2;
     int lane_id = (int)threadIdx.x % WARP_SIZE;
     if (row0 >= m_rows) return;
@@ -863,22 +864,34 @@ __global__ void __launch_bounds__(128) gemv_q4_k_q8_2r(
     if (has_row1) {
         #pragma unroll 4
         for (int b = 0; b < nb; b++) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+            int x1 = __ldg((const int*)(xQ + (size_t)b * QK_K + x_offset1));
+            int x2 = __ldg((const int*)(xQ + (size_t)b * QK_K + x_offset2));
+            float2 ds1 = __ldg(&xDS[(size_t)b * 8 + 2 * chunk]);
+            float2 ds2 = __ldg(&xDS[(size_t)b * 8 + 2 * chunk + 1]);
+#else
             int x1 = *(const int*)(xQ + (size_t)b * QK_K + x_offset1);
             int x2 = *(const int*)(xQ + (size_t)b * QK_K + x_offset2);
             float2 ds1 = xDS[(size_t)b * 8 + 2 * chunk];
             float2 ds2 = xDS[(size_t)b * 8 + 2 * chunk + 1];
-
+#endif
             sum0 += q4k_block_dp4a(&w0[b], chunk, chunk_lane, lane_id, x1, x2, ds1, ds2);
             sum1 += q4k_block_dp4a(&w1[b], chunk, chunk_lane, lane_id, x1, x2, ds1, ds2);
         }
     } else {
         #pragma unroll 4
         for (int b = 0; b < nb; b++) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+            int x1 = __ldg((const int*)(xQ + (size_t)b * QK_K + x_offset1));
+            int x2 = __ldg((const int*)(xQ + (size_t)b * QK_K + x_offset2));
+            float2 ds1 = __ldg(&xDS[(size_t)b * 8 + 2 * chunk]);
+            float2 ds2 = __ldg(&xDS[(size_t)b * 8 + 2 * chunk + 1]);
+#else
             int x1 = *(const int*)(xQ + (size_t)b * QK_K + x_offset1);
             int x2 = *(const int*)(xQ + (size_t)b * QK_K + x_offset2);
             float2 ds1 = xDS[(size_t)b * 8 + 2 * chunk];
             float2 ds2 = xDS[(size_t)b * 8 + 2 * chunk + 1];
-
+#endif
             sum0 += q4k_block_dp4a(&w0[b], chunk, chunk_lane, lane_id, x1, x2, ds1, ds2);
         }
     }
