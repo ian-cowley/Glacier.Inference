@@ -752,6 +752,11 @@ public static partial class DeviceManager
                         var npu = ParseNpuHardwareId(instanceId, totalRam, results.Count);
                         if (npu != null && !results.Exists(d => d.Id.Equals(npu.Id, StringComparison.OrdinalIgnoreCase)))
                         {
+                            if (npu.Id.Equals("amd-xdna2", StringComparison.OrdinalIgnoreCase))
+                            {
+                                XdnaRuntimeStatus xrt = XdnaRuntimeProbe.Probe();
+                                npu = npu with { SafetyNotes = FormatNpuXrtTelemetryNotes(npu.SafetyNotes, xrt) };
+                            }
                             results.Add(npu);
                         }
                     }
@@ -828,6 +833,13 @@ public static partial class DeviceManager
             tags.Add($"node={devNode.Trim()}");
 
         return tags.Count > 0 ? $"{baseNotes} [{string.Join(", ", tags)}]" : baseNotes;
+    }
+
+    internal static string FormatNpuXrtTelemetryNotes(string baseNotes, XdnaRuntimeStatus status)
+    {
+        if (status == null || string.IsNullOrWhiteSpace(status.Summary))
+            return baseNotes;
+        return $"{baseNotes} [{status.Summary}]";
     }
 
     /// <summary>

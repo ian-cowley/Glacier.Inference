@@ -44,6 +44,32 @@ public static class NativeDriverResolver
                 ? ["libglacier_engine.dylib", "libglacier_engine", "libglacier_strix.dylib", "libglacier_strix"]
                 : ["libglacier_engine.so", "libglacier_engine", "libglacier_strix.so", "libglacier_strix"];
 
+    internal static bool TryLoadXrtLibrary(out IntPtr handle)
+    {
+        Assembly asm = typeof(NativeDriverResolver).Assembly;
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+        {
+            // Restrict to System32 on Windows to prevent DLL hijacking / planting
+            if (NativeLibrary.TryLoad("xrt_coreutil.dll", asm, DllImportSearchPath.System32, out handle))
+                return handle != IntPtr.Zero;
+        }
+        else if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+        {
+            if (NativeLibrary.TryLoad("libxrt_coreutil.so.2", out handle) ||
+                NativeLibrary.TryLoad("libxrt_coreutil.so", out handle) ||
+                NativeLibrary.TryLoad("/opt/xilinx/xrt/lib/libxrt_coreutil.so.2", out handle) ||
+                NativeLibrary.TryLoad("/opt/xilinx/xrt/lib/libxrt_coreutil.so", out handle) ||
+                NativeLibrary.TryLoad("/usr/lib64/libxrt_coreutil.so.2", out handle) ||
+                NativeLibrary.TryLoad("/usr/lib/x86_64-linux-gnu/libxrt_coreutil.so.2", out handle))
+            {
+                return handle != IntPtr.Zero;
+            }
+        }
+
+        handle = IntPtr.Zero;
+        return false;
+    }
+
     private static IntPtr Resolve(string libraryName, Assembly assembly, DllImportSearchPath? searchPath)
     {
         // On Windows, enforce System32 search path to prevent DLL hijacking from current working directory
@@ -114,6 +140,11 @@ public static class NativeDriverResolver
                     NativeLibrary.TryLoad("/system/vendor/lib64/libOpenCL.so", assembly, searchPath, out handle))
                     return handle;
             }
+        }
+        else if (libraryName == "xrt_coreutil.dll")
+        {
+            if (TryLoadXrtLibrary(out IntPtr handle))
+                return handle;
         }
         else if (IsEngineLibraryName(libraryName))
         {
