@@ -115,6 +115,10 @@ public sealed class GlacierSettings
             {
                 engine = InferenceEngineType.Vulkan;
             }
+            else if (clean is "metal" or "apple" or "mps")
+            {
+                engine = InferenceEngineType.Metal;
+            }
             else if (clean is "cpu" or "simd")
             {
                 engine = InferenceEngineType.Cpu;
@@ -133,7 +137,7 @@ public sealed class GlacierSettings
             }
             else
             {
-                throw new ArgumentException($"Unknown engine '{cliEngine}'. Valid options: auto, baremetal, vulkan, directml, cpu, npusidecar");
+                throw new ArgumentException($"Unknown engine '{cliEngine}'. Valid options: auto, baremetal, metal, vulkan, directml, cpu, npusidecar");
             }
         }
         else if (string.IsNullOrWhiteSpace(cliDevice) && settings.Engine != InferenceEngineType.Auto)

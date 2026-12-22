@@ -127,6 +127,11 @@ public static partial class DeviceManager
             foreach (var dev in list)
                 if (dev.IsNpu) return dev;
         }
+        if (q is "gpu")
+        {
+            foreach (var dev in list)
+                if (!dev.IsNpu && dev.Vendor != GpuVendor.Cpu) return dev;
+        }
         if (q is "metal" or "apple" or "apple-silicon" or "m1" or "m2" or "m3" or "m4" or "m5" or "m6")
         {
             foreach (var dev in list)
@@ -696,6 +701,16 @@ public static partial class DeviceManager
             if (clean.Contains("uhd")) return "intel-uhd";
             if (clean.Contains("xe")) return "intel-xe";
             return $"intel-gpu-{index}";
+        }
+        if (vendor == GpuVendor.Apple)
+        {
+            if (clean.Contains("m6")) return "apple-m6";
+            if (clean.Contains("m5")) return "apple-m5";
+            if (clean.Contains("m4")) return "apple-m4";
+            if (clean.Contains("m3")) return "apple-m3";
+            if (clean.Contains("m2")) return "apple-m2";
+            if (clean.Contains("m1")) return "apple-m1";
+            return $"apple-gpu-{index}";
         }
         return $"gpu-{index}";
     }

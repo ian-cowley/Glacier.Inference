@@ -7,11 +7,14 @@ namespace Glacier.Inference.Gpu;
 
 using System;
 using System.Runtime.InteropServices;
+using Glacier.Inference.Gguf;
 
 /// <summary>
 /// Runtime-compiled Apple Silicon Metal 3/4 MSL LLM inference kernel suite running on zero-copy UMA buffers.
-/// Covers RMSNorm, RoPE (split-half NeoX &amp; interleaved), SwiGLU, KV-cache update, GQA decode attention,
-/// FP16/BF16/Q8_0/Q4_K dequant-matvec, and tiled <c>simdgroup_matrix&lt;half, 8, 8&gt;</c> prefill GEMM.
+/// Covers RMSNorm, RoPE (split-half NeoX &amp; interleaved), fused QK-Norm+RoPE+KV-store (FP16 &amp; FP32),
+/// SwiGLU, fused Gate+Up+SwiGLU, causal GQA Flash-Decoding attention (single &amp; batched, FP16 &amp; FP32 KV),
+/// F32/FP16/BF16/Q8_0/Q4_0/Q4_K/Q5_K/Q6_K dequant-matvec &amp; <c>simdgroup_matrix&lt;float, 8, 8&gt;</c> prefill GEMM,
+/// vector add/scale, and deterministic device argmax.
 /// </summary>
 public sealed unsafe class MetalInferenceKernels : IDisposable
 {
@@ -28,8 +31,42 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
         struct MatvecParams { uint rows; uint cols; };
         struct GemmParams { uint M; uint N; uint K; };
 
+        // Extended dense LLM pipeline parameter blocks
+        // flags: bit 0 = hasBias, bit 1 = accumulateResidual
+        struct LinearMatvecParams { uint rows; uint cols; uint flags; float scale; };
+        struct LinearGemmParams { uint M; uint rows; uint cols; uint flags; float scale; };
+        // flags: bit 0 = hasQNorm, bit 1 = hasKNorm, bit 2 = neox
+        struct GqaPrepParams {
+            uint nHeadsQ;
+            uint nHeadsKv;
+            uint headDim;
+            uint rotaryDim;
+            uint maxSeq;
+            uint startPos;
+            uint batchSize;
+            uint flags;
+            float eps;
+            float theta;
+        };
+        struct GqaBatchAttnParams {
+            uint nHeadsQ;
+            uint nHeadsKv;
+            uint headDim;
+            uint maxSeq;
+            uint startPos;
+            uint batchSize;
+            uint window;
+            float scale;
+        };
+        struct VecScaleParams { uint count; float scale; };
+
         inline float bf16_to_f32(ushort bits) {
             return as_type<float>(uint(bits) << 16);
+        }
+
+        inline float read_f16_le(device const uchar* p) {
+            ushort bits = ushort(uint(p[0]) | (uint(p[1]) << 8));
+            return float(as_type<half>(bits));
         }
 
         inline void get_scale_min_k4(uint idx, device const uchar* sc, thread uchar& d, thread uchar& m) {
@@ -40,6 +77,31 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
                 d = (sc[idx + 4u] & 0x0Fu) | ((sc[idx - 4u] >> 6) << 4);
                 m = (sc[idx + 4u] >> 4)    | ((sc[idx]      >> 6) << 4);
             }
+        }
+
+        inline void decode_scale_min_pair_k4(uint g, uint s0, uint s1, uint s2, thread uint& scA, thread uint& mA, thread uint& scB, thread uint& mB) {
+            uint sh = (g & 1u) << 4;
+            uint t0 = s0 >> sh;
+            uint t1 = s1 >> sh;
+            if (g < 2u) {
+                scA = t0 & 63u;
+                scB = (t0 >> 8) & 63u;
+                mA  = t1 & 63u;
+                mB  = (t1 >> 8) & 63u;
+            } else {
+                uint t2 = s2 >> sh;
+                scA = (t2 & 0x0Fu) | ((t0 >> 2) & 0x30u);
+                scB = ((t2 >> 8) & 0x0Fu) | ((t0 >> 10) & 0x30u);
+                mA  = ((t2 >> 4) & 0x0Fu) | ((t1 >> 2) & 0x30u);
+                mB  = ((t2 >> 12) & 0x0Fu) | ((t1 >> 10) & 0x30u);
+            }
+        }
+
+        inline void write_linear_out(device float* y, device const float* bias, uint r, float sum, constant LinearMatvecParams& p) {
+            float val = sum * p.scale;
+            if ((p.flags & 1u) != 0u) val += bias[r];
+            if ((p.flags & 2u) != 0u) y[r] += val;
+            else y[r] = val;
         }
 
         // 1. RMSNorm: 1 threadgroup per row, simd_sum reduction across 32-lane simdgroups.
@@ -57,7 +119,7 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
         {
             if (row >= p.rows || p.dim == 0u) return;
             threadgroup float shared[32];
-            uint baseIdx = row * p.dim;
+            ulong baseIdx = ulong(row) * p.dim;
 
             float ss = 0.0f;
             for (uint c = tid; c < p.dim; c += tgSize) {
@@ -113,7 +175,6 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
                     y[idx0 + 1u] = v0 * sn + v1 * cs;
                 }
             } else if (gid >= p.nHeads * halfRot && gid < total) {
-                // Copy pass-through non-rotary dimensions when rotaryDim < headDim
                 uint nonRot = p.headDim - p.rotaryDim;
                 if (nonRot > 0u) {
                     uint rem = gid - totalPairs;
@@ -439,8 +500,8 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
             device const uchar* wRow0 = W + ulong(row0) * rowBytes;
             device const uchar* wRow1 = hasRow1 ? (wRow0 + rowBytes) : wRow0;
 
-            uint blkStep = lane >> 3;        // 0..3
-            uint sub = (lane & 7u) * 4u;     // 0, 4, ..., 28
+            uint blkStep = lane >> 3;
+            uint sub = (lane & 7u) * 4u;
 
             float acc0 = 0.0f;
             float acc1 = 0.0f;
@@ -479,28 +540,7 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
             }
         }
 
-        // 9. GGML Q4_K matvec: 2 output rows per simdgroup. Each lane reads one packed uint (4 bytes = 8 nibbles)
-        //    covering 128 B of qs in a single coalesced transaction and reuses float4 x loads across both rows.
-        //    Because 144 B/superblock is 16-byte aligned, d/dmin (ushort2 @ +0), scales (3x uint @ +4), and qs (uint[32] @ +16)
-        //    are all naturally aligned when W is >= 16-byte aligned.
-        inline void decode_scale_min_pair_k4(uint g, uint s0, uint s1, uint s2, thread uint& scA, thread uint& mA, thread uint& scB, thread uint& mB) {
-            uint sh = (g & 1u) << 4;
-            uint t0 = s0 >> sh;
-            uint t1 = s1 >> sh;
-            if (g < 2u) {
-                scA = t0 & 63u;
-                scB = (t0 >> 8) & 63u;
-                mA  = t1 & 63u;
-                mB  = (t1 >> 8) & 63u;
-            } else {
-                uint t2 = s2 >> sh;
-                scA = (t2 & 0x0Fu) | ((t0 >> 2) & 0x30u);
-                scB = ((t2 >> 8) & 0x0Fu) | ((t0 >> 10) & 0x30u);
-                mA  = ((t2 >> 4) & 0x0Fu) | ((t1 >> 2) & 0x30u);
-                mB  = ((t2 >> 12) & 0x0Fu) | ((t1 >> 10) & 0x30u);
-            }
-        }
-
+        // 9. GGML Q4_K matvec: 2 output rows per simdgroup.
         kernel void dequant_matvec_q4_k_f32(
             device const uchar* W [[buffer(0)]],
             device const float* x [[buffer(1)]],
@@ -521,8 +561,8 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
             device const uchar* wRow0 = W + ulong(row0) * rowBytes;
             device const uchar* wRow1 = hasRow1 ? (wRow0 + rowBytes) : wRow0;
 
-            uint g = lane >> 3;          // 0..3 (which 64-weight group)
-            uint sub = (lane & 7u) << 2; // 0, 4, ..., 28
+            uint g = lane >> 3;
+            uint sub = (lane & 7u) << 2;
             uint xOff = (g << 6) + sub;
 
             float acc0 = 0.0f;
@@ -577,7 +617,6 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
         }
 
         // 10. Tiled 64x64 simdgroup_matrix<half, 8, 8> GEMM with FP32 accumulator (BK=32, 4 simdgroups = 128 threads).
-        //     Threadgroup memory: (64*36 + 32*68)*2 + (4*64)*4 = 9,984 B (< 32 KiB).
         kernel void gemm_f16_simdgroup_f32(
             device const half* A [[buffer(0)]],
             device const half* B [[buffer(1)]],
@@ -681,6 +720,1273 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
                 }
             }
         }
+
+        // =====================================================================
+        // 11. Extended Linear Matvec Suite (F32, FP16, BF16, Q8_0, Q4_0, Q4_K, Q5_K, Q6_K)
+        //     with optional fused +bias and +scaled residual epilogue.
+        // =====================================================================
+
+        kernel void linear_matvec_f32(
+            device const float* W [[buffer(0)]],
+            device const float* x [[buffer(1)]],
+            device const float* bias [[buffer(2)]],
+            device float* y [[buffer(3)]],
+            constant LinearMatvecParams& p [[buffer(4)]],
+            uint tgid [[threadgroup_position_in_grid]],
+            uint simdId [[simdgroup_index_in_threadgroup]],
+            uint numSimds [[simdgroups_per_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]])
+        {
+            uint row0 = (tgid * numSimds + simdId) * 2u;
+            if (row0 >= p.rows) return;
+            uint row1 = row0 + 1u;
+            bool hasRow1 = (row1 < p.rows);
+
+            device const float* wRow0 = W + ulong(row0) * p.cols;
+            device const float* wRow1 = hasRow1 ? (wRow0 + p.cols) : wRow0;
+
+            float acc0 = 0.0f, acc1 = 0.0f;
+            if ((p.cols & 3u) == 0u) {
+                uint c4Count = p.cols >> 2;
+                device const float4* x4 = (device const float4*)x;
+                device const float4* w4_0 = (device const float4*)wRow0;
+                device const float4* w4_1 = (device const float4*)wRow1;
+                float4 a0 = float4(0.0f), a1 = float4(0.0f);
+                for (uint c4 = lane; c4 < c4Count; c4 += 32u) {
+                    float4 xv = x4[c4];
+                    a0 = fma(w4_0[c4], xv, a0);
+                    if (hasRow1) a1 = fma(w4_1[c4], xv, a1);
+                }
+                acc0 = (a0.x + a0.y) + (a0.z + a0.w);
+                acc1 = (a1.x + a1.y) + (a1.z + a1.w);
+            } else {
+                for (uint c = lane; c < p.cols; c += 32u) {
+                    float xv = x[c];
+                    acc0 = fma(wRow0[c], xv, acc0);
+                    if (hasRow1) acc1 = fma(wRow1[c], xv, acc1);
+                }
+            }
+            float sum0 = simd_sum(acc0);
+            float sum1 = simd_sum(acc1);
+            if (lane == 0u) {
+                write_linear_out(y, bias, row0, sum0, p);
+                if (hasRow1) write_linear_out(y, bias, row1, sum1, p);
+            }
+        }
+
+        kernel void linear_matvec_fp16(
+            device const half* W [[buffer(0)]],
+            device const float* x [[buffer(1)]],
+            device const float* bias [[buffer(2)]],
+            device float* y [[buffer(3)]],
+            constant LinearMatvecParams& p [[buffer(4)]],
+            uint tgid [[threadgroup_position_in_grid]],
+            uint simdId [[simdgroup_index_in_threadgroup]],
+            uint numSimds [[simdgroups_per_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]])
+        {
+            uint row0 = (tgid * numSimds + simdId) * 2u;
+            if (row0 >= p.rows) return;
+            uint row1 = row0 + 1u;
+            bool hasRow1 = (row1 < p.rows);
+
+            device const half* wRow0 = W + ulong(row0) * p.cols;
+            device const half* wRow1 = hasRow1 ? (wRow0 + p.cols) : wRow0;
+
+            float acc0 = 0.0f, acc1 = 0.0f;
+            if ((p.cols & 3u) == 0u) {
+                uint c4Count = p.cols >> 2;
+                device const float4* x4 = (device const float4*)x;
+                device const half4* w4_0 = (device const half4*)wRow0;
+                device const half4* w4_1 = (device const half4*)wRow1;
+                float4 a0 = float4(0.0f), a1 = float4(0.0f);
+                for (uint c4 = lane; c4 < c4Count; c4 += 32u) {
+                    float4 xv = x4[c4];
+                    a0 = fma(float4(w4_0[c4]), xv, a0);
+                    if (hasRow1) a1 = fma(float4(w4_1[c4]), xv, a1);
+                }
+                acc0 = (a0.x + a0.y) + (a0.z + a0.w);
+                acc1 = (a1.x + a1.y) + (a1.z + a1.w);
+            } else {
+                for (uint c = lane; c < p.cols; c += 32u) {
+                    float xv = x[c];
+                    acc0 = fma(float(wRow0[c]), xv, acc0);
+                    if (hasRow1) acc1 = fma(float(wRow1[c]), xv, acc1);
+                }
+            }
+            float sum0 = simd_sum(acc0);
+            float sum1 = simd_sum(acc1);
+            if (lane == 0u) {
+                write_linear_out(y, bias, row0, sum0, p);
+                if (hasRow1) write_linear_out(y, bias, row1, sum1, p);
+            }
+        }
+
+        kernel void linear_matvec_bf16(
+            device const ushort* W [[buffer(0)]],
+            device const float* x [[buffer(1)]],
+            device const float* bias [[buffer(2)]],
+            device float* y [[buffer(3)]],
+            constant LinearMatvecParams& p [[buffer(4)]],
+            uint tgid [[threadgroup_position_in_grid]],
+            uint simdId [[simdgroup_index_in_threadgroup]],
+            uint numSimds [[simdgroups_per_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]])
+        {
+            uint row0 = (tgid * numSimds + simdId) * 2u;
+            if (row0 >= p.rows) return;
+            uint row1 = row0 + 1u;
+            bool hasRow1 = (row1 < p.rows);
+
+            device const ushort* wRow0 = W + ulong(row0) * p.cols;
+            device const ushort* wRow1 = hasRow1 ? (wRow0 + p.cols) : wRow0;
+
+            float acc0 = 0.0f, acc1 = 0.0f;
+            if ((p.cols & 3u) == 0u) {
+                uint c4Count = p.cols >> 2;
+                device const float4* x4 = (device const float4*)x;
+                device const ushort4* w4_0 = (device const ushort4*)wRow0;
+                device const ushort4* w4_1 = (device const ushort4*)wRow1;
+                float4 a0 = float4(0.0f), a1 = float4(0.0f);
+                for (uint c4 = lane; c4 < c4Count; c4 += 32u) {
+                    float4 xv = x4[c4];
+                    ushort4 v0 = w4_0[c4];
+                    a0 = fma(float4(bf16_to_f32(v0.x), bf16_to_f32(v0.y), bf16_to_f32(v0.z), bf16_to_f32(v0.w)), xv, a0);
+                    if (hasRow1) {
+                        ushort4 v1 = w4_1[c4];
+                        a1 = fma(float4(bf16_to_f32(v1.x), bf16_to_f32(v1.y), bf16_to_f32(v1.z), bf16_to_f32(v1.w)), xv, a1);
+                    }
+                }
+                acc0 = (a0.x + a0.y) + (a0.z + a0.w);
+                acc1 = (a1.x + a1.y) + (a1.z + a1.w);
+            } else {
+                for (uint c = lane; c < p.cols; c += 32u) {
+                    float xv = x[c];
+                    acc0 = fma(bf16_to_f32(wRow0[c]), xv, acc0);
+                    if (hasRow1) acc1 = fma(bf16_to_f32(wRow1[c]), xv, acc1);
+                }
+            }
+            float sum0 = simd_sum(acc0);
+            float sum1 = simd_sum(acc1);
+            if (lane == 0u) {
+                write_linear_out(y, bias, row0, sum0, p);
+                if (hasRow1) write_linear_out(y, bias, row1, sum1, p);
+            }
+        }
+
+        kernel void linear_matvec_q8_0(
+            device const uchar* W [[buffer(0)]],
+            device const float* x [[buffer(1)]],
+            device const float* bias [[buffer(2)]],
+            device float* y [[buffer(3)]],
+            constant LinearMatvecParams& p [[buffer(4)]],
+            uint tgid [[threadgroup_position_in_grid]],
+            uint simdId [[simdgroup_index_in_threadgroup]],
+            uint numSimds [[simdgroups_per_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]])
+        {
+            uint row0 = (tgid * numSimds + simdId) * 2u;
+            if (row0 >= p.rows) return;
+            uint row1 = row0 + 1u;
+            bool hasRow1 = (row1 < p.rows);
+
+            uint nb = p.cols / 32u;
+            ulong rowBytes = ulong(nb) * 34ul;
+            device const uchar* wRow0 = W + ulong(row0) * rowBytes;
+            device const uchar* wRow1 = hasRow1 ? (wRow0 + rowBytes) : wRow0;
+
+            uint blkStep = lane >> 3;
+            uint sub = (lane & 7u) * 4u;
+            float acc0 = 0.0f, acc1 = 0.0f;
+
+            for (uint b = blkStep; b < nb; b += 4u) {
+                float4 xv = *(device const float4*)(x + b * 32u + sub);
+
+                device const uchar* blk0 = wRow0 + ulong(b) * 34ul;
+                float d0 = read_f16_le(blk0);
+                device const uchar* q0 = blk0 + 2u + sub;
+                float s0 = fma(float(as_type<char>(q0[0])), xv.x,
+                           fma(float(as_type<char>(q0[1])), xv.y,
+                           fma(float(as_type<char>(q0[2])), xv.z,
+                               float(as_type<char>(q0[3])) * xv.w)));
+                acc0 = fma(d0, s0, acc0);
+
+                if (hasRow1) {
+                    device const uchar* blk1 = wRow1 + ulong(b) * 34ul;
+                    float d1 = read_f16_le(blk1);
+                    device const uchar* q1 = blk1 + 2u + sub;
+                    float s1 = fma(float(as_type<char>(q1[0])), xv.x,
+                               fma(float(as_type<char>(q1[1])), xv.y,
+                               fma(float(as_type<char>(q1[2])), xv.z,
+                                   float(as_type<char>(q1[3])) * xv.w)));
+                    acc1 = fma(d1, s1, acc1);
+                }
+            }
+
+            float sum0 = simd_sum(acc0);
+            float sum1 = simd_sum(acc1);
+            if (lane == 0u) {
+                write_linear_out(y, bias, row0, sum0, p);
+                if (hasRow1) write_linear_out(y, bias, row1, sum1, p);
+            }
+        }
+
+        // Q4_0 matvec: 2 rows per simdgroup, 4 lanes/block => 8 blocks (256 elems) per step.
+        kernel void linear_matvec_q4_0(
+            device const uchar* W [[buffer(0)]],
+            device const float* x [[buffer(1)]],
+            device const float* bias [[buffer(2)]],
+            device float* y [[buffer(3)]],
+            constant LinearMatvecParams& p [[buffer(4)]],
+            uint tgid [[threadgroup_position_in_grid]],
+            uint simdId [[simdgroup_index_in_threadgroup]],
+            uint numSimds [[simdgroups_per_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]])
+        {
+            uint row0 = (tgid * numSimds + simdId) * 2u;
+            if (row0 >= p.rows) return;
+            uint row1 = row0 + 1u;
+            bool hasRow1 = (row1 < p.rows);
+
+            uint nb = p.cols / 32u;
+            ulong rowBytes = ulong(nb) * 18ul;
+            device const uchar* wRow0 = W + ulong(row0) * rowBytes;
+            device const uchar* wRow1 = hasRow1 ? (wRow0 + rowBytes) : wRow0;
+
+            uint blkStep = lane >> 2;       // 0..7
+            uint sub = (lane & 3u) << 2;    // 0, 4, 8, 12
+            float acc0 = 0.0f, acc1 = 0.0f;
+
+            for (uint b = blkStep; b < nb; b += 8u) {
+                float4 xLo = *(device const float4*)(x + b * 32u + sub);
+                float4 xHi = *(device const float4*)(x + b * 32u + 16u + sub);
+
+                device const uchar* blk0 = wRow0 + ulong(b) * 18ul;
+                float d0 = read_f16_le(blk0);
+                device const uchar* q0 = blk0 + 2u + sub;
+                float4 q0Lo = float4(float(int(q0[0] & 0x0Fu) - 8), float(int(q0[1] & 0x0Fu) - 8), float(int(q0[2] & 0x0Fu) - 8), float(int(q0[3] & 0x0Fu) - 8));
+                float4 q0Hi = float4(float(int(q0[0] >> 4) - 8),    float(int(q0[1] >> 4) - 8),    float(int(q0[2] >> 4) - 8),    float(int(q0[3] >> 4) - 8));
+                acc0 = fma(d0, dot(q0Lo, xLo) + dot(q0Hi, xHi), acc0);
+
+                if (hasRow1) {
+                    device const uchar* blk1 = wRow1 + ulong(b) * 18ul;
+                    float d1 = read_f16_le(blk1);
+                    device const uchar* q1 = blk1 + 2u + sub;
+                    float4 q1Lo = float4(float(int(q1[0] & 0x0Fu) - 8), float(int(q1[1] & 0x0Fu) - 8), float(int(q1[2] & 0x0Fu) - 8), float(int(q1[3] & 0x0Fu) - 8));
+                    float4 q1Hi = float4(float(int(q1[0] >> 4) - 8),    float(int(q1[1] >> 4) - 8),    float(int(q1[2] >> 4) - 8),    float(int(q1[3] >> 4) - 8));
+                    acc1 = fma(d1, dot(q1Lo, xLo) + dot(q1Hi, xHi), acc1);
+                }
+            }
+
+            float sum0 = simd_sum(acc0);
+            float sum1 = simd_sum(acc1);
+            if (lane == 0u) {
+                write_linear_out(y, bias, row0, sum0, p);
+                if (hasRow1) write_linear_out(y, bias, row1, sum1, p);
+            }
+        }
+
+        // Q4_K matvec: 4 output rows per simdgroup reusing xLo/xHi loads across 4 rows.
+        inline float q4_k_block_dot(device const uchar* blk, uint g, uint lane, float4 xLo, float4 xHi, float sumXLo, float sumXHi) {
+            ushort2 dm = *(device const ushort2*)(blk);
+            float d = float(as_type<half>(dm.x));
+            float dmin = float(as_type<half>(dm.y));
+            device const uint* scp = (device const uint*)(blk + 4u);
+            uint scA, mA, scB, mB;
+            decode_scale_min_pair_k4(g, scp[0], scp[1], scp[2], scA, mA, scB, mB);
+            uint q = ((device const uint*)(blk + 16u))[lane];
+            float4 qLo = float4(float(q & 0x0Fu), float((q >> 8) & 0x0Fu), float((q >> 16) & 0x0Fu), float((q >> 24) & 0x0Fu));
+            float4 qHi = float4(float((q >> 4) & 0x0Fu), float((q >> 12) & 0x0Fu), float((q >> 20) & 0x0Fu), float((q >> 28) & 0x0Fu));
+            float res = fma(d * float(scA), dot(qLo, xLo), -dmin * float(mA) * sumXLo);
+            return fma(d * float(scB), dot(qHi, xHi), fma(-dmin * float(mB), sumXHi, res));
+        }
+
+        kernel void linear_matvec_q4_k(
+            device const uchar* W [[buffer(0)]],
+            device const float* x [[buffer(1)]],
+            device const float* bias [[buffer(2)]],
+            device float* y [[buffer(3)]],
+            constant LinearMatvecParams& p [[buffer(4)]],
+            uint tgid [[threadgroup_position_in_grid]],
+            uint simdId [[simdgroup_index_in_threadgroup]],
+            uint numSimds [[simdgroups_per_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]])
+        {
+            uint row0 = (tgid * numSimds + simdId) * 4u;
+            if (row0 >= p.rows) return;
+            bool has1 = (row0 + 1u < p.rows);
+            bool has2 = (row0 + 2u < p.rows);
+            bool has3 = (row0 + 3u < p.rows);
+
+            uint nb = p.cols / 256u;
+            ulong rowBytes = ulong(nb) * 144ul;
+            device const uchar* wRow0 = W + ulong(row0) * rowBytes;
+            device const uchar* wRow1 = has1 ? (wRow0 + rowBytes) : wRow0;
+            device const uchar* wRow2 = has2 ? (wRow0 + 2ul * rowBytes) : wRow0;
+            device const uchar* wRow3 = has3 ? (wRow0 + 3ul * rowBytes) : wRow0;
+
+            uint g = lane >> 3;
+            uint sub = (lane & 7u) << 2;
+            uint xOff = (g << 6) + sub;
+
+            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+            for (uint b = 0; b < nb; ++b) {
+                device const float* xBase = x + b * 256u + xOff;
+                float4 xLo = *(device const float4*)(xBase);
+                float4 xHi = *(device const float4*)(xBase + 32u);
+                float sumXLo = (xLo.x + xLo.y) + (xLo.z + xLo.w);
+                float sumXHi = (xHi.x + xHi.y) + (xHi.z + xHi.w);
+
+                ulong bOff = ulong(b) * 144ul;
+                acc0 += q4_k_block_dot(wRow0 + bOff, g, lane, xLo, xHi, sumXLo, sumXHi);
+                if (has1) acc1 += q4_k_block_dot(wRow1 + bOff, g, lane, xLo, xHi, sumXLo, sumXHi);
+                if (has2) acc2 += q4_k_block_dot(wRow2 + bOff, g, lane, xLo, xHi, sumXLo, sumXHi);
+                if (has3) acc3 += q4_k_block_dot(wRow3 + bOff, g, lane, xLo, xHi, sumXLo, sumXHi);
+            }
+
+            float sum0 = simd_sum(acc0);
+            float sum1 = simd_sum(acc1);
+            float sum2 = simd_sum(acc2);
+            float sum3 = simd_sum(acc3);
+            if (lane == 0u) {
+                write_linear_out(y, bias, row0, sum0, p);
+                if (has1) write_linear_out(y, bias, row0 + 1u, sum1, p);
+                if (has2) write_linear_out(y, bias, row0 + 2u, sum2, p);
+                if (has3) write_linear_out(y, bias, row0 + 3u, sum3, p);
+            }
+        }
+
+        // Fused Q4_K Gate + Up + SwiGLU decode kernel (2 output rows per simdgroup, zero intermediate gate/up traffic).
+        kernel void fused_gate_up_swiglu_q4_k(
+            device const uchar* WGate [[buffer(0)]],
+            device const uchar* WUp [[buffer(1)]],
+            device const float* x [[buffer(2)]],
+            device float* y [[buffer(3)]],
+            constant MatvecParams& p [[buffer(4)]],
+            uint tgid [[threadgroup_position_in_grid]],
+            uint simdId [[simdgroup_index_in_threadgroup]],
+            uint numSimds [[simdgroups_per_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]])
+        {
+            uint row0 = (tgid * numSimds + simdId) * 2u;
+            if (row0 >= p.rows) return;
+            bool has1 = (row0 + 1u < p.rows);
+
+            uint nb = p.cols / 256u;
+            ulong rowBytes = ulong(nb) * 144ul;
+            device const uchar* gRow0 = WGate + ulong(row0) * rowBytes;
+            device const uchar* gRow1 = has1 ? (gRow0 + rowBytes) : gRow0;
+            device const uchar* uRow0 = WUp + ulong(row0) * rowBytes;
+            device const uchar* uRow1 = has1 ? (uRow0 + rowBytes) : uRow0;
+
+            uint g = lane >> 3;
+            uint sub = (lane & 7u) << 2;
+            uint xOff = (g << 6) + sub;
+
+            float gAcc0 = 0.0f, gAcc1 = 0.0f, uAcc0 = 0.0f, uAcc1 = 0.0f;
+            for (uint b = 0; b < nb; ++b) {
+                device const float* xBase = x + b * 256u + xOff;
+                float4 xLo = *(device const float4*)(xBase);
+                float4 xHi = *(device const float4*)(xBase + 32u);
+                float sumXLo = (xLo.x + xLo.y) + (xLo.z + xLo.w);
+                float sumXHi = (xHi.x + xHi.y) + (xHi.z + xHi.w);
+
+                ulong bOff = ulong(b) * 144ul;
+                gAcc0 += q4_k_block_dot(gRow0 + bOff, g, lane, xLo, xHi, sumXLo, sumXHi);
+                uAcc0 += q4_k_block_dot(uRow0 + bOff, g, lane, xLo, xHi, sumXLo, sumXHi);
+                if (has1) {
+                    gAcc1 += q4_k_block_dot(gRow1 + bOff, g, lane, xLo, xHi, sumXLo, sumXHi);
+                    uAcc1 += q4_k_block_dot(uRow1 + bOff, g, lane, xLo, xHi, sumXLo, sumXHi);
+                }
+            }
+
+            float g0 = simd_sum(gAcc0);
+            float u0 = simd_sum(uAcc0);
+            float g1 = simd_sum(gAcc1);
+            float u1 = simd_sum(uAcc1);
+            if (lane == 0u) {
+                y[row0] = (g0 / (1.0f + exp(-g0))) * u0;
+                if (has1) y[row0 + 1u] = (g1 / (1.0f + exp(-g1))) * u1;
+            }
+        }
+
+        // Q5_K matvec: 2 output rows per simdgroup (176 B / 256 weights, 16B aligned).
+        inline float q5_k_block_dot(device const uchar* blk, uint g, uint lane, float4 xLo, float4 xHi, float sumXLo, float sumXHi) {
+            ushort2 dm = *(device const ushort2*)(blk);
+            float d = float(as_type<half>(dm.x));
+            float dmin = float(as_type<half>(dm.y));
+            device const uint* scp = (device const uint*)(blk + 4u);
+            uint scA, mA, scB, mB;
+            decode_scale_min_pair_k4(g, scp[0], scp[1], scp[2], scA, mA, scB, mB);
+            uint h = ((device const uint*)(blk + 16u))[lane & 7u];
+            uint q = ((device const uint*)(blk + 48u))[lane];
+            uint hLo = h >> (2u * g);
+            uint hHi = h >> (2u * g + 1u);
+            float4 qLo = float4(
+                float((q & 0x0Fu)         | (((hLo >> 0)  & 1u) << 4)),
+                float(((q >> 8) & 0x0Fu)  | (((hLo >> 8)  & 1u) << 4)),
+                float(((q >> 16) & 0x0Fu) | (((hLo >> 16) & 1u) << 4)),
+                float(((q >> 24) & 0x0Fu) | (((hLo >> 24) & 1u) << 4)));
+            float4 qHi = float4(
+                float(((q >> 4) & 0x0Fu)  | (((hHi >> 0)  & 1u) << 4)),
+                float(((q >> 12) & 0x0Fu) | (((hHi >> 8)  & 1u) << 4)),
+                float(((q >> 20) & 0x0Fu) | (((hHi >> 16) & 1u) << 4)),
+                float(((q >> 28) & 0x0Fu) | (((hHi >> 24) & 1u) << 4)));
+            float res = fma(d * float(scA), dot(qLo, xLo), -dmin * float(mA) * sumXLo);
+            return fma(d * float(scB), dot(qHi, xHi), fma(-dmin * float(mB), sumXHi, res));
+        }
+
+        kernel void linear_matvec_q5_k(
+            device const uchar* W [[buffer(0)]],
+            device const float* x [[buffer(1)]],
+            device const float* bias [[buffer(2)]],
+            device float* y [[buffer(3)]],
+            constant LinearMatvecParams& p [[buffer(4)]],
+            uint tgid [[threadgroup_position_in_grid]],
+            uint simdId [[simdgroup_index_in_threadgroup]],
+            uint numSimds [[simdgroups_per_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]])
+        {
+            uint row0 = (tgid * numSimds + simdId) * 2u;
+            if (row0 >= p.rows) return;
+            bool has1 = (row0 + 1u < p.rows);
+
+            uint nb = p.cols / 256u;
+            ulong rowBytes = ulong(nb) * 176ul;
+            device const uchar* wRow0 = W + ulong(row0) * rowBytes;
+            device const uchar* wRow1 = has1 ? (wRow0 + rowBytes) : wRow0;
+
+            uint g = lane >> 3;
+            uint sub = (lane & 7u) << 2;
+            uint xOff = (g << 6) + sub;
+
+            float acc0 = 0.0f, acc1 = 0.0f;
+            for (uint b = 0; b < nb; ++b) {
+                device const float* xBase = x + b * 256u + xOff;
+                float4 xLo = *(device const float4*)(xBase);
+                float4 xHi = *(device const float4*)(xBase + 32u);
+                float sumXLo = (xLo.x + xLo.y) + (xLo.z + xLo.w);
+                float sumXHi = (xHi.x + xHi.y) + (xHi.z + xHi.w);
+
+                ulong bOff = ulong(b) * 176ul;
+                acc0 += q5_k_block_dot(wRow0 + bOff, g, lane, xLo, xHi, sumXLo, sumXHi);
+                if (has1) acc1 += q5_k_block_dot(wRow1 + bOff, g, lane, xLo, xHi, sumXLo, sumXHi);
+            }
+
+            float sum0 = simd_sum(acc0);
+            float sum1 = simd_sum(acc1);
+            if (lane == 0u) {
+                write_linear_out(y, bias, row0, sum0, p);
+                if (has1) write_linear_out(y, bias, row0 + 1u, sum1, p);
+            }
+        }
+
+        // Q6_K matvec: 4 output rows per simdgroup (210 B / 256 weights, 1-byte safe loads, 32-lane coalesced).
+        inline float q6_k_half_dot(device const uchar* blk, uint halfIdx, uint lane, uint isIdx, float x0, float x1, float x2, float x3) {
+            device const uchar* ql = blk + halfIdx * 64u;
+            device const uchar* qh = blk + 128u + halfIdx * 32u;
+            device const char* sc = (device const char*)(blk + 192u + halfIdx * 8u);
+            uchar ql0 = ql[lane];
+            uchar ql1 = ql[lane + 32u];
+            uchar qh0 = qh[lane];
+            float q1 = float(int((ql0 & 0x0Fu) | (((qh0 >> 0) & 3u) << 4)) - 32);
+            float q2 = float(int((ql1 & 0x0Fu) | (((qh0 >> 2) & 3u) << 4)) - 32);
+            float q3 = float(int((ql0 >> 4)    | (((qh0 >> 4) & 3u) << 4)) - 32);
+            float q4 = float(int((ql1 >> 4)    | (((qh0 >> 6) & 3u) << 4)) - 32);
+            float s0 = float(sc[isIdx + 0u]);
+            float s1 = float(sc[isIdx + 2u]);
+            float s2 = float(sc[isIdx + 4u]);
+            float s3 = float(sc[isIdx + 6u]);
+            return fma(s0 * q1, x0, fma(s1 * q2, x1, fma(s2 * q3, x2, (s3 * q4) * x3)));
+        }
+
+        kernel void linear_matvec_q6_k(
+            device const uchar* W [[buffer(0)]],
+            device const float* x [[buffer(1)]],
+            device const float* bias [[buffer(2)]],
+            device float* y [[buffer(3)]],
+            constant LinearMatvecParams& p [[buffer(4)]],
+            uint tgid [[threadgroup_position_in_grid]],
+            uint simdId [[simdgroup_index_in_threadgroup]],
+            uint numSimds [[simdgroups_per_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]])
+        {
+            uint row0 = (tgid * numSimds + simdId) * 4u;
+            if (row0 >= p.rows) return;
+            bool has1 = (row0 + 1u < p.rows);
+            bool has2 = (row0 + 2u < p.rows);
+            bool has3 = (row0 + 3u < p.rows);
+
+            uint nb = p.cols / 256u;
+            ulong rowBytes = ulong(nb) * 210ul;
+            device const uchar* wRow0 = W + ulong(row0) * rowBytes;
+            device const uchar* wRow1 = has1 ? (wRow0 + rowBytes) : wRow0;
+            device const uchar* wRow2 = has2 ? (wRow0 + 2ul * rowBytes) : wRow0;
+            device const uchar* wRow3 = has3 ? (wRow0 + 3ul * rowBytes) : wRow0;
+
+            uint isIdx = lane >> 4;
+            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+
+            for (uint b = 0; b < nb; ++b) {
+                ulong bOff = ulong(b) * 210ul;
+                device const uchar* b0 = wRow0 + bOff;
+                device const uchar* b1 = wRow1 + bOff;
+                device const uchar* b2 = wRow2 + bOff;
+                device const uchar* b3 = wRow3 + bOff;
+                float d0 = read_f16_le(b0 + 208u);
+                float d1 = has1 ? read_f16_le(b1 + 208u) : 0.0f;
+                float d2 = has2 ? read_f16_le(b2 + 208u) : 0.0f;
+                float d3 = has3 ? read_f16_le(b3 + 208u) : 0.0f;
+
+                for (uint h = 0; h < 2u; ++h) {
+                    device const float* xh = x + b * 256u + h * 128u;
+                    float x0 = xh[lane];
+                    float x1 = xh[lane + 32u];
+                    float x2 = xh[lane + 64u];
+                    float x3 = xh[lane + 96u];
+
+                    acc0 = fma(d0, q6_k_half_dot(b0, h, lane, isIdx, x0, x1, x2, x3), acc0);
+                    if (has1) acc1 = fma(d1, q6_k_half_dot(b1, h, lane, isIdx, x0, x1, x2, x3), acc1);
+                    if (has2) acc2 = fma(d2, q6_k_half_dot(b2, h, lane, isIdx, x0, x1, x2, x3), acc2);
+                    if (has3) acc3 = fma(d3, q6_k_half_dot(b3, h, lane, isIdx, x0, x1, x2, x3), acc3);
+                }
+            }
+
+            float sum0 = simd_sum(acc0);
+            float sum1 = simd_sum(acc1);
+            float sum2 = simd_sum(acc2);
+            float sum3 = simd_sum(acc3);
+            if (lane == 0u) {
+                write_linear_out(y, bias, row0, sum0, p);
+                if (has1) write_linear_out(y, bias, row0 + 1u, sum1, p);
+                if (has2) write_linear_out(y, bias, row0 + 2u, sum2, p);
+                if (has3) write_linear_out(y, bias, row0 + 3u, sum3, p);
+            }
+        }
+
+        // =====================================================================
+        // 12. Batched Prefill simdgroup_matrix<float, 8, 8> GEMM Suite
+        //     Computes Y[M, rows] = X[M, cols] * W[rows, cols]^T * scale + bias (+ residual)
+        //     Tile: BM=32, BN=32, BK=32, STRIDE=36 (16B aligned, bank-conflict-free, 13.5 KiB < 32 KiB).
+        // =====================================================================
+
+        struct LoaderF32 {
+            device const float* W;
+            inline void load8(uint gn, uint cols, uint kBase, uint cB, threadgroup float* Bs, uint nB, uint stride) const {
+                device const float* row = W + ulong(gn) * cols + kBase;
+                for (uint j = 0; j < 8u; ++j) {
+                    uint c = cB + j;
+                    Bs[c * stride + nB] = (kBase + c < cols) ? row[c] : 0.0f;
+                }
+            }
+        };
+
+        struct LoaderFp16 {
+            device const half* W;
+            inline void load8(uint gn, uint cols, uint kBase, uint cB, threadgroup float* Bs, uint nB, uint stride) const {
+                device const half* row = W + ulong(gn) * cols + kBase;
+                for (uint j = 0; j < 8u; ++j) {
+                    uint c = cB + j;
+                    Bs[c * stride + nB] = (kBase + c < cols) ? float(row[c]) : 0.0f;
+                }
+            }
+        };
+
+        struct LoaderBf16 {
+            device const ushort* W;
+            inline void load8(uint gn, uint cols, uint kBase, uint cB, threadgroup float* Bs, uint nB, uint stride) const {
+                device const ushort* row = W + ulong(gn) * cols + kBase;
+                for (uint j = 0; j < 8u; ++j) {
+                    uint c = cB + j;
+                    Bs[c * stride + nB] = (kBase + c < cols) ? bf16_to_f32(row[c]) : 0.0f;
+                }
+            }
+        };
+
+        struct LoaderQ8_0 {
+            device const uchar* W;
+            inline void load8(uint gn, uint cols, uint kBase, uint cB, threadgroup float* Bs, uint nB, uint stride) const {
+                uint nb = cols >> 5;
+                uint b = kBase >> 5;
+                device const uchar* blk = W + (ulong(gn) * nb + b) * 34ul;
+                float d = read_f16_le(blk);
+                for (uint j = 0; j < 8u; ++j) {
+                    uint c = cB + j;
+                    Bs[c * stride + nB] = d * float(as_type<char>(blk[2u + c]));
+                }
+            }
+        };
+
+        struct LoaderQ4_0 {
+            device const uchar* W;
+            inline void load8(uint gn, uint cols, uint kBase, uint cB, threadgroup float* Bs, uint nB, uint stride) const {
+                uint nb = cols >> 5;
+                uint b = kBase >> 5;
+                device const uchar* blk = W + (ulong(gn) * nb + b) * 18ul;
+                float d = read_f16_le(blk);
+                if (cB < 16u) {
+                    for (uint j = 0; j < 8u; ++j) {
+                        uint c = cB + j;
+                        Bs[c * stride + nB] = d * float(int(blk[2u + c] & 0x0Fu) - 8);
+                    }
+                } else {
+                    for (uint j = 0; j < 8u; ++j) {
+                        uint c = cB + j;
+                        Bs[c * stride + nB] = d * float(int(blk[2u + (c - 16u)] >> 4) - 8);
+                    }
+                }
+            }
+        };
+
+        struct LoaderQ4K {
+            device const uchar* W;
+            inline void load8(uint gn, uint cols, uint kBase, uint cB, threadgroup float* Bs, uint nB, uint stride) const {
+                uint nb = cols >> 8;
+                uint b = kBase >> 8;
+                uint subBlk = (kBase >> 5) & 7u;
+                device const uchar* blk = W + (ulong(gn) * nb + b) * 144ul;
+                ushort2 dm = *(device const ushort2*)(blk);
+                float d = float(as_type<half>(dm.x));
+                float dmin = float(as_type<half>(dm.y));
+                uchar sc, mn;
+                get_scale_min_k4(subBlk, blk + 4u, sc, mn);
+                float dSc = d * float(sc);
+                float mSc = dmin * float(mn);
+                device const uchar* qPtr = blk + 16u + ((subBlk >> 1) << 5) + cB;
+                uint shift = (subBlk & 1u) << 2;
+                for (uint j = 0; j < 8u; ++j) {
+                    float qv = float((qPtr[j] >> shift) & 0x0Fu);
+                    Bs[(cB + j) * stride + nB] = fma(dSc, qv, -mSc);
+                }
+            }
+        };
+
+        struct LoaderQ5K {
+            device const uchar* W;
+            inline void load8(uint gn, uint cols, uint kBase, uint cB, threadgroup float* Bs, uint nB, uint stride) const {
+                uint nb = cols >> 8;
+                uint b = kBase >> 8;
+                uint subBlk = (kBase >> 5) & 7u;
+                device const uchar* blk = W + (ulong(gn) * nb + b) * 176ul;
+                ushort2 dm = *(device const ushort2*)(blk);
+                float d = float(as_type<half>(dm.x));
+                float dmin = float(as_type<half>(dm.y));
+                uchar sc, mn;
+                get_scale_min_k4(subBlk, blk + 4u, sc, mn);
+                float dSc = d * float(sc);
+                float mSc = dmin * float(mn);
+                device const uchar* qhPtr = blk + 16u + cB;
+                device const uchar* qlPtr = blk + 48u + ((subBlk >> 1) << 5) + cB;
+                uint shift = (subBlk & 1u) << 2;
+                for (uint j = 0; j < 8u; ++j) {
+                    uint lo4 = (qlPtr[j] >> shift) & 0x0Fu;
+                    uint hi1 = ((qhPtr[j] >> subBlk) & 1u) << 4;
+                    Bs[(cB + j) * stride + nB] = fma(dSc, float(lo4 | hi1), -mSc);
+                }
+            }
+        };
+
+        struct LoaderQ6K {
+            device const uchar* W;
+            inline void load8(uint gn, uint cols, uint kBase, uint cB, threadgroup float* Bs, uint nB, uint stride) const {
+                uint nb = cols >> 8;
+                uint b = kBase >> 8;
+                uint subBlk = (kBase >> 5) & 7u;
+                device const uchar* blk = W + (ulong(gn) * nb + b) * 210ul;
+                float d = read_f16_le(blk + 208u);
+                uint half128 = subBlk >> 2;
+                uint quad = subBlk & 3u;
+                device const uchar* qlPtr = blk + half128 * 64u + ((quad & 1u) << 5) + cB;
+                device const uchar* qhPtr = blk + 128u + half128 * 32u + cB;
+                device const char* scHalf = (device const char*)(blk + 192u + half128 * 8u);
+                float dSc = d * float(scHalf[(cB >> 4) + (quad << 1)]);
+                uint nibShift = (quad & 2u) << 1;
+                uint qhShift = quad << 1;
+                for (uint j = 0; j < 8u; ++j) {
+                    uint lo4 = (qlPtr[j] >> nibShift) & 0x0Fu;
+                    uint hi2 = ((qhPtr[j] >> qhShift) & 3u) << 4;
+                    Bs[(cB + j) * stride + nB] = dSc * float(int(lo4 | hi2) - 32);
+                }
+            }
+        };
+
+        template <typename Loader>
+        inline void run_linear_gemm_nt(
+            Loader loader,
+            device const float* X,
+            device const float* bias,
+            device float* Y,
+            constant LinearGemmParams& p,
+            uint2 tgid,
+            uint tidLinear,
+            uint simdId,
+            threadgroup float* As,
+            threadgroup float* Bs,
+            threadgroup float* Cs)
+        {
+            constexpr uint BM = 32u;
+            constexpr uint BN = 32u;
+            constexpr uint BK = 32u;
+            constexpr uint STRIDE = 36u;
+
+            uint blockRow = tgid.y * BM;
+            uint blockCol = tgid.x * BN;
+            if (blockRow >= p.M || blockCol >= p.rows) return;
+
+            uint sgRow = (simdId >> 1) * 16u;
+            uint sgCol = (simdId & 1u) * 16u;
+
+            simdgroup_matrix<float, 8, 8> acc[2][2];
+            acc[0][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            acc[0][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            acc[1][0] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            acc[1][1] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+            uint mA = tidLinear >> 2;
+            uint cA = (tidLinear & 3u) << 3;
+            uint gm = blockRow + mA;
+            uint nB = mA;
+            uint cB = cA;
+            uint gn = blockCol + nB;
+            bool colVec4 = ((p.cols & 3u) == 0u);
+
+            for (uint kBase = 0; kBase < p.cols; kBase += BK) {
+                threadgroup float* dstA = As + mA * STRIDE + cA;
+                if (gm < p.M && colVec4 && (kBase + cA + 8u <= p.cols)) {
+                    device const float* xPtr = X + ulong(gm) * p.cols + kBase + cA;
+                    float4 v0 = *(device const float4*)(xPtr);
+                    float4 v1 = *(device const float4*)(xPtr + 4u);
+                    dstA[0] = v0.x; dstA[1] = v0.y; dstA[2] = v0.z; dstA[3] = v0.w;
+                    dstA[4] = v1.x; dstA[5] = v1.y; dstA[6] = v1.z; dstA[7] = v1.w;
+                } else {
+                    for (uint j = 0; j < 8u; ++j) {
+                        uint gc = kBase + cA + j;
+                        dstA[j] = (gm < p.M && gc < p.cols) ? X[ulong(gm) * p.cols + gc] : 0.0f;
+                    }
+                }
+
+                if (gn < p.rows && (kBase + BK <= p.cols)) {
+                    loader.load8(gn, p.cols, kBase, cB, Bs, nB, STRIDE);
+                } else if (gn < p.rows) {
+                    loader.load8(gn, p.cols, kBase, cB, Bs, nB, STRIDE);
+                    for (uint j = 0; j < 8u; ++j) {
+                        if (kBase + cB + j >= p.cols) Bs[(cB + j) * STRIDE + nB] = 0.0f;
+                    }
+                } else {
+                    for (uint j = 0; j < 8u; ++j) {
+                        Bs[(cB + j) * STRIDE + nB] = 0.0f;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                for (uint kk = 0; kk < BK; kk += 8u) {
+                    simdgroup_matrix<float, 8, 8> fragA0, fragA1, fragB0, fragB1;
+                    simdgroup_load(fragA0, &As[(sgRow + 0u) * STRIDE + kk], STRIDE);
+                    simdgroup_load(fragA1, &As[(sgRow + 8u) * STRIDE + kk], STRIDE);
+                    simdgroup_load(fragB0, &Bs[kk * STRIDE + sgCol + 0u], STRIDE);
+                    simdgroup_load(fragB1, &Bs[kk * STRIDE + sgCol + 8u], STRIDE);
+                    simdgroup_multiply_accumulate(acc[0][0], fragA0, fragB0, acc[0][0]);
+                    simdgroup_multiply_accumulate(acc[0][1], fragA0, fragB1, acc[0][1]);
+                    simdgroup_multiply_accumulate(acc[1][0], fragA1, fragB0, acc[1][0]);
+                    simdgroup_multiply_accumulate(acc[1][1], fragA1, fragB1, acc[1][1]);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            simdgroup_store(acc[0][0], &Cs[(sgRow + 0u) * STRIDE + sgCol + 0u], STRIDE);
+            simdgroup_store(acc[0][1], &Cs[(sgRow + 0u) * STRIDE + sgCol + 8u], STRIDE);
+            simdgroup_store(acc[1][0], &Cs[(sgRow + 8u) * STRIDE + sgCol + 0u], STRIDE);
+            simdgroup_store(acc[1][1], &Cs[(sgRow + 8u) * STRIDE + sgCol + 8u], STRIDE);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            bool hasBias = (p.flags & 1u) != 0u;
+            bool accum = (p.flags & 2u) != 0u;
+            for (uint idx = tidLinear; idx < BM * BN; idx += 128u) {
+                uint r = idx >> 5;
+                uint c = idx & 31u;
+                uint gr = blockRow + r;
+                uint gc = blockCol + c;
+                if (gr < p.M && gc < p.rows) {
+                    float val = Cs[r * STRIDE + c] * p.scale;
+                    if (hasBias) val += bias[gc];
+                    ulong outIdx = ulong(gr) * p.rows + gc;
+                    if (accum) Y[outIdx] += val;
+                    else Y[outIdx] = val;
+                }
+            }
+        }
+
+        kernel void linear_gemm_f32(
+            device const float* W [[buffer(0)]], device const float* X [[buffer(1)]],
+            device const float* bias [[buffer(2)]], device float* Y [[buffer(3)]],
+            constant LinearGemmParams& p [[buffer(4)]],
+            uint2 tgid [[threadgroup_position_in_grid]], uint tidLinear [[thread_index_in_threadgroup]], uint simdId [[simdgroup_index_in_threadgroup]])
+        {
+            threadgroup float As[32u * 36u]; threadgroup float Bs[32u * 36u]; threadgroup float Cs[32u * 36u];
+            run_linear_gemm_nt(LoaderF32{W}, X, bias, Y, p, tgid, tidLinear, simdId, As, Bs, Cs);
+        }
+
+        kernel void linear_gemm_fp16(
+            device const half* W [[buffer(0)]], device const float* X [[buffer(1)]],
+            device const float* bias [[buffer(2)]], device float* Y [[buffer(3)]],
+            constant LinearGemmParams& p [[buffer(4)]],
+            uint2 tgid [[threadgroup_position_in_grid]], uint tidLinear [[thread_index_in_threadgroup]], uint simdId [[simdgroup_index_in_threadgroup]])
+        {
+            threadgroup float As[32u * 36u]; threadgroup float Bs[32u * 36u]; threadgroup float Cs[32u * 36u];
+            run_linear_gemm_nt(LoaderFp16{W}, X, bias, Y, p, tgid, tidLinear, simdId, As, Bs, Cs);
+        }
+
+        kernel void linear_gemm_bf16(
+            device const ushort* W [[buffer(0)]], device const float* X [[buffer(1)]],
+            device const float* bias [[buffer(2)]], device float* Y [[buffer(3)]],
+            constant LinearGemmParams& p [[buffer(4)]],
+            uint2 tgid [[threadgroup_position_in_grid]], uint tidLinear [[thread_index_in_threadgroup]], uint simdId [[simdgroup_index_in_threadgroup]])
+        {
+            threadgroup float As[32u * 36u]; threadgroup float Bs[32u * 36u]; threadgroup float Cs[32u * 36u];
+            run_linear_gemm_nt(LoaderBf16{W}, X, bias, Y, p, tgid, tidLinear, simdId, As, Bs, Cs);
+        }
+
+        kernel void linear_gemm_q8_0(
+            device const uchar* W [[buffer(0)]], device const float* X [[buffer(1)]],
+            device const float* bias [[buffer(2)]], device float* Y [[buffer(3)]],
+            constant LinearGemmParams& p [[buffer(4)]],
+            uint2 tgid [[threadgroup_position_in_grid]], uint tidLinear [[thread_index_in_threadgroup]], uint simdId [[simdgroup_index_in_threadgroup]])
+        {
+            threadgroup float As[32u * 36u]; threadgroup float Bs[32u * 36u]; threadgroup float Cs[32u * 36u];
+            run_linear_gemm_nt(LoaderQ8_0{W}, X, bias, Y, p, tgid, tidLinear, simdId, As, Bs, Cs);
+        }
+
+        kernel void linear_gemm_q4_0(
+            device const uchar* W [[buffer(0)]], device const float* X [[buffer(1)]],
+            device const float* bias [[buffer(2)]], device float* Y [[buffer(3)]],
+            constant LinearGemmParams& p [[buffer(4)]],
+            uint2 tgid [[threadgroup_position_in_grid]], uint tidLinear [[thread_index_in_threadgroup]], uint simdId [[simdgroup_index_in_threadgroup]])
+        {
+            threadgroup float As[32u * 36u]; threadgroup float Bs[32u * 36u]; threadgroup float Cs[32u * 36u];
+            run_linear_gemm_nt(LoaderQ4_0{W}, X, bias, Y, p, tgid, tidLinear, simdId, As, Bs, Cs);
+        }
+
+        kernel void linear_gemm_q4_k(
+            device const uchar* W [[buffer(0)]], device const float* X [[buffer(1)]],
+            device const float* bias [[buffer(2)]], device float* Y [[buffer(3)]],
+            constant LinearGemmParams& p [[buffer(4)]],
+            uint2 tgid [[threadgroup_position_in_grid]], uint tidLinear [[thread_index_in_threadgroup]], uint simdId [[simdgroup_index_in_threadgroup]])
+        {
+            threadgroup float As[32u * 36u]; threadgroup float Bs[32u * 36u]; threadgroup float Cs[32u * 36u];
+            run_linear_gemm_nt(LoaderQ4K{W}, X, bias, Y, p, tgid, tidLinear, simdId, As, Bs, Cs);
+        }
+
+        kernel void linear_gemm_q5_k(
+            device const uchar* W [[buffer(0)]], device const float* X [[buffer(1)]],
+            device const float* bias [[buffer(2)]], device float* Y [[buffer(3)]],
+            constant LinearGemmParams& p [[buffer(4)]],
+            uint2 tgid [[threadgroup_position_in_grid]], uint tidLinear [[thread_index_in_threadgroup]], uint simdId [[simdgroup_index_in_threadgroup]])
+        {
+            threadgroup float As[32u * 36u]; threadgroup float Bs[32u * 36u]; threadgroup float Cs[32u * 36u];
+            run_linear_gemm_nt(LoaderQ5K{W}, X, bias, Y, p, tgid, tidLinear, simdId, As, Bs, Cs);
+        }
+
+        kernel void linear_gemm_q6_k(
+            device const uchar* W [[buffer(0)]], device const float* X [[buffer(1)]],
+            device const float* bias [[buffer(2)]], device float* Y [[buffer(3)]],
+            constant LinearGemmParams& p [[buffer(4)]],
+            uint2 tgid [[threadgroup_position_in_grid]], uint tidLinear [[thread_index_in_threadgroup]], uint simdId [[simdgroup_index_in_threadgroup]])
+        {
+            threadgroup float As[32u * 36u]; threadgroup float Bs[32u * 36u]; threadgroup float Cs[32u * 36u];
+            run_linear_gemm_nt(LoaderQ6K{W}, X, bias, Y, p, tgid, tidLinear, simdId, As, Bs, Cs);
+        }
+
+        // =====================================================================
+        // 13. Fused GQA Prep (Per-Head QK-RMSNorm + NeoX/Interleaved RoPE + FP32/FP16 KV Store)
+        //     Grid: (nHeadsQ + nHeadsKv, batchSize), ThreadsPerGroup: 32 (1 simdgroup).
+        // =====================================================================
+
+        template <typename KvT>
+        inline void run_gqa_prep(
+            device float* q,
+            device const float* k,
+            device const float* v,
+            device const float* qNorm,
+            device const float* kNorm,
+            device KvT* kCache,
+            device KvT* vCache,
+            constant GqaPrepParams& p,
+            uint2 tgid,
+            uint lane,
+            threadgroup float* buf)
+        {
+            uint headIdx = tgid.x;
+            uint tok = tgid.y;
+            if (tok >= p.batchSize || p.headDim == 0u || p.headDim > 256u) return;
+            uint pos = p.startPos + tok;
+            if (pos >= p.maxSeq) return;
+
+            uint halfRot = p.rotaryDim >> 1;
+            bool neox = (p.flags & 4u) != 0u;
+
+            if (headIdx < p.nHeadsQ) {
+                bool hasQNorm = (p.flags & 1u) != 0u;
+                device float* qHead = q + (ulong(tok) * p.nHeadsQ + headIdx) * p.headDim;
+                float ss = 0.0f;
+                if (hasQNorm) {
+                    for (uint d = lane; d < p.headDim; d += 32u) {
+                        float val = qHead[d];
+                        ss = fma(val, val, ss);
+                    }
+                    float invRms = rsqrt(simd_sum(ss) / float(p.headDim) + p.eps);
+                    for (uint d = lane; d < p.headDim; d += 32u) {
+                        buf[d] = qHead[d] * invRms * qNorm[d];
+                    }
+                } else {
+                    for (uint d = lane; d < p.headDim; d += 32u) {
+                        buf[d] = qHead[d];
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                for (uint i = lane; i < halfRot; i += 32u) {
+                    float freq = pow(p.theta, -float(2u * i) / float(p.rotaryDim));
+                    float angle = float(pos) * freq;
+                    float cs = cos(angle);
+                    float sn = sin(angle);
+                    if (neox) {
+                        float v0 = buf[i];
+                        float v1 = buf[i + halfRot];
+                        qHead[i] = v0 * cs - v1 * sn;
+                        qHead[i + halfRot] = v0 * sn + v1 * cs;
+                    } else {
+                        uint idx0 = 2u * i;
+                        float v0 = buf[idx0];
+                        float v1 = buf[idx0 + 1u];
+                        qHead[idx0] = v0 * cs - v1 * sn;
+                        qHead[idx0 + 1u] = v0 * sn + v1 * cs;
+                    }
+                }
+                for (uint d = p.rotaryDim + lane; d < p.headDim; d += 32u) {
+                    qHead[d] = buf[d];
+                }
+            } else if (headIdx < p.nHeadsQ + p.nHeadsKv) {
+                uint hKv = headIdx - p.nHeadsQ;
+                bool hasKNorm = (p.flags & 2u) != 0u;
+                device const float* kHead = k + (ulong(tok) * p.nHeadsKv + hKv) * p.headDim;
+                device const float* vHead = v + (ulong(tok) * p.nHeadsKv + hKv) * p.headDim;
+
+                float ss = 0.0f;
+                if (hasKNorm) {
+                    for (uint d = lane; d < p.headDim; d += 32u) {
+                        float val = kHead[d];
+                        ss = fma(val, val, ss);
+                    }
+                    float invRms = rsqrt(simd_sum(ss) / float(p.headDim) + p.eps);
+                    for (uint d = lane; d < p.headDim; d += 32u) {
+                        buf[d] = kHead[d] * invRms * kNorm[d];
+                    }
+                } else {
+                    for (uint d = lane; d < p.headDim; d += 32u) {
+                        buf[d] = kHead[d];
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                ulong cacheBase = (ulong(hKv) * p.maxSeq + pos) * p.headDim;
+                for (uint i = lane; i < halfRot; i += 32u) {
+                    float freq = pow(p.theta, -float(2u * i) / float(p.rotaryDim));
+                    float angle = float(pos) * freq;
+                    float cs = cos(angle);
+                    float sn = sin(angle);
+                    if (neox) {
+                        float v0 = buf[i];
+                        float v1 = buf[i + halfRot];
+                        kCache[cacheBase + i] = KvT(v0 * cs - v1 * sn);
+                        kCache[cacheBase + i + halfRot] = KvT(v0 * sn + v1 * cs);
+                    } else {
+                        uint idx0 = 2u * i;
+                        float v0 = buf[idx0];
+                        float v1 = buf[idx0 + 1u];
+                        kCache[cacheBase + idx0] = KvT(v0 * cs - v1 * sn);
+                        kCache[cacheBase + idx0 + 1u] = KvT(v0 * sn + v1 * cs);
+                    }
+                }
+                for (uint d = p.rotaryDim + lane; d < p.headDim; d += 32u) {
+                    kCache[cacheBase + d] = KvT(buf[d]);
+                }
+                for (uint d = lane; d < p.headDim; d += 32u) {
+                    vCache[cacheBase + d] = KvT(vHead[d]);
+                }
+            }
+        }
+
+        kernel void gqa_prep_f32(
+            device float* q [[buffer(0)]], device const float* k [[buffer(1)]], device const float* v [[buffer(2)]],
+            device const float* qNorm [[buffer(3)]], device const float* kNorm [[buffer(4)]],
+            device float* kCache [[buffer(5)]], device float* vCache [[buffer(6)]],
+            constant GqaPrepParams& p [[buffer(7)]],
+            uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]])
+        {
+            threadgroup float buf[256];
+            run_gqa_prep<float>(q, k, v, qNorm, kNorm, kCache, vCache, p, tgid, lane, buf);
+        }
+
+        kernel void gqa_prep_f16(
+            device float* q [[buffer(0)]], device const float* k [[buffer(1)]], device const float* v [[buffer(2)]],
+            device const float* qNorm [[buffer(3)]], device const float* kNorm [[buffer(4)]],
+            device half* kCache [[buffer(5)]], device half* vCache [[buffer(6)]],
+            constant GqaPrepParams& p [[buffer(7)]],
+            uint2 tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]])
+        {
+            threadgroup float buf[256];
+            run_gqa_prep<half>(q, k, v, qNorm, kNorm, kCache, vCache, p, tgid, lane, buf);
+        }
+
+        // =====================================================================
+        // 14. Causal Split-KV Flash-Decoding GQA Attention (Single & Batched, FP32 & FP16 KV)
+        //     Grid: (nHeadsQ, batchSize), ThreadsPerGroup: 256 (8 simdgroups).
+        // =====================================================================
+
+        template <typename KvT, typename KvVec4>
+        inline void run_gqa_batch_attention(
+            device const float* q,
+            device const KvT* kCache,
+            device const KvT* vCache,
+            device float* out,
+            constant GqaBatchAttnParams& p,
+            uint2 tgid,
+            uint tid,
+            uint lane,
+            uint simdId,
+            threadgroup float* s_m,
+            threadgroup float* s_l,
+            threadgroup float* s_o)
+        {
+            uint h = tgid.x;
+            uint tok = tgid.y;
+            if (h >= p.nHeadsQ || tok >= p.batchSize || p.nHeadsKv == 0u || p.nHeadsQ < p.nHeadsKv || p.headDim == 0u || p.headDim > 256u) return;
+
+            uint pos = p.startPos + tok;
+            uint seqLen = min(pos + 1u, p.maxSeq);
+            uint startT = (p.window > 0u && seqLen > p.window) ? (seqLen - p.window) : 0u;
+            uint headsPerKv = p.nHeadsQ / p.nHeadsKv;
+            uint hKv = h / headsPerKv;
+
+            device const float* qPtr = q + (ulong(tok) * p.nHeadsQ + h) * p.headDim;
+            device const KvT* kBase = kCache + ulong(hKv) * p.maxSeq * p.headDim;
+            device const KvT* vBase = vCache + ulong(hKv) * p.maxSeq * p.headDim;
+            device float* oPtr = out + (ulong(tok) * p.nHeadsQ + h) * p.headDim;
+
+            if (seqLen <= startT) {
+                for (uint d = tid; d < p.headDim; d += 256u) oPtr[d] = 0.0f;
+                return;
+            }
+
+            float mPrev = -INFINITY;
+            float lPrev = 0.0f;
+
+            if ((p.headDim & 3u) == 0u) {
+                uint d4 = p.headDim >> 2;
+                device const float4* q4 = (device const float4*)qPtr;
+                uint c0 = lane;
+                uint c1 = lane + 32u;
+                float4 qReg0 = (c0 < d4) ? q4[c0] : float4(0.0f);
+                float4 qReg1 = (c1 < d4) ? q4[c1] : float4(0.0f);
+                float4 oReg0 = float4(0.0f);
+                float4 oReg1 = float4(0.0f);
+
+                for (uint t = startT + simdId; t < seqLen; t += 8u) {
+                    ulong tokOff = ulong(t) * d4;
+                    device const KvVec4* k4 = (device const KvVec4*)kBase + tokOff;
+                    device const KvVec4* v4 = (device const KvVec4*)vBase + tokOff;
+                    float4 partial4 = float4(0.0f);
+                    if (c0 < d4) partial4 = fma(qReg0, float4(k4[c0]), partial4);
+                    if (c1 < d4) partial4 = fma(qReg1, float4(k4[c1]), partial4);
+                    float partial = (partial4.x + partial4.y) + (partial4.z + partial4.w);
+                    float score = simd_sum(partial) * p.scale;
+
+                    if (score > mPrev) {
+                        bool prevNegInf = (!isfinite(mPrev) && mPrev < 0.0f);
+                        bool newNegInf = (!isfinite(score) && score < 0.0f);
+                        float alpha = (prevNegInf || newNegInf) ? 0.0f : exp(mPrev - score);
+                        lPrev = lPrev * alpha + (newNegInf ? 0.0f : 1.0f);
+                        mPrev = score;
+                        if (c0 < d4) oReg0 = oReg0 * alpha + (newNegInf ? float4(0.0f) : float4(v4[c0]));
+                        if (c1 < d4) oReg1 = oReg1 * alpha + (newNegInf ? float4(0.0f) : float4(v4[c1]));
+                    } else if (isfinite(score) && isfinite(mPrev)) {
+                        float w = exp(score - mPrev);
+                        lPrev += w;
+                        if (c0 < d4) oReg0 = fma(w, float4(v4[c0]), oReg0);
+                        if (c1 < d4) oReg1 = fma(w, float4(v4[c1]), oReg1);
+                    }
+                }
+
+                threadgroup float4* so4 = (threadgroup float4*)(&s_o[simdId * 256u]);
+                if (c0 < d4) so4[c0] = oReg0;
+                if (c1 < d4) so4[c1] = oReg1;
+            } else {
+                uint rEnd = (p.headDim + 31u) >> 5;
+                float qReg[8];
+                float oReg[8];
+                for (uint r = 0; r < rEnd; ++r) {
+                    uint d = lane + r * 32u;
+                    qReg[r] = (d < p.headDim) ? qPtr[d] : 0.0f;
+                    oReg[r] = 0.0f;
+                }
+
+                for (uint t = startT + simdId; t < seqLen; t += 8u) {
+                    device const KvT* kPtr = kBase + ulong(t) * p.headDim;
+                    float partial = 0.0f;
+                    for (uint r = 0; r < rEnd; ++r) {
+                        uint d = lane + r * 32u;
+                        if (d < p.headDim) partial = fma(qReg[r], float(kPtr[d]), partial);
+                    }
+                    float score = simd_sum(partial) * p.scale;
+
+                    device const KvT* vPtr = vBase + ulong(t) * p.headDim;
+                    if (score > mPrev) {
+                        bool prevNegInf = (!isfinite(mPrev) && mPrev < 0.0f);
+                        bool newNegInf = (!isfinite(score) && score < 0.0f);
+                        float alpha = (prevNegInf || newNegInf) ? 0.0f : exp(mPrev - score);
+                        float w = newNegInf ? 0.0f : 1.0f;
+                        lPrev = lPrev * alpha + w;
+                        mPrev = score;
+                        for (uint r = 0; r < rEnd; ++r) {
+                            uint d = lane + r * 32u;
+                            if (d < p.headDim) oReg[r] = fma(w, float(vPtr[d]), oReg[r] * alpha);
+                        }
+                    } else if (isfinite(score) && isfinite(mPrev)) {
+                        float w = exp(score - mPrev);
+                        lPrev += w;
+                        for (uint r = 0; r < rEnd; ++r) {
+                            uint d = lane + r * 32u;
+                            if (d < p.headDim) oReg[r] = fma(w, float(vPtr[d]), oReg[r]);
+                        }
+                    }
+                }
+
+                threadgroup float* so = &s_o[simdId * 256u];
+                for (uint r = 0; r < rEnd; ++r) {
+                    uint d = lane + r * 32u;
+                    if (d < p.headDim) so[d] = oReg[r];
+                }
+            }
+
+            if (lane == 0u) {
+                s_m[simdId] = mPrev;
+                s_l[simdId] = lPrev;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            float mGlobal = -INFINITY;
+            for (uint s = 0; s < 8u; ++s) {
+                if (s_l[s] > 0.0f) mGlobal = fmax(mGlobal, s_m[s]);
+            }
+            bool gValid = isfinite(mGlobal);
+            float alphaS[8];
+            float lGlobal = 0.0f;
+            for (uint s = 0; s < 8u; ++s) {
+                float a = (gValid && s_l[s] > 0.0f) ? exp(s_m[s] - mGlobal) : 0.0f;
+                alphaS[s] = a;
+                lGlobal += s_l[s] * a;
+            }
+            float invL = (lGlobal > 0.0f) ? (1.0f / lGlobal) : 0.0f;
+
+            for (uint d = tid; d < p.headDim; d += 256u) {
+                float acc = 0.0f;
+                for (uint s = 0; s < 8u; ++s) {
+                    acc = fma(alphaS[s], s_o[s * 256u + d], acc);
+                }
+                oPtr[d] = acc * invL;
+            }
+        }
+
+        kernel void gqa_batch_attention_f32(
+            device const float* q [[buffer(0)]], device const float* kCache [[buffer(1)]],
+            device const float* vCache [[buffer(2)]], device float* out [[buffer(3)]],
+            constant GqaBatchAttnParams& p [[buffer(4)]],
+            uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]], uint simdId [[simdgroup_index_in_threadgroup]])
+        {
+            threadgroup float s_m[8]; threadgroup float s_l[8]; threadgroup float s_o[8u * 256u];
+            run_gqa_batch_attention<float, float4>(q, kCache, vCache, out, p, tgid, tid, lane, simdId, s_m, s_l, s_o);
+        }
+
+        kernel void gqa_batch_attention_f16(
+            device const float* q [[buffer(0)]], device const half* kCache [[buffer(1)]],
+            device const half* vCache [[buffer(2)]], device float* out [[buffer(3)]],
+            constant GqaBatchAttnParams& p [[buffer(4)]],
+            uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]], uint simdId [[simdgroup_index_in_threadgroup]])
+        {
+            threadgroup float s_m[8]; threadgroup float s_l[8]; threadgroup float s_o[8u * 256u];
+            run_gqa_batch_attention<half, half4>(q, kCache, vCache, out, p, tgid, tid, lane, simdId, s_m, s_l, s_o);
+        }
+
+        // =====================================================================
+        // 15. Vector Scale, Copy-Slice & Deterministic Device Argmax
+        // =====================================================================
+
+        kernel void vec_scale_f32(
+            device float* dst [[buffer(0)]],
+            constant VecScaleParams& p [[buffer(1)]],
+            uint gid [[thread_position_in_grid]])
+        {
+            if (gid < p.count) dst[gid] *= p.scale;
+        }
+
+        kernel void argmax_f32(
+            device const float* logits [[buffer(0)]],
+            device int* outIdx [[buffer(1)]],
+            constant uint& count [[buffer(2)]],
+            uint tid [[thread_index_in_threadgroup]],
+            uint lane [[thread_index_in_simdgroup]],
+            uint simdId [[simdgroup_index_in_threadgroup]])
+        {
+            threadgroup float sVal[8];
+            threadgroup int sIdx[8];
+
+            if (count == 0u) {
+                if (tid == 0u) outIdx[0] = 0;
+                return;
+            }
+
+            float bestV = -INFINITY;
+            int bestI = 0;
+            for (uint i = tid; i < count; i += 256u) {
+                float raw = logits[i];
+                float v = isfinite(raw) ? raw : ((raw > 0.0f) ? 1e4f : -1e9f);
+                if (v > bestV) {
+                    bestV = v;
+                    bestI = int(i);
+                }
+            }
+
+            for (ushort delta = 16; delta >= 1; delta >>= 1) {
+                float ov = simd_shuffle_down(bestV, delta);
+                int oi = simd_shuffle_down(bestI, delta);
+                if (ov > bestV || (ov == bestV && oi < bestI)) {
+                    bestV = ov;
+                    bestI = oi;
+                }
+            }
+
+            if (lane == 0u) {
+                sVal[simdId] = bestV;
+                sIdx[simdId] = bestI;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (tid == 0u) {
+                float gV = sVal[0];
+                int gI = sIdx[0];
+                for (uint s = 1u; s < 8u; ++s) {
+                    float sv = sVal[s];
+                    int si = sIdx[s];
+                    if (sv > gV || (sv == gV && si < gI)) {
+                        gV = sv;
+                        gI = si;
+                    }
+                }
+                outIdx[0] = gI;
+            }
+        }
         """;
 
     private readonly MetalContext _ctx;
@@ -695,6 +2001,34 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
     private readonly IntPtr _psoMatvecQ8_0;
     private readonly IntPtr _psoMatvecQ4K;
     private readonly IntPtr _psoGemmF16;
+
+    // Extended dense LLM pipeline PSOs
+    private readonly IntPtr _psoLinearMatvecF32;
+    private readonly IntPtr _psoLinearMatvecFp16;
+    private readonly IntPtr _psoLinearMatvecBf16;
+    private readonly IntPtr _psoLinearMatvecQ8_0;
+    private readonly IntPtr _psoLinearMatvecQ4_0;
+    private readonly IntPtr _psoLinearMatvecQ4K;
+    private readonly IntPtr _psoLinearMatvecQ5K;
+    private readonly IntPtr _psoLinearMatvecQ6K;
+    private readonly IntPtr _psoFusedGateUpSwigluQ4K;
+
+    private readonly IntPtr _psoLinearGemmF32;
+    private readonly IntPtr _psoLinearGemmFp16;
+    private readonly IntPtr _psoLinearGemmBf16;
+    private readonly IntPtr _psoLinearGemmQ8_0;
+    private readonly IntPtr _psoLinearGemmQ4_0;
+    private readonly IntPtr _psoLinearGemmQ4K;
+    private readonly IntPtr _psoLinearGemmQ5K;
+    private readonly IntPtr _psoLinearGemmQ6K;
+
+    private readonly IntPtr _psoGqaPrepF32;
+    private readonly IntPtr _psoGqaPrepF16;
+    private readonly IntPtr _psoGqaBatchAttnF32;
+    private readonly IntPtr _psoGqaBatchAttnF16;
+    private readonly IntPtr _psoVecScale;
+    private readonly IntPtr _psoArgmax;
+
     private bool _disposed;
 
     public MetalInferenceKernels(MetalContext ctx)
@@ -713,6 +2047,32 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
             _psoMatvecQ8_0 = _ctx.CreatePipeline(_library, "dequant_matvec_q8_0_f32", out _, out _);
             _psoMatvecQ4K = _ctx.CreatePipeline(_library, "dequant_matvec_q4_k_f32", out _, out _);
             _psoGemmF16 = _ctx.CreatePipeline(_library, "gemm_f16_simdgroup_f32", out _, out _);
+
+            _psoLinearMatvecF32 = _ctx.CreatePipeline(_library, "linear_matvec_f32", out _, out _);
+            _psoLinearMatvecFp16 = _ctx.CreatePipeline(_library, "linear_matvec_fp16", out _, out _);
+            _psoLinearMatvecBf16 = _ctx.CreatePipeline(_library, "linear_matvec_bf16", out _, out _);
+            _psoLinearMatvecQ8_0 = _ctx.CreatePipeline(_library, "linear_matvec_q8_0", out _, out _);
+            _psoLinearMatvecQ4_0 = _ctx.CreatePipeline(_library, "linear_matvec_q4_0", out _, out _);
+            _psoLinearMatvecQ4K = _ctx.CreatePipeline(_library, "linear_matvec_q4_k", out _, out _);
+            _psoLinearMatvecQ5K = _ctx.CreatePipeline(_library, "linear_matvec_q5_k", out _, out _);
+            _psoLinearMatvecQ6K = _ctx.CreatePipeline(_library, "linear_matvec_q6_k", out _, out _);
+            _psoFusedGateUpSwigluQ4K = _ctx.CreatePipeline(_library, "fused_gate_up_swiglu_q4_k", out _, out _);
+
+            _psoLinearGemmF32 = _ctx.CreatePipeline(_library, "linear_gemm_f32", out _, out _);
+            _psoLinearGemmFp16 = _ctx.CreatePipeline(_library, "linear_gemm_fp16", out _, out _);
+            _psoLinearGemmBf16 = _ctx.CreatePipeline(_library, "linear_gemm_bf16", out _, out _);
+            _psoLinearGemmQ8_0 = _ctx.CreatePipeline(_library, "linear_gemm_q8_0", out _, out _);
+            _psoLinearGemmQ4_0 = _ctx.CreatePipeline(_library, "linear_gemm_q4_0", out _, out _);
+            _psoLinearGemmQ4K = _ctx.CreatePipeline(_library, "linear_gemm_q4_k", out _, out _);
+            _psoLinearGemmQ5K = _ctx.CreatePipeline(_library, "linear_gemm_q5_k", out _, out _);
+            _psoLinearGemmQ6K = _ctx.CreatePipeline(_library, "linear_gemm_q6_k", out _, out _);
+
+            _psoGqaPrepF32 = _ctx.CreatePipeline(_library, "gqa_prep_f32", out _, out _);
+            _psoGqaPrepF16 = _ctx.CreatePipeline(_library, "gqa_prep_f16", out _, out _);
+            _psoGqaBatchAttnF32 = _ctx.CreatePipeline(_library, "gqa_batch_attention_f32", out _, out _);
+            _psoGqaBatchAttnF16 = _ctx.CreatePipeline(_library, "gqa_batch_attention_f16", out _, out _);
+            _psoVecScale = _ctx.CreatePipeline(_library, "vec_scale_f32", out _, out _);
+            _psoArgmax = _ctx.CreatePipeline(_library, "argmax_f32", out _, out _);
         }
         catch
         {
@@ -721,11 +2081,23 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
         }
     }
 
+    public static bool IsSupportedLinearType(GgufType type, int cols) => type switch
+    {
+        GgufType.F32 or GgufType.F16 or GgufType.BF16 => cols > 0,
+        GgufType.Q8_0 or GgufType.Q4_0 => cols > 0 && (cols & 31) == 0,
+        GgufType.Q4_K or GgufType.Q5_K or GgufType.Q6_K => cols > 0 && (cols & 255) == 0,
+        _ => false
+    };
+
+    // =========================================================================
+    // Original Pointer-Resolved Public Kernel APIs (Batch & Standalone Safe)
+    // =========================================================================
+
     public void RmsNorm(IntPtr xPtr, IntPtr weightPtr, IntPtr yPtr, uint rows, uint dim, float eps = 1e-5f)
     {
         var p = new RmsNormParams(rows, dim, eps);
         Span<(IntPtr, nuint, nuint)> b = [Bind(xPtr, 0), Bind(weightPtr, 1), Bind(yPtr, 2)];
-        _ctx.DispatchCompute(_psoRmsNorm, MetalSize.Create1D(rows), MetalSize.Create1D(128), b, AsBytes(ref p), 3);
+        _ctx.DispatchCompute(_psoRmsNorm, MetalSize.Create1D(Math.Max(1u, rows)), MetalSize.Create1D(128), b, AsBytes(ref p), 3);
     }
 
     public void Rope(IntPtr xPtr, IntPtr yPtr, uint nHeads, uint headDim, uint rotaryDim, uint pos, float theta = 10000f, bool neox = true)
@@ -762,7 +2134,7 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
     {
         var p = new GqaAttnParams(nHeadsQ, nHeadsKv, headDim, maxSeq, seqLen, scale);
         Span<(IntPtr, nuint, nuint)> b = [Bind(qPtr, 0), Bind(kCachePtr, 1), Bind(vCachePtr, 2), Bind(outPtr, 3)];
-        _ctx.DispatchCompute(_psoGqaAttn, MetalSize.Create1D(nHeadsQ), MetalSize.Create1D(256), b, AsBytes(ref p), 4);
+        _ctx.DispatchCompute(_psoGqaAttn, MetalSize.Create1D(Math.Max(1u, nHeadsQ)), MetalSize.Create1D(256), b, AsBytes(ref p), 4);
     }
 
     public void MatvecFp16(IntPtr wPtr, IntPtr xPtr, IntPtr yPtr, uint rows, uint cols)
@@ -777,6 +2149,21 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
     public void MatvecQ4K(IntPtr wPtr, IntPtr xPtr, IntPtr yPtr, uint rows, uint cols)
         => DispatchMatvec(_psoMatvecQ4K, wPtr, xPtr, yPtr, rows, cols);
 
+    public void MatvecF32(IntPtr wPtr, IntPtr xPtr, IntPtr yPtr, uint rows, uint cols)
+        => LinearMatvec(GgufType.F32, BindSlice(wPtr), BindSlice(xPtr), _ctx.DummySlice, BindSlice(yPtr), rows, cols);
+
+    public void MatvecQ4_0(IntPtr wPtr, IntPtr xPtr, IntPtr yPtr, uint rows, uint cols)
+        => LinearMatvec(GgufType.Q4_0, BindSlice(wPtr), BindSlice(xPtr), _ctx.DummySlice, BindSlice(yPtr), rows, cols);
+
+    public void MatvecQ5K(IntPtr wPtr, IntPtr xPtr, IntPtr yPtr, uint rows, uint cols)
+        => LinearMatvec(GgufType.Q5_K, BindSlice(wPtr), BindSlice(xPtr), _ctx.DummySlice, BindSlice(yPtr), rows, cols);
+
+    public void MatvecQ6K(IntPtr wPtr, IntPtr xPtr, IntPtr yPtr, uint rows, uint cols)
+        => LinearMatvec(GgufType.Q6_K, BindSlice(wPtr), BindSlice(xPtr), _ctx.DummySlice, BindSlice(yPtr), rows, cols);
+
+    public void Argmax(IntPtr logitsPtr, IntPtr outIdxPtr, uint count)
+        => Argmax(BindSlice(logitsPtr), BindSlice(outIdxPtr), count);
+
     public void GemmFp16Simdgroup(IntPtr aPtr, IntPtr bPtr, IntPtr cPtr, uint m, uint n, uint k)
     {
         var p = new GemmParams(m, n, k);
@@ -789,6 +2176,197 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
             AsBytes(ref p),
             3);
     }
+
+    // =========================================================================
+    // Zero-Lookup Pre-Resolved MetalBufferSlice Pipeline APIs (Qwen2MetalModel)
+    // =========================================================================
+
+    public void RmsNorm(MetalBufferSlice x, MetalBufferSlice weight, MetalBufferSlice y, uint rows, uint dim, float eps)
+    {
+        var p = new RmsNormParams(rows, dim, eps);
+        Span<(IntPtr, nuint, nuint)> b = [x.Bind(0), weight.Bind(1), y.Bind(2)];
+        _ctx.DispatchCompute(_psoRmsNorm, MetalSize.Create1D(Math.Max(1u, rows)), MetalSize.Create1D(128), b, AsBytes(ref p), 3);
+    }
+
+    public void Swiglu(MetalBufferSlice gate, MetalBufferSlice up, MetalBufferSlice dst, uint count)
+    {
+        uint tg = 128;
+        uint groups = (count + tg - 1u) / tg;
+        Span<(IntPtr, nuint, nuint)> b = [gate.Bind(0), up.Bind(1), dst.Bind(2)];
+        _ctx.DispatchCompute(_psoSwiglu, MetalSize.Create1D(Math.Max(1u, groups)), MetalSize.Create1D(tg), b, AsBytes(ref count), 3);
+    }
+
+    public void FusedGateUpSwigluQ4K(MetalBufferSlice wGate, MetalBufferSlice wUp, MetalBufferSlice x, MetalBufferSlice y, uint rows, uint cols)
+    {
+        var p = new MatvecParams(rows, cols);
+        const uint simdsPerGroup = 4u;
+        const uint rowsPerGroup = simdsPerGroup * 2u;
+        uint groups = (rows + rowsPerGroup - 1u) / rowsPerGroup;
+        Span<(IntPtr, nuint, nuint)> b = [wGate.Bind(0), wUp.Bind(1), x.Bind(2), y.Bind(3)];
+        _ctx.DispatchCompute(_psoFusedGateUpSwigluQ4K, MetalSize.Create1D(Math.Max(1u, groups)), MetalSize.Create1D(simdsPerGroup * 32u), b, AsBytes(ref p), 4);
+    }
+
+    public void LinearMatvec(
+        GgufType type,
+        MetalBufferSlice w,
+        MetalBufferSlice x,
+        MetalBufferSlice biasOrDummy,
+        MetalBufferSlice y,
+        uint rows,
+        uint cols,
+        bool hasBias = false,
+        bool accumulate = false,
+        float scale = 1.0f)
+    {
+        IntPtr pso = GetLinearMatvecPso(type, out uint rowsPerSimd);
+        uint flags = (hasBias ? 1u : 0u) | (accumulate ? 2u : 0u);
+        var p = new LinearMatvecParams(rows, cols, flags, scale);
+        const uint simdsPerGroup = 4u;
+        uint rowsPerGroup = simdsPerGroup * rowsPerSimd;
+        uint groups = (rows + rowsPerGroup - 1u) / rowsPerGroup;
+        MetalBufferSlice biasBind = hasBias && !biasOrDummy.IsEmpty ? biasOrDummy : _ctx.DummySlice;
+        Span<(IntPtr, nuint, nuint)> b = [w.Bind(0), x.Bind(1), biasBind.Bind(2), y.Bind(3)];
+        _ctx.DispatchCompute(pso, MetalSize.Create1D(Math.Max(1u, groups)), MetalSize.Create1D(simdsPerGroup * 32u), b, AsBytes(ref p), 4);
+    }
+
+    public void LinearGemm(
+        GgufType type,
+        MetalBufferSlice w,
+        MetalBufferSlice xBatch,
+        MetalBufferSlice biasOrDummy,
+        MetalBufferSlice yBatch,
+        uint m,
+        uint rows,
+        uint cols,
+        bool hasBias = false,
+        bool accumulate = false,
+        float scale = 1.0f)
+    {
+        if (m == 1u)
+        {
+            LinearMatvec(type, w, xBatch, biasOrDummy, yBatch, rows, cols, hasBias, accumulate, scale);
+            return;
+        }
+
+        IntPtr pso = GetLinearGemmPso(type);
+        uint flags = (hasBias ? 1u : 0u) | (accumulate ? 2u : 0u);
+        var p = new LinearGemmParams(m, rows, cols, flags, scale);
+        MetalBufferSlice biasBind = hasBias && !biasOrDummy.IsEmpty ? biasOrDummy : _ctx.DummySlice;
+        Span<(IntPtr, nuint, nuint)> b = [w.Bind(0), xBatch.Bind(1), biasBind.Bind(2), yBatch.Bind(3)];
+        _ctx.DispatchCompute(
+            pso,
+            MetalSize.Create2D(Math.Max(1u, (rows + 31u) / 32u), Math.Max(1u, (m + 31u) / 32u)),
+            MetalSize.Create1D(128),
+            b,
+            AsBytes(ref p),
+            4);
+    }
+
+    public void GqaPrep(
+        bool fp16Kv,
+        MetalBufferSlice q,
+        MetalBufferSlice k,
+        MetalBufferSlice v,
+        MetalBufferSlice qNormOrDummy,
+        MetalBufferSlice kNormOrDummy,
+        MetalBufferSlice kCache,
+        MetalBufferSlice vCache,
+        uint nHeadsQ,
+        uint nHeadsKv,
+        uint headDim,
+        uint rotaryDim,
+        uint maxSeq,
+        uint startPos,
+        uint batchSize,
+        bool hasQNorm,
+        bool hasKNorm,
+        bool neox,
+        float eps,
+        float theta)
+    {
+        uint flags = (hasQNorm ? 1u : 0u) | (hasKNorm ? 2u : 0u) | (neox ? 4u : 0u);
+        var p = new GqaPrepParams(nHeadsQ, nHeadsKv, headDim, rotaryDim, maxSeq, startPos, batchSize, flags, eps, theta);
+        MetalBufferSlice qn = hasQNorm && !qNormOrDummy.IsEmpty ? qNormOrDummy : _ctx.DummySlice;
+        MetalBufferSlice kn = hasKNorm && !kNormOrDummy.IsEmpty ? kNormOrDummy : _ctx.DummySlice;
+        Span<(IntPtr, nuint, nuint)> b = [q.Bind(0), k.Bind(1), v.Bind(2), qn.Bind(3), kn.Bind(4), kCache.Bind(5), vCache.Bind(6)];
+        _ctx.DispatchCompute(
+            fp16Kv ? _psoGqaPrepF16 : _psoGqaPrepF32,
+            MetalSize.Create2D(Math.Max(1u, nHeadsQ + nHeadsKv), Math.Max(1u, batchSize)),
+            MetalSize.Create1D(32),
+            b,
+            AsBytes(ref p),
+            7);
+    }
+
+    public void GqaAttention(
+        bool fp16Kv,
+        MetalBufferSlice q,
+        MetalBufferSlice kCache,
+        MetalBufferSlice vCache,
+        MetalBufferSlice dst,
+        uint nHeadsQ,
+        uint nHeadsKv,
+        uint headDim,
+        uint maxSeq,
+        uint startPos,
+        uint batchSize,
+        uint slidingWindow,
+        float scale)
+    {
+        var p = new GqaBatchAttnParams(nHeadsQ, nHeadsKv, headDim, maxSeq, startPos, batchSize, slidingWindow, scale);
+        Span<(IntPtr, nuint, nuint)> b = [q.Bind(0), kCache.Bind(1), vCache.Bind(2), dst.Bind(3)];
+        _ctx.DispatchCompute(
+            fp16Kv ? _psoGqaBatchAttnF16 : _psoGqaBatchAttnF32,
+            MetalSize.Create2D(Math.Max(1u, nHeadsQ), Math.Max(1u, batchSize)),
+            MetalSize.Create1D(256),
+            b,
+            AsBytes(ref p),
+            4);
+    }
+
+    public void VecScale(MetalBufferSlice dst, uint count, float scale)
+    {
+        var p = new VecScaleParams(count, scale);
+        uint tg = 128;
+        uint groups = (count + tg - 1u) / tg;
+        Span<(IntPtr, nuint, nuint)> b = [dst.Bind(0)];
+        _ctx.DispatchCompute(_psoVecScale, MetalSize.Create1D(Math.Max(1u, groups)), MetalSize.Create1D(tg), b, AsBytes(ref p), 1);
+    }
+
+    public void Argmax(MetalBufferSlice logits, MetalBufferSlice outIdx, uint count)
+    {
+        Span<(IntPtr, nuint, nuint)> b = [logits.Bind(0), outIdx.Bind(1)];
+        _ctx.DispatchCompute(_psoArgmax, MetalSize.Create1D(1), MetalSize.Create1D(256), b, AsBytes(ref count), 2);
+    }
+
+    private IntPtr GetLinearMatvecPso(GgufType type, out uint rowsPerSimd)
+    {
+        switch (type)
+        {
+            case GgufType.F32: rowsPerSimd = 2u; return _psoLinearMatvecF32;
+            case GgufType.F16: rowsPerSimd = 2u; return _psoLinearMatvecFp16;
+            case GgufType.BF16: rowsPerSimd = 2u; return _psoLinearMatvecBf16;
+            case GgufType.Q8_0: rowsPerSimd = 2u; return _psoLinearMatvecQ8_0;
+            case GgufType.Q4_0: rowsPerSimd = 2u; return _psoLinearMatvecQ4_0;
+            case GgufType.Q4_K: rowsPerSimd = 4u; return _psoLinearMatvecQ4K;
+            case GgufType.Q5_K: rowsPerSimd = 2u; return _psoLinearMatvecQ5K;
+            case GgufType.Q6_K: rowsPerSimd = 4u; return _psoLinearMatvecQ6K;
+            default: throw new NotSupportedException($"Unsupported Metal matvec quantization type: {type}.");
+        }
+    }
+
+    private IntPtr GetLinearGemmPso(GgufType type) => type switch
+    {
+        GgufType.F32 => _psoLinearGemmF32,
+        GgufType.F16 => _psoLinearGemmFp16,
+        GgufType.BF16 => _psoLinearGemmBf16,
+        GgufType.Q8_0 => _psoLinearGemmQ8_0,
+        GgufType.Q4_0 => _psoLinearGemmQ4_0,
+        GgufType.Q4_K => _psoLinearGemmQ4K,
+        GgufType.Q5_K => _psoLinearGemmQ5K,
+        GgufType.Q6_K => _psoLinearGemmQ6K,
+        _ => throw new NotSupportedException($"Unsupported Metal batched GEMM quantization type: {type}.")
+    };
 
     private void DispatchMatvec(IntPtr pso, IntPtr wPtr, IntPtr xPtr, IntPtr yPtr, uint rows, uint cols)
     {
@@ -808,6 +2386,13 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
         return (mtlBuf, off, index);
     }
 
+    private MetalBufferSlice BindSlice(IntPtr umaPtr)
+    {
+        if (!_ctx.TryResolveBuffer(umaPtr, out IntPtr mtlBuf, out nuint off))
+            throw new InvalidOperationException($"Pointer 0x{umaPtr:X} is not backed by a Metal shared buffer in this context.");
+        return new MetalBufferSlice(mtlBuf, off, umaPtr, 16);
+    }
+
     private static ReadOnlySpan<byte> AsBytes<T>(ref T value) where T : unmanaged
         => MemoryMarshal.AsBytes(MemoryMarshal.CreateReadOnlySpan(ref value, 1));
 
@@ -825,6 +2410,33 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
         MetalDriver.ReleaseObject(_psoMatvecQ8_0);
         MetalDriver.ReleaseObject(_psoMatvecQ4K);
         MetalDriver.ReleaseObject(_psoGemmF16);
+
+        MetalDriver.ReleaseObject(_psoLinearMatvecF32);
+        MetalDriver.ReleaseObject(_psoLinearMatvecFp16);
+        MetalDriver.ReleaseObject(_psoLinearMatvecBf16);
+        MetalDriver.ReleaseObject(_psoLinearMatvecQ8_0);
+        MetalDriver.ReleaseObject(_psoLinearMatvecQ4_0);
+        MetalDriver.ReleaseObject(_psoLinearMatvecQ4K);
+        MetalDriver.ReleaseObject(_psoLinearMatvecQ5K);
+        MetalDriver.ReleaseObject(_psoLinearMatvecQ6K);
+        MetalDriver.ReleaseObject(_psoFusedGateUpSwigluQ4K);
+
+        MetalDriver.ReleaseObject(_psoLinearGemmF32);
+        MetalDriver.ReleaseObject(_psoLinearGemmFp16);
+        MetalDriver.ReleaseObject(_psoLinearGemmBf16);
+        MetalDriver.ReleaseObject(_psoLinearGemmQ8_0);
+        MetalDriver.ReleaseObject(_psoLinearGemmQ4_0);
+        MetalDriver.ReleaseObject(_psoLinearGemmQ4K);
+        MetalDriver.ReleaseObject(_psoLinearGemmQ5K);
+        MetalDriver.ReleaseObject(_psoLinearGemmQ6K);
+
+        MetalDriver.ReleaseObject(_psoGqaPrepF32);
+        MetalDriver.ReleaseObject(_psoGqaPrepF16);
+        MetalDriver.ReleaseObject(_psoGqaBatchAttnF32);
+        MetalDriver.ReleaseObject(_psoGqaBatchAttnF16);
+        MetalDriver.ReleaseObject(_psoVecScale);
+        MetalDriver.ReleaseObject(_psoArgmax);
+
         MetalDriver.ReleaseObject(_library);
     }
 
@@ -834,4 +2446,13 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
     [StructLayout(LayoutKind.Sequential)] private readonly record struct GqaAttnParams(uint NHeadsQ, uint NHeadsKv, uint HeadDim, uint MaxSeq, uint SeqLen, float Scale);
     [StructLayout(LayoutKind.Sequential)] private readonly record struct MatvecParams(uint Rows, uint Cols);
     [StructLayout(LayoutKind.Sequential)] private readonly record struct GemmParams(uint M, uint N, uint K);
+    [StructLayout(LayoutKind.Sequential)] private readonly record struct LinearMatvecParams(uint Rows, uint Cols, uint Flags, float Scale);
+    [StructLayout(LayoutKind.Sequential)] private readonly record struct LinearGemmParams(uint M, uint Rows, uint Cols, uint Flags, float Scale);
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly record struct GqaPrepParams(
+        uint NHeadsQ, uint NHeadsKv, uint HeadDim, uint RotaryDim, uint MaxSeq, uint StartPos, uint BatchSize, uint Flags, float Eps, float Theta);
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly record struct GqaBatchAttnParams(
+        uint NHeadsQ, uint NHeadsKv, uint HeadDim, uint MaxSeq, uint StartPos, uint BatchSize, uint Window, float Scale);
+    [StructLayout(LayoutKind.Sequential)] private readonly record struct VecScaleParams(uint Count, float Scale);
 }
