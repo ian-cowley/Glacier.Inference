@@ -443,3 +443,38 @@ All Wave 15c/15b runs used `glacier-ai serve --ctx 8192 --reasoning off` evaluat
 | `am_adam` (US Male) | 6.23 s | 35 ms | 175.1x | 105.3 Hz | 0 samples |
 | `bf_emma` (UK Female) | 5.40 s | 31 ms | 172.1x | 210.5 Hz | 0 samples |
 | `bm_george` (UK Male) | 6.43 s | 34 ms | 185.9x | 110.6 Hz | 0 samples |
+
+---
+
+## 5. Apple Silicon M6 Metal 4 (`Qwen2MetalModel`) & AMD XDNA 2 NPU (`FastFlowLM v1.0.17`) Runs (Dec 2026)
+
+### 5.1 Apples-to-Apples `Qwen3-4B` Developer Prompt: Apple M6 Metal 4 vs M6 ARM64 CPU vs Win11 RTX 4060 CUDA
+
+- **Model:** `Glacier-Grandmaster-4B-Q4_K_M.gguf` (`Qwen3-4B-Instruct-2507`, `qwen3` architecture, `36` layers, `Q4_K` blocks + tied `Q6_K` `token_embd`/LM head, `2.37 GB` file / `2.363 GB` weights)
+- **Workload:** Standard C# `LruCache<TKey, TValue>` developer prompt (`67` prompt tokens, `128` generated tokens, `--ctx 4096 --temp 0 -n 128`, FP16 KV cache)
+- **Batched Metal 4 Dispatch (`MetalContext.BeginBatch` / `EndBatchAndWait`):** Encodes all ~325 transformer dispatches plus device `argmax_f32` into one `MTLCommandBuffer` (`200`-dispatch microbenchmark: `26.64 ms` -> **`3.34 ms`**, **`8.0x`** faster, `133.2` -> **`16.7 us/dispatch`**, `maxAbsErr = 0`).
+
+| Platform & Engine | Cold / Warm Load | TTFT (`67` tok) | Prompt `tok/s` | Decode `tok/s` (`128` tok) | 128-Tok Time to Complete | Effective BW & Parity Notes |
+| :--- | :---: | ---: | ---: | ---: | ---: | :--- |
+| **Apple M6 Mac Mini — Metal 4 GPU** *(`Apple11`, 12 GPU cores, 32 GiB Zero-Copy UMA, FP16 KV)* | `700 / 264 ms` | **`237.3 ms`** *(`238.8–240.5 ms`)* | **`282.37 tok/s`** | **`45.56 tok/s`** *(`2,809.5 ms`)* | **`3.05 s`** | **`107.7 GB/s`** sustained (`80.5%` of M6 `133.8 GB/s` UMA roofline); **`36.5x`** faster TTFT, **`10.2x`** faster decode, **`12.3x`** faster total vs M6 CPU |
+| **Apple M6 Mac Mini — ARM64 CPU NEON** *(12 threads, `--engine cpu`)* | `48 / 47 ms` | `8,663.7 ms` | `7.73 tok/s` | `4.46 tok/s` *(`28,705.4 ms`)* | `37.37 s` | **100% character-for-character greedy match** across all `128` tokens with M6 Metal 4 GPU |
+| **Win11 Host Laptop — NVIDIA RTX 4060 Laptop GPU** *(8 GB GDDR6, CUDA SASS, FP16 KV)* | `2,778 / 940 ms` | **`56.0 ms`** *(`68.9 ms` cold)* | **`1,196.56 tok/s`** | **`85.93 tok/s`** *(`1,489.5 ms`)* | **`1.55 s`** | **`203.1 GB/s`** sustained (`79.3%` of RTX 4060 Laptop `256 GB/s` GDDR6 peak) |
+
+### 5.2 AMD Ryzen AI 9 HX 370 XDNA 2 NPU Sidecar Runs (`FastFlowLM v1.0.17`, Windows 11 & Fedora 45 Linux)
+
+Measured via `NpuSidecarClient` (`127.0.0.1:52625`, `Release` harness) paired with `XdnaRuntimeProbe.Probe()` (Windows XRT `2.21.0.8679` / driver `32.0.20102.4480` `aie2p`; Fedora 45 Linux kernel `7.3.8-300.fc45.x86_64` `/dev/accel/accel0` `DRM_IOCTL_AMDXDNA_GET_INFO` `8x6` AIE2P tiles, FW `1.1.2.64`, `1267 MHz` MP-NPU / `1800 MHz` H-Clock, XRT `2.28.0.9187`):
+
+| Host & OS | Model | Workload | Prompt / Gen Tok | TTFT | Prefill `tok/s` | Decode `tok/s` | Notes |
+| :--- | :--- | :--- | :---: | ---: | ---: | ---: | :--- |
+| **Win11 Laptop** *(HX 370 XDNA 2)* | **`qwen3:0.6b`** (`Q4NX`) | Short chat SSE | `45 / 82` | `832.6–843.3 ms` | `53.4–54.0` | **`99.6–101.4`** | Client SSE timing |
+| **Win11 Laptop** *(HX 370 XDNA 2)* | **`qwen3:0.6b`** (`Q4NX`) | Long prefill SSE | `552 / 32` | `994.0 ms` | **`555.3`** | **`89.8`** | Client SSE timing |
+| **Win11 Laptop** *(HX 370 XDNA 2)* | **`qwen3:0.6b`** (`Q4NX`) | Non-stream burst | `44 / 91` | **`414.0 ms`** | `106.3` | `70.7` | Server `usage.*_tps` |
+| **Win11 Laptop** *(HX 370 XDNA 2)* | **`bonsai:8b`** (`Q1_0`) | Short chat SSE | `45 / 128` | **`322.8–328.8 ms`** | `136.9–139.4` | **`39.2`** | `finish=length` (`128` tok) |
+| **Win11 Laptop** *(HX 370 XDNA 2)* | **`bonsai:8b`** (`Q1_0`) | Long prefill SSE | `552 / 56` | `687.1 ms` | **`803.3`** | **`37.3`** | Client SSE timing |
+| **Win11 Laptop** *(HX 370 XDNA 2)* | **`bonsai:8b`** (`Q1_0`) | Non-stream burst | `375 / 131` | `383.4 ms` | **`978.2`** | `36.6` | **`40.68%` NPU utilization** (`/v1/flm/devices`) |
+| **Win11 Laptop** *(HX 370 XDNA 2)* | **`embed-gemma2:740m`** | `/v1/embeddings` | `30` tok (`2` / `1` in) | — | — | — | **`110.0 ms`** (`dim=768`) · **`53.7 ms`** (`dim=256` Matryoshka) |
+| **EVO-X1 Fedora 45** *(HX 370 XDNA 2)* | **`qwen3.5:0.8b`** (`Q4NX`) | Long chat SSE | `756 / 192` | `636.7–653.6 ms` | **`1,156.6–1,187.3`** | **`53.6–53.8`** | `finish=length` |
+| **EVO-X1 Fedora 45** *(HX 370 XDNA 2)* | **`qwen3.5:0.8b`** (`Q4NX`) | Short chat SSE / Non-stream | `56 / 192` · `12 / 16` | `424.4` · **`280.5 ms`** | `132.0` · `42.8` | **`53.1`** · `47.0` | Server `usage.*_tps` on non-stream |
+| **EVO-X1 Fedora 45** *(HX 370 XDNA 2)* | **`qwen3.5:4b`** (`Q4NX`) | Long chat SSE | `756 / 192` | `628.0–699.3 ms` | **`1,081.1–1,203.8`** | **`19.7–19.8`** | `finish=length` |
+| **EVO-X1 Fedora 45** *(HX 370 XDNA 2)* | **`qwen3.5:4b`** (`Q4NX`) | Short chat SSE / Non-stream | `56 / 192` · `12 / 9` | `492.9` · **`180.2 ms`** | `113.6` · `66.6` | **`20.2`** · `16.5` | Server `usage.*_tps` on non-stream |
+| **EVO-X1 Fedora 45** *(HX 370 XDNA 2)* | **`embed-gemma2:740m`** | `/v1/embeddings` | `31` tok (`2` / `1` in) | — | — | — | **`88.6 ms`** (`dim=768`) · **`41.4 ms`** (`dim=256` Matryoshka) |

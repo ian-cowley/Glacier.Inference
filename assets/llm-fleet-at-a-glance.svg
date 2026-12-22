@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 554" width="1120" height="554" role="img" aria-labelledby="llm-title llm-desc">
+  <title id="llm-title">Glacier.Inference Local LLM Fleet Speed at a Glance</title>
+  <desc id="llm-desc">Measured Time to First Token (TTFT), Decode Tokens/sec, and Answer Completion Time across NVIDIA CUDA, Apple M6 Metal 4, AMD Radeon Vulkan, and AMD XDNA 2 NPU.</desc>
+  <style>
+    .sans { font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
+    .mono { font-family: 'JetBrains Mono', 'Cascadia Mono', Consolas, monospace; font-variant-numeric: tabular-nums; }
+    .num { font-variant-numeric: tabular-nums; }
+  </style>
+  <rect x="0.5" y="0.5" width="1119" height="553" rx="12" fill="#0f1014" stroke="#232630" stroke-width="1"/>
+  <rect x="1" y="1" width="1118" height="74" rx="11" fill="#131419"/>
+  <line x1="1" y1="75" x2="1119" y2="75" stroke="#232630" stroke-width="1"/>
+  <rect x="24" y="16" width="44" height="44" rx="9" fill="#181a20" stroke="#2b2f3a" stroke-width="1"/>
+  <g transform="translate(32, 24) scale(0.4375)">
+    <path d="M32 6 L8 56 L22 56 L32 27 Z" fill="#22d3ee"/>
+    <path d="M32 6 L56 56 L42 56 L32 27 Z" fill="#06b6d4"/>
+    <path d="M32 35 L25 56 L39 56 Z" fill="#0891b2"/>
+  </g>
+  <text x="82" y="32" class="mono" font-size="11" font-weight="600" fill="#22d3ee" letter-spacing="0.8">GLACIER.INFERENCE  ·  LOCAL LLM RUNTIME (CUDA · METAL 4 · VULKAN · XDNA 2 NPU)</text>
+  <text x="82" y="54" class="sans" font-size="18" font-weight="700" fill="#e5e7eb">Developer LLM Telemetry: Time to First Token, Typing Speed &amp; Completion</text>
+  <rect x="876" y="24" width="220" height="28" rx="6" fill="#181a20" stroke="#10b981" stroke-width="1"/>
+  <circle cx="892" cy="38" r="4" fill="#10b981"/>
+  <text x="904" y="42" class="mono" font-size="11" font-weight="600" fill="#34d399">GREEDY --temp 0 · MEASURED</text>
+  <rect x="24" y="90" width="1072" height="424" rx="10" fill="#181a20" stroke="#232630" stroke-width="1"/>
+  <text x="42" y="114" class="mono" font-size="10.5" font-weight="600" fill="#9ca3af" letter-spacing="0.6">MACHINE &amp; ACCELERATOR</text>
+  <text x="314" y="114" class="mono" font-size="10.5" font-weight="600" fill="#9ca3af" letter-spacing="0.6">MODEL &amp; QUANT</text>
+  <text x="616" y="114" text-anchor="end" class="mono" font-size="10.5" font-weight="600" fill="#9ca3af" letter-spacing="0.6">FIRST TOKEN</text>
+  <text x="640" y="114" class="mono" font-size="10.5" font-weight="600" fill="#9ca3af" letter-spacing="0.6">TYPING SPEED (TOK/S)</text>
+  <text x="1078" y="114" text-anchor="end" class="mono" font-size="10.5" font-weight="600" fill="#9ca3af" letter-spacing="0.6">MEASURED COMPLETION</text>
+  <line x1="24" y1="126" x2="1096" y2="126" stroke="#232630" stroke-width="1"/>
+  <text x="42" y="150" class="sans" font-size="12" font-weight="700" fill="#e5e7eb">Win11 Laptop · RTX 4060 8 GB (CUDA)</text>
+  <text x="42" y="167" class="mono" font-size="9.8" fill="#8b93a3">1,196.6 tok/s prefill · 203.1 GB/s BW</text>
+  <text x="314" y="159" class="mono" font-size="11" font-weight="600" fill="#e5e7eb">Qwen3-4B-Instruct (Q4_K_M)</text>
+  <text x="616" y="159" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#22d3ee">56.0 ms</text>
+  <rect x="640" y="147" width="182" height="15" rx="4" fill="#1e2028" stroke="#232630" stroke-width="0.75"/>
+  <rect x="640" y="147" width="182" height="15" rx="4" fill="#06b6d4"/>
+  <text x="906" y="159" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#e5e7eb">85.9 tok/s</text>
+  <rect x="948" y="143" width="130" height="24" rx="5" fill="#131419" stroke="#2b2f3a" stroke-width="1"/>
+  <text x="1013" y="159" text-anchor="middle" class="mono" font-size="10.8" font-weight="700" fill="#34d399">1.55 s (128 tok)</text>
+  <rect x="25" y="182" width="1070" height="54" fill="#131419" fill-opacity="0.45"/>
+  <line x1="25" y1="182" x2="1095" y2="182" stroke="#232630" stroke-width="0.75"/>
+  <text x="42" y="204" class="sans" font-size="12" font-weight="700" fill="#e5e7eb">Beast · RTX 3060 12 GB (CUDA)</text>
+  <text x="42" y="221" class="mono" font-size="9.8" fill="#8b93a3">1,410.5 tok/s prefill (8B) · 48.2 tg</text>
+  <text x="314" y="213" class="mono" font-size="11" font-weight="600" fill="#e5e7eb">Qwen3-4B (71.0) · TwIL-8B</text>
+  <text x="616" y="213" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#22d3ee">90.0 ms</text>
+  <rect x="640" y="201" width="182" height="15" rx="4" fill="#1e2028" stroke="#232630" stroke-width="0.75"/>
+  <rect x="640" y="201" width="150" height="15" rx="4" fill="#06b6d4"/>
+  <text x="906" y="213" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#e5e7eb">71.0 tok/s</text>
+  <rect x="948" y="197" width="130" height="24" rx="5" fill="#131419" stroke="#2b2f3a" stroke-width="1"/>
+  <text x="1013" y="213" text-anchor="middle" class="mono" font-size="10.8" font-weight="700" fill="#34d399">3.23 s (128t 8B)</text>
+  <line x1="25" y1="236" x2="1095" y2="236" stroke="#232630" stroke-width="0.75"/>
+  <text x="42" y="258" class="sans" font-size="12" font-weight="700" fill="#e5e7eb">Beast · RTX 3060 12 GB (CUDA MTP-4)</text>
+  <text x="42" y="275" class="mono" font-size="9.8" fill="#8b93a3">405.1 tok/s prefill · V2 157/200</text>
+  <text x="314" y="267" class="mono" font-size="11" font-weight="600" fill="#e5e7eb">Ternary-Bonsai-2.5 (27B Q2_0)</text>
+  <text x="616" y="267" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#22d3ee">140.6 ms</text>
+  <rect x="640" y="255" width="182" height="15" rx="4" fill="#1e2028" stroke="#232630" stroke-width="0.75"/>
+  <rect x="640" y="255" width="126" height="15" rx="4" fill="#10b981"/>
+  <text x="906" y="267" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#e5e7eb">59.4 tok/s</text>
+  <rect x="948" y="251" width="130" height="24" rx="5" fill="#131419" stroke="#2b2f3a" stroke-width="1"/>
+  <text x="1013" y="267" text-anchor="middle" class="mono" font-size="10.8" font-weight="700" fill="#34d399">4.83 s (256 tok)</text>
+  <rect x="25" y="290" width="1070" height="54" fill="#131419" fill-opacity="0.45"/>
+  <line x1="25" y1="290" x2="1095" y2="290" stroke="#232630" stroke-width="0.75"/>
+  <text x="42" y="312" class="sans" font-size="12" font-weight="700" fill="#e5e7eb">Apple M6 · Metal 4 GPU (Apple11 UMA)</text>
+  <text x="42" y="329" class="mono" font-size="9.8" fill="#8b93a3">282.4 tok/s prefill · 107.7 GB/s (80.5%)</text>
+  <text x="314" y="321" class="mono" font-size="11" font-weight="600" fill="#e5e7eb">Qwen3-4B-Instruct (Q4_K_M)</text>
+  <text x="616" y="321" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#22d3ee">237.3 ms</text>
+  <rect x="640" y="309" width="182" height="15" rx="4" fill="#1e2028" stroke="#232630" stroke-width="0.75"/>
+  <rect x="640" y="309" width="96" height="15" rx="4" fill="#10b981"/>
+  <text x="906" y="321" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#e5e7eb">45.6 tok/s</text>
+  <rect x="948" y="305" width="130" height="24" rx="5" fill="#131419" stroke="#2b2f3a" stroke-width="1"/>
+  <text x="1013" y="321" text-anchor="middle" class="mono" font-size="10.8" font-weight="700" fill="#34d399">3.05 s (128 tok)</text>
+  <line x1="25" y1="344" x2="1095" y2="344" stroke="#232630" stroke-width="0.75"/>
+  <text x="42" y="366" class="sans" font-size="12" font-weight="700" fill="#e5e7eb">EVO-X1 Linux · Radeon 890M (Vulkan)</text>
+  <text x="42" y="383" class="mono" font-size="9.8" fill="#8b93a3">280.2 tok/s prefill · 33.5 tg plain</text>
+  <text x="314" y="375" class="mono" font-size="11" font-weight="600" fill="#e5e7eb">Qwen3.6-35B-A3B (Q4_K_M MTP-3)</text>
+  <text x="616" y="375" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#22d3ee">239.1 ms</text>
+  <rect x="640" y="363" width="182" height="15" rx="4" fill="#1e2028" stroke="#232630" stroke-width="0.75"/>
+  <rect x="640" y="363" width="92" height="15" rx="4" fill="#8b5cf6"/>
+  <text x="906" y="375" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#e5e7eb">43.4 tok/s</text>
+  <rect x="948" y="359" width="130" height="24" rx="5" fill="#131419" stroke="#2b2f3a" stroke-width="1"/>
+  <text x="1013" y="375" text-anchor="middle" class="mono" font-size="10.8" font-weight="700" fill="#34d399">403.3 s (30-task)</text>
+  <rect x="25" y="398" width="1070" height="54" fill="#131419" fill-opacity="0.45"/>
+  <line x1="25" y1="398" x2="1095" y2="398" stroke="#232630" stroke-width="0.75"/>
+  <text x="42" y="420" class="sans" font-size="12" font-weight="700" fill="#e5e7eb">Ryzen AI 9 HX 370 · XDNA 2 NPU</text>
+  <text x="42" y="437" class="mono" font-size="9.8" fill="#8b93a3">978.2 tok/s burst pp · 1.20k Linux pp</text>
+  <text x="314" y="429" class="mono" font-size="11" font-weight="600" fill="#e5e7eb">bonsai:8b Q1_0 (0.6B: 101.4)</text>
+  <text x="616" y="429" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#22d3ee">322.8 ms</text>
+  <rect x="640" y="417" width="182" height="15" rx="4" fill="#1e2028" stroke="#232630" stroke-width="0.75"/>
+  <rect x="640" y="417" width="83" height="15" rx="4" fill="#f59e0b"/>
+  <text x="906" y="429" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#e5e7eb">39.2 tok/s</text>
+  <rect x="948" y="413" width="130" height="24" rx="5" fill="#131419" stroke="#2b2f3a" stroke-width="1"/>
+  <text x="1013" y="429" text-anchor="middle" class="mono" font-size="10.8" font-weight="700" fill="#34d399">41.4 ms (256d emb)</text>
+  <line x1="25" y1="452" x2="1095" y2="452" stroke="#232630" stroke-width="0.75"/>
+  <text x="42" y="474" class="sans" font-size="12" font-weight="700" fill="#e5e7eb">MinisForum64 · Radeon 680M (Vulkan)</text>
+  <text x="42" y="491" class="mono" font-size="9.8" fill="#8b93a3">64 GB DDR5 UMA · V2 143/200</text>
+  <text x="314" y="483" class="mono" font-size="11" font-weight="600" fill="#e5e7eb">Qwen3.5-35B-A3B (4B: 20.0)</text>
+  <text x="616" y="483" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#22d3ee">130.8 pp</text>
+  <rect x="640" y="471" width="182" height="15" rx="4" fill="#1e2028" stroke="#232630" stroke-width="0.75"/>
+  <rect x="640" y="471" width="52" height="15" rx="4" fill="#8b5cf6"/>
+  <text x="906" y="483" text-anchor="end" class="mono" font-size="11.5" font-weight="700" fill="#e5e7eb">24.4 tok/s</text>
+  <rect x="948" y="467" width="130" height="24" rx="5" fill="#131419" stroke="#2b2f3a" stroke-width="1"/>
+  <text x="1013" y="483" text-anchor="middle" class="mono" font-size="10.8" font-weight="700" fill="#34d399">441.9 s (12-task)</text>
+  <text x="24" y="539" class="sans num" font-size="11" fill="#8b93a3">Zero Python or C++ runtime installers. Measured with glacier-ai bench &amp; NpuSidecarClient (FastFlowLM v1.0.17) on physical hardware.</text>
+  <text x="1096" y="539" text-anchor="end" class="mono" font-size="11" font-weight="600" fill="#22d3ee">GLACIER SOFTWARE  ·  glaciersoftware.dev</text>
+</svg>
