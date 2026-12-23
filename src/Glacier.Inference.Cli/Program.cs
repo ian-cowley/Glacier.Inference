@@ -540,7 +540,7 @@ public static partial class Program
         Console.WriteLine("  glacier-ai bounce [options]");
         Console.WriteLine();
         Console.WriteLine("Options:");
-        Console.WriteLine("  --primary <url>                      Primary Glacier/OpenAI server endpoint (default: http://192.168.1.108:18080)");
+        Console.WriteLine("  --primary <url>                      Primary Glacier/OpenAI server endpoint (default: http://127.0.0.1:18080)");
         Console.WriteLine("  --critic, --peer-critic <url>        Optional peer critic endpoint");
         Console.WriteLine("  --host <string>                      Listen host (default: 127.0.0.1)");
         Console.WriteLine("  --port <int>                         Listen port (default: 18090)");

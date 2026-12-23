@@ -32,7 +32,7 @@ In C#:
 Starts a local proxy (`http://127.0.0.1:18090` by default) in front of a primary OpenAI-compatible server that repairs generated code using an optional peer critic and compiler syntax check:
 
 ```bash
-glacier-ai bounce --primary http://127.0.0.1:18080 --critic http://192.168.1.109:18080 --max-repairs 2 --port 18090
+glacier-ai bounce --primary http://127.0.0.1:18080 --critic http://192.0.2.109:18080 --max-repairs 2 --port 18090
 ```
 
 Options: `--primary`, `--critic` / `--peer-critic`, `--host`, `--port`, `--harness`, `--max-repairs <0-3>`, `--compiler-bounce` / `--no-compiler-bounce`, `--model-alias` (`Glacier-3Machine-Bounce`).
