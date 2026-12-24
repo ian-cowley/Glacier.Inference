@@ -19,3 +19,4 @@
 #include "gemm_f16_mma_async.cuh"
 #include "qwen35.cuh"
 #include "qwen35_attention.cuh"
+#include "audio_decoder.cuh"
