@@ -43,6 +43,16 @@ public sealed unsafe class LayerWeights
     public bool IsGdn { get; init; }
     public byte* AttnGateWeight { get; init; }
     public GgufType AttnGateType { get; init; }
+    public int AttnGateOutDim { get; init; }
+
+    // Liquid AI LFM2 / LFM3 Gated Short-Convolution
+    public bool IsShortConv { get; init; }
+    public byte* ShortConvInProjWeight { get; init; }
+    public GgufType ShortConvInProjType { get; init; }
+    public float* ShortConvConvWeight { get; init; }
+    public ulong[]? ShortConvConvDimensions { get; init; }
+    public byte* ShortConvOutProjWeight { get; init; }
+    public GgufType ShortConvOutProjType { get; init; }
     public float* SsmConv1dWeight { get; init; }
     public ulong[]? SsmConv1dDimensions { get; init; }
     public float* SsmAWeight { get; init; }
@@ -242,6 +252,7 @@ public sealed unsafe class ModelWeights : IDisposable
     public int SsmGroupCount => Gguf.SsmGroupCount;
     public int SsmTimeStepRank => Gguf.SsmTimeStepRank;
     public int SsmInnerSize => Gguf.SsmInnerSize;
+    public int ShortConvLCache => Gguf.ShortConvLCache;
 
     public bool IsMoe => Gguf.IsMoe;
     public bool NormTopK => Gguf.NormTopK;
@@ -438,10 +449,10 @@ public sealed unsafe class ModelWeights : IDisposable
         }
         EmbeddingLengthPerLayerInput = pleDim;
 
-        // Precomputed RoPE frequencies (Meta LLaMA 3.1)
+        // Precomputed RoPE frequencies (Meta LLaMA 3.1, LFM3)
         if (gguf.TryGetTensor("rope_freqs.weight", out var ropeFreqs) && ropeFreqs != null)
         {
-            RopeFreqsWeight = (float*)gguf.GetTensorPointer(ropeFreqs);
+            RopeFreqsWeight = LoadFloat32Pointer(ropeFreqs);
         }
 
 
@@ -548,8 +559,11 @@ public sealed unsafe class ModelWeights : IDisposable
             GgufTensorInfo? ssmOut = null;
             bool isGdn = gguf.TryGetTensor($"blk.{l}.ssm_out.weight", out ssmOut) && ssmOut != null;
 
+            GgufTensorInfo? shortConvIn = null;
+            bool isShortConv = !isGdn && gguf.TryGetTensor($"blk.{l}.shortconv.in_proj.weight", out shortConvIn) && shortConvIn != null;
+
             GgufTensorInfo? kvAMqa = null;
-            bool isMla = !isGdn && gguf.TryGetTensor($"blk.{l}.attn_kv_a_mqa.weight", out kvAMqa) && kvAMqa != null;
+            bool isMla = !isGdn && !isShortConv && gguf.TryGetTensor($"blk.{l}.attn_kv_a_mqa.weight", out kvAMqa) && kvAMqa != null;
 
             byte* qWeight = null;
             GgufType qType = GgufType.F32;
@@ -566,6 +580,13 @@ public sealed unsafe class ModelWeights : IDisposable
 
             byte* attnGateWeight = null;
             GgufType attnGateType = GgufType.F32;
+            int attnGateOutDim = 0;
+            byte* shortConvInProjWeight = null;
+            GgufType shortConvInProjType = GgufType.F32;
+            float* shortConvConvWeight = null;
+            ulong[]? shortConvConvDims = null;
+            byte* shortConvOutProjWeight = null;
+            GgufType shortConvOutProjType = GgufType.F32;
             float* ssmConv1dWeight = null;
             ulong[]? ssmConv1dDims = null;
             float* ssmAWeight = null;
@@ -612,6 +633,7 @@ public sealed unsafe class ModelWeights : IDisposable
                 {
                     attnGateWeight = gguf.GetTensorPointer(gdnGate);
                     attnGateType = gdnGate.Type;
+                    attnGateOutDim = gdnGate.Dimensions.Length >= 2 ? (int)gdnGate.Dimensions[1] : 0;
                 }
                 if (qkvWeight == null && attnGateWeight == null &&
                     gguf.TryGetTensor($"blk.{l}.attn_qkv_gate.weight", out var gdnQkvGate) &&
@@ -629,6 +651,7 @@ public sealed unsafe class ModelWeights : IDisposable
                         qkvType = gdnQkvGate.Type;
                         attnGateWeight = basePtr + (long)nQkv * rowBytes;
                         attnGateType = gdnQkvGate.Type;
+                        attnGateOutDim = nZ;
                     }
                 }
                 if (gguf.TryGetTensor($"blk.{l}.ssm_conv1d.weight", out var gdnConv) && gdnConv != null)
@@ -705,6 +728,36 @@ public sealed unsafe class ModelWeights : IDisposable
                 ssmOutType = ssmOut!.Type;
                 attnOutWeight = ssmOutWeight;
                 attnOutType = ssmOutType;
+            }
+            else if (isShortConv)
+            {
+                // Parse Liquid AI LFM2 / LFM3 Gated Short-Convolution layer
+                shortConvInProjWeight = gguf.GetTensorPointer(shortConvIn!);
+                shortConvInProjType = shortConvIn!.Type;
+                qkvWeight = shortConvInProjWeight;
+                qkvType = shortConvInProjType;
+
+                if (!gguf.TryGetTensor($"blk.{l}.shortconv.conv.weight", out var scConv) || scConv == null)
+                {
+                    throw new InvalidDataException(
+                        $"Model '{Path.GetFileName(gguf.FilePath)}' is missing required ShortConv tensor 'blk.{l}.shortconv.conv.weight' on layer {l}.");
+                }
+                shortConvConvDims = scConv.Dimensions;
+                shortConvConvWeight = LoadFloat32Pointer(scConv);
+                ssmConv1dWeight = shortConvConvWeight;
+                ssmConv1dDims = shortConvConvDims;
+
+                if (!gguf.TryGetTensor($"blk.{l}.shortconv.out_proj.weight", out var scOut) || scOut == null)
+                {
+                    throw new InvalidDataException(
+                        $"Model '{Path.GetFileName(gguf.FilePath)}' is missing required ShortConv tensor 'blk.{l}.shortconv.out_proj.weight' on layer {l}.");
+                }
+                shortConvOutProjWeight = gguf.GetTensorPointer(scOut);
+                shortConvOutProjType = scOut.Type;
+                ssmOutWeight = shortConvOutProjWeight;
+                ssmOutType = shortConvOutProjType;
+                attnOutWeight = shortConvOutProjWeight;
+                attnOutType = shortConvOutProjType;
             }
             else
             {
@@ -843,6 +896,13 @@ public sealed unsafe class ModelWeights : IDisposable
                 gguf.TryGetTensor($"blk.{l}.attn_q_norm.weight", out qNorm);
                 gguf.TryGetTensor($"blk.{l}.attn_k_norm.weight", out kNorm);
                 gguf.TryGetTensor($"blk.{l}.attn_sinks.weight", out attnSinks);
+
+                if (gguf.TryGetTensor($"blk.{l}.attn_gate.weight", out var stdAttnGate) && stdAttnGate != null)
+                {
+                    attnGateWeight = gguf.GetTensorPointer(stdAttnGate);
+                    attnGateType = stdAttnGate.Type;
+                    attnGateOutDim = stdAttnGate.Dimensions.Length >= 2 ? (int)stdAttnGate.Dimensions[1] : HeadCount;
+                }
             }
 
             if (!gguf.TryGetTensor($"blk.{l}.ffn_norm.weight", out var ffnNorm) || ffnNorm == null)
@@ -1012,11 +1072,11 @@ public sealed unsafe class ModelWeights : IDisposable
             {
                 layerOutScale = LoadFloat32Pointer(lOutScale);
             }
-            if (gguf.TryGetTensor($"blk.{l}.post_attention_norm.weight", out var apn) && apn != null)
+            if (gguf.TryGetTensor($"blk.{l}.post_attention_norm.weight", out var apn) && apn != null && !ReferenceEquals(apn, ffnNorm))
             {
                 attnPostNormWeight = LoadFloat32Pointer(apn);
             }
-            else if (gguf.TryGetTensor($"blk.{l}.attn_post_norm.weight", out apn) && apn != null)
+            else if (gguf.TryGetTensor($"blk.{l}.attn_post_norm.weight", out apn) && apn != null && !ReferenceEquals(apn, ffnNorm))
             {
                 attnPostNormWeight = LoadFloat32Pointer(apn);
             }
@@ -1142,7 +1202,9 @@ public sealed unsafe class ModelWeights : IDisposable
                 headsKv = isSwa ? 8 : 2;
             }
 
-            int layerHeadDim = (isSwa && KeyLengthSwa > 0) ? KeyLengthSwa : HeadDim;
+            bool hasKeyLengthSwa = gguf.Metadata.ContainsKey($"{gguf.Architecture}.attention.key_length_swa") ||
+                                   gguf.Architecture.StartsWith("gemma", StringComparison.OrdinalIgnoreCase);
+            int layerHeadDim = (isSwa && hasKeyLengthSwa && KeyLengthSwa > 0) ? KeyLengthSwa : HeadDim;
             if (qNorm != null && qNorm.Dimensions.Length > 0)
             {
                 layerHeadDim = (int)qNorm.Dimensions[0];
@@ -1280,6 +1342,14 @@ public sealed unsafe class ModelWeights : IDisposable
                 HasQGate = hasQGate,
                 AttnGateWeight = attnGateWeight,
                 AttnGateType = attnGateType,
+                AttnGateOutDim = attnGateOutDim,
+                IsShortConv = isShortConv,
+                ShortConvInProjWeight = shortConvInProjWeight,
+                ShortConvInProjType = shortConvInProjType,
+                ShortConvConvWeight = shortConvConvWeight,
+                ShortConvConvDimensions = shortConvConvDims,
+                ShortConvOutProjWeight = shortConvOutProjWeight,
+                ShortConvOutProjType = shortConvOutProjType,
                 SsmConv1dWeight = ssmConv1dWeight,
                 SsmConv1dDimensions = ssmConv1dDims,
                 SsmAWeight = ssmAWeight,
