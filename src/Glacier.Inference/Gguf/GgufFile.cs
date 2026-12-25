@@ -115,6 +115,7 @@ public sealed unsafe class GgufFile : IDisposable
     public int SsmGroupCount => Math.Clamp((int)GetMetadataUInt32($"{Architecture}.ssm.group_count", 16), 1, 1024);
     public int SsmTimeStepRank => Math.Clamp((int)GetMetadataUInt32($"{Architecture}.ssm.time_step_rank", 48), 1, 1024);
     public int SsmInnerSize => Math.Clamp((int)GetMetadataUInt32($"{Architecture}.ssm.inner_size", 6144), 1, 131_072);
+    public int ShortConvLCache => Math.Clamp((int)GetMetadataUInt32($"{Architecture}.shortconv.l_cache", 0), 0, 256);
 
     // Qwen3.8-Flash-Next (qwen4exp): Hyper-Connections, QSA Indexer, and PLE
     public int HyperConnectionCount => Math.Clamp((int)GetMetadataUInt32($"{Architecture}.hyper_connection.count", 0), 0, 64);
