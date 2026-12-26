@@ -551,7 +551,10 @@ public abstract unsafe class CpuModelBase : ICpuModel, IHiddenStateSource
             QuantKernels.MatVecMul(layer.FfnUpExpsType, expUpWeight, normX, _up, _dim, expertFfnDim, normXSums);
             if (layer.FfnUpExpsBias != null) AddVector(_up, layer.FfnUpExpsBias + (long)expertFfnDim * expertIdx, expertFfnDim);
 
-            QuantKernels.SwiGLU(_gate, _up, _ffnAct, expertFfnDim);
+            if (_weights.IsGptOss)
+                QuantKernels.SwiGLUOai(_gate, _up, _ffnAct, expertFfnDim);
+            else
+                QuantKernels.SwiGLU(_gate, _up, _ffnAct, expertFfnDim);
         }
 
         byte* expDownWeight = layer.FfnDownExpsWeight + expertIdx * downSliceBytes;
@@ -755,7 +758,10 @@ public abstract unsafe class CpuModelBase : ICpuModel, IHiddenStateSource
                                 float* u = _upBatch + j * expertFfnDim;
                                 if (layer.FfnGateExpsBias != null) AddVector(g, layer.FfnGateExpsBias + (long)expertIdx * expertFfnDim, expertFfnDim);
                                 if (layer.FfnUpExpsBias != null) AddVector(u, layer.FfnUpExpsBias + (long)expertFfnDim * expertIdx, expertFfnDim);
-                                QuantKernels.SwiGLU(g, u, _ffnActBatch + j * expertFfnDim, expertFfnDim);
+                                if (_weights.IsGptOss)
+                                    QuantKernels.SwiGLUOai(g, u, _ffnActBatch + j * expertFfnDim, expertFfnDim);
+                                else
+                                    QuantKernels.SwiGLU(g, u, _ffnActBatch + j * expertFfnDim, expertFfnDim);
                                 QuantKernels.ComputeBlockSums32(_ffnActBatch + j * expertFfnDim, _ffnActSumBatch + j * expFfnChunks, expertFfnDim);
                             }
                         }

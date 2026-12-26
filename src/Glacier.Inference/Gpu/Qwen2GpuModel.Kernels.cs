@@ -22,6 +22,34 @@ public sealed unsafe partial class Qwen2GpuModel
         int nHeadsQ = _nHeads;
         int nHeadsKv = _nHeadsKv;
         int headDim = _headDim;
+
+        if (_dYarnInvFreq != IntPtr.Zero)
+        {
+            IntPtr dInvFreq = _dYarnInvFreq;
+            float mscale = _yarnMscale;
+            int isNeox = _isNeoxRope ? 1 : 0;
+
+            void** pYarnArgs = stackalloc void*[9];
+            pYarnArgs[0] = &dQ;
+            pYarnArgs[1] = &dK;
+            pYarnArgs[2] = &dInvFreq;
+            pYarnArgs[3] = &nHeadsQ;
+            pYarnArgs[4] = &nHeadsKv;
+            pYarnArgs[5] = &headDim;
+            pYarnArgs[6] = &pos;
+            pYarnArgs[7] = &mscale;
+            pYarnArgs[8] = &isNeox;
+
+            CuDriver.Check(CuDriver.LaunchKernel(
+                _fnRopeInvFreq,
+                gridSize, 1, 1,
+                blockSize, 1, 1,
+                0, hStream,
+                (IntPtr)pYarnArgs,
+                IntPtr.Zero), "LaunchKernel(rope_inv_freq)");
+            return;
+        }
+
         float freqBase = _weights.RopeFreqBase;
         float freqScale = 1.0f;
 
@@ -54,6 +82,34 @@ public sealed unsafe partial class Qwen2GpuModel
         int nHeadsQ = _nHeads;
         int nHeadsKv = _nHeadsKv;
         int headDim = _headDim;
+
+        if (_dYarnInvFreq != IntPtr.Zero)
+        {
+            IntPtr dInvFreq = _dYarnInvFreq;
+            float mscale = _yarnMscale;
+            int isNeox = _isNeoxRope ? 1 : 0;
+
+            void** pYarnArgs = stackalloc void*[9];
+            pYarnArgs[0] = &dQ;
+            pYarnArgs[1] = &dK;
+            pYarnArgs[2] = &dInvFreq;
+            pYarnArgs[3] = &nHeadsQ;
+            pYarnArgs[4] = &nHeadsKv;
+            pYarnArgs[5] = &headDim;
+            pYarnArgs[6] = &dPos;
+            pYarnArgs[7] = &mscale;
+            pYarnArgs[8] = &isNeox;
+
+            CuDriver.Check(CuDriver.LaunchKernel(
+                _fnRopeInvFreqDpos,
+                gridSize, 1, 1,
+                blockSize, 1, 1,
+                0, hStream,
+                (IntPtr)pYarnArgs,
+                IntPtr.Zero), "LaunchKernel(rope_inv_freq_dpos)");
+            return;
+        }
+
         float freqBase = _weights.RopeFreqBase;
         float freqScale = 1.0f;
 
@@ -194,19 +250,50 @@ public sealed unsafe partial class Qwen2GpuModel
 
     private void LaunchAttention(int layer, int pos, IntPtr dQ, IntPtr dOut, IntPtr hStream = default)
     {
+        var lw = _layerWeights[layer];
         uint gridSize = (uint)_nHeads;
-        uint blockSize = (KvPrecision == KvCachePrecision.Fp16 && (_headDim == 128 || _headDim == 64))
+        uint blockSize = (KvPrecision == KvCachePrecision.Fp16 && _headDim <= 128)
             ? 256u
             : GetAttentionBlockSize();
 
         IntPtr dKCache = _dKeyCache[layer];
         IntPtr dVCache = _dValCache[layer];
-        IntPtr dScores = IntPtr.Zero;
         int nHeadsQ = _nHeads;
         int nHeadsKv = _nHeadsKv;
         int headDim = _headDim;
         int maxSeq = _maxSeqLen;
         float attnScale = _attnScale;
+
+        if ((lw.AttnSinksWeight != IntPtr.Zero || lw.SlidingWindow > 0) && KvPrecision is KvCachePrecision.Fp32 or KvCachePrecision.Fp16)
+        {
+            IntPtr dSinks = lw.AttnSinksWeight;
+            int slidingWindow = lw.SlidingWindow;
+            void** pExtArgs = stackalloc void*[12];
+            pExtArgs[0] = &dQ;
+            pExtArgs[1] = &dKCache;
+            pExtArgs[2] = &dVCache;
+            pExtArgs[3] = &dOut;
+            pExtArgs[4] = &dSinks;
+            pExtArgs[5] = &nHeadsQ;
+            pExtArgs[6] = &nHeadsKv;
+            pExtArgs[7] = &headDim;
+            pExtArgs[8] = &maxSeq;
+            pExtArgs[9] = &pos;
+            pExtArgs[10] = &slidingWindow;
+            pExtArgs[11] = &attnScale;
+
+            IntPtr fnExt = KvPrecision == KvCachePrecision.Fp16 ? _fnAttentionGqaF16Ext : _fnAttentionGqaExt;
+            CuDriver.Check(CuDriver.LaunchKernel(
+                fnExt,
+                gridSize, 1, 1,
+                blockSize, 1, 1,
+                0, hStream,
+                (IntPtr)pExtArgs,
+                IntPtr.Zero), "LaunchKernel(attention_gqa_ext)");
+            return;
+        }
+
+        IntPtr dScores = IntPtr.Zero;
 
         void** pArgs = stackalloc void*[11];
         pArgs[0] = &dQ;
@@ -241,8 +328,9 @@ public sealed unsafe partial class Qwen2GpuModel
 
     private void LaunchAttentionDpos(int layer, IntPtr dPos, IntPtr hStream = default)
     {
+        var lw = _layerWeights[layer];
         uint gridSize = (uint)_nHeads;
-        uint blockSize = (KvPrecision == KvCachePrecision.Fp16 && (_headDim == 128 || _headDim == 64))
+        uint blockSize = (KvPrecision == KvCachePrecision.Fp16 && _headDim <= 128)
             ? 256u
             : GetAttentionBlockSize();
 
@@ -250,12 +338,42 @@ public sealed unsafe partial class Qwen2GpuModel
         IntPtr dKCache = _dKeyCache[layer];
         IntPtr dVCache = _dValCache[layer];
         IntPtr dOut = _dAttnOut;
-        IntPtr dScores = IntPtr.Zero;
         int nHeadsQ = _nHeads;
         int nHeadsKv = _nHeadsKv;
         int headDim = _headDim;
         int maxSeq = _maxSeqLen;
         float attnScale = _attnScale;
+
+        if ((lw.AttnSinksWeight != IntPtr.Zero || lw.SlidingWindow > 0) && KvPrecision is KvCachePrecision.Fp32 or KvCachePrecision.Fp16)
+        {
+            IntPtr dSinks = lw.AttnSinksWeight;
+            int slidingWindow = lw.SlidingWindow;
+            void** pExtArgs = stackalloc void*[12];
+            pExtArgs[0] = &dQ;
+            pExtArgs[1] = &dKCache;
+            pExtArgs[2] = &dVCache;
+            pExtArgs[3] = &dOut;
+            pExtArgs[4] = &dSinks;
+            pExtArgs[5] = &nHeadsQ;
+            pExtArgs[6] = &nHeadsKv;
+            pExtArgs[7] = &headDim;
+            pExtArgs[8] = &maxSeq;
+            pExtArgs[9] = &dPos;
+            pExtArgs[10] = &slidingWindow;
+            pExtArgs[11] = &attnScale;
+
+            IntPtr fnExt = KvPrecision == KvCachePrecision.Fp16 ? _fnAttentionGqaF16ExtDpos : _fnAttentionGqaExtDpos;
+            CuDriver.Check(CuDriver.LaunchKernel(
+                fnExt,
+                gridSize, 1, 1,
+                blockSize, 1, 1,
+                0, hStream,
+                (IntPtr)pExtArgs,
+                IntPtr.Zero), "LaunchKernel(attention_gqa_ext_dpos)");
+            return;
+        }
+
+        IntPtr dScores = IntPtr.Zero;
 
         void** pArgs = stackalloc void*[11];
         pArgs[0] = &dQ;
@@ -290,16 +408,52 @@ public sealed unsafe partial class Qwen2GpuModel
 
     private void LaunchAttentionBatch(int layer, int chunkStartPos, int batchSize)
     {
+        var lw = _layerWeights[layer];
         IntPtr dQ = _dQBatch;
         IntPtr dKCache = _dKeyCache[layer];
         IntPtr dVCache = _dValCache[layer];
         IntPtr dOut = _dAttnOutBatch;
-        IntPtr dScores = IntPtr.Zero;
         int nHeadsQ = _nHeads;
         int nHeadsKv = _nHeadsKv;
         int headDim = _headDim;
         int maxSeq = _maxSeqLen;
         float attnScale = _attnScale;
+
+        if ((lw.AttnSinksWeight != IntPtr.Zero || lw.SlidingWindow > 0) && KvPrecision is KvCachePrecision.Fp32 or KvCachePrecision.Fp16)
+        {
+            IntPtr dSinks = lw.AttnSinksWeight;
+            int slidingWindow = lw.SlidingWindow;
+            uint extGridX = (uint)_nHeads;
+            uint extGridY = (uint)batchSize;
+            uint extBlock = GetAttentionBlockSize();
+
+            void** pExtArgs = stackalloc void*[13];
+            pExtArgs[0] = &dQ;
+            pExtArgs[1] = &dKCache;
+            pExtArgs[2] = &dVCache;
+            pExtArgs[3] = &dOut;
+            pExtArgs[4] = &dSinks;
+            pExtArgs[5] = &nHeadsQ;
+            pExtArgs[6] = &nHeadsKv;
+            pExtArgs[7] = &headDim;
+            pExtArgs[8] = &maxSeq;
+            pExtArgs[9] = &chunkStartPos;
+            pExtArgs[10] = &batchSize;
+            pExtArgs[11] = &slidingWindow;
+            pExtArgs[12] = &attnScale;
+
+            IntPtr fnExtBatch = KvPrecision == KvCachePrecision.Fp16 ? _fnAttentionGqaBatchF16Ext : _fnAttentionGqaBatchExt;
+            CuDriver.Check(CuDriver.LaunchKernel(
+                fnExtBatch,
+                extGridX, extGridY, 1,
+                extBlock, 1, 1,
+                0, IntPtr.Zero,
+                (IntPtr)pExtArgs,
+                IntPtr.Zero), "LaunchKernel(attention_gqa_batch_ext)");
+            return;
+        }
+
+        IntPtr dScores = IntPtr.Zero;
 
         void** pArgs = stackalloc void*[12];
         pArgs[0] = &dQ;
@@ -961,7 +1115,7 @@ public sealed unsafe partial class Qwen2GpuModel
             IntPtr.Zero), "LaunchKernel(add_bias)");
     }
 
-    private void LaunchVecAdd(IntPtr dA, IntPtr dB, int size)
+    private void LaunchVecAdd(IntPtr dA, IntPtr dB, int size, IntPtr hStream = default)
     {
         uint blockSize = 256;
         uint gridSize = (uint)((size + (int)blockSize - 1) / (int)blockSize);
@@ -975,7 +1129,7 @@ public sealed unsafe partial class Qwen2GpuModel
             _fnVecAdd,
             gridSize, 1, 1,
             blockSize, 1, 1,
-            0, IntPtr.Zero,
+            0, hStream,
             (IntPtr)pArgs,
             IntPtr.Zero), "LaunchKernel(vec_add)");
     }
@@ -1333,7 +1487,7 @@ public sealed unsafe partial class Qwen2GpuModel
         }
 
         if (type is not (GgufType.Q4_K or GgufType.Q5_K or GgufType.Q3_K or GgufType.Q2_K
-            or GgufType.Q6_K or GgufType.Q8_0 or GgufType.Q4_0
+            or GgufType.Q6_K or GgufType.Q8_0 or GgufType.Q4_0 or GgufType.MXFP4
             or GgufType.F16 or GgufType.BF16 or GgufType.F32))
         {
             for (int t = 0; t < batchSize; t++)
@@ -1355,6 +1509,7 @@ public sealed unsafe partial class Qwen2GpuModel
             GgufType.Q6_K => _fnGemmQ6KBatch,
             GgufType.Q8_0 => _fnGemmQ8_0Batch,
             GgufType.Q4_0 => _fnGemmQ4_0Batch,
+            GgufType.MXFP4 => _fnGemmMxfp4Batch,
             GgufType.F16 => _fnGemmF16Batch,
             GgufType.BF16 => _fnGemmBf16Batch,
             GgufType.F32 => _fnGemmFp32Batch,
@@ -1495,6 +1650,35 @@ public sealed unsafe partial class Qwen2GpuModel
         int nHeadsQ = _nHeads;
         int nHeadsKv = _nHeadsKv;
         int headDim = _headDim;
+
+        if (_dYarnInvFreq != IntPtr.Zero)
+        {
+            IntPtr dInvFreq = _dYarnInvFreq;
+            float mscale = _yarnMscale;
+            int isNeox = _isNeoxRope ? 1 : 0;
+
+            void** pYarnArgs = stackalloc void*[10];
+            pYarnArgs[0] = &dQ;
+            pYarnArgs[1] = &dK;
+            pYarnArgs[2] = &dInvFreq;
+            pYarnArgs[3] = &nHeadsQ;
+            pYarnArgs[4] = &nHeadsKv;
+            pYarnArgs[5] = &headDim;
+            pYarnArgs[6] = &startPos;
+            pYarnArgs[7] = &batchSize;
+            pYarnArgs[8] = &mscale;
+            pYarnArgs[9] = &isNeox;
+
+            CuDriver.Check(CuDriver.LaunchKernel(
+                _fnRopeInvFreqBatch,
+                gridSize, 1, 1,
+                blockSize, 1, 1,
+                0, IntPtr.Zero,
+                (IntPtr)pYarnArgs,
+                IntPtr.Zero), "LaunchKernel(rope_inv_freq_batch)");
+            return;
+        }
+
         float freqBase = _weights.RopeFreqBase;
         float freqScale = 1.0f;
 
@@ -1804,9 +1988,62 @@ public sealed unsafe partial class Qwen2GpuModel
         }
     }
 
-    private void LaunchPagedAttention(IntPtr dKPool, IntPtr dVPool, IntPtr dBlockTable, int pos, int modelLayer, int numLayers, int kvBlockSize, KvCachePrecision kvPrecision)
+    private void LaunchPagedAttention(IntPtr dKPool, IntPtr dVPool, IntPtr dBlockTable, int pos, int modelLayer, int numLayers, int kvBlockSize, KvCachePrecision kvPrecision, IntPtr dAttnSinks = default, int slidingWindow = 0)
     {
-        switch (ResolvePagedKvPrecision(kvPrecision))
+        KvCachePrecision resolved = ResolvePagedKvPrecision(kvPrecision);
+        // Use the extended Split-KV / Sink / SWA kernels for Fp16/Q8_0 (faster at long context!) or whenever sinks/SWA are active
+        if (dAttnSinks != IntPtr.Zero || slidingWindow > 0 || resolved is KvCachePrecision.Fp16 or KvCachePrecision.Q8_0)
+        {
+            IntPtr fnExt = resolved switch
+            {
+                KvCachePrecision.Fp16 => _fnPagedAttnGqaF16Ext,
+                KvCachePrecision.Q8_0 => _fnPagedAttnGqaQ8_0Ext,
+                KvCachePrecision.Q4_0 => _fnPagedAttnGqaQ4_0Ext,
+                _ => throw new NotSupportedException($"Unsupported paged KV precision: {resolved}")
+            };
+
+            uint gridSize = (uint)_nHeads;
+            uint threads = (resolved is KvCachePrecision.Fp16 or KvCachePrecision.Q8_0 && _headDim <= 128)
+                ? 256u
+                : GetAttentionBlockSize(_headDim, _headDim);
+
+            IntPtr dQ = _dQ;
+            IntPtr dOut = _dAttnOut;
+            int nHeadsQ = _nHeads;
+            int nHeadsKv = _nHeadsKv;
+            int headDim = _headDim;
+            int vHeadDim = _headDim;
+            float attnScale = _attnScale;
+
+            void** pArgs = stackalloc void*[16];
+            pArgs[0] = &dQ;
+            pArgs[1] = &dKPool;
+            pArgs[2] = &dVPool;
+            pArgs[3] = &dOut;
+            pArgs[4] = &dBlockTable;
+            pArgs[5] = &dAttnSinks;
+            pArgs[6] = &pos;
+            pArgs[7] = &slidingWindow;
+            pArgs[8] = &modelLayer;
+            pArgs[9] = &numLayers;
+            pArgs[10] = &nHeadsQ;
+            pArgs[11] = &nHeadsKv;
+            pArgs[12] = &headDim;
+            pArgs[13] = &vHeadDim;
+            pArgs[14] = &kvBlockSize;
+            pArgs[15] = &attnScale;
+
+            CuDriver.Check(CuDriver.LaunchKernel(
+                fnExt,
+                gridSize, 1, 1,
+                threads, 1, 1,
+                0, IntPtr.Zero,
+                (IntPtr)pArgs,
+                IntPtr.Zero), "LaunchKernel(paged_attention_gqa_ext)");
+            return;
+        }
+
+        switch (resolved)
         {
             case KvCachePrecision.Fp16:
                 LaunchPagedAttentionF16(dKPool, dVPool, dBlockTable, pos, modelLayer, numLayers, kvBlockSize);
@@ -1820,9 +2057,61 @@ public sealed unsafe partial class Qwen2GpuModel
         }
     }
 
-    private void LaunchPagedAttentionBatch(IntPtr dKPool, IntPtr dVPool, IntPtr dBlockTable, int startPos, int batchSize, int modelLayer, int numLayers, int kvBlockSize, KvCachePrecision kvPrecision)
+    private void LaunchPagedAttentionBatch(IntPtr dKPool, IntPtr dVPool, IntPtr dBlockTable, int startPos, int batchSize, int modelLayer, int numLayers, int kvBlockSize, KvCachePrecision kvPrecision, IntPtr dAttnSinks = default, int slidingWindow = 0)
     {
-        switch (ResolvePagedKvPrecision(kvPrecision))
+        KvCachePrecision resolved = ResolvePagedKvPrecision(kvPrecision);
+        if (dAttnSinks != IntPtr.Zero || slidingWindow > 0)
+        {
+            IntPtr fnExt = resolved switch
+            {
+                KvCachePrecision.Fp16 => _fnPagedAttnGqaBatchF16Ext,
+                KvCachePrecision.Q8_0 => _fnPagedAttnGqaBatchQ8_0Ext,
+                KvCachePrecision.Q4_0 => _fnPagedAttnGqaBatchQ4_0Ext,
+                _ => throw new NotSupportedException($"Unsupported paged KV precision: {resolved}")
+            };
+
+            uint gridX = (uint)_nHeads;
+            uint gridY = (uint)batchSize;
+            uint threads = GetAttentionBlockSize(_headDim, _headDim);
+
+            IntPtr dQ = _dQBatch;
+            IntPtr dOut = _dAttnOutBatch;
+            int nHeadsQ = _nHeads;
+            int nHeadsKv = _nHeadsKv;
+            int headDim = _headDim;
+            int vHeadDim = _headDim;
+            float attnScale = _attnScale;
+
+            void** pArgs = stackalloc void*[17];
+            pArgs[0] = &dQ;
+            pArgs[1] = &dKPool;
+            pArgs[2] = &dVPool;
+            pArgs[3] = &dOut;
+            pArgs[4] = &dBlockTable;
+            pArgs[5] = &dAttnSinks;
+            pArgs[6] = &startPos;
+            pArgs[7] = &batchSize;
+            pArgs[8] = &slidingWindow;
+            pArgs[9] = &modelLayer;
+            pArgs[10] = &numLayers;
+            pArgs[11] = &nHeadsQ;
+            pArgs[12] = &nHeadsKv;
+            pArgs[13] = &headDim;
+            pArgs[14] = &vHeadDim;
+            pArgs[15] = &kvBlockSize;
+            pArgs[16] = &attnScale;
+
+            CuDriver.Check(CuDriver.LaunchKernel(
+                fnExt,
+                gridX, gridY, 1,
+                threads, 1, 1,
+                0, IntPtr.Zero,
+                (IntPtr)pArgs,
+                IntPtr.Zero), "LaunchKernel(paged_attention_gqa_batch_ext)");
+            return;
+        }
+
+        switch (resolved)
         {
             case KvCachePrecision.Fp16:
                 LaunchPagedAttentionBatchF16(dKPool, dVPool, dBlockTable, startPos, batchSize, modelLayer, numLayers, kvBlockSize);

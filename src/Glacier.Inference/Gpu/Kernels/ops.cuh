@@ -671,6 +671,187 @@ __global__ void rms_norm_batch_heads_kernel(
     }
 }
 
+// =========================================================================
+// 22. OpenAI gpt-oss Clamped SwiGLU Activation Kernel
+// gate = min(gate, limit); up = clamp(up, -limit, limit);
+// dst = (gate / (1 + exp(-gate * alpha))) * (1 + up)
+// =========================================================================
+__global__ void swiglu_oai_kernel(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    float* __restrict__ dst,
+    int size,
+    float alpha,
+    float limit
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < size) {
+        float g = fminf(gate[idx], limit);
+        float u = fmaxf(fminf(up[idx], limit), -limit);
+        float glu = g / (1.0f + __expf(-g * alpha));
+        dst[idx] = glu * (1.0f + u);
+    }
+}
+
+// =========================================================================
+// 23. YaRN / Custom Inv-Freq Table RoPE Kernels (Single, Dpos, Batch; NeOX & Interleaved)
+// =========================================================================
+__device__ __forceinline__ void rope_inv_freq_impl(
+    float* __restrict__ q,
+    float* __restrict__ k,
+    const float* __restrict__ inv_freq,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int pos,
+    float mscale,
+    bool is_neox
+) {
+    int half_dim = head_dim / 2;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int q_half = n_heads_q * half_dim;
+    int total_half = (n_heads_q + n_heads_kv) * half_dim;
+    if (idx >= total_half) return;
+
+    bool is_k = (idx >= q_half);
+    int head_idx = is_k ? (idx - q_half) / half_dim : idx / half_dim;
+    int i = is_k ? (idx - q_half) % half_dim : idx % half_dim;
+
+    float theta = (float)pos * inv_freq[i];
+    float cos_theta = cosf(theta) * mscale;
+    float sin_theta = sinf(theta) * mscale;
+
+    float* vec = is_k ? (k + head_idx * head_dim) : (q + head_idx * head_dim);
+    if (is_neox) {
+        float v0 = vec[i];
+        float v1 = vec[i + half_dim];
+        vec[i] = v0 * cos_theta - v1 * sin_theta;
+        vec[i + half_dim] = v0 * sin_theta + v1 * cos_theta;
+    } else {
+        int j0 = 2 * i;
+        float v0 = vec[j0];
+        float v1 = vec[j0 + 1];
+        vec[j0] = v0 * cos_theta - v1 * sin_theta;
+        vec[j0 + 1] = v0 * sin_theta + v1 * cos_theta;
+    }
+}
+
+__global__ void rope_inv_freq_kernel(
+    float* __restrict__ q,
+    float* __restrict__ k,
+    const float* __restrict__ inv_freq,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int pos,
+    float mscale,
+    int is_neox
+) {
+    rope_inv_freq_impl(q, k, inv_freq, n_heads_q, n_heads_kv, head_dim, pos, mscale, is_neox != 0);
+}
+
+__global__ void rope_inv_freq_dpos(
+    float* __restrict__ q,
+    float* __restrict__ k,
+    const float* __restrict__ inv_freq,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    const int* __restrict__ d_pos,
+    float mscale,
+    int is_neox
+) {
+    rope_inv_freq_impl(q, k, inv_freq, n_heads_q, n_heads_kv, head_dim, *d_pos, mscale, is_neox != 0);
+}
+
+__global__ void rope_inv_freq_batch(
+    float* __restrict__ q,
+    float* __restrict__ k,
+    const float* __restrict__ inv_freq,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int start_pos,
+    int batch_size,
+    float mscale,
+    int is_neox
+) {
+    int half_dim = head_dim / 2;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total_half = (n_heads_q + n_heads_kv) * half_dim;
+    int total_all = total_half * batch_size;
+    if (idx >= total_all) return;
+
+    int t = idx / total_half;
+    int pos = start_pos + t;
+    int sub_idx = idx % total_half;
+
+    int q_half = n_heads_q * half_dim;
+    bool is_k = (sub_idx >= q_half);
+    int head_idx = is_k ? (sub_idx - q_half) / half_dim : sub_idx / half_dim;
+    int i = is_k ? (sub_idx - q_half) % half_dim : sub_idx % half_dim;
+
+    float theta = (float)pos * inv_freq[i];
+    float cos_theta = cosf(theta) * mscale;
+    float sin_theta = sinf(theta) * mscale;
+
+    int q_token_dim = n_heads_q * head_dim;
+    int k_token_dim = n_heads_kv * head_dim;
+    float* vec = is_k ? (k + (size_t)t * k_token_dim + head_idx * head_dim)
+                      : (q + (size_t)t * q_token_dim + head_idx * head_dim);
+
+    if (is_neox != 0) {
+        float v0 = vec[i];
+        float v1 = vec[i + half_dim];
+        vec[i] = v0 * cos_theta - v1 * sin_theta;
+        vec[i + half_dim] = v0 * sin_theta + v1 * cos_theta;
+    } else {
+        int j0 = 2 * i;
+        float v0 = vec[j0];
+        float v1 = vec[j0 + 1];
+        vec[j0] = v0 * cos_theta - v1 * sin_theta;
+        vec[j0 + 1] = v0 * sin_theta + v1 * cos_theta;
+    }
+}
+
+// =========================================================================
+// 24. MoE Batched Row Gather & Weighted Scatter-Add Kernels
+// =========================================================================
+__global__ void moe_gather_rows_kernel(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    const int* __restrict__ row_indices,
+    int dim,
+    int count
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = count * dim;
+    if (idx >= total) return;
+    int r = idx / dim;
+    int c = idx % dim;
+    int src_row = row_indices[r];
+    dst[idx] = src[(size_t)src_row * dim + c];
+}
+
+__global__ void moe_scatter_add_rows_kernel(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    const int* __restrict__ row_indices,
+    const float* __restrict__ row_weights,
+    int dim,
+    int count
+) {
+    // One thread per (r, c): called per-expert where each token appears at most once per expert,
+    // so dst[dst_row * dim + c] has zero write races across r!
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = count * dim;
+    if (idx >= total) return;
+    int r = idx / dim;
+    int c = idx % dim;
+    int dst_row = row_indices[r];
+    dst[(size_t)dst_row * dim + c] += row_weights[r] * src[idx];
+}
+
 } // extern "C"
 
 

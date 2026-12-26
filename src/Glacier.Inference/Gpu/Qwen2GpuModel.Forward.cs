@@ -257,16 +257,16 @@ public sealed unsafe partial class Qwen2GpuModel
         LaunchSwiglu(_dGate, _dUp, _dFfnAct, _ffnDim, hStream: stream);
     }
 
-    private void LaunchResidualProjSingle(GgufType type, IntPtr dIn, IntPtr dW, IntPtr dScratch, int kCols, IntPtr stream = default)
+    private void LaunchResidualProjSingle(GgufType type, IntPtr dIn, IntPtr dW, IntPtr dScratch, int kCols, IntPtr stream = default, IntPtr dBias = default)
     {
         if (_useResidualScale)
         {
-            LaunchLinearSingle(type, dScratch, dIn, dW, kCols, _dim, IntPtr.Zero, IntPtr.Zero, stream);
+            LaunchLinearSingle(type, dScratch, dIn, dW, kCols, _dim, dBias, IntPtr.Zero, stream);
             LaunchVecAddWeighted(_dX, dScratch, _weights.ResidualScale, _dim, stream);
         }
         else
         {
-            LaunchLinearSingle(type, IntPtr.Zero, dIn, dW, kCols, _dim, IntPtr.Zero, _dX, stream);
+            LaunchLinearSingle(type, IntPtr.Zero, dIn, dW, kCols, _dim, dBias, _dX, stream);
         }
     }
 
@@ -329,22 +329,22 @@ public sealed unsafe partial class Qwen2GpuModel
         }
     }
 
-    private void LaunchResidualProjBatch(GgufType type, IntPtr dInBatch, IntPtr dW, IntPtr dScratchBatch, int kCols, int batchSize, bool alreadyQuantizedQ8K = false)
+    private void LaunchResidualProjBatch(GgufType type, IntPtr dInBatch, IntPtr dW, IntPtr dScratchBatch, int kCols, int batchSize, bool alreadyQuantizedQ8K = false, IntPtr dBias = default)
     {
         if (_useResidualScale)
         {
             if (alreadyQuantizedQ8K)
-                LaunchGemmMmaQ8K(type, dScratchBatch, dW, kCols, _dim, batchSize);
+                LaunchGemmMmaQ8K(type, dScratchBatch, dW, kCols, _dim, batchSize, dBias);
             else
-                LaunchGemmBatch(type, dScratchBatch, dInBatch, dW, kCols, _dim, batchSize);
+                LaunchGemmBatch(type, dScratchBatch, dInBatch, dW, kCols, _dim, batchSize, dBias);
             LaunchVecAddWeighted(_dXBatch, dScratchBatch, _weights.ResidualScale, batchSize * _dim);
         }
         else
         {
             if (alreadyQuantizedQ8K)
-                LaunchGemmMmaQ8K(type, IntPtr.Zero, dW, kCols, _dim, batchSize, IntPtr.Zero, _dXBatch);
+                LaunchGemmMmaQ8K(type, IntPtr.Zero, dW, kCols, _dim, batchSize, dBias, _dXBatch);
             else
-                LaunchGemmBatch(type, IntPtr.Zero, dInBatch, dW, kCols, _dim, batchSize, IntPtr.Zero, _dXBatch);
+                LaunchGemmBatch(type, IntPtr.Zero, dInBatch, dW, kCols, _dim, batchSize, dBias, _dXBatch);
         }
     }
 
@@ -535,13 +535,20 @@ public sealed unsafe partial class Qwen2GpuModel
             LaunchAttentionDpos(l, _dPos, hStream: stream);
 
             // Attention out projection + residual
-            LaunchResidualProjSingle(lw.AttnOutType, _dAttnOut, lw.AttnOutWeight, _dAttnProj, qDim, stream);
+            LaunchResidualProjSingle(lw.AttnOutType, _dAttnOut, lw.AttnOutWeight, _dAttnProj, qDim, stream, lw.AttnOutBias);
 
-            // Fused FFN pre-norm (+ Q8_1 when eligible) + SwiGLU FFN projections on GPU
-            LaunchFfnSingle(lw, stream);
+            if (lw.IsMoe)
+            {
+                LaunchMoeFfnSingle(StartLayer + l, lw, stream);
+            }
+            else
+            {
+                // Fused FFN pre-norm (+ Q8_1 when eligible) + SwiGLU FFN projections on GPU
+                LaunchFfnSingle(lw, stream);
 
-            // FFN down projection + residual
-            LaunchResidualProjSingle(lw.FfnDownType, _dFfnAct, lw.FfnDownWeight, _dFfnOut, _ffnDim, stream);
+                // FFN down projection + residual
+                LaunchResidualProjSingle(lw.FfnDownType, _dFfnAct, lw.FfnDownWeight, _dFfnOut, _ffnDim, stream);
+            }
         }
 
         if (wantHead)
@@ -940,22 +947,29 @@ public sealed unsafe partial class Qwen2GpuModel
 
             LaunchAttentionBatch(l, chunkStartPos, batchSize);
 
-            LaunchResidualProjBatch(lw.AttnOutType, _dAttnOutBatch, lw.AttnOutWeight, _dAttnProjBatch, qDim, batchSize);
+            LaunchResidualProjBatch(lw.AttnOutType, _dAttnOutBatch, lw.AttnOutWeight, _dAttnProjBatch, qDim, batchSize, dBias: lw.AttnOutBias);
 
-            bool ffnQ8K = ShouldUseFusedQ8KFfn(lw, batchSize);
-            bool ffnDownQ8K = !_useDequantF16Mma && !_useF16MmaFast && CanUseMmaQ8K(lw.FfnDownType, _ffnDim, batchSize);
-            if (ffnQ8K)
+            if (lw.IsMoe)
             {
-                LaunchRmsNormQ8_KBatch(_dXBatch, lw.FfnNormWeight, IntPtr.Zero, _dim, _weights.RmsNormEps, batchSize);
+                LaunchMoeFfnBatch(StartLayer + l, lw, batchSize);
             }
             else
             {
-                LaunchRmsNormBatch(_dXBatch, lw.FfnNormWeight, _dNormXBatch, _dim, _weights.RmsNormEps, batchSize);
+                bool ffnQ8K = ShouldUseFusedQ8KFfn(lw, batchSize);
+                bool ffnDownQ8K = !_useDequantF16Mma && !_useF16MmaFast && CanUseMmaQ8K(lw.FfnDownType, _ffnDim, batchSize);
+                if (ffnQ8K)
+                {
+                    LaunchRmsNormQ8_KBatch(_dXBatch, lw.FfnNormWeight, IntPtr.Zero, _dim, _weights.RmsNormEps, batchSize);
+                }
+                else
+                {
+                    LaunchRmsNormBatch(_dXBatch, lw.FfnNormWeight, _dNormXBatch, _dim, _weights.RmsNormEps, batchSize);
+                }
+
+                LaunchFfnBatch(lw, batchSize, alreadyQuantizedQ8K: ffnQ8K, quantizeOutQ8K: ffnQ8K && ffnDownQ8K);
+
+                LaunchResidualProjBatch(lw.FfnDownType, _dFfnActBatch, lw.FfnDownWeight, _dFfnOutBatch, _ffnDim, batchSize, alreadyQuantizedQ8K: ffnQ8K && ffnDownQ8K);
             }
-
-            LaunchFfnBatch(lw, batchSize, alreadyQuantizedQ8K: ffnQ8K, quantizeOutQ8K: ffnQ8K && ffnDownQ8K);
-
-            LaunchResidualProjBatch(lw.FfnDownType, _dFfnActBatch, lw.FfnDownWeight, _dFfnOutBatch, _ffnDim, batchSize, alreadyQuantizedQ8K: ffnQ8K && ffnDownQ8K);
         }
 
         if (IsLastStage)
@@ -1116,13 +1130,19 @@ public sealed unsafe partial class Qwen2GpuModel
 
             LaunchRope(_dQ, _dK, pos);
             LaunchPagedKvStore(dKPool, dVPool, dBlockTable, pos, modelLayer, numLayers, blockSize, resolvedPrecision);
-            LaunchPagedAttention(dKPool, dVPool, dBlockTable, pos, modelLayer, numLayers, blockSize, resolvedPrecision);
+            LaunchPagedAttention(dKPool, dVPool, dBlockTable, pos, modelLayer, numLayers, blockSize, resolvedPrecision, lw.AttnSinksWeight, lw.SlidingWindow);
 
-            LaunchResidualProjSingle(lw.AttnOutType, _dAttnOut, lw.AttnOutWeight, _dAttnProj, qDim);
+            LaunchResidualProjSingle(lw.AttnOutType, _dAttnOut, lw.AttnOutWeight, _dAttnProj, qDim, dBias: lw.AttnOutBias);
 
-            LaunchFfnSingle(lw);
-
-            LaunchResidualProjSingle(lw.FfnDownType, _dFfnAct, lw.FfnDownWeight, _dFfnOut, _ffnDim);
+            if (lw.IsMoe)
+            {
+                LaunchMoeFfnSingle(modelLayer, lw);
+            }
+            else
+            {
+                LaunchFfnSingle(lw);
+                LaunchResidualProjSingle(lw.FfnDownType, _dFfnAct, lw.FfnDownWeight, _dFfnOut, _ffnDim);
+            }
         }
 
         if (IsLastStage && computeLogits)
@@ -1239,19 +1259,27 @@ public sealed unsafe partial class Qwen2GpuModel
 
             LaunchRopeBatch(_dQBatch, _dKBatch, chunkStartPos, batchSize);
             LaunchPagedKvStoreBatch(dKPool, dVPool, dBlockTable, chunkStartPos, batchSize, modelLayer, numLayers, blockSize, kvPrecision);
-            LaunchPagedAttentionBatch(dKPool, dVPool, dBlockTable, chunkStartPos, batchSize, modelLayer, numLayers, blockSize, kvPrecision);
+            LaunchPagedAttentionBatch(dKPool, dVPool, dBlockTable, chunkStartPos, batchSize, modelLayer, numLayers, blockSize, kvPrecision, lw.AttnSinksWeight, lw.SlidingWindow);
 
-            LaunchResidualProjBatch(lw.AttnOutType, _dAttnOutBatch, lw.AttnOutWeight, _dAttnProjBatch, qDim, batchSize);
-            bool ffnQ8K = ShouldUseFusedQ8KFfn(lw, batchSize);
-            bool ffnDownQ8K = !_useDequantF16Mma && !_useF16MmaFast && CanUseMmaQ8K(lw.FfnDownType, _ffnDim, batchSize);
-            if (ffnQ8K)
-                LaunchRmsNormQ8_KBatch(_dXBatch, lw.FfnNormWeight, IntPtr.Zero, _dim, _weights.RmsNormEps, batchSize);
+            LaunchResidualProjBatch(lw.AttnOutType, _dAttnOutBatch, lw.AttnOutWeight, _dAttnProjBatch, qDim, batchSize, dBias: lw.AttnOutBias);
+
+            if (lw.IsMoe)
+            {
+                LaunchMoeFfnBatch(modelLayer, lw, batchSize);
+            }
             else
-                LaunchRmsNormBatch(_dXBatch, lw.FfnNormWeight, _dNormXBatch, _dim, _weights.RmsNormEps, batchSize);
+            {
+                bool ffnQ8K = ShouldUseFusedQ8KFfn(lw, batchSize);
+                bool ffnDownQ8K = !_useDequantF16Mma && !_useF16MmaFast && CanUseMmaQ8K(lw.FfnDownType, _ffnDim, batchSize);
+                if (ffnQ8K)
+                    LaunchRmsNormQ8_KBatch(_dXBatch, lw.FfnNormWeight, IntPtr.Zero, _dim, _weights.RmsNormEps, batchSize);
+                else
+                    LaunchRmsNormBatch(_dXBatch, lw.FfnNormWeight, _dNormXBatch, _dim, _weights.RmsNormEps, batchSize);
 
-            LaunchFfnBatch(lw, batchSize, alreadyQuantizedQ8K: ffnQ8K, quantizeOutQ8K: ffnQ8K && ffnDownQ8K);
+                LaunchFfnBatch(lw, batchSize, alreadyQuantizedQ8K: ffnQ8K, quantizeOutQ8K: ffnQ8K && ffnDownQ8K);
 
-            LaunchResidualProjBatch(lw.FfnDownType, _dFfnActBatch, lw.FfnDownWeight, _dFfnOutBatch, _ffnDim, batchSize, alreadyQuantizedQ8K: ffnQ8K && ffnDownQ8K);
+                LaunchResidualProjBatch(lw.FfnDownType, _dFfnActBatch, lw.FfnDownWeight, _dFfnOutBatch, _ffnDim, batchSize, alreadyQuantizedQ8K: ffnQ8K && ffnDownQ8K);
+            }
         }
 
         if (IsLastStage && computeLogits)

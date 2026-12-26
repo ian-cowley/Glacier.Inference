@@ -118,7 +118,9 @@ public sealed unsafe partial class Qwen2Model : CpuModelBase
             }
             else
             {
-                _yarnMscale = QuantKernels.ComputeYarnMscale(factor, mscale: 1.0f, mscaleAllDim: logMul / 0.1f);
+                bool hasExplicitLogMul = weights.Gguf.Metadata.ContainsKey($"{weights.Gguf.Architecture}.rope.scaling.yarn_log_multiplier");
+                float mscaleAllDim = hasExplicitLogMul ? (weights.Gguf.RopeScalingYarnLogMultiplier / 0.1f) : 0.0f;
+                _yarnMscale = QuantKernels.ComputeYarnMscale(factor, mscale: 1.0f, mscaleAllDim: mscaleAllDim);
                 _attnScale = weights.AttentionScale > 0f ? weights.AttentionScale : (1.0f / MathF.Sqrt(_headDim));
             }
         }
@@ -227,8 +229,13 @@ public sealed unsafe partial class Qwen2Model : CpuModelBase
         float* qHead = qHeadBase + h * _headDim;
         float* scores = _headScores + (long)h * _maxSeqLen;
 
-        bool useWindow = kvCache.IsRingBuffer || kvCache.SlidingWindow > 0;
-        int windowSize = useWindow ? Math.Min(_maxSeqLen, kvCache.EffectiveWindowSize) : _maxSeqLen;
+        var layerWeights = _weights.Layers[modelLayer];
+        bool useLayerSwa = _weights.SlidingWindow > 0 && layerWeights.IsSwa;
+        bool useWindow = kvCache.IsRingBuffer || kvCache.SlidingWindow > 0 || useLayerSwa;
+        int effectiveWindow = (kvCache.IsRingBuffer || kvCache.SlidingWindow > 0)
+            ? kvCache.EffectiveWindowSize
+            : _weights.SlidingWindow;
+        int windowSize = useWindow ? Math.Min(_maxSeqLen, effectiveWindow) : _maxSeqLen;
         int startT = useWindow ? Math.Max(0, pos + 1 - windowSize) : 0;
         int kvCount = pos - startT + 1;
         if (pos < 0 || kvCount > _maxSeqLen)
@@ -245,7 +252,6 @@ public sealed unsafe partial class Qwen2Model : CpuModelBase
         }
 
         // Softmax over active window with optional attention sink logit
-        var layerWeights = _weights.Layers[modelLayer];
         float? sinkLogit = layerWeights.AttnSinksWeight != null ? (float?)layerWeights.AttnSinksWeight[h] : null;
         QuantKernels.Softmax(scores, kvCount, sinkLogit);
 

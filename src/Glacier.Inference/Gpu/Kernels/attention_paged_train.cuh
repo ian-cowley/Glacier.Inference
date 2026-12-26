@@ -512,6 +512,679 @@ __global__ void paged_attention_gqa_batch_q8_0_kernel(
 }
 
 // =========================================================================
+// 9v. Extended PagedAttention Kernels (Attention Sinks + Sliding Window + Split-KV)
+// =========================================================================
+__global__ void paged_attention_gqa_f16_ext_kernel(
+    const float* __restrict__ q,
+    const half* __restrict__ k_pool,
+    const half* __restrict__ v_pool,
+    float* __restrict__ attn_out,
+    const int* __restrict__ block_table,
+    const float* __restrict__ attn_sinks,
+    int pos,
+    int sliding_window,
+    int layer,
+    int num_layers,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int v_head_dim,
+    int block_size,
+    float attn_scale
+) {
+    int h = blockIdx.x;
+    if (h >= n_heads_q || pos < 0 || block_size <= 0) return;
+
+    int tid = threadIdx.x;
+    int group_size = n_heads_q / n_heads_kv;
+    int h_kv = h / group_size;
+    int t_start = (sliding_window > 0 && pos >= sliding_window) ? (pos - sliding_window + 1) : 0;
+
+    if (head_dim <= 128 && v_head_dim == head_dim && (blockDim.x == 128 || blockDim.x == 256)) {
+        int num_warps = blockDim.x >> 5;
+        int warp_id = tid >> 5;
+        int lane_id = tid & 31;
+
+        __shared__ float s_m[8];
+        __shared__ float s_l[8];
+        __shared__ float s_acc[8][128];
+
+        float q_reg[4];
+        float acc[4];
+        #pragma unroll
+        for (int c = 0; c < 4; c++) {
+            int d = lane_id + c * 32;
+            q_reg[c] = (d < head_dim) ? q[(size_t)h * head_dim + d] : 0.0f;
+            acc[c] = 0.0f;
+        }
+        float m = -1e30f;
+        float l = 0.0f;
+
+        for (int t = t_start + warp_id; t <= pos; t += num_warps) {
+            int logical_block = t / block_size;
+            int offset_in_block = t % block_size;
+            int phys_block = block_table[logical_block];
+            if (phys_block < 0) continue;
+
+            size_t head_slot = (((size_t)phys_block * num_layers + layer) * n_heads_kv + h_kv) * block_size + offset_in_block;
+            size_t kv_base = head_slot * head_dim;
+
+            float dot_part = 0.0f;
+            #pragma unroll
+            for (int c = 0; c < 4; c++) {
+                int d = lane_id + c * 32;
+                if (d < head_dim) {
+                    dot_part = fmaf(q_reg[c], __half2float(k_pool[kv_base + d]), dot_part);
+                }
+            }
+            float s_t = attn_warp_allreduce_sum(dot_part) * attn_scale;
+            float alpha = 0.0f;
+            float w_t = 0.0f;
+            if (lane_id == 0) {
+                float m_new = fmaxf(m, s_t);
+                alpha = (l > 0.0f) ? expf(m - m_new) : 0.0f;
+                w_t = expf(s_t - m_new);
+                l = l * alpha + w_t;
+                m = m_new;
+            }
+            alpha = glacier_subwarp_shfl(alpha, 0, WARP_SIZE);
+            w_t = glacier_subwarp_shfl(w_t, 0, WARP_SIZE);
+
+            #pragma unroll
+            for (int c = 0; c < 4; c++) {
+                int d = lane_id + c * 32;
+                float v_val = (d < head_dim) ? __half2float(v_pool[kv_base + d]) : 0.0f;
+                acc[c] = fmaf(w_t, v_val, acc[c] * alpha);
+            }
+        }
+
+        if (lane_id == 0) {
+            s_m[warp_id] = m;
+            s_l[warp_id] = l;
+        }
+        #pragma unroll
+        for (int c = 0; c < 4; c++) {
+            int d = lane_id + c * 32;
+            if (d < head_dim) s_acc[warp_id][d] = acc[c];
+        }
+        __syncthreads();
+
+        if (tid < head_dim) {
+            float m_all = (attn_sinks != nullptr) ? attn_sinks[h] : -1e30f;
+            for (int w = 0; w < num_warps; w++) {
+                if (s_l[w] > 0.0f) m_all = fmaxf(m_all, s_m[w]);
+            }
+            float num = 0.0f;
+            float den = (attn_sinks != nullptr) ? expf(attn_sinks[h] - m_all) : 0.0f;
+            for (int w = 0; w < num_warps; w++) {
+                float lw = s_l[w];
+                if (lw > 0.0f) {
+                    float scale_w = expf(s_m[w] - m_all);
+                    num += scale_w * s_acc[w][tid];
+                    den += scale_w * lw;
+                }
+            }
+            attn_out[(size_t)h * v_head_dim + tid] = (den > 0.0f) ? (num / den) : 0.0f;
+        }
+        return;
+    }
+
+    float q_reg[MAX_ATTN_CHUNKS];
+    float acc[MAX_ATTN_CHUNKS];
+    #pragma unroll
+    for (int c = 0; c < MAX_ATTN_CHUNKS; c++) {
+        int d = tid + c * blockDim.x;
+        q_reg[c] = (d < head_dim) ? q[(size_t)h * head_dim + d] : 0.0f;
+        acc[c] = 0.0f;
+    }
+
+    float m = (attn_sinks != nullptr) ? attn_sinks[h] : -1e30f;
+    float l = (attn_sinks != nullptr) ? 1.0f : 0.0f;
+
+    for (int t = t_start; t <= pos; t++) {
+        int logical_block = t / block_size;
+        int offset_in_block = t % block_size;
+        int phys_block = block_table[logical_block];
+        if (phys_block < 0) continue;
+
+        size_t head_slot = (((size_t)phys_block * num_layers + layer) * n_heads_kv + h_kv) * block_size + offset_in_block;
+        size_t k_base = head_slot * head_dim;
+        size_t v_base = head_slot * v_head_dim;
+
+        float dot_part = 0.0f;
+        for (int d = tid, c = 0; d < head_dim && c < MAX_ATTN_CHUNKS; d += blockDim.x, c++) {
+            dot_part += q_reg[c] * __half2float(k_pool[k_base + d]);
+        }
+
+        float s_t = block_reduce_sum(dot_part) * attn_scale;
+        float m_new = fmaxf(m, s_t);
+        float alpha = (l > 0.0f) ? expf(m - m_new) : 0.0f;
+        float w_t = expf(s_t - m_new);
+
+        for (int d = tid, c = 0; d < v_head_dim && c < MAX_ATTN_CHUNKS; d += blockDim.x, c++) {
+            acc[c] = acc[c] * alpha + w_t * __half2float(v_pool[v_base + d]);
+        }
+        l = l * alpha + w_t;
+        m = m_new;
+    }
+
+    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    for (int d = tid, c = 0; d < v_head_dim && c < MAX_ATTN_CHUNKS; d += blockDim.x, c++) {
+        attn_out[(size_t)h * v_head_dim + d] = acc[c] * inv_l;
+    }
+}
+
+__global__ void paged_attention_gqa_batch_f16_ext_kernel(
+    const float* __restrict__ q_batch,
+    const half* __restrict__ k_pool,
+    const half* __restrict__ v_pool,
+    float* __restrict__ attn_out_batch,
+    const int* __restrict__ block_table,
+    const float* __restrict__ attn_sinks,
+    int start_pos,
+    int batch_size,
+    int sliding_window,
+    int layer,
+    int num_layers,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int v_head_dim,
+    int block_size,
+    float attn_scale
+) {
+    int h = blockIdx.x;
+    int b = blockIdx.y;
+    if (h >= n_heads_q || b >= batch_size || block_size <= 0) return;
+
+    int pos = start_pos + b;
+    if (pos < 0) return;
+
+    int tid = threadIdx.x;
+    int group_size = n_heads_q / n_heads_kv;
+    int h_kv = h / group_size;
+    int t_start = (sliding_window > 0 && pos >= sliding_window) ? (pos - sliding_window + 1) : 0;
+
+    size_t q_base = ((size_t)b * n_heads_q + h) * head_dim;
+    size_t out_base = ((size_t)b * n_heads_q + h) * v_head_dim;
+
+    float q_reg[MAX_ATTN_CHUNKS];
+    float acc[MAX_ATTN_CHUNKS];
+    #pragma unroll
+    for (int c = 0; c < MAX_ATTN_CHUNKS; c++) {
+        int d = tid + c * blockDim.x;
+        q_reg[c] = (d < head_dim) ? q_batch[q_base + d] : 0.0f;
+        acc[c] = 0.0f;
+    }
+
+    float m = (attn_sinks != nullptr) ? attn_sinks[h] : -1e30f;
+    float l = (attn_sinks != nullptr) ? 1.0f : 0.0f;
+
+    for (int t = t_start; t <= pos; t++) {
+        int logical_block = t / block_size;
+        int offset_in_block = t % block_size;
+        int phys_block = block_table[logical_block];
+        if (phys_block < 0) continue;
+
+        size_t head_slot = (((size_t)phys_block * num_layers + layer) * n_heads_kv + h_kv) * block_size + offset_in_block;
+        size_t k_base = head_slot * head_dim;
+        size_t v_base = head_slot * v_head_dim;
+
+        float dot_part = 0.0f;
+        for (int d = tid, c = 0; d < head_dim && c < MAX_ATTN_CHUNKS; d += blockDim.x, c++) {
+            dot_part += q_reg[c] * __half2float(k_pool[k_base + d]);
+        }
+
+        float s_t = block_reduce_sum(dot_part) * attn_scale;
+        float m_new = fmaxf(m, s_t);
+        float alpha = (l > 0.0f) ? expf(m - m_new) : 0.0f;
+        float w_t = expf(s_t - m_new);
+
+        for (int d = tid, c = 0; d < v_head_dim && c < MAX_ATTN_CHUNKS; d += blockDim.x, c++) {
+            acc[c] = acc[c] * alpha + w_t * __half2float(v_pool[v_base + d]);
+        }
+        l = l * alpha + w_t;
+        m = m_new;
+    }
+
+    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    for (int d = tid, c = 0; d < v_head_dim && c < MAX_ATTN_CHUNKS; d += blockDim.x, c++) {
+        attn_out_batch[out_base + d] = acc[c] * inv_l;
+    }
+}
+
+__global__ void paged_attention_gqa_q8_0_ext_kernel(
+    const float* __restrict__ q,
+    const BlockQ8_0* __restrict__ k_pool,
+    const BlockQ8_0* __restrict__ v_pool,
+    float* __restrict__ attn_out,
+    const int* __restrict__ block_table,
+    const float* __restrict__ attn_sinks,
+    int pos,
+    int sliding_window,
+    int layer,
+    int num_layers,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int v_head_dim,
+    int block_size,
+    float attn_scale
+) {
+    int h = blockIdx.x;
+    if (h >= n_heads_q || pos < 0 || block_size <= 0) return;
+
+    int tid = threadIdx.x;
+    int group_size = n_heads_q / n_heads_kv;
+    int h_kv = h / group_size;
+    int k_blocks_per_head = (head_dim + 31) >> 5;
+    int v_blocks_per_head = (v_head_dim + 31) >> 5;
+    int t_start = (sliding_window > 0 && pos >= sliding_window) ? (pos - sliding_window + 1) : 0;
+
+    if (head_dim <= 128 && v_head_dim == head_dim && (blockDim.x == 128 || blockDim.x == 256)) {
+        int num_warps = blockDim.x >> 5;
+        int warp_id = tid >> 5;
+        int lane_id = tid & 31;
+
+        __shared__ float s_m[8];
+        __shared__ float s_l[8];
+        __shared__ float s_acc[8][128];
+
+        float q_reg[4];
+        float acc[4];
+        #pragma unroll
+        for (int c = 0; c < 4; c++) {
+            int d = lane_id + c * 32;
+            q_reg[c] = (d < head_dim) ? q[(size_t)h * head_dim + d] : 0.0f;
+            acc[c] = 0.0f;
+        }
+        float m = -1e30f;
+        float l = 0.0f;
+
+        for (int t = t_start + warp_id; t <= pos; t += num_warps) {
+            int logical_block = t / block_size;
+            int offset_in_block = t % block_size;
+            int phys_block = block_table[logical_block];
+            if (phys_block < 0) continue;
+
+            size_t head_slot = (((size_t)phys_block * num_layers + layer) * n_heads_kv + h_kv) * block_size + offset_in_block;
+            size_t kv_blk_base = head_slot * k_blocks_per_head;
+
+            float dot_part = 0.0f;
+            #pragma unroll
+            for (int c = 0; c < 4; c++) {
+                if (c < k_blocks_per_head) {
+                    const BlockQ8_0* k_blk = &k_pool[kv_blk_base + c];
+                    dot_part = fmaf(q_reg[c], __half2float(k_blk->d) * (float)k_blk->qs[lane_id], dot_part);
+                }
+            }
+            float s_t = attn_warp_allreduce_sum(dot_part) * attn_scale;
+            float alpha = 0.0f;
+            float w_t = 0.0f;
+            if (lane_id == 0) {
+                float m_new = fmaxf(m, s_t);
+                alpha = (l > 0.0f) ? expf(m - m_new) : 0.0f;
+                w_t = expf(s_t - m_new);
+                l = l * alpha + w_t;
+                m = m_new;
+            }
+            alpha = glacier_subwarp_shfl(alpha, 0, WARP_SIZE);
+            w_t = glacier_subwarp_shfl(w_t, 0, WARP_SIZE);
+
+            #pragma unroll
+            for (int c = 0; c < 4; c++) {
+                if (c < k_blocks_per_head) {
+                    const BlockQ8_0* v_blk = &v_pool[kv_blk_base + c];
+                    float v_val = __half2float(v_blk->d) * (float)v_blk->qs[lane_id];
+                    acc[c] = fmaf(w_t, v_val, acc[c] * alpha);
+                }
+            }
+        }
+
+        if (lane_id == 0) {
+            s_m[warp_id] = m;
+            s_l[warp_id] = l;
+        }
+        #pragma unroll
+        for (int c = 0; c < 4; c++) {
+            int d = lane_id + c * 32;
+            if (d < head_dim) s_acc[warp_id][d] = acc[c];
+        }
+        __syncthreads();
+
+        if (tid < head_dim) {
+            float m_all = (attn_sinks != nullptr) ? attn_sinks[h] : -1e30f;
+            for (int w = 0; w < num_warps; w++) {
+                if (s_l[w] > 0.0f) m_all = fmaxf(m_all, s_m[w]);
+            }
+            float num = 0.0f;
+            float den = (attn_sinks != nullptr) ? expf(attn_sinks[h] - m_all) : 0.0f;
+            for (int w = 0; w < num_warps; w++) {
+                float lw = s_l[w];
+                if (lw > 0.0f) {
+                    float scale_w = expf(s_m[w] - m_all);
+                    num += scale_w * s_acc[w][tid];
+                    den += scale_w * lw;
+                }
+            }
+            attn_out[(size_t)h * v_head_dim + tid] = (den > 0.0f) ? (num / den) : 0.0f;
+        }
+        return;
+    }
+
+    float q_reg[MAX_ATTN_CHUNKS];
+    float acc[MAX_ATTN_CHUNKS];
+    #pragma unroll
+    for (int c = 0; c < MAX_ATTN_CHUNKS; c++) {
+        int d = tid + c * blockDim.x;
+        q_reg[c] = (d < head_dim) ? q[(size_t)h * head_dim + d] : 0.0f;
+        acc[c] = 0.0f;
+    }
+
+    float m = (attn_sinks != nullptr) ? attn_sinks[h] : -1e30f;
+    float l = (attn_sinks != nullptr) ? 1.0f : 0.0f;
+
+    for (int t = t_start; t <= pos; t++) {
+        int logical_block = t / block_size;
+        int offset_in_block = t % block_size;
+        int phys_block = block_table[logical_block];
+        if (phys_block < 0) continue;
+
+        size_t head_slot = (((size_t)phys_block * num_layers + layer) * n_heads_kv + h_kv) * block_size + offset_in_block;
+        size_t k_blk_base = head_slot * k_blocks_per_head;
+        size_t v_blk_base = head_slot * v_blocks_per_head;
+
+        float dot_part = 0.0f;
+        for (int d = tid, c = 0; d < head_dim && c < MAX_ATTN_CHUNKS; d += blockDim.x, c++) {
+            int blk = d >> 5;
+            int elem = d & 31;
+            const BlockQ8_0* k_blk = &k_pool[k_blk_base + blk];
+            dot_part += q_reg[c] * (__half2float(k_blk->d) * (float)k_blk->qs[elem]);
+        }
+
+        float s_t = block_reduce_sum(dot_part) * attn_scale;
+        float m_new = fmaxf(m, s_t);
+        float alpha = (l > 0.0f) ? expf(m - m_new) : 0.0f;
+        float w_t = expf(s_t - m_new);
+
+        for (int d = tid, c = 0; d < v_head_dim && c < MAX_ATTN_CHUNKS; d += blockDim.x, c++) {
+            int blk = d >> 5;
+            int elem = d & 31;
+            const BlockQ8_0* v_blk = &v_pool[v_blk_base + blk];
+            acc[c] = acc[c] * alpha + w_t * (__half2float(v_blk->d) * (float)v_blk->qs[elem]);
+        }
+        l = l * alpha + w_t;
+        m = m_new;
+    }
+
+    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    for (int d = tid, c = 0; d < v_head_dim && c < MAX_ATTN_CHUNKS; d += blockDim.x, c++) {
+        attn_out[(size_t)h * v_head_dim + d] = acc[c] * inv_l;
+    }
+}
+
+__global__ void paged_attention_gqa_batch_q8_0_ext_kernel(
+    const float* __restrict__ q_batch,
+    const BlockQ8_0* __restrict__ k_pool,
+    const BlockQ8_0* __restrict__ v_pool,
+    float* __restrict__ attn_out_batch,
+    const int* __restrict__ block_table,
+    const float* __restrict__ attn_sinks,
+    int start_pos,
+    int batch_size,
+    int sliding_window,
+    int layer,
+    int num_layers,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int v_head_dim,
+    int block_size,
+    float attn_scale
+) {
+    int h = blockIdx.x;
+    int b = blockIdx.y;
+    if (h >= n_heads_q || b >= batch_size || block_size <= 0) return;
+
+    int pos = start_pos + b;
+    if (pos < 0) return;
+
+    int tid = threadIdx.x;
+    int group_size = n_heads_q / n_heads_kv;
+    int h_kv = h / group_size;
+    int k_blocks_per_head = (head_dim + 31) >> 5;
+    int v_blocks_per_head = (v_head_dim + 31) >> 5;
+    int t_start = (sliding_window > 0 && pos >= sliding_window) ? (pos - sliding_window + 1) : 0;
+
+    size_t q_base = ((size_t)b * n_heads_q + h) * head_dim;
+    size_t out_base = ((size_t)b * n_heads_q + h) * v_head_dim;
+
+    float q_reg[MAX_ATTN_CHUNKS];
+    float acc[MAX_ATTN_CHUNKS];
+    #pragma unroll
+    for (int c = 0; c < MAX_ATTN_CHUNKS; c++) {
+        int d = tid + c * blockDim.x;
+        q_reg[c] = (d < head_dim) ? q_batch[q_base + d] : 0.0f;
+        acc[c] = 0.0f;
+    }
+
+    float m = (attn_sinks != nullptr) ? attn_sinks[h] : -1e30f;
+    float l = (attn_sinks != nullptr) ? 1.0f : 0.0f;
+
+    for (int t = t_start; t <= pos; t++) {
+        int logical_block = t / block_size;
+        int offset_in_block = t % block_size;
+        int phys_block = block_table[logical_block];
+        if (phys_block < 0) continue;
+
+        size_t head_slot = (((size_t)phys_block * num_layers + layer) * n_heads_kv + h_kv) * block_size + offset_in_block;
+        size_t k_blk_base = head_slot * k_blocks_per_head;
+        size_t v_blk_base = head_slot * v_blocks_per_head;
+
+        float dot_part = 0.0f;
+        for (int d = tid, c = 0; d < head_dim && c < MAX_ATTN_CHUNKS; d += blockDim.x, c++) {
+            int blk = d >> 5;
+            int elem = d & 31;
+            const BlockQ8_0* k_blk = &k_pool[k_blk_base + blk];
+            dot_part += q_reg[c] * (__half2float(k_blk->d) * (float)k_blk->qs[elem]);
+        }
+
+        float s_t = block_reduce_sum(dot_part) * attn_scale;
+        float m_new = fmaxf(m, s_t);
+        float alpha = (l > 0.0f) ? expf(m - m_new) : 0.0f;
+        float w_t = expf(s_t - m_new);
+
+        for (int d = tid, c = 0; d < v_head_dim && c < MAX_ATTN_CHUNKS; d += blockDim.x, c++) {
+            int blk = d >> 5;
+            int elem = d & 31;
+            const BlockQ8_0* v_blk = &v_pool[v_blk_base + blk];
+            acc[c] = acc[c] * alpha + w_t * (__half2float(v_blk->d) * (float)v_blk->qs[elem]);
+        }
+        l = l * alpha + w_t;
+        m = m_new;
+    }
+
+    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    for (int d = tid, c = 0; d < v_head_dim && c < MAX_ATTN_CHUNKS; d += blockDim.x, c++) {
+        attn_out_batch[out_base + d] = acc[c] * inv_l;
+    }
+}
+
+__global__ void paged_attention_gqa_q4_0_ext_kernel(
+    const float* __restrict__ q,
+    const BlockQ4_0* __restrict__ k_pool,
+    const BlockQ4_0* __restrict__ v_pool,
+    float* __restrict__ attn_out,
+    const int* __restrict__ block_table,
+    const float* __restrict__ attn_sinks,
+    int pos,
+    int sliding_window,
+    int layer,
+    int num_layers,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int v_head_dim,
+    int block_size,
+    float attn_scale
+) {
+    int h = blockIdx.x;
+    if (h >= n_heads_q || pos < 0 || block_size <= 0) return;
+
+    int tid = threadIdx.x;
+    int group_size = n_heads_q / n_heads_kv;
+    int h_kv = h / group_size;
+    int k_blocks_per_head = (head_dim + 31) >> 5;
+    int v_blocks_per_head = (v_head_dim + 31) >> 5;
+    int t_start = (sliding_window > 0 && pos >= sliding_window) ? (pos - sliding_window + 1) : 0;
+
+    float q_reg[MAX_ATTN_CHUNKS];
+    float acc[MAX_ATTN_CHUNKS];
+    #pragma unroll
+    for (int c = 0; c < MAX_ATTN_CHUNKS; c++) {
+        int d = tid + c * blockDim.x;
+        q_reg[c] = (d < head_dim) ? q[(size_t)h * head_dim + d] : 0.0f;
+        acc[c] = 0.0f;
+    }
+
+    float m = (attn_sinks != nullptr) ? attn_sinks[h] : -1e30f;
+    float l = (attn_sinks != nullptr) ? 1.0f : 0.0f;
+
+    for (int t = t_start; t <= pos; t++) {
+        int logical_block = t / block_size;
+        int offset_in_block = t % block_size;
+        int phys_block = block_table[logical_block];
+        if (phys_block < 0) continue;
+
+        size_t head_slot = (((size_t)phys_block * num_layers + layer) * n_heads_kv + h_kv) * block_size + offset_in_block;
+        size_t k_blk_base = head_slot * k_blocks_per_head;
+        size_t v_blk_base = head_slot * v_blocks_per_head;
+
+        float dot_part = 0.0f;
+        for (int d = tid, c = 0; d < head_dim && c < MAX_ATTN_CHUNKS; d += blockDim.x, c++) {
+            int blk = d >> 5;
+            int elem = d & 31;
+            const BlockQ4_0* k_blk = &k_pool[k_blk_base + blk];
+            float k_d = __half2float(k_blk->d);
+            int q_nib = (k_blk->qs[elem & 15] >> ((elem >> 4) << 2)) & 0x0F;
+            dot_part += q_reg[c] * (k_d * (float)(q_nib - 8));
+        }
+
+        float s_t = block_reduce_sum(dot_part) * attn_scale;
+        float m_new = fmaxf(m, s_t);
+        float alpha = (l > 0.0f) ? expf(m - m_new) : 0.0f;
+        float w_t = expf(s_t - m_new);
+
+        for (int d = tid, c = 0; d < v_head_dim && c < MAX_ATTN_CHUNKS; d += blockDim.x, c++) {
+            int blk = d >> 5;
+            int elem = d & 31;
+            const BlockQ4_0* v_blk = &v_pool[v_blk_base + blk];
+            float v_d = __half2float(v_blk->d);
+            int q_nib = (v_blk->qs[elem & 15] >> ((elem >> 4) << 2)) & 0x0F;
+            acc[c] = acc[c] * alpha + w_t * (v_d * (float)(q_nib - 8));
+        }
+        l = l * alpha + w_t;
+        m = m_new;
+    }
+
+    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    for (int d = tid, c = 0; d < v_head_dim && c < MAX_ATTN_CHUNKS; d += blockDim.x, c++) {
+        attn_out[(size_t)h * v_head_dim + d] = acc[c] * inv_l;
+    }
+}
+
+__global__ void paged_attention_gqa_batch_q4_0_ext_kernel(
+    const float* __restrict__ q_batch,
+    const BlockQ4_0* __restrict__ k_pool,
+    const BlockQ4_0* __restrict__ v_pool,
+    float* __restrict__ attn_out_batch,
+    const int* __restrict__ block_table,
+    const float* __restrict__ attn_sinks,
+    int start_pos,
+    int batch_size,
+    int sliding_window,
+    int layer,
+    int num_layers,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int v_head_dim,
+    int block_size,
+    float attn_scale
+) {
+    int h = blockIdx.x;
+    int b = blockIdx.y;
+    if (h >= n_heads_q || b >= batch_size || block_size <= 0) return;
+
+    int pos = start_pos + b;
+    if (pos < 0) return;
+
+    int tid = threadIdx.x;
+    int group_size = n_heads_q / n_heads_kv;
+    int h_kv = h / group_size;
+    int k_blocks_per_head = (head_dim + 31) >> 5;
+    int v_blocks_per_head = (v_head_dim + 31) >> 5;
+    int t_start = (sliding_window > 0 && pos >= sliding_window) ? (pos - sliding_window + 1) : 0;
+
+    size_t q_base = ((size_t)b * n_heads_q + h) * head_dim;
+    size_t out_base = ((size_t)b * n_heads_q + h) * v_head_dim;
+
+    float q_reg[MAX_ATTN_CHUNKS];
+    float acc[MAX_ATTN_CHUNKS];
+    #pragma unroll
+    for (int c = 0; c < MAX_ATTN_CHUNKS; c++) {
+        int d = tid + c * blockDim.x;
+        q_reg[c] = (d < head_dim) ? q_batch[q_base + d] : 0.0f;
+        acc[c] = 0.0f;
+    }
+
+    float m = (attn_sinks != nullptr) ? attn_sinks[h] : -1e30f;
+    float l = (attn_sinks != nullptr) ? 1.0f : 0.0f;
+
+    for (int t = t_start; t <= pos; t++) {
+        int logical_block = t / block_size;
+        int offset_in_block = t % block_size;
+        int phys_block = block_table[logical_block];
+        if (phys_block < 0) continue;
+
+        size_t head_slot = (((size_t)phys_block * num_layers + layer) * n_heads_kv + h_kv) * block_size + offset_in_block;
+        size_t k_blk_base = head_slot * k_blocks_per_head;
+        size_t v_blk_base = head_slot * v_blocks_per_head;
+
+        float dot_part = 0.0f;
+        for (int d = tid, c = 0; d < head_dim && c < MAX_ATTN_CHUNKS; d += blockDim.x, c++) {
+            int blk = d >> 5;
+            int elem = d & 31;
+            const BlockQ4_0* k_blk = &k_pool[k_blk_base + blk];
+            float k_d = __half2float(k_blk->d);
+            int q_nib = (k_blk->qs[elem & 15] >> ((elem >> 4) << 2)) & 0x0F;
+            dot_part += q_reg[c] * (k_d * (float)(q_nib - 8));
+        }
+
+        float s_t = block_reduce_sum(dot_part) * attn_scale;
+        float m_new = fmaxf(m, s_t);
+        float alpha = (l > 0.0f) ? expf(m - m_new) : 0.0f;
+        float w_t = expf(s_t - m_new);
+
+        for (int d = tid, c = 0; d < v_head_dim && c < MAX_ATTN_CHUNKS; d += blockDim.x, c++) {
+            int blk = d >> 5;
+            int elem = d & 31;
+            const BlockQ4_0* v_blk = &v_pool[v_blk_base + blk];
+            float v_d = __half2float(v_blk->d);
+            int q_nib = (v_blk->qs[elem & 15] >> ((elem >> 4) << 2)) & 0x0F;
+            acc[c] = acc[c] * alpha + w_t * (v_d * (float)(q_nib - 8));
+        }
+        l = l * alpha + w_t;
+        m = m_new;
+    }
+
+    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    for (int d = tid, c = 0; d < v_head_dim && c < MAX_ATTN_CHUNKS; d += blockDim.x, c++) {
+        attn_out_batch[out_base + d] = acc[c] * inv_l;
+    }
+}
+
+// =========================================================================
 // 9i. Training Causal GQA Attention Forward Kernel
 // =========================================================================
 __global__ void attention_causal_gqa_train_fwd(

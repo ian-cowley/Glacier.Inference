@@ -1936,4 +1936,90 @@ __global__ void gemm_q4_0_q8_small(
     }
 }
 
+// =========================================================================
+// Batched GEMM MXFP4 (4 warps/block x up to 8 tokens/tile, OpenAI gpt-oss)
+// Grid = ((m_rows + 3) / 4, (batch_size + 7) / 8, 1), Block = 128
+// =========================================================================
+__global__ void __launch_bounds__(128) gemm_mxfp4_batch(
+    float* __restrict__ Y,
+    const float* __restrict__ X,
+    const uint8_t* __restrict__ W,
+    int k_cols,
+    int m_rows,
+    int batch_size,
+    const float* __restrict__ bias,
+    float* __restrict__ residual
+) {
+    static constexpr float kvalues_mxfp4[16] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f, -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f };
+    int warp_id = threadIdx.x / WARP_SIZE;
+    int lane_id = threadIdx.x % WARP_SIZE;
+    int row = blockIdx.x * 4 + warp_id;
+    int tile = blockIdx.y;
+    if (row >= m_rows) return;
+    int t_base = tile * 8;
+    int rem = batch_size - t_base;
+    if (rem <= 0) return;
+    if (rem > 8) rem = 8;
+
+    int nb = k_cols >> 5;
+    const uint8_t* row_w = W + (size_t)row * nb * 17;
+    const float* x_base = X + (size_t)t_base * k_cols;
+    int blk_lane = lane_id & 3;
+
+    float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+
+    for (int blk = lane_id >> 2; blk < nb; blk += 8) {
+        const uint8_t* bo = row_w + (size_t)blk * 17;
+        uint32_t e = bo[0];
+        uint32_t fbits = (e == 0u) ? 0x00400000u : (e << 23);
+        float d = __uint_as_float(fbits);
+        const uint8_t* qs = bo + 1 + blk_lane * 4;
+        uint8_t q0 = qs[0], q1 = qs[1], q2 = qs[2], q3 = qs[3];
+        float wlo0 = d * kvalues_mxfp4[q0 & 0xF], whi0 = d * kvalues_mxfp4[q0 >> 4];
+        float wlo1 = d * kvalues_mxfp4[q1 & 0xF], whi1 = d * kvalues_mxfp4[q1 >> 4];
+        float wlo2 = d * kvalues_mxfp4[q2 & 0xF], whi2 = d * kvalues_mxfp4[q2 >> 4];
+        float wlo3 = d * kvalues_mxfp4[q3 & 0xF], whi3 = d * kvalues_mxfp4[q3 >> 4];
+
+        size_t x_off = (size_t)blk * 32 + blk_lane * 4;
+        if (rem == 8) {
+            #pragma unroll
+            for (int i = 0; i < 8; i++) {
+                const float* xb = x_base + (size_t)i * k_cols + x_off;
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+                float4 xlo = __ldg((const float4*)xb);
+                float4 xhi = __ldg((const float4*)(xb + 16));
+#else
+                float4 xlo = *((const float4*)xb);
+                float4 xhi = *((const float4*)(xb + 16));
+#endif
+                acc[i] = fmaf(wlo0, xlo.x, fmaf(whi0, xhi.x, fmaf(wlo1, xlo.y, fmaf(whi1, xhi.y,
+                         fmaf(wlo2, xlo.z, fmaf(whi2, xhi.z, fmaf(wlo3, xlo.w, fmaf(whi3, xhi.w, acc[i]))))))));
+            }
+        } else {
+            for (int i = 0; i < rem; i++) {
+                const float* xb = x_base + (size_t)i * k_cols + x_off;
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+                float4 xlo = __ldg((const float4*)xb);
+                float4 xhi = __ldg((const float4*)(xb + 16));
+#else
+                float4 xlo = *((const float4*)xb);
+                float4 xhi = *((const float4*)(xb + 16));
+#endif
+                acc[i] = fmaf(wlo0, xlo.x, fmaf(whi0, xhi.x, fmaf(wlo1, xlo.y, fmaf(whi1, xhi.y,
+                         fmaf(wlo2, xlo.z, fmaf(whi2, xhi.z, fmaf(wlo3, xlo.w, fmaf(whi3, xhi.w, acc[i]))))))));
+            }
+        }
+    }
+
+    for (int i = 0; i < rem; i++) {
+        float sum = warp_reduce_sum(acc[i]);
+        if (lane_id == 0) {
+            size_t oi = (size_t)(t_base + i) * m_rows + row;
+            if (bias != nullptr) sum += bias[row];
+            if (residual != nullptr) residual[oi] += sum;
+            if (Y != nullptr) Y[oi] = sum;
+        }
+    }
+}
+
 } // extern "C"
