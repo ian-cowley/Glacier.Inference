@@ -631,7 +631,7 @@ public sealed unsafe partial class Qwen2GpuModel
         return type switch
         {
             GgufType.Q4_K or GgufType.Q5_K or GgufType.Q6_K => (kCols & 255) == 0,
-            GgufType.Q8_0 => (kCols & 31) == 0,
+            GgufType.Q8_0 or GgufType.MXFP4 => (kCols & 31) == 0,
             _ => false
         };
     }
@@ -1007,11 +1007,6 @@ public sealed unsafe partial class Qwen2GpuModel
             fn = _fnGemvQ6KQ8_2r;
             rowsPerBlock = 8; // 4 warps/block x 2 rows/warp (faster on large LM Head)
         }
-        else if (_useGemv2r && type == GgufType.Q8_0 && mRows >= 1024)
-        {
-            fn = _fnGemvQ8_0Q8_2r;
-            rowsPerBlock = 8; // 4 warps/block x 2 rows/warp (faster on Q/O/LMHead)
-        }
         else
         {
             fn = type switch
@@ -1020,6 +1015,7 @@ public sealed unsafe partial class Qwen2GpuModel
                 GgufType.Q5_K => _fnGemvQ5KQ8,
                 GgufType.Q6_K => _fnGemvQ6KQ8,
                 GgufType.Q8_0 => _fnGemvQ8_0Q8,
+                GgufType.MXFP4 => _fnGemvMXFP4Q8,
                 _ => throw new NotSupportedException($"GPU Q8 GEMV does not support type {type}")
             };
             rowsPerBlock = 4; // 4 warps/block x 1 row/warp
