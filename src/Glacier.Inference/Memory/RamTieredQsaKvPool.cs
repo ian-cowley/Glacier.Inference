@@ -4,6 +4,7 @@ using System;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 
 /// <summary>
 /// Paged, pinned Host-RAM + resident-VRAM ring KV cache pool for Qwen Sparse Attention (QSA) layers.
@@ -42,6 +43,29 @@ public sealed unsafe class RamTieredQsaKvPool : IDisposable
     private readonly int[][] _vramRingLogicalPos;
     private readonly Lock _pageAllocLock = new();
 
+    // Research #10 (Quest + MFlashKV): per-page min/max key bounds & 2-layer async lookahead staging slots
+    public const int DefaultLookaheadDepth = 2;
+    private readonly float[]?[][] _pageKeyMin;
+    private readonly float[]?[][] _pageKeyMax;
+    private readonly Lock _lookaheadLock = new();
+    private readonly LookaheadSlot[] _lookaheadSlots = new LookaheadSlot[DefaultLookaheadDepth];
+    private long _questPagesScored;
+    private long _lookaheadPrefetchesIssued;
+    private long _lookaheadPrefetchHits;
+
+    private sealed class LookaheadSlot
+    {
+        public int TargetLayer = -1;
+        public int[]? SelectedIds;
+        public uint[]? EncodedIds;
+        public byte* StageK;
+        public byte* StageV;
+        public int StageCap;
+        public int SpilledCount;
+        public Task? PendingTask;
+        public bool Valid;
+    }
+
     private long _allocatedPageCount;
     private long _pinnedPageCount;
     private long _allocatedHostBytes;
@@ -72,6 +96,9 @@ public sealed unsafe class RamTieredQsaKvPool : IDisposable
     public long HostGatherCount => Interlocked.Read(ref _hostGatherCount);
     public long TotalGatherCalls => Interlocked.Read(ref _totalGatherCalls);
     public long TotalBytesGathered => Interlocked.Read(ref _totalBytesGathered);
+    public long QuestPagesScored => Interlocked.Read(ref _questPagesScored);
+    public long LookaheadPrefetchesIssued => Interlocked.Read(ref _lookaheadPrefetchesIssued);
+    public long LookaheadPrefetchHits => Interlocked.Read(ref _lookaheadPrefetchHits);
 
     /// <summary>
     /// Computes the exact 32-bit uint stride and byte size of a single <c>(head_kv, token_pos)</c> row
@@ -184,6 +211,11 @@ public sealed unsafe class RamTieredQsaKvPool : IDisposable
         _pagePinned = new bool[_layerCount][];
         _pageVirtualAlloc = new bool[_layerCount][];
         _vramRingLogicalPos = new int[_layerCount][];
+        _pageKeyMin = new float[]?[_layerCount][];
+        _pageKeyMax = new float[]?[_layerCount][];
+
+        for (int i = 0; i < DefaultLookaheadDepth; i++)
+            _lookaheadSlots[i] = new LookaheadSlot();
 
         for (int l = 0; l < _layerCount; l++)
         {
@@ -191,6 +223,8 @@ public sealed unsafe class RamTieredQsaKvPool : IDisposable
             _pagePinned[l] = new bool[_pagesPerLayer];
             _pageVirtualAlloc[l] = new bool[_pagesPerLayer];
             _vramRingLogicalPos[l] = new int[_residentVramTokens];
+            _pageKeyMin[l] = new float[]?[_pagesPerLayer];
+            _pageKeyMax[l] = new float[]?[_pagesPerLayer];
             Array.Fill(_vramRingLogicalPos[l], -1);
         }
     }
@@ -354,6 +388,251 @@ public sealed unsafe class RamTieredQsaKvPool : IDisposable
             EncodeRow(kHeads.Slice(h * _headDim, _headDim), dstK, _precision);
             EncodeRow(vHeads.Slice(h * _headDim, _headDim), dstV, _precision);
         }
+        UpdatePageKeyBounds(qsaLayer, pos, kHeads);
+    }
+
+    /// <summary>
+    /// Updates Quest page-level <c>(k_min, k_max)</c> channel bounds for the page containing <paramref name="pos"/>.
+    /// </summary>
+    public void UpdatePageKeyBounds(int qsaLayer, int pos, ReadOnlySpan<float> kHeads)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        int expected = _headsKv * _headDim;
+        if ((uint)qsaLayer >= (uint)_layerCount) throw new ArgumentOutOfRangeException(nameof(qsaLayer));
+        if ((uint)pos >= (uint)_maxSeqLen) throw new ArgumentOutOfRangeException(nameof(pos));
+        if (kHeads.Length < expected) throw new ArgumentException("Key span too small.", nameof(kHeads));
+
+        int pageIdx = pos / _pageSize;
+        float[]? mins = _pageKeyMin[qsaLayer][pageIdx];
+        float[]? maxs = _pageKeyMax[qsaLayer][pageIdx];
+        if (mins == null || maxs == null)
+        {
+            mins = new float[expected];
+            maxs = new float[expected];
+            Array.Fill(mins, float.PositiveInfinity);
+            Array.Fill(maxs, float.NegativeInfinity);
+            _pageKeyMin[qsaLayer][pageIdx] = mins;
+            _pageKeyMax[qsaLayer][pageIdx] = maxs;
+        }
+
+        for (int i = 0; i < expected; i++)
+        {
+            float v = kHeads[i];
+            if (!float.IsFinite(v)) continue;
+            if (v < mins[i]) mins[i] = v;
+            if (v > maxs[i]) maxs[i] = v;
+        }
+    }
+
+    /// <summary>
+    /// Computes the exact Quest page-level upper-bound attention score
+    /// <c>sum_d max(q[d] * k_min[d], q[d] * k_max[d])</c> for <paramref name="pageIdx"/>.
+    /// Guaranteed mathematically to upper-bound <c>max_{t in page} &lt;q, k_t&gt;</c>.
+    /// </summary>
+    public float ScorePageQuest(int qsaLayer, int pageIdx, int headKv, ReadOnlySpan<float> query)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if ((uint)qsaLayer >= (uint)_layerCount) throw new ArgumentOutOfRangeException(nameof(qsaLayer));
+        if ((uint)pageIdx >= (uint)_pagesPerLayer) throw new ArgumentOutOfRangeException(nameof(pageIdx));
+        if ((uint)headKv >= (uint)_headsKv) throw new ArgumentOutOfRangeException(nameof(headKv));
+        if (query.Length < _headDim) throw new ArgumentException("Query span too small.", nameof(query));
+
+        float[]? mins = _pageKeyMin[qsaLayer][pageIdx];
+        float[]? maxs = _pageKeyMax[qsaLayer][pageIdx];
+        if (mins == null || maxs == null)
+            return float.NegativeInfinity;
+
+        int baseOff = headKv * _headDim;
+        float bound = 0f;
+        for (int d = 0; d < _headDim; d++)
+        {
+            float qv = query[d];
+            float pMin = qv * mins[baseOff + d];
+            float pMax = qv * maxs[baseOff + d];
+            bound += pMin >= pMax ? pMin : pMax;
+        }
+
+        Interlocked.Increment(ref _questPagesScored);
+        return bound;
+    }
+
+    /// <summary>
+    /// Selects up to <paramref name="maxPages"/> highest-scoring Host-RAM pages for <paramref name="query"/>
+    /// using Quest min/max upper-bound pruning without scanning individual token rows.
+    /// </summary>
+    public int SelectTopKPagesQuest(
+        int qsaLayer,
+        int headKv,
+        ReadOnlySpan<float> query,
+        int maxPages,
+        Span<int> selectedPagesOut,
+        Span<float> scoresOut = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (maxPages <= 0) return 0;
+        int k = Math.Min(maxPages, Math.Min(selectedPagesOut.Length, _pagesPerLayer));
+        if (!scoresOut.IsEmpty && scoresOut.Length < k)
+            throw new ArgumentException($"scoresOut too small ({scoresOut.Length} < {k}).", nameof(scoresOut));
+        int count = 0;
+
+        for (int p = 0; p < _pagesPerLayer; p++)
+        {
+            if (_pageKeyMin[qsaLayer][p] == null) continue;
+            float sc = ScorePageQuest(qsaLayer, p, headKv, query);
+            if (!float.IsFinite(sc)) continue;
+
+            if (count < k)
+            {
+                int ins = count++;
+                while (ins > 0 && sc > (scoresOut.IsEmpty ? ScorePageQuestNoStat(qsaLayer, selectedPagesOut[ins - 1], headKv, query) : scoresOut[ins - 1]))
+                {
+                    selectedPagesOut[ins] = selectedPagesOut[ins - 1];
+                    if (!scoresOut.IsEmpty) scoresOut[ins] = scoresOut[ins - 1];
+                    ins--;
+                }
+                selectedPagesOut[ins] = p;
+                if (!scoresOut.IsEmpty) scoresOut[ins] = sc;
+            }
+            else
+            {
+                float worst = scoresOut.IsEmpty ? ScorePageQuestNoStat(qsaLayer, selectedPagesOut[k - 1], headKv, query) : scoresOut[k - 1];
+                if (sc <= worst) continue;
+                int ins = k - 1;
+                while (ins > 0 && sc > (scoresOut.IsEmpty ? ScorePageQuestNoStat(qsaLayer, selectedPagesOut[ins - 1], headKv, query) : scoresOut[ins - 1]))
+                {
+                    selectedPagesOut[ins] = selectedPagesOut[ins - 1];
+                    if (!scoresOut.IsEmpty) scoresOut[ins] = scoresOut[ins - 1];
+                    ins--;
+                }
+                selectedPagesOut[ins] = p;
+                if (!scoresOut.IsEmpty) scoresOut[ins] = sc;
+            }
+        }
+        return count;
+    }
+
+    private float ScorePageQuestNoStat(int qsaLayer, int pageIdx, int headKv, ReadOnlySpan<float> query)
+    {
+        float[]? mins = _pageKeyMin[qsaLayer][pageIdx];
+        float[]? maxs = _pageKeyMax[qsaLayer][pageIdx];
+        if (mins == null || maxs == null) return float.NegativeInfinity;
+        int baseOff = headKv * _headDim;
+        float bound = 0f;
+        for (int d = 0; d < _headDim; d++)
+        {
+            float qv = query[d];
+            float pMin = qv * mins[baseOff + d];
+            float pMax = qv * maxs[baseOff + d];
+            bound += pMin >= pMax ? pMin : pMax;
+        }
+        return bound;
+    }
+
+    /// <summary>
+    /// MFlashKV 2-layer async lookahead prefetch: schedules an off-critical-path ThreadPool gather for
+    /// future layer <paramref name="targetLayer"/> (<c>L+1</c> or <c>L+2</c>) while the GPU computes layer <c>L</c>.
+    /// </summary>
+    public void ScheduleLookaheadGather(int targetLayer, ReadOnlySpan<int> selectedIds, int stageCap)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if ((uint)targetLayer >= (uint)_layerCount || selectedIds.IsEmpty || stageCap <= 0) return;
+
+        int slotIdx = targetLayer % DefaultLookaheadDepth;
+        int[] idsCopy = selectedIds.ToArray();
+
+        lock (_lookaheadLock)
+        {
+            var slot = _lookaheadSlots[slotIdx];
+            slot.PendingTask?.GetAwaiter().GetResult();
+            slot.Valid = false;
+
+            EnsureLookaheadSlotBuffers(slot, stageCap);
+            if (slot.EncodedIds == null || slot.EncodedIds.Length < idsCopy.Length)
+                slot.EncodedIds = new uint[idsCopy.Length];
+
+            slot.TargetLayer = targetLayer;
+            slot.SelectedIds = idsCopy;
+            slot.SpilledCount = 0;
+
+            Interlocked.Increment(ref _lookaheadPrefetchesIssued);
+            slot.PendingTask = Task.Run(() =>
+            {
+                if (_disposed) return;
+                GatherSparseSelection(
+                    targetLayer,
+                    idsCopy,
+                    slot.EncodedIds.AsSpan(0, idsCopy.Length),
+                    slot.StageK,
+                    slot.StageV,
+                    slot.StageCap,
+                    out int spilled);
+                slot.SpilledCount = spilled;
+                slot.Valid = true;
+            });
+        }
+    }
+
+    /// <summary>
+    /// Consumes a completed (or in-flight) MFlashKV 2-layer lookahead gather if its layer and selected IDs match
+    /// <paramref name="expectedIds"/>; returns <c>false</c> cleanly on misprediction so callers fall back synchronously.
+    /// </summary>
+    public bool TryConsumeLookaheadGather(
+        int targetLayer,
+        ReadOnlySpan<int> expectedIds,
+        Span<uint> encodedOutIds,
+        byte* dstStageK,
+        byte* dstStageV,
+        int stageCap,
+        out int spilledCount)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        spilledCount = 0;
+        if ((uint)targetLayer >= (uint)_layerCount || expectedIds.IsEmpty) return false;
+        if (encodedOutIds.Length < expectedIds.Length)
+            throw new ArgumentException("encodedOutIds span too small.", nameof(encodedOutIds));
+
+        int slotIdx = targetLayer % DefaultLookaheadDepth;
+        lock (_lookaheadLock)
+        {
+            var slot = _lookaheadSlots[slotIdx];
+            if (slot.TargetLayer != targetLayer || slot.SelectedIds == null) return false;
+
+            slot.PendingTask?.GetAwaiter().GetResult();
+            slot.PendingTask = null;
+
+            if (!slot.Valid || slot.SelectedIds.Length != expectedIds.Length) return false;
+            if (!slot.SelectedIds.AsSpan().SequenceEqual(expectedIds)) return false;
+            if (slot.SpilledCount > stageCap) return false;
+
+            slot.EncodedIds.AsSpan(0, expectedIds.Length).CopyTo(encodedOutIds);
+            if (slot.SpilledCount > 0 && dstStageK != null && dstStageV != null)
+            {
+                long srcHeadStride = (long)slot.StageCap * _rowBytes;
+                long dstHeadStride = (long)stageCap * _rowBytes;
+                long copyBytes = (long)slot.SpilledCount * _rowBytes;
+                for (int h = 0; h < _headsKv; h++)
+                {
+                    Buffer.MemoryCopy(slot.StageK + (long)h * srcHeadStride, dstStageK + (long)h * dstHeadStride, copyBytes, copyBytes);
+                    Buffer.MemoryCopy(slot.StageV + (long)h * srcHeadStride, dstStageV + (long)h * dstHeadStride, copyBytes, copyBytes);
+                }
+            }
+
+            spilledCount = slot.SpilledCount;
+            slot.Valid = false;
+            Interlocked.Increment(ref _lookaheadPrefetchHits);
+            return true;
+        }
+    }
+
+    private void EnsureLookaheadSlotBuffers(LookaheadSlot slot, int stageCap)
+    {
+        if (slot.StageCap >= stageCap && slot.StageK != null && slot.StageV != null) return;
+        if (slot.StageK != null) { NativeMemory.AlignedFree(slot.StageK); slot.StageK = null; }
+        if (slot.StageV != null) { NativeMemory.AlignedFree(slot.StageV); slot.StageV = null; }
+        nuint bytes = checked((nuint)((long)_headsKv * stageCap * _rowBytes));
+        slot.StageK = (byte*)NativeMemory.AlignedAlloc(bytes, 64);
+        slot.StageV = (byte*)NativeMemory.AlignedAlloc(bytes, 64);
+        slot.StageCap = stageCap;
     }
 
     /// <summary>
@@ -465,9 +744,25 @@ public sealed unsafe class RamTieredQsaKvPool : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
+        lock (_lookaheadLock)
+        {
+            for (int i = 0; i < _lookaheadSlots.Length; i++)
+            {
+                var slot = _lookaheadSlots[i];
+                try { slot.PendingTask?.GetAwaiter().GetResult(); } catch { }
+                slot.PendingTask = null;
+                slot.Valid = false;
+                slot.TargetLayer = -1;
+                slot.SelectedIds = null;
+                slot.SpilledCount = 0;
+            }
+        }
+
         for (int l = 0; l < _layerCount; l++)
         {
             Array.Fill(_vramRingLogicalPos[l], -1);
+            Array.Clear(_pageKeyMin[l]);
+            Array.Clear(_pageKeyMax[l]);
             if (releaseHostPages)
             {
                 for (int p = 0; p < _pagesPerLayer; p++)
@@ -809,6 +1104,20 @@ public sealed unsafe class RamTieredQsaKvPool : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+
+        lock (_lookaheadLock)
+        {
+            for (int i = 0; i < _lookaheadSlots.Length; i++)
+            {
+                var slot = _lookaheadSlots[i];
+                try { slot.PendingTask?.GetAwaiter().GetResult(); } catch { }
+                slot.PendingTask = null;
+                slot.Valid = false;
+                if (slot.StageK != null) { NativeMemory.AlignedFree(slot.StageK); slot.StageK = null; }
+                if (slot.StageV != null) { NativeMemory.AlignedFree(slot.StageV); slot.StageV = null; }
+                slot.StageCap = 0;
+            }
+        }
 
         for (int l = 0; l < _layerCount; l++)
         {
