@@ -82,6 +82,12 @@ public sealed unsafe partial class Qwen2GpuModel
         bool vQ8 = CanUseQ8Gemv(lw.VType, _dim);
         LaunchAttnOrFfnNorm(lw.AttnNormWeight, qQ8 || kQ8 || vQ8, stream);
 
+        if (_useFusedQkvQ8_0 && qQ8 && lw.QType == GgufType.Q8_0 && lw.KType == GgufType.Q8_0 && lw.VType == GgufType.Q8_0)
+        {
+            LaunchQkvFusedQ8_0(lw, qDim, kvDim, stream);
+            return;
+        }
+
         if (_useFusedQkvQ8 && qQ8 && lw.QType == GgufType.Q4_K && lw.KType == GgufType.Q4_K)
         {
             if (lw.VType == GgufType.Q4_K)
@@ -1114,10 +1120,18 @@ public sealed unsafe partial class Qwen2GpuModel
         }
         else
         {
-            fixed (float* pX = _hX)
+            if (_hXPinned != IntPtr.Zero)
             {
-                ExtractScaledEmbedding(token, pX);
-                _gpu.CopyToDevice(_dX, (IntPtr)pX, (nuint)(_dim * sizeof(float)));
+                ExtractScaledEmbedding(token, (float*)_hXPinned);
+                CuDriver.Check(CuDriver.MemcpyHtoDAsync(_dX, _hXPinned, (nuint)(_dim * sizeof(float)), IntPtr.Zero), "MemcpyHtoDAsync(embd)");
+            }
+            else
+            {
+                fixed (float* pX = _hX)
+                {
+                    ExtractScaledEmbedding(token, pX);
+                    _gpu.CopyToDevice(_dX, (IntPtr)pX, (nuint)(_dim * sizeof(float)));
+                }
             }
 
             if (_dEmbdCache != IntPtr.Zero && _embdTokenToSlot != null && _embdCacheTokens != null)

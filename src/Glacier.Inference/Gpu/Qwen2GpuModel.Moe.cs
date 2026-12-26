@@ -15,19 +15,28 @@ public sealed unsafe partial class Qwen2GpuModel
 
     public int GpuMoeLayerCount { get; private set; }
     public int CpuMoeLayerCount { get; private set; }
+    public bool UsesExpertSlabCache => _expertSlabCache != null;
+    public int ExpertSlabCacheTotalSlabs => _expertSlabCache?.TotalSlabs ?? 0;
+    public int ExpertSlabCacheUsedSlabs => _expertSlabCache?.UsedSlabs ?? 0;
+    public ExpertSlabCacheStats GetExpertSlabCacheStats() => _expertSlabCache?.GetStats() ?? default;
 
     // GPU MoE scratch buffers
     private IntPtr _dRouterLogits;
     private IntPtr _dRouterLogitsBatch;
-    private IntPtr _dMoeActs;          // [topK, expFfnDim] for single-token Q8_1 reuse across experts
+    private IntPtr _dSelectedIndices;  // [topK] int for zero-sync device router
+    private IntPtr _dSelectedWeights;  // [topK] float for zero-sync device router
+    private IntPtr _dMoeActs;          // [topK, expFfnDim] for single-token Q8_1 / MXFP4 reuse across experts
     private IntPtr _dMoeGatherX;       // [MaxBatchSize, dim]
     private IntPtr _dMoeGatherOut;     // [MaxBatchSize, dim]
     private IntPtr _dMoeRowIndices;    // [MaxBatchSize] int
     private IntPtr _dMoeRowWeights;    // [MaxBatchSize] float
+    private CudaExpertSlabCache? _expertSlabCache;
 
     // Pinned host staging & CPU-SIMD scratch buffers for Tiered MoE
     private IntPtr _hRouterLogits;
     private IntPtr _hRouterLogitsBatch;
+    private IntPtr _hSelectedIndices;
+    private IntPtr _hSelectedWeights;
     private IntPtr _hMoeNormX;
     private IntPtr _hMoeOut;
     private IntPtr _hMoeNormXBatch;
@@ -203,6 +212,8 @@ public sealed unsafe partial class Qwen2GpuModel
         int batchCap = _effectiveBatchSize;
         _dRouterLogits = _gpu.AllocateDevice((nuint)(expertCount * sizeof(float)));
         _dRouterLogitsBatch = _gpu.AllocateDevice((nuint)((long)batchCap * expertCount * sizeof(float)));
+        _dSelectedIndices = _gpu.AllocateDevice((nuint)(topK * sizeof(int)));
+        _dSelectedWeights = _gpu.AllocateDevice((nuint)(topK * sizeof(float)));
         _dMoeActs = _gpu.AllocateDevice((nuint)((long)topK * expFfnDim * sizeof(float)));
         _dMoeGatherX = _gpu.AllocateDevice((nuint)((long)batchCap * _dim * sizeof(float)));
         _dMoeGatherOut = _gpu.AllocateDevice((nuint)((long)batchCap * _dim * sizeof(float)));
@@ -211,6 +222,8 @@ public sealed unsafe partial class Qwen2GpuModel
 
         CuDriver.Check(CuDriver.MemHostAlloc(out _hRouterLogits, (nuint)(expertCount * sizeof(float)), 0), "MemHostAlloc(routerLogits)");
         CuDriver.Check(CuDriver.MemHostAlloc(out _hRouterLogitsBatch, (nuint)((long)batchCap * expertCount * sizeof(float)), 0), "MemHostAlloc(routerLogitsBatch)");
+        CuDriver.Check(CuDriver.MemHostAlloc(out _hSelectedIndices, (nuint)(topK * sizeof(int)), 0), "MemHostAlloc(selectedIndices)");
+        CuDriver.Check(CuDriver.MemHostAlloc(out _hSelectedWeights, (nuint)(topK * sizeof(float)), 0), "MemHostAlloc(selectedWeights)");
         CuDriver.Check(CuDriver.MemHostAlloc(out _hMoeNormX, (nuint)(_dim * sizeof(float)), 0), "MemHostAlloc(moeNormX)");
         CuDriver.Check(CuDriver.MemHostAlloc(out _hMoeOut, (nuint)(_dim * sizeof(float)), 0), "MemHostAlloc(moeOut)");
         CuDriver.Check(CuDriver.MemHostAlloc(out _hMoeNormXBatch, (nuint)((long)batchCap * _dim * sizeof(float)), 0), "MemHostAlloc(moeNormXBatch)");
@@ -243,10 +256,15 @@ public sealed unsafe partial class Qwen2GpuModel
 
     private void DisposeMoeResources()
     {
+        _expertSlabCache?.Dispose();
+        _expertSlabCache = null;
+
         if (_gpu != null && _gpu.Handle != IntPtr.Zero)
         {
             if (_dRouterLogits != IntPtr.Zero) { _gpu.FreeDevice(_dRouterLogits); _dRouterLogits = IntPtr.Zero; }
             if (_dRouterLogitsBatch != IntPtr.Zero) { _gpu.FreeDevice(_dRouterLogitsBatch); _dRouterLogitsBatch = IntPtr.Zero; }
+            if (_dSelectedIndices != IntPtr.Zero) { _gpu.FreeDevice(_dSelectedIndices); _dSelectedIndices = IntPtr.Zero; }
+            if (_dSelectedWeights != IntPtr.Zero) { _gpu.FreeDevice(_dSelectedWeights); _dSelectedWeights = IntPtr.Zero; }
             if (_dMoeActs != IntPtr.Zero) { _gpu.FreeDevice(_dMoeActs); _dMoeActs = IntPtr.Zero; }
             if (_dMoeGatherX != IntPtr.Zero) { _gpu.FreeDevice(_dMoeGatherX); _dMoeGatherX = IntPtr.Zero; }
             if (_dMoeGatherOut != IntPtr.Zero) { _gpu.FreeDevice(_dMoeGatherOut); _dMoeGatherOut = IntPtr.Zero; }
@@ -256,6 +274,8 @@ public sealed unsafe partial class Qwen2GpuModel
 
         if (_hRouterLogits != IntPtr.Zero) { CuDriver.MemFreeHost(_hRouterLogits); _hRouterLogits = IntPtr.Zero; }
         if (_hRouterLogitsBatch != IntPtr.Zero) { CuDriver.MemFreeHost(_hRouterLogitsBatch); _hRouterLogitsBatch = IntPtr.Zero; }
+        if (_hSelectedIndices != IntPtr.Zero) { CuDriver.MemFreeHost(_hSelectedIndices); _hSelectedIndices = IntPtr.Zero; }
+        if (_hSelectedWeights != IntPtr.Zero) { CuDriver.MemFreeHost(_hSelectedWeights); _hSelectedWeights = IntPtr.Zero; }
         if (_hMoeNormX != IntPtr.Zero) { CuDriver.MemFreeHost(_hMoeNormX); _hMoeNormX = IntPtr.Zero; }
         if (_hMoeOut != IntPtr.Zero) { CuDriver.MemFreeHost(_hMoeOut); _hMoeOut = IntPtr.Zero; }
         if (_hMoeNormXBatch != IntPtr.Zero) { CuDriver.MemFreeHost(_hMoeNormXBatch); _hMoeNormXBatch = IntPtr.Zero; }
@@ -320,6 +340,37 @@ public sealed unsafe partial class Qwen2GpuModel
         ulong usableBudget = effectiveFree > (reservedVramBytes + safetyMargin)
             ? effectiveFree - reservedVramBytes - safetyMargin
             : 0UL;
+
+        ulong totalAllExpertBytes = 0UL;
+        for (int l = 0; l < LayerCount; l++)
+        {
+            int modelLayer = StartLayer + l;
+            if (_weights.Layers[modelLayer].IsMoe)
+                totalAllExpertBytes += EstimateExpertLayerVramBytes(_weights, modelLayer);
+        }
+
+        bool slabDisabled = string.Equals(Environment.GetEnvironmentVariable("GLACIER_CUDA_EXPERT_SLAB_CACHE"), "0", StringComparison.Ordinal);
+        int explicitSlabCount = 0;
+        string? envSlabCount = Environment.GetEnvironmentVariable("GLACIER_CUDA_EXPERT_SLAB_COUNT");
+        if (!string.IsNullOrWhiteSpace(envSlabCount) && int.TryParse(envSlabCount, out int parsedSlabCount) && parsedSlabCount > 0)
+        {
+            explicitSlabCount = parsedSlabCount;
+        }
+
+        // Strata-style dynamic per-expert LFU+LRU VRAM slab cache activates automatically whenever total routed experts
+        // exceed remaining VRAM (or when explicitly requested via GLACIER_CUDA_EXPERT_SLAB_COUNT), while keeping
+        // zero-overhead full-GPU whole-layer placement when all layers fit in VRAM (e.g. gpt-oss-20b 24/24 GPU).
+        if (!hasExplicitOverride && !slabDisabled && (explicitSlabCount > 0 || totalAllExpertBytes > usableBudget))
+        {
+            var slabCache = CudaExpertSlabCache.TryCreate(_gpu, _weights, StartLayer, LayerCount, usableBudget, explicitSlabCount);
+            if (slabCache != null)
+            {
+                _expertSlabCache = slabCache;
+                GpuMoeLayerCount = 0;
+                CpuMoeLayerCount = 0;
+                return;
+            }
+        }
 
         int dim = _dim;
         int expFfn = _weights.ExpertFeedForwardLength;
@@ -460,6 +511,305 @@ public sealed unsafe partial class Qwen2GpuModel
         CpuMoeLayerCount = cpuCount;
         GlacierDiagnostics.LogInformation(
             $"[CUDA MoE] Placed {gpuCount}/{totalMoeLayers} MoE expert layers in VRAM ({usedExpertBytes / (1024 * 1024)} MB; {cpuCount} CPU-SIMD tiered layers, reserved={reservedVramBytes / (1024 * 1024)} MB).");
+    }
+
+    private void LaunchMoeRouterTopkSoftmax(
+        int expertCount,
+        int topK,
+        bool normTopK,
+        float resScale,
+        IntPtr hStream = default)
+    {
+        IntPtr dLogits = _dRouterLogits;
+        IntPtr dOutIdx = _dSelectedIndices;
+        IntPtr dOutW = _dSelectedWeights;
+        int normFlag = normTopK ? 1 : 0;
+
+        void** pArgs = stackalloc void*[7];
+        pArgs[0] = &dLogits;
+        pArgs[1] = &expertCount;
+        pArgs[2] = &topK;
+        pArgs[3] = &normFlag;
+        pArgs[4] = &resScale;
+        pArgs[5] = &dOutIdx;
+        pArgs[6] = &dOutW;
+
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnMoeRouterTopkSoftmax,
+            1, 1, 1,
+            32, 1, 1,
+            0, hStream,
+            (IntPtr)pArgs,
+            IntPtr.Zero), "LaunchKernel(moe_router_topk_softmax_kernel)");
+    }
+
+    private void LaunchGemvMxfp4MoeGateUpSwigluOai(
+        GpuLayerWeights lw,
+        int topK,
+        int kCols,
+        int mRows,
+        float alpha = 1.702f,
+        float limit = 7.0f,
+        IntPtr hStream = default)
+    {
+        uint blockSize = 128;
+        uint rowsPerBlock = 8; // 4 warps/block x 2 rows/warp
+        uint gridX = (uint)((mRows + (int)rowsPerBlock - 1) / (int)rowsPerBlock);
+        uint gridY = (uint)topK;
+
+        IntPtr dDst = _dMoeActs;
+        IntPtr dX = _dNormX;
+        IntPtr dWGate = lw.FfnGateExpsWeight;
+        IntPtr dWUp = lw.FfnUpExpsWeight;
+        IntPtr dBiasGate = lw.FfnGateExpsBias;
+        IntPtr dBiasUp = lw.FfnUpExpsBias;
+        IntPtr dSelIdx = _dSelectedIndices;
+        nuint gateSlice = (nuint)lw.GateExpertSliceBytes;
+        nuint upSlice = (nuint)lw.UpExpertSliceBytes;
+
+        void** pArgs = stackalloc void*[13];
+        pArgs[0] = &dDst;
+        pArgs[1] = &dX;
+        pArgs[2] = &dWGate;
+        pArgs[3] = &dWUp;
+        pArgs[4] = &dBiasGate;
+        pArgs[5] = &dBiasUp;
+        pArgs[6] = &dSelIdx;
+        pArgs[7] = &gateSlice;
+        pArgs[8] = &upSlice;
+        pArgs[9] = &kCols;
+        pArgs[10] = &mRows;
+        pArgs[11] = &alpha;
+        pArgs[12] = &limit;
+
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnGemvMXFP4MoeGateUpSwigluOai,
+            gridX, gridY, 1,
+            blockSize, 1, 1,
+            0, hStream,
+            (IntPtr)pArgs,
+            IntPtr.Zero), "LaunchKernel(gemv_mxfp4_moe_gate_up_swiglu_oai)");
+    }
+
+    private void LaunchGemvMxfp4MoeDownReduce(
+        GpuLayerWeights lw,
+        int topK,
+        int kCols,
+        int mRows,
+        IntPtr hStream = default)
+    {
+        uint blockSize = 128;
+        uint numWarps = 4;
+        uint gridX = (uint)((mRows + (int)numWarps - 1) / (int)numWarps);
+
+        IntPtr dRes = _dX;
+        IntPtr dActs = _dMoeActs;
+        IntPtr dWDown = lw.FfnDownExpsWeight;
+        IntPtr dBiasDown = lw.FfnDownExpsBias;
+        IntPtr dSelIdx = _dSelectedIndices;
+        IntPtr dSelW = _dSelectedWeights;
+        nuint downSlice = (nuint)lw.DownExpertSliceBytes;
+
+        void** pArgs = stackalloc void*[10];
+        pArgs[0] = &dRes;
+        pArgs[1] = &dActs;
+        pArgs[2] = &dWDown;
+        pArgs[3] = &dBiasDown;
+        pArgs[4] = &dSelIdx;
+        pArgs[5] = &dSelW;
+        pArgs[6] = &downSlice;
+        pArgs[7] = &kCols;
+        pArgs[8] = &mRows;
+        pArgs[9] = &topK;
+
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnGemvMXFP4MoeDownReduce,
+            gridX, 1, 1,
+            blockSize, 1, 1,
+            0, hStream,
+            (IntPtr)pArgs,
+            IntPtr.Zero), "LaunchKernel(gemv_mxfp4_moe_down_reduce)");
+    }
+
+    private void LaunchGemvQ4KQ8MoeSwiglu(
+        IntPtr dWGateBase,
+        IntPtr dWUpBase,
+        long gateStrideBytes,
+        long upStrideBytes,
+        int numExperts,
+        int kCols,
+        int mRows,
+        IntPtr hStream = default)
+    {
+        uint blockSize = 128;
+        uint numWarps = 4;
+        uint gridX = (uint)((mRows + (int)numWarps - 1) / (int)numWarps);
+
+        IntPtr dDst = _dMoeActs;
+        IntPtr dQ = _dQ8Q;
+        IntPtr dDS = _dQ8DS;
+        IntPtr dIdx = _dSelectedIndices;
+        nuint gateStride = (nuint)gateStrideBytes;
+        nuint upStride = (nuint)upStrideBytes;
+
+        void** pArgs = stackalloc void*[10];
+        pArgs[0] = &dDst;
+        pArgs[1] = &dQ;
+        pArgs[2] = &dDS;
+        pArgs[3] = &dWGateBase;
+        pArgs[4] = &dWUpBase;
+        pArgs[5] = &dIdx;
+        pArgs[6] = &gateStride;
+        pArgs[7] = &upStride;
+        pArgs[8] = &kCols;
+        pArgs[9] = &mRows;
+
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnGemvQ4KQ8MoeSwiglu,
+            gridX, (uint)numExperts, 1,
+            blockSize, 1, 1,
+            0, hStream,
+            (IntPtr)pArgs,
+            IntPtr.Zero), "LaunchKernel(gemv_q4_k_q8_moe_swiglu)");
+    }
+
+    private void LaunchGemvQ4KQ8MoeDownReduce(
+        IntPtr dWDownBase,
+        IntPtr dBiasDownBase,
+        long downStrideBytes,
+        long biasStrideBytes,
+        int numExperts,
+        int kCols,
+        int mRows,
+        IntPtr hStream = default)
+    {
+        uint blockSize = 128;
+        uint numWarps = 4;
+        uint gridX = (uint)((mRows + (int)numWarps - 1) / (int)numWarps);
+
+        IntPtr dRes = _dX;
+        IntPtr dQBatch = _dBatchQ8Q;
+        IntPtr dDSBatch = _dBatchQ8DS;
+        IntPtr dIdx = _dSelectedIndices;
+        IntPtr dW = _dSelectedWeights;
+        nuint downStride = (nuint)downStrideBytes;
+        nuint biasStride = (nuint)biasStrideBytes;
+
+        void** pArgs = stackalloc void*[12];
+        pArgs[0] = &dRes;
+        pArgs[1] = &dQBatch;
+        pArgs[2] = &dDSBatch;
+        pArgs[3] = &dWDownBase;
+        pArgs[4] = &dBiasDownBase;
+        pArgs[5] = &dIdx;
+        pArgs[6] = &dW;
+        pArgs[7] = &downStride;
+        pArgs[8] = &biasStride;
+        pArgs[9] = &kCols;
+        pArgs[10] = &mRows;
+        pArgs[11] = &numExperts;
+
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnGemvQ4KQ8MoeDownReduce,
+            gridX, 1, 1,
+            blockSize, 1, 1,
+            0, hStream,
+            (IntPtr)pArgs,
+            IntPtr.Zero), "LaunchKernel(gemv_q4_k_q8_moe_down_reduce)");
+    }
+
+    private void LaunchGemvQ8_0Q8MoeSwiglu(
+        IntPtr dWGateBase,
+        IntPtr dWUpBase,
+        IntPtr dBiasGateBase,
+        IntPtr dBiasUpBase,
+        long gateStrideBytes,
+        long upStrideBytes,
+        long biasStrideBytes,
+        int numExperts,
+        int kCols,
+        int mRows,
+        IntPtr hStream = default)
+    {
+        uint blockSize = 128;
+        uint numWarps = 4;
+        uint gridX = (uint)((mRows + (int)numWarps - 1) / (int)numWarps);
+
+        IntPtr dDst = _dMoeActs;
+        IntPtr dQ = _dQ8Q;
+        IntPtr dDS = _dQ8DS;
+        IntPtr dIdx = _dSelectedIndices;
+        nuint gateStride = (nuint)gateStrideBytes;
+        nuint upStride = (nuint)upStrideBytes;
+        nuint biasStride = (nuint)biasStrideBytes;
+
+        void** pArgs = stackalloc void*[13];
+        pArgs[0] = &dDst;
+        pArgs[1] = &dQ;
+        pArgs[2] = &dDS;
+        pArgs[3] = &dWGateBase;
+        pArgs[4] = &dWUpBase;
+        pArgs[5] = &dBiasGateBase;
+        pArgs[6] = &dBiasUpBase;
+        pArgs[7] = &dIdx;
+        pArgs[8] = &gateStride;
+        pArgs[9] = &upStride;
+        pArgs[10] = &biasStride;
+        pArgs[11] = &kCols;
+        pArgs[12] = &mRows;
+
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnGemvQ8_0Q8MoeSwiglu,
+            gridX, (uint)numExperts, 1,
+            blockSize, 1, 1,
+            0, hStream,
+            (IntPtr)pArgs,
+            IntPtr.Zero), "LaunchKernel(gemv_q8_0_q8_moe_swiglu)");
+    }
+
+    private void LaunchGemvQ8_0Q8MoeDownReduce(
+        IntPtr dWDownBase,
+        IntPtr dBiasDownBase,
+        long downStrideBytes,
+        long biasStrideBytes,
+        int numExperts,
+        int kCols,
+        int mRows,
+        IntPtr hStream = default)
+    {
+        uint blockSize = 128;
+        uint numWarps = 4;
+        uint gridX = (uint)((mRows + (int)numWarps - 1) / (int)numWarps);
+
+        IntPtr dRes = _dX;
+        IntPtr dQBatch = _dBatchQ8Q;
+        IntPtr dDSBatch = _dBatchQ8DS;
+        IntPtr dIdx = _dSelectedIndices;
+        IntPtr dW = _dSelectedWeights;
+        nuint downStride = (nuint)downStrideBytes;
+        nuint biasStride = (nuint)biasStrideBytes;
+
+        void** pArgs = stackalloc void*[12];
+        pArgs[0] = &dRes;
+        pArgs[1] = &dQBatch;
+        pArgs[2] = &dDSBatch;
+        pArgs[3] = &dWDownBase;
+        pArgs[4] = &dBiasDownBase;
+        pArgs[5] = &dIdx;
+        pArgs[6] = &dW;
+        pArgs[7] = &downStride;
+        pArgs[8] = &biasStride;
+        pArgs[9] = &kCols;
+        pArgs[10] = &mRows;
+        pArgs[11] = &numExperts;
+
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnGemvQ8_0Q8MoeDownReduce,
+            gridX, 1, 1,
+            blockSize, 1, 1,
+            0, hStream,
+            (IntPtr)pArgs,
+            IntPtr.Zero), "LaunchKernel(gemv_q8_0_q8_moe_down_reduce)");
     }
 
     private void LaunchGemvMxfp4SwigluOai(
@@ -611,116 +961,382 @@ public sealed unsafe partial class Qwen2GpuModel
 
         if (lw.MoeOnGpu)
         {
-            bool canFusedQ4KSwiglu = !_isGptOss
+            bool zeroSyncAllowed = expertCount <= 512
+                && topK <= 32
+                && !string.Equals(Environment.GetEnvironmentVariable("GLACIER_NO_CUDA_ZEROSYNC_MOE"), "1", StringComparison.Ordinal);
+
+            // Track A: Zero-Sync 3-launch Multi-Expert MXFP4 path (zero router D2H, zero StreamSynchronize!)
+            bool canZeroSyncMxfp4 = zeroSyncAllowed
+                && _isGptOss
+                && lw.FfnGateType == GgufType.MXFP4
+                && lw.FfnUpType == GgufType.MXFP4
+                && lw.FfnDownType == GgufType.MXFP4;
+
+            // Cross-stack propagation (#230): Zero-Sync Multi-Expert Q4_K / Q8_0 paths!
+            bool canZeroSyncQ4K = zeroSyncAllowed
+                && !_isGptOss
                 && lw.FfnGateType == GgufType.Q4_K
                 && lw.FfnUpType == GgufType.Q4_K
+                && lw.FfnDownType == GgufType.Q4_K
                 && lw.FfnGateExpsBias == IntPtr.Zero
                 && lw.FfnUpExpsBias == IntPtr.Zero
-                && CanUseQ8Gemv(GgufType.Q4_K, _dim);
+                && CanUseQ8Gemv(GgufType.Q4_K, _dim)
+                && CanUseQ8Gemv(GgufType.Q4_K, expFfnDim);
 
-            LaunchAttnOrFfnNorm(lw.FfnNormWeight, canFusedQ4KSwiglu, stream);
+            bool canZeroSyncQ8_0 = zeroSyncAllowed
+                && !_isGptOss
+                && lw.FfnGateType == GgufType.Q8_0
+                && lw.FfnUpType == GgufType.Q8_0
+                && lw.FfnDownType == GgufType.Q8_0
+                && CanUseQ8Gemv(GgufType.Q8_0, _dim)
+                && CanUseQ8Gemv(GgufType.Q8_0, expFfnDim);
 
-            // Compute router logits on GPU and copy tiny [expertCount] vector to pinned host
-            LaunchGemv(GgufType.F32, _dRouterLogits, _dNormX, lw.FfnGateInpWeight, _dim, expertCount, lw.FfnGateInpBias, IntPtr.Zero, stream);
-            CuDriver.Check(CuDriver.MemcpyDtoHAsync(_hRouterLogits, _dRouterLogits, (nuint)(expertCount * sizeof(float)), stream), "MemcpyDtoHAsync(routerLogits)");
-            CuDriver.Check(CuDriver.StreamSynchronize(stream), "StreamSynchronize(routerLogits)");
-
-            QuantKernels.SoftmaxTopK((float*)_hRouterLogits, expertCount, topK, selectedIndices, selectedWeights, _weights.NormTopK);
-
-            if (canFusedQ4KSwiglu)
+            if (canZeroSyncMxfp4)
             {
-                // Pass 1: reuse the single cached Q8_1 normX across all topK experts' fused Gate+Up+SwiGLU!
-                for (int k = 0; k < topK; k++)
-                {
-                    int e = selectedIndices[k];
-                    IntPtr dGateE = lw.FfnGateExpsWeight + (nint)(e * lw.GateExpertSliceBytes);
-                    IntPtr dUpE = lw.FfnUpExpsWeight + (nint)(e * lw.UpExpertSliceBytes);
-                    IntPtr dActK = _dMoeActs + (nint)((long)k * expFfnDim * sizeof(float));
-                    LaunchSwigluFusedQ8(dActK, dGateE, dUpE, _dim, expFfnDim, stream);
-                }
-
-                // Pass 2: Down projection + weighted residual accumulate into _dX
-                for (int k = 0; k < topK; k++)
-                {
-                    int e = selectedIndices[k];
-                    float w = selectedWeights[k] * resScale;
-                    IntPtr dActK = _dMoeActs + (nint)((long)k * expFfnDim * sizeof(float));
-                    IntPtr dDownE = lw.FfnDownExpsWeight + (nint)(e * lw.DownExpertSliceBytes);
-                    IntPtr dDownBiasE = lw.FfnDownExpsBias != IntPtr.Zero
-                        ? lw.FfnDownExpsBias + (nint)((long)e * _dim * sizeof(float))
-                        : IntPtr.Zero;
-                    LaunchLinearSingle(lw.FfnDownType, _dFfnOut, dActK, dDownE, expFfnDim, _dim, dDownBiasE, IntPtr.Zero, stream);
-                    LaunchVecAddWeighted(_dX, _dFfnOut, w, _dim, stream);
-                }
+                LaunchRmsNorm(_dX, lw.FfnNormWeight, _dNormX, _dim, _weights.RmsNormEps, hStream: stream);
+                LaunchGemv(GgufType.F32, _dRouterLogits, _dNormX, lw.FfnGateInpWeight, _dim, expertCount, lw.FfnGateInpBias, IntPtr.Zero, stream);
+                LaunchMoeRouterTopkSoftmax(expertCount, topK, _weights.NormTopK, resScale, stream);
+                LaunchGemvMxfp4MoeGateUpSwigluOai(lw, topK, _dim, expFfnDim, hStream: stream);
+                LaunchGemvMxfp4MoeDownReduce(lw, topK, expFfnDim, _dim, stream);
             }
-            else if (_isGptOss && lw.FfnGateType == GgufType.MXFP4 && lw.FfnUpType == GgufType.MXFP4)
+            else if (canZeroSyncQ4K)
             {
-                bool fusedDownMxfp4 = lw.FfnDownType == GgufType.MXFP4;
-                for (int k = 0; k < topK; k++)
-                {
-                    int e = selectedIndices[k];
-                    float w = selectedWeights[k] * resScale;
-                    IntPtr dGateE = lw.FfnGateExpsWeight + (nint)(e * lw.GateExpertSliceBytes);
-                    IntPtr dUpE = lw.FfnUpExpsWeight + (nint)(e * lw.UpExpertSliceBytes);
-                    IntPtr dDownE = lw.FfnDownExpsWeight + (nint)(e * lw.DownExpertSliceBytes);
-                    IntPtr dGateBiasE = lw.FfnGateExpsBias != IntPtr.Zero
-                        ? lw.FfnGateExpsBias + (nint)((long)e * expFfnDim * sizeof(float))
-                        : IntPtr.Zero;
-                    IntPtr dUpBiasE = lw.FfnUpExpsBias != IntPtr.Zero
-                        ? lw.FfnUpExpsBias + (nint)((long)e * expFfnDim * sizeof(float))
-                        : IntPtr.Zero;
-                    IntPtr dDownBiasE = lw.FfnDownExpsBias != IntPtr.Zero
-                        ? lw.FfnDownExpsBias + (nint)((long)e * _dim * sizeof(float))
-                        : IntPtr.Zero;
+                LaunchAttnOrFfnNorm(lw.FfnNormWeight, needQ8: true, stream);
+                LaunchGemv(GgufType.F32, _dRouterLogits, _dNormX, lw.FfnGateInpWeight, _dim, expertCount, lw.FfnGateInpBias, IntPtr.Zero, stream);
+                LaunchMoeRouterTopkSoftmax(expertCount, topK, _weights.NormTopK, resScale, stream);
+                LaunchGemvQ4KQ8MoeSwiglu(lw.FfnGateExpsWeight, lw.FfnUpExpsWeight, lw.GateExpertSliceBytes, lw.UpExpertSliceBytes, topK, _dim, expFfnDim, stream);
+                LaunchQuantQ8_1Batch(_dMoeActs, expFfnDim, topK, stream);
+                LaunchGemvQ4KQ8MoeDownReduce(lw.FfnDownExpsWeight, lw.FfnDownExpsBias, lw.DownExpertSliceBytes, (long)_dim * sizeof(float), topK, expFfnDim, _dim, stream);
+            }
+            else if (canZeroSyncQ8_0)
+            {
+                LaunchAttnOrFfnNorm(lw.FfnNormWeight, needQ8: true, stream);
+                LaunchGemv(GgufType.F32, _dRouterLogits, _dNormX, lw.FfnGateInpWeight, _dim, expertCount, lw.FfnGateInpBias, IntPtr.Zero, stream);
+                LaunchMoeRouterTopkSoftmax(expertCount, topK, _weights.NormTopK, resScale, stream);
+                LaunchGemvQ8_0Q8MoeSwiglu(lw.FfnGateExpsWeight, lw.FfnUpExpsWeight, lw.FfnGateExpsBias, lw.FfnUpExpsBias, lw.GateExpertSliceBytes, lw.UpExpertSliceBytes, (long)expFfnDim * sizeof(float), topK, _dim, expFfnDim, stream);
+                LaunchQuantQ8_1Batch(_dMoeActs, expFfnDim, topK, stream);
+                LaunchGemvQ8_0Q8MoeDownReduce(lw.FfnDownExpsWeight, lw.FfnDownExpsBias, lw.DownExpertSliceBytes, (long)_dim * sizeof(float), topK, expFfnDim, _dim, stream);
+            }
+            else
+            {
+                bool canFusedQ4KSwiglu = !_isGptOss
+                    && lw.FfnGateType == GgufType.Q4_K
+                    && lw.FfnUpType == GgufType.Q4_K
+                    && lw.FfnGateExpsBias == IntPtr.Zero
+                    && lw.FfnUpExpsBias == IntPtr.Zero
+                    && CanUseQ8Gemv(GgufType.Q4_K, _dim);
 
-                    LaunchGemvMxfp4SwigluOai(_dFfnAct, _dNormX, dGateE, dUpE, dGateBiasE, dUpBiasE, _dim, expFfnDim, hStream: stream);
-                    if (fusedDownMxfp4)
+                LaunchAttnOrFfnNorm(lw.FfnNormWeight, canFusedQ4KSwiglu, stream);
+
+                // Compute router logits on GPU and copy tiny [expertCount] vector to pinned host
+                LaunchGemv(GgufType.F32, _dRouterLogits, _dNormX, lw.FfnGateInpWeight, _dim, expertCount, lw.FfnGateInpBias, IntPtr.Zero, stream);
+                CuDriver.Check(CuDriver.MemcpyDtoHAsync(_hRouterLogits, _dRouterLogits, (nuint)(expertCount * sizeof(float)), stream), "MemcpyDtoHAsync(routerLogits)");
+                CuDriver.Check(CuDriver.StreamSynchronize(stream), "StreamSynchronize(routerLogits)");
+
+                QuantKernels.SoftmaxTopK((float*)_hRouterLogits, expertCount, topK, selectedIndices, selectedWeights, _weights.NormTopK);
+
+                if (canFusedQ4KSwiglu)
+                {
+                    // Pass 1: reuse the single cached Q8_1 normX across all topK experts' fused Gate+Up+SwiGLU!
+                    for (int k = 0; k < topK; k++)
                     {
-                        LaunchGemvMxfp4WeightedAdd(_dX, _dFfnAct, dDownE, dDownBiasE, expFfnDim, _dim, w, stream);
+                        int e = selectedIndices[k];
+                        IntPtr dGateE = lw.FfnGateExpsWeight + (nint)(e * lw.GateExpertSliceBytes);
+                        IntPtr dUpE = lw.FfnUpExpsWeight + (nint)(e * lw.UpExpertSliceBytes);
+                        IntPtr dActK = _dMoeActs + (nint)((long)k * expFfnDim * sizeof(float));
+                        LaunchSwigluFusedQ8(dActK, dGateE, dUpE, _dim, expFfnDim, stream);
                     }
-                    else
+
+                    // Pass 2: Down projection + weighted residual accumulate into _dX
+                    bool fusedQ4KDownAdd = lw.FfnDownType == GgufType.Q4_K && CanUseQ8Gemv(GgufType.Q4_K, expFfnDim);
+                    for (int k = 0; k < topK; k++)
                     {
+                        int e = selectedIndices[k];
+                        float w = selectedWeights[k] * resScale;
+                        IntPtr dActK = _dMoeActs + (nint)((long)k * expFfnDim * sizeof(float));
+                        IntPtr dDownE = lw.FfnDownExpsWeight + (nint)(e * lw.DownExpertSliceBytes);
+                        IntPtr dDownBiasE = lw.FfnDownExpsBias != IntPtr.Zero
+                            ? lw.FfnDownExpsBias + (nint)((long)e * _dim * sizeof(float))
+                            : IntPtr.Zero;
+                        if (fusedQ4KDownAdd)
+                        {
+                            LaunchQuantQ8_1(dActK, expFfnDim, stream);
+                            LaunchGemvQ4KWeightedAddQ8(_dX, dDownE, dDownBiasE, expFfnDim, _dim, w, stream);
+                        }
+                        else
+                        {
+                            LaunchLinearSingle(lw.FfnDownType, _dFfnOut, dActK, dDownE, expFfnDim, _dim, dDownBiasE, IntPtr.Zero, stream);
+                            LaunchVecAddWeighted(_dX, _dFfnOut, w, _dim, stream);
+                        }
+                    }
+                }
+                else if (_isGptOss && lw.FfnGateType == GgufType.MXFP4 && lw.FfnUpType == GgufType.MXFP4)
+                {
+                    bool fusedDownMxfp4 = lw.FfnDownType == GgufType.MXFP4;
+                    for (int k = 0; k < topK; k++)
+                    {
+                        int e = selectedIndices[k];
+                        float w = selectedWeights[k] * resScale;
+                        IntPtr dGateE = lw.FfnGateExpsWeight + (nint)(e * lw.GateExpertSliceBytes);
+                        IntPtr dUpE = lw.FfnUpExpsWeight + (nint)(e * lw.UpExpertSliceBytes);
+                        IntPtr dDownE = lw.FfnDownExpsWeight + (nint)(e * lw.DownExpertSliceBytes);
+                        IntPtr dGateBiasE = lw.FfnGateExpsBias != IntPtr.Zero
+                            ? lw.FfnGateExpsBias + (nint)((long)e * expFfnDim * sizeof(float))
+                            : IntPtr.Zero;
+                        IntPtr dUpBiasE = lw.FfnUpExpsBias != IntPtr.Zero
+                            ? lw.FfnUpExpsBias + (nint)((long)e * expFfnDim * sizeof(float))
+                            : IntPtr.Zero;
+                        IntPtr dDownBiasE = lw.FfnDownExpsBias != IntPtr.Zero
+                            ? lw.FfnDownExpsBias + (nint)((long)e * _dim * sizeof(float))
+                            : IntPtr.Zero;
+
+                        LaunchGemvMxfp4SwigluOai(_dFfnAct, _dNormX, dGateE, dUpE, dGateBiasE, dUpBiasE, _dim, expFfnDim, hStream: stream);
+                        if (fusedDownMxfp4)
+                        {
+                            LaunchGemvMxfp4WeightedAdd(_dX, _dFfnAct, dDownE, dDownBiasE, expFfnDim, _dim, w, stream);
+                        }
+                        else
+                        {
+                            LaunchLinearSingle(lw.FfnDownType, _dFfnOut, _dFfnAct, dDownE, expFfnDim, _dim, dDownBiasE, IntPtr.Zero, stream);
+                            LaunchVecAddWeighted(_dX, _dFfnOut, w, _dim, stream);
+                        }
+                    }
+                }
+                else
+                {
+                    for (int k = 0; k < topK; k++)
+                    {
+                        int e = selectedIndices[k];
+                        float w = selectedWeights[k] * resScale;
+                        IntPtr dGateE = lw.FfnGateExpsWeight + (nint)(e * lw.GateExpertSliceBytes);
+                        IntPtr dUpE = lw.FfnUpExpsWeight + (nint)(e * lw.UpExpertSliceBytes);
+                        IntPtr dDownE = lw.FfnDownExpsWeight + (nint)(e * lw.DownExpertSliceBytes);
+                        IntPtr dGateBiasE = lw.FfnGateExpsBias != IntPtr.Zero
+                            ? lw.FfnGateExpsBias + (nint)((long)e * expFfnDim * sizeof(float))
+                            : IntPtr.Zero;
+                        IntPtr dUpBiasE = lw.FfnUpExpsBias != IntPtr.Zero
+                            ? lw.FfnUpExpsBias + (nint)((long)e * expFfnDim * sizeof(float))
+                            : IntPtr.Zero;
+                        IntPtr dDownBiasE = lw.FfnDownExpsBias != IntPtr.Zero
+                            ? lw.FfnDownExpsBias + (nint)((long)e * _dim * sizeof(float))
+                            : IntPtr.Zero;
+
+                        CuDriver.Check(CuDriver.EventRecord(_eventNormDone, stream), "EventRecord(moeNorm)");
+                        CuDriver.Check(CuDriver.StreamWaitEvent(_streamK, _eventNormDone, 0), "StreamWaitEvent(moeUp)");
+
+                        LaunchGemv(lw.FfnGateType, _dGate, _dNormX, dGateE, _dim, expFfnDim, dGateBiasE, IntPtr.Zero, stream);
+                        LaunchGemv(lw.FfnUpType, _dUp, _dNormX, dUpE, _dim, expFfnDim, dUpBiasE, IntPtr.Zero, _streamK);
+
+                        CuDriver.Check(CuDriver.EventRecord(_eventKDone, _streamK), "EventRecord(moeUpDone)");
+                        CuDriver.Check(CuDriver.StreamWaitEvent(stream, _eventKDone, 0), "StreamWaitEvent(moeUpDone)");
+
+                        if (_isGptOss)
+                            LaunchSwigluOai(_dGate, _dUp, _dFfnAct, expFfnDim, hStream: stream);
+                        else
+                            LaunchSwiglu(_dGate, _dUp, _dFfnAct, expFfnDim, hStream: stream);
+
                         LaunchLinearSingle(lw.FfnDownType, _dFfnOut, _dFfnAct, dDownE, expFfnDim, _dim, dDownBiasE, IntPtr.Zero, stream);
                         LaunchVecAddWeighted(_dX, _dFfnOut, w, _dim, stream);
                     }
                 }
             }
-            else
+        }
+        else if (_expertSlabCache != null)
+        {
+            // Track B-CUDA: Strata-style dynamic per-expert LFU+LRU VRAM slab cache
+            int localLayer = modelLayer - StartLayer;
+            var hostLayer = _weights.Layers[modelLayer];
+            bool canFusedQ4KSwiglu = !_isGptOss
+                && lw.FfnGateType == GgufType.Q4_K
+                && lw.FfnUpType == GgufType.Q4_K
+                && hostLayer.FfnGateExpsBias == null
+                && hostLayer.FfnUpExpsBias == null
+                && CanUseQ8Gemv(GgufType.Q4_K, _dim);
+
+            bool canFusedQ8_0Swiglu = !_isGptOss
+                && lw.FfnGateType == GgufType.Q8_0
+                && lw.FfnUpType == GgufType.Q8_0
+                && CanUseQ8Gemv(GgufType.Q8_0, _dim);
+
+            LaunchAttnOrFfnNorm(lw.FfnNormWeight, canFusedQ4KSwiglu || canFusedQ8_0Swiglu, stream);
+            LaunchGemv(GgufType.F32, _dRouterLogits, _dNormX, lw.FfnGateInpWeight, _dim, expertCount, lw.FfnGateInpBias, IntPtr.Zero, stream);
+            CuDriver.Check(CuDriver.MemcpyDtoHAsync(_hRouterLogits, _dRouterLogits, (nuint)(expertCount * sizeof(float)), stream), "MemcpyDtoHAsync(slabRouterLogits)");
+            CuDriver.Check(CuDriver.StreamSynchronize(stream), "StreamSynchronize(slabRouterLogits)");
+
+            QuantKernels.SoftmaxTopK((float*)_hRouterLogits, expertCount, topK, selectedIndices, selectedWeights, _weights.NormTopK);
+
+            _expertSlabCache.BeginLayerPinEpoch();
+
+            var gpuSlabs = stackalloc ExpertSlabPointers[topK];
+            float* gpuWeights = stackalloc float[topK];
+            int* cpuMissIndices = stackalloc int[topK];
+            float* cpuMissWeights = stackalloc float[topK];
+            byte* handled = stackalloc byte[topK];
+            int gpuCount = 0;
+            int cpuMissCount = 0;
+
+            // Pass A: pin all cache hits in this layer BEFORE any eviction/promotion
+            for (int k = 0; k < topK; k++)
             {
-                for (int k = 0; k < topK; k++)
+                if (_expertSlabCache.TryGetHit(localLayer, selectedIndices[k], out var slabPtrs))
                 {
-                    int e = selectedIndices[k];
-                    float w = selectedWeights[k] * resScale;
-                    IntPtr dGateE = lw.FfnGateExpsWeight + (nint)(e * lw.GateExpertSliceBytes);
-                    IntPtr dUpE = lw.FfnUpExpsWeight + (nint)(e * lw.UpExpertSliceBytes);
-                    IntPtr dDownE = lw.FfnDownExpsWeight + (nint)(e * lw.DownExpertSliceBytes);
-                    IntPtr dGateBiasE = lw.FfnGateExpsBias != IntPtr.Zero
-                        ? lw.FfnGateExpsBias + (nint)((long)e * expFfnDim * sizeof(float))
-                        : IntPtr.Zero;
-                    IntPtr dUpBiasE = lw.FfnUpExpsBias != IntPtr.Zero
-                        ? lw.FfnUpExpsBias + (nint)((long)e * expFfnDim * sizeof(float))
-                        : IntPtr.Zero;
-                    IntPtr dDownBiasE = lw.FfnDownExpsBias != IntPtr.Zero
-                        ? lw.FfnDownExpsBias + (nint)((long)e * _dim * sizeof(float))
-                        : IntPtr.Zero;
-
-                    CuDriver.Check(CuDriver.EventRecord(_eventNormDone, stream), "EventRecord(moeNorm)");
-                    CuDriver.Check(CuDriver.StreamWaitEvent(_streamK, _eventNormDone, 0), "StreamWaitEvent(moeUp)");
-
-                    LaunchGemv(lw.FfnGateType, _dGate, _dNormX, dGateE, _dim, expFfnDim, dGateBiasE, IntPtr.Zero, stream);
-                    LaunchGemv(lw.FfnUpType, _dUp, _dNormX, dUpE, _dim, expFfnDim, dUpBiasE, IntPtr.Zero, _streamK);
-
-                    CuDriver.Check(CuDriver.EventRecord(_eventKDone, _streamK), "EventRecord(moeUpDone)");
-                    CuDriver.Check(CuDriver.StreamWaitEvent(stream, _eventKDone, 0), "StreamWaitEvent(moeUpDone)");
-
-                    if (_isGptOss)
-                        LaunchSwigluOai(_dGate, _dUp, _dFfnAct, expFfnDim, hStream: stream);
-                    else
-                        LaunchSwiglu(_dGate, _dUp, _dFfnAct, expFfnDim, hStream: stream);
-
-                    LaunchLinearSingle(lw.FfnDownType, _dFfnOut, _dFfnAct, dDownE, expFfnDim, _dim, dDownBiasE, IntPtr.Zero, stream);
-                    LaunchVecAddWeighted(_dX, _dFfnOut, w, _dim, stream);
+                    gpuSlabs[gpuCount] = slabPtrs;
+                    gpuWeights[gpuCount] = selectedWeights[k] * resScale;
+                    gpuCount++;
+                    handled[k] = 1;
                 }
+                else
+                {
+                    handled[k] = 0;
+                }
+            }
+
+            // Pass B: promote misses into free slabs or coldest unpinned victim; route cold misses to CPU-SIMD
+            for (int k = 0; k < topK; k++)
+            {
+                if (handled[k] != 0) continue;
+                float w = selectedWeights[k] * resScale;
+                if (_expertSlabCache.TryPromoteMiss(localLayer, selectedIndices[k], hostLayer, allowEviction: true, accessWeight: 1, stream, out var promotedPtrs))
+                {
+                    gpuSlabs[gpuCount] = promotedPtrs;
+                    gpuWeights[gpuCount] = w;
+                    gpuCount++;
+                }
+                else
+                {
+                    cpuMissIndices[cpuMissCount] = selectedIndices[k];
+                    cpuMissWeights[cpuMissCount] = w;
+                    cpuMissCount++;
+                }
+            }
+
+            if (gpuCount > 0)
+            {
+                if (canFusedQ4KSwiglu)
+                {
+                    // Multi-expert unified slab dispatch: 1 launch for ALL gpuCount Gate+Up+SwiGLU!
+                    int* hIdx = (int*)_hSelectedIndices;
+                    float* hW = (float*)_hSelectedWeights;
+                    for (int i = 0; i < gpuCount; i++)
+                    {
+                        hIdx[i] = gpuSlabs[i].SlabIndex;
+                        hW[i] = gpuWeights[i];
+                    }
+                    CuDriver.Check(CuDriver.MemcpyHtoDAsync(_dSelectedIndices, _hSelectedIndices, (nuint)(gpuCount * sizeof(int)), stream), "MemcpyHtoDAsync(slabIdx)");
+                    CuDriver.Check(CuDriver.MemcpyHtoDAsync(_dSelectedWeights, _hSelectedWeights, (nuint)(gpuCount * sizeof(float)), stream), "MemcpyHtoDAsync(slabW)");
+
+                    long slabStride = _expertSlabCache.SlabBytes;
+                    LaunchGemvQ4KQ8MoeSwiglu(_expertSlabCache.GatePoolBase, _expertSlabCache.UpPoolBase, slabStride, slabStride, gpuCount, _dim, expFfnDim, stream);
+
+                    if (lw.FfnDownType == GgufType.Q4_K && CanUseQ8Gemv(GgufType.Q4_K, expFfnDim))
+                    {
+                        // 1 batched Q8_1 quantize + 1 fused multi-expert Down+Reduce launch (3 launches total for all 8 experts!)
+                        LaunchQuantQ8_1Batch(_dMoeActs, expFfnDim, gpuCount, stream);
+                        LaunchGemvQ4KQ8MoeDownReduce(
+                            _expertSlabCache.DownPoolBase,
+                            _expertSlabCache.GetDownBiasPoolBase(localLayer),
+                            slabStride,
+                            slabStride,
+                            gpuCount,
+                            expFfnDim,
+                            _dim,
+                            stream);
+                    }
+                    else
+                    {
+                        for (int i = 0; i < gpuCount; i++)
+                        {
+                            IntPtr dActI = _dMoeActs + (nint)((long)i * expFfnDim * sizeof(float));
+                            LaunchLinearSingle(lw.FfnDownType, _dFfnOut, dActI, gpuSlabs[i].DownPtr, expFfnDim, _dim, gpuSlabs[i].DownBiasPtr, IntPtr.Zero, stream);
+                            LaunchVecAddWeighted(_dX, _dFfnOut, gpuWeights[i], _dim, stream);
+                        }
+                    }
+                }
+                else if (canFusedQ8_0Swiglu && lw.FfnDownType == GgufType.Q8_0 && CanUseQ8Gemv(GgufType.Q8_0, expFfnDim))
+                {
+                    int* hIdx = (int*)_hSelectedIndices;
+                    float* hW = (float*)_hSelectedWeights;
+                    for (int i = 0; i < gpuCount; i++)
+                    {
+                        hIdx[i] = gpuSlabs[i].SlabIndex;
+                        hW[i] = gpuWeights[i];
+                    }
+                    CuDriver.Check(CuDriver.MemcpyHtoDAsync(_dSelectedIndices, _hSelectedIndices, (nuint)(gpuCount * sizeof(int)), stream), "MemcpyHtoDAsync(slabIdxQ8)");
+                    CuDriver.Check(CuDriver.MemcpyHtoDAsync(_dSelectedWeights, _hSelectedWeights, (nuint)(gpuCount * sizeof(float)), stream), "MemcpyHtoDAsync(slabWQ8)");
+
+                    long slabStride = _expertSlabCache.SlabBytes;
+                    LaunchGemvQ8_0Q8MoeSwiglu(
+                        _expertSlabCache.GatePoolBase,
+                        _expertSlabCache.UpPoolBase,
+                        _expertSlabCache.GetGateBiasPoolBase(localLayer),
+                        _expertSlabCache.GetUpBiasPoolBase(localLayer),
+                        slabStride,
+                        slabStride,
+                        slabStride,
+                        gpuCount,
+                        _dim,
+                        expFfnDim,
+                        stream);
+                    LaunchQuantQ8_1Batch(_dMoeActs, expFfnDim, gpuCount, stream);
+                    LaunchGemvQ8_0Q8MoeDownReduce(
+                        _expertSlabCache.DownPoolBase,
+                        _expertSlabCache.GetDownBiasPoolBase(localLayer),
+                        slabStride,
+                        slabStride,
+                        gpuCount,
+                        expFfnDim,
+                        _dim,
+                        stream);
+                }
+                else if (_isGptOss && lw.FfnGateType == GgufType.MXFP4 && lw.FfnUpType == GgufType.MXFP4)
+                {
+                    bool fusedDownMxfp4 = lw.FfnDownType == GgufType.MXFP4;
+                    for (int i = 0; i < gpuCount; i++)
+                    {
+                        LaunchGemvMxfp4SwigluOai(_dFfnAct, _dNormX, gpuSlabs[i].GatePtr, gpuSlabs[i].UpPtr, gpuSlabs[i].GateBiasPtr, gpuSlabs[i].UpBiasPtr, _dim, expFfnDim, hStream: stream);
+                        if (fusedDownMxfp4)
+                        {
+                            LaunchGemvMxfp4WeightedAdd(_dX, _dFfnAct, gpuSlabs[i].DownPtr, gpuSlabs[i].DownBiasPtr, expFfnDim, _dim, gpuWeights[i], stream);
+                        }
+                        else
+                        {
+                            LaunchLinearSingle(lw.FfnDownType, _dFfnOut, _dFfnAct, gpuSlabs[i].DownPtr, expFfnDim, _dim, gpuSlabs[i].DownBiasPtr, IntPtr.Zero, stream);
+                            LaunchVecAddWeighted(_dX, _dFfnOut, gpuWeights[i], _dim, stream);
+                        }
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < gpuCount; i++)
+                    {
+                        LaunchGemv(lw.FfnGateType, _dGate, _dNormX, gpuSlabs[i].GatePtr, _dim, expFfnDim, gpuSlabs[i].GateBiasPtr, IntPtr.Zero, stream);
+                        LaunchGemv(lw.FfnUpType, _dUp, _dNormX, gpuSlabs[i].UpPtr, _dim, expFfnDim, gpuSlabs[i].UpBiasPtr, IntPtr.Zero, stream);
+                        if (_isGptOss)
+                            LaunchSwigluOai(_dGate, _dUp, _dFfnAct, expFfnDim, hStream: stream);
+                        else
+                            LaunchSwiglu(_dGate, _dUp, _dFfnAct, expFfnDim, hStream: stream);
+                        LaunchLinearSingle(lw.FfnDownType, _dFfnOut, _dFfnAct, gpuSlabs[i].DownPtr, expFfnDim, _dim, gpuSlabs[i].DownBiasPtr, IntPtr.Zero, stream);
+                        LaunchVecAddWeighted(_dX, _dFfnOut, gpuWeights[i], _dim, stream);
+                    }
+                }
+            }
+
+            if (cpuMissCount > 0)
+            {
+                // Copy only _dim floats to host strictly when unpromoted cold misses remain
+                CuDriver.Check(CuDriver.MemcpyDtoHAsync(_hMoeNormX, _dNormX, (nuint)(_dim * sizeof(float)), stream), "MemcpyDtoHAsync(slabMissNormX)");
+                CuDriver.Check(CuDriver.StreamSynchronize(stream), "StreamSynchronize(slabMissNormX)");
+
+                QuantKernels.ExecuteMoeExpertsCpuSingle(
+                    hostLayer.FfnGateExpsType, hostLayer.FfnGateExpsWeight, hostLayer.FfnGateExpsBias,
+                    hostLayer.FfnUpExpsType, hostLayer.FfnUpExpsWeight, hostLayer.FfnUpExpsBias,
+                    hostLayer.FfnDownExpsType, hostLayer.FfnDownExpsWeight, hostLayer.FfnDownExpsBias,
+                    (float*)_hMoeNormX, _cpuMoeNormXSums, (float*)_hMoeOut,
+                    cpuMissIndices, cpuMissWeights,
+                    cpuMissCount, _dim, expFfnDim, _isGptOss);
+
+                CuDriver.Check(CuDriver.MemcpyHtoDAsync(_dFfnOut, _hMoeOut, (nuint)(_dim * sizeof(float)), stream), "MemcpyHtoDAsync(slabMissOut)");
+                LaunchVecAdd(_dX, _dFfnOut, _dim, stream);
             }
         }
         else
@@ -892,6 +1508,169 @@ public sealed unsafe partial class Qwen2GpuModel
                 }
 
                 gStart = gEnd;
+            }
+        }
+        else if (_expertSlabCache != null)
+        {
+            // Track B-CUDA batched prefill: run slab-cached (and free-slab warmed) experts on GPU,
+            // and route remaining misses to CPU-SIMD without mid-prefill eviction stalls!
+            int localLayer = modelLayer - StartLayer;
+            var hostLayer = _weights.Layers[modelLayer];
+
+            LaunchGemmBatch(GgufType.F32, _dRouterLogitsBatch, _dNormXBatch, lw.FfnGateInpWeight, _dim, expertCount, batchSize, lw.FfnGateInpBias);
+            CuDriver.Check(CuDriver.MemcpyDtoHAsync(_hRouterLogitsBatch, _dRouterLogitsBatch, (nuint)((long)batchSize * expertCount * sizeof(float)), IntPtr.Zero), "MemcpyDtoHAsync(slabRouterBatch)");
+            CuDriver.Check(CuDriver.StreamSynchronize(IntPtr.Zero), "StreamSynchronize(slabRouterBatch)");
+
+            float* pRouterBatch = (float*)_hRouterLogitsBatch;
+            fixed (int* pIdx = batchIndices)
+            fixed (float* pW = batchWeights)
+            {
+                for (int t = 0; t < batchSize; t++)
+                {
+                    QuantKernels.SoftmaxTopK(
+                        pRouterBatch + (long)t * expertCount,
+                        expertCount,
+                        topK,
+                        pIdx + t * topK,
+                        pW + t * topK,
+                        _weights.NormTopK);
+                }
+            }
+
+            SortMoESlotsByExpert(batchIndices, sortedSlots, totalSlots);
+
+            _expertSlabCache.BeginLayerPinEpoch();
+
+            int[] groupTok = _moeGroupTokenIds!;
+            float[] groupW = _moeGroupWeights!;
+            bool copiedNormBatch = false;
+            bool anyCpuMiss = false;
+            float* hNormBatch = (float*)_hMoeNormXBatch;
+            float* hOutBatch = (float*)_hMoeOutBatch;
+            int normChunks = Math.Max(1, (_dim + 31) / 32);
+            int expFfnChunks = Math.Max(1, (expFfnDim + 31) / 32);
+            long gateSlice = (long)expFfnDim * GgufTypes.GetRowBytes(hostLayer.FfnGateExpsType, _dim);
+            long upSlice = (long)expFfnDim * GgufTypes.GetRowBytes(hostLayer.FfnUpExpsType, _dim);
+            long downSlice = (long)_dim * GgufTypes.GetRowBytes(hostLayer.FfnDownExpsType, expFfnDim);
+
+            int gStart = 0;
+            while (gStart < totalSlots)
+            {
+                int e = batchIndices[sortedSlots[gStart]];
+                int gEnd = gStart + 1;
+                while (gEnd < totalSlots && batchIndices[sortedSlots[gEnd]] == e)
+                    gEnd++;
+
+                int groupCount = gEnd - gStart;
+                bool onGpu = _expertSlabCache.TryGetHit(localLayer, e, out var slab)
+                    || _expertSlabCache.TryPromoteMiss(localLayer, e, hostLayer, allowEviction: false, accessWeight: groupCount, IntPtr.Zero, out slab);
+
+                if (onGpu)
+                {
+                    if (groupCount == 1)
+                    {
+                        int slot = sortedSlots[gStart];
+                        int tok = slot / topK;
+                        float w = batchWeights[slot] * resScale;
+                        IntPtr dNormT = _dNormXBatch + (nint)((long)tok * _dim * sizeof(float));
+                        IntPtr dXT = _dXBatch + (nint)((long)tok * _dim * sizeof(float));
+
+                        LaunchLinearSingle(lw.FfnGateType, _dGate, dNormT, slab.GatePtr, _dim, expFfnDim, slab.GateBiasPtr);
+                        LaunchLinearSingle(lw.FfnUpType, _dUp, dNormT, slab.UpPtr, _dim, expFfnDim, slab.UpBiasPtr);
+                        if (_isGptOss)
+                            LaunchSwigluOai(_dGate, _dUp, _dFfnAct, expFfnDim);
+                        else
+                            LaunchSwiglu(_dGate, _dUp, _dFfnAct, expFfnDim);
+                        LaunchLinearSingle(lw.FfnDownType, _dFfnOut, _dFfnAct, slab.DownPtr, expFfnDim, _dim, slab.DownBiasPtr);
+                        LaunchVecAddWeighted(dXT, _dFfnOut, w, _dim);
+                    }
+                    else
+                    {
+                        for (int j = 0; j < groupCount; j++)
+                        {
+                            int slot = sortedSlots[gStart + j];
+                            groupTok[j] = slot / topK;
+                            groupW[j] = batchWeights[slot] * resScale;
+                        }
+
+                        fixed (int* pTok = groupTok)
+                        fixed (float* pGW = groupW)
+                        {
+                            _gpu.CopyToDevice(_dMoeRowIndices, (IntPtr)pTok, (nuint)(groupCount * sizeof(int)));
+                            _gpu.CopyToDevice(_dMoeRowWeights, (IntPtr)pGW, (nuint)(groupCount * sizeof(float)));
+                        }
+
+                        LaunchMoeGatherRows(_dNormXBatch, _dMoeGatherX, _dMoeRowIndices, _dim, groupCount);
+                        LaunchGemmBatch(lw.FfnGateType, _dGateBatch, _dMoeGatherX, slab.GatePtr, _dim, expFfnDim, groupCount, slab.GateBiasPtr);
+                        LaunchGemmBatch(lw.FfnUpType, _dUpBatch, _dMoeGatherX, slab.UpPtr, _dim, expFfnDim, groupCount, slab.UpBiasPtr);
+                        if (_isGptOss)
+                            LaunchSwigluOai(_dGateBatch, _dUpBatch, _dFfnActBatch, groupCount * expFfnDim);
+                        else
+                            LaunchSwiglu(_dGateBatch, _dUpBatch, _dFfnActBatch, groupCount * expFfnDim);
+                        LaunchGemmBatch(lw.FfnDownType, _dMoeGatherOut, _dFfnActBatch, slab.DownPtr, expFfnDim, _dim, groupCount, slab.DownBiasPtr);
+                        LaunchMoeScatterAddRows(_dMoeGatherOut, _dXBatch, _dMoeRowIndices, _dMoeRowWeights, _dim, groupCount);
+                    }
+                }
+                else
+                {
+                    if (!copiedNormBatch)
+                    {
+                        nuint batchBytes = (nuint)((long)batchSize * _dim * sizeof(float));
+                        CuDriver.Check(CuDriver.MemcpyDtoHAsync(_hMoeNormXBatch, _dNormXBatch, batchBytes, IntPtr.Zero), "MemcpyDtoHAsync(slabMissNormBatch)");
+                        CuDriver.Check(CuDriver.StreamSynchronize(IntPtr.Zero), "StreamSynchronize(slabMissNormBatch)");
+                        new Span<float>(hOutBatch, batchSize * _dim).Clear();
+                        copiedNormBatch = true;
+                    }
+
+                    for (int j = 0; j < groupCount; j++)
+                    {
+                        int tok = sortedSlots[gStart + j] / topK;
+                        float* srcRow = hNormBatch + (long)tok * _dim;
+                        float* dstRow = _cpuMoeBatchX + (long)j * _dim;
+                        Buffer.MemoryCopy(srcRow, dstRow, (ulong)_dim * sizeof(float), (ulong)_dim * sizeof(float));
+                        QuantKernels.ComputeBlockSums32(dstRow, _cpuMoeBatchXSums + (long)j * normChunks, _dim);
+                    }
+
+                    QuantKernels.MatMulBatch(hostLayer.FfnGateExpsType, hostLayer.FfnGateExpsWeight + e * gateSlice, _cpuMoeBatchX, _cpuMoeBatchGate, _dim, expFfnDim, groupCount, _cpuMoeBatchXSums);
+                    QuantKernels.MatMulBatch(hostLayer.FfnUpExpsType, hostLayer.FfnUpExpsWeight + e * upSlice, _cpuMoeBatchX, _cpuMoeBatchUp, _dim, expFfnDim, groupCount, _cpuMoeBatchXSums);
+
+                    for (int j = 0; j < groupCount; j++)
+                    {
+                        float* g = _cpuMoeBatchGate + (long)j * expFfnDim;
+                        float* u = _cpuMoeBatchUp + (long)j * expFfnDim;
+                        if (hostLayer.FfnGateExpsBias != null) AddBiasHost(g, hostLayer.FfnGateExpsBias + (long)e * expFfnDim, expFfnDim);
+                        if (hostLayer.FfnUpExpsBias != null) AddBiasHost(u, hostLayer.FfnUpExpsBias + (long)e * expFfnDim, expFfnDim);
+                        float* act = _cpuMoeBatchAct + (long)j * expFfnDim;
+                        if (_isGptOss)
+                            QuantKernels.SwiGLUOai(g, u, act, expFfnDim);
+                        else
+                            QuantKernels.SwiGLU(g, u, act, expFfnDim);
+                        QuantKernels.ComputeBlockSums32(act, _cpuMoeBatchActSums + (long)j * expFfnChunks, expFfnDim);
+                    }
+
+                    QuantKernels.MatMulBatch(hostLayer.FfnDownExpsType, hostLayer.FfnDownExpsWeight + e * downSlice, _cpuMoeBatchAct, _cpuMoeBatchOut, expFfnDim, _dim, groupCount, _cpuMoeBatchActSums);
+
+                    for (int j = 0; j < groupCount; j++)
+                    {
+                        int slot = sortedSlots[gStart + j];
+                        int tok = slot / topK;
+                        float w = batchWeights[slot] * resScale;
+                        float* eOut = _cpuMoeBatchOut + (long)j * _dim;
+                        if (hostLayer.FfnDownExpsBias != null) AddBiasHost(eOut, hostLayer.FfnDownExpsBias + (long)e * _dim, _dim);
+                        QuantKernels.VecAddWeighted(eOut, hOutBatch + (long)tok * _dim, w, _dim);
+                    }
+
+                    anyCpuMiss = true;
+                }
+
+                gStart = gEnd;
+            }
+
+            if (anyCpuMiss)
+            {
+                nuint batchBytes = (nuint)((long)batchSize * _dim * sizeof(float));
+                CuDriver.Check(CuDriver.MemcpyHtoDAsync(_dFfnOutBatch, _hMoeOutBatch, batchBytes, IntPtr.Zero), "MemcpyHtoDAsync(slabMissOutBatch)");
+                LaunchVecAddBatch(_dXBatch, _dFfnOutBatch, batchSize * _dim);
             }
         }
         else

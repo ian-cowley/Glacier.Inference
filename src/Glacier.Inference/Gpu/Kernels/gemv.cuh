@@ -728,7 +728,38 @@ __global__ void gemv_iq4_xs(
     }
 }
 
-__global__ void gemv_mxfp4(
+__device__ __forceinline__ float decode_mxfp4_alu(uint32_t nib) {
+    // Pure-ALU exact IEEE-754 E2M1 decode: eliminates 16-way __constant__ LUT serialization!
+    // Values: { 0, 0.5, 1, 1.5, 2, 3, 4, 6, -0, -0.5, -1, -1.5, -2, -3, -4, -6 }
+    uint32_t s = (nib & 8u) << 28;
+    uint32_t m = nib & 7u;
+    uint32_t bits = (m == 0u) ? 0u : ((m == 1u) ? 0x3F000000u : (0x3F000000u + (m << 22)));
+    return __uint_as_float(s | bits);
+}
+
+__device__ __forceinline__ float decode_e8m0_scale(uint8_t e) {
+    uint32_t eu = (uint32_t)e;
+    return __uint_as_float((eu == 0u) ? 0x00400000u : (eu << 23));
+}
+
+__device__ __forceinline__ float mxfp4_block_dot_16lane(
+    const uint8_t* __restrict__ bo,
+    int l,
+    float xlo,
+    float xhi
+) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+    float d = decode_e8m0_scale(__ldg(&bo[0]));
+    uint8_t q = __ldg(&bo[1 + l]);
+#else
+    float d = decode_e8m0_scale(bo[0]);
+    uint8_t q = bo[1 + l];
+#endif
+    float bsum = fmaf(decode_mxfp4_alu(q & 0xFu), xlo, decode_mxfp4_alu(q >> 4) * xhi);
+    return d * bsum;
+}
+
+__global__ void __launch_bounds__(128) gemv_mxfp4(
     float* __restrict__ y,
     const float* __restrict__ x,
     const uint8_t* __restrict__ W,
@@ -737,7 +768,6 @@ __global__ void gemv_mxfp4(
     const float* __restrict__ bias,
     float* __restrict__ residual
 ) {
-    static constexpr float kvalues_mxfp4[16] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f, -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f };
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / WARP_SIZE;
     int lane_id = threadIdx.x % WARP_SIZE;
     if (warp_id >= m_rows) return;
@@ -746,27 +776,19 @@ __global__ void gemv_mxfp4(
     const uint8_t* row_w = W + (size_t)warp_id * nb * 17;
     float row_sum = 0.0f;
 
-    int blk_lane = lane_id & 3; // 0..3 (4 lanes per 32-weight block -> 4 bytes = 8 weights each)
-    for (int blk = lane_id >> 2; blk < nb; blk += 8) {
-        const uint8_t* bo = row_w + (size_t)blk * 17;
-        uint32_t e = bo[0];
-        uint32_t fbits = (e == 0u) ? 0x00400000u : (e << 23);
-        float d = __uint_as_float(fbits);
-        const uint8_t* qs = bo + 1 + blk_lane * 4;
-        const float* xb = x + blk * 32 + blk_lane * 4;
+    int half_warp = lane_id >> 4; // 0 or 1 (2 blocks per warp iter)
+    int l = lane_id & 15;         // 0..15 (16 contiguous bytes per half-warp)
+    #pragma unroll 4
+    for (int blk = half_warp; blk < nb; blk += 2) {
+        const float* xb = x + (size_t)blk * 32 + l;
 #if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
-        float4 xlo = __ldg((const float4*)xb);
-        float4 xhi = __ldg((const float4*)(xb + 16));
+        float xlo = __ldg(xb);
+        float xhi = __ldg(xb + 16);
 #else
-        float4 xlo = *((const float4*)xb);
-        float4 xhi = *((const float4*)(xb + 16));
+        float xlo = xb[0];
+        float xhi = xb[16];
 #endif
-        uint8_t q0 = qs[0], q1 = qs[1], q2 = qs[2], q3 = qs[3];
-        float bsum = kvalues_mxfp4[q0 & 0xF] * xlo.x + kvalues_mxfp4[q0 >> 4] * xhi.x
-                   + kvalues_mxfp4[q1 & 0xF] * xlo.y + kvalues_mxfp4[q1 >> 4] * xhi.y
-                   + kvalues_mxfp4[q2 & 0xF] * xlo.z + kvalues_mxfp4[q2 >> 4] * xhi.z
-                   + kvalues_mxfp4[q3 & 0xF] * xlo.w + kvalues_mxfp4[q3 >> 4] * xhi.w;
-        row_sum = fmaf(d, bsum, row_sum);
+        row_sum += mxfp4_block_dot_16lane(row_w + (size_t)blk * 17, l, xlo, xhi);
     }
 
     row_sum = warp_reduce_sum(row_sum);
@@ -779,9 +801,9 @@ __global__ void gemv_mxfp4(
 
 // =========================================================================
 // Fused MXFP4 Gate+Up+SwiGLU_OAI GEMV (OpenAI gpt-oss MoE expert FFN)
-// Reads x once and computes swiglu_oai(W_gate * x + b_gate, W_up * x + b_up)
+// 16-lane coalesced loads + pure-ALU E2M1 decode
 // =========================================================================
-__global__ void gemv_mxfp4_swiglu_oai(
+__global__ void __launch_bounds__(128) gemv_mxfp4_swiglu_oai(
     float* __restrict__ dst,
     const float* __restrict__ x,
     const uint8_t* __restrict__ W_gate,
@@ -793,7 +815,6 @@ __global__ void gemv_mxfp4_swiglu_oai(
     float alpha,
     float limit
 ) {
-    static constexpr float kvalues_mxfp4[16] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f, -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f };
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / WARP_SIZE;
     int lane_id = threadIdx.x % WARP_SIZE;
     if (warp_id >= m_rows) return;
@@ -805,37 +826,21 @@ __global__ void gemv_mxfp4_swiglu_oai(
     float sum_g = 0.0f;
     float sum_u = 0.0f;
 
-    int blk_lane = lane_id & 3;
-    for (int blk = lane_id >> 2; blk < nb; blk += 8) {
-        const float* xb = x + blk * 32 + blk_lane * 4;
+    int half_warp = lane_id >> 4;
+    int l = lane_id & 15;
+    #pragma unroll 4
+    for (int blk = half_warp; blk < nb; blk += 2) {
+        const float* xb = x + (size_t)blk * 32 + l;
 #if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
-        float4 xlo = __ldg((const float4*)xb);
-        float4 xhi = __ldg((const float4*)(xb + 16));
+        float xlo = __ldg(xb);
+        float xhi = __ldg(xb + 16);
 #else
-        float4 xlo = *((const float4*)xb);
-        float4 xhi = *((const float4*)(xb + 16));
+        float xlo = xb[0];
+        float xhi = xb[16];
 #endif
-        const uint8_t* bg = row_g + (size_t)blk * 17;
-        uint32_t eg = bg[0];
-        float dg = __uint_as_float((eg == 0u) ? 0x00400000u : (eg << 23));
-        const uint8_t* qg = bg + 1 + blk_lane * 4;
-        uint8_t g0 = qg[0], g1 = qg[1], g2 = qg[2], g3 = qg[3];
-        float bsg = kvalues_mxfp4[g0 & 0xF] * xlo.x + kvalues_mxfp4[g0 >> 4] * xhi.x
-                  + kvalues_mxfp4[g1 & 0xF] * xlo.y + kvalues_mxfp4[g1 >> 4] * xhi.y
-                  + kvalues_mxfp4[g2 & 0xF] * xlo.z + kvalues_mxfp4[g2 >> 4] * xhi.z
-                  + kvalues_mxfp4[g3 & 0xF] * xlo.w + kvalues_mxfp4[g3 >> 4] * xhi.w;
-        sum_g = fmaf(dg, bsg, sum_g);
-
-        const uint8_t* bu = row_u + (size_t)blk * 17;
-        uint32_t eu = bu[0];
-        float du = __uint_as_float((eu == 0u) ? 0x00400000u : (eu << 23));
-        const uint8_t* qu = bu + 1 + blk_lane * 4;
-        uint8_t u0 = qu[0], u1 = qu[1], u2 = qu[2], u3 = qu[3];
-        float bsu = kvalues_mxfp4[u0 & 0xF] * xlo.x + kvalues_mxfp4[u0 >> 4] * xhi.x
-                  + kvalues_mxfp4[u1 & 0xF] * xlo.y + kvalues_mxfp4[u1 >> 4] * xhi.y
-                  + kvalues_mxfp4[u2 & 0xF] * xlo.z + kvalues_mxfp4[u2 >> 4] * xhi.z
-                  + kvalues_mxfp4[u3 & 0xF] * xlo.w + kvalues_mxfp4[u3 >> 4] * xhi.w;
-        sum_u = fmaf(du, bsu, sum_u);
+        size_t boff = (size_t)blk * 17;
+        sum_g += mxfp4_block_dot_16lane(row_g + boff, l, xlo, xhi);
+        sum_u += mxfp4_block_dot_16lane(row_u + boff, l, xlo, xhi);
     }
 
     sum_g = warp_reduce_sum(sum_g);
@@ -854,7 +859,7 @@ __global__ void gemv_mxfp4_swiglu_oai(
 // Fused MXFP4 Down-Projection + Weighted Residual Accumulate
 // residual[row] += weight * (W[row] * x + bias[row])
 // =========================================================================
-__global__ void gemv_mxfp4_weighted_add(
+__global__ void __launch_bounds__(128) gemv_mxfp4_weighted_add(
     float* __restrict__ residual,
     const float* __restrict__ x,
     const uint8_t* __restrict__ W,
@@ -863,7 +868,6 @@ __global__ void gemv_mxfp4_weighted_add(
     int m_rows,
     float weight
 ) {
-    static constexpr float kvalues_mxfp4[16] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f, -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f };
     int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / WARP_SIZE;
     int lane_id = threadIdx.x % WARP_SIZE;
     if (warp_id >= m_rows) return;
@@ -872,32 +876,190 @@ __global__ void gemv_mxfp4_weighted_add(
     const uint8_t* row_w = W + (size_t)warp_id * nb * 17;
     float row_sum = 0.0f;
 
-    int blk_lane = lane_id & 3;
-    for (int blk = lane_id >> 2; blk < nb; blk += 8) {
-        const uint8_t* bo = row_w + (size_t)blk * 17;
-        uint32_t e = bo[0];
-        float d = __uint_as_float((e == 0u) ? 0x00400000u : (e << 23));
-        const uint8_t* qs = bo + 1 + blk_lane * 4;
-        const float* xb = x + blk * 32 + blk_lane * 4;
+    int half_warp = lane_id >> 4;
+    int l = lane_id & 15;
+    #pragma unroll 4
+    for (int blk = half_warp; blk < nb; blk += 2) {
+        const float* xb = x + (size_t)blk * 32 + l;
 #if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
-        float4 xlo = __ldg((const float4*)xb);
-        float4 xhi = __ldg((const float4*)(xb + 16));
+        float xlo = __ldg(xb);
+        float xhi = __ldg(xb + 16);
 #else
-        float4 xlo = *((const float4*)xb);
-        float4 xhi = *((const float4*)(xb + 16));
+        float xlo = xb[0];
+        float xhi = xb[16];
 #endif
-        uint8_t q0 = qs[0], q1 = qs[1], q2 = qs[2], q3 = qs[3];
-        float bsum = kvalues_mxfp4[q0 & 0xF] * xlo.x + kvalues_mxfp4[q0 >> 4] * xhi.x
-                   + kvalues_mxfp4[q1 & 0xF] * xlo.y + kvalues_mxfp4[q1 >> 4] * xhi.y
-                   + kvalues_mxfp4[q2 & 0xF] * xlo.z + kvalues_mxfp4[q2 >> 4] * xhi.z
-                   + kvalues_mxfp4[q3 & 0xF] * xlo.w + kvalues_mxfp4[q3 >> 4] * xhi.w;
-        row_sum = fmaf(d, bsum, row_sum);
+        row_sum += mxfp4_block_dot_16lane(row_w + (size_t)blk * 17, l, xlo, xhi);
     }
 
     row_sum = warp_reduce_sum(row_sum);
     if (lane_id == 0) {
         if (bias != nullptr) row_sum += bias[warp_id];
         residual[warp_id] += weight * row_sum;
+    }
+}
+
+// =========================================================================
+// Zero-Sync Multi-Expert MXFP4 Gate+Up+SwiGLU_OAI (grid.y = topK, 2 rows/warp)
+// Reads expert IDs directly from device memory (d_selected_indices[blockIdx.y])
+// =========================================================================
+__global__ void __launch_bounds__(128) gemv_mxfp4_moe_gate_up_swiglu_oai(
+    float* __restrict__ dst_acts,
+    const float* __restrict__ x,
+    const uint8_t* __restrict__ W_gate_exps,
+    const uint8_t* __restrict__ W_up_exps,
+    const float* __restrict__ bias_gate_exps,
+    const float* __restrict__ bias_up_exps,
+    const int* __restrict__ d_selected_indices,
+    size_t gate_slice_bytes,
+    size_t up_slice_bytes,
+    int k_cols,
+    int m_rows,
+    float alpha,
+    float limit
+) {
+    int k_slot = (int)blockIdx.y;
+    int row0 = ((int)(blockIdx.x * blockDim.x + threadIdx.x) / WARP_SIZE) * 2;
+    int lane_id = (int)threadIdx.x % WARP_SIZE;
+    if (row0 >= m_rows) return;
+    int row1 = row0 + 1;
+    bool has_row1 = (row1 < m_rows);
+
+    int e = d_selected_indices[k_slot];
+    int nb = k_cols >> 5;
+    size_t row_bytes = (size_t)nb * 17;
+
+    const uint8_t* base_g = W_gate_exps + (size_t)e * gate_slice_bytes;
+    const uint8_t* base_u = W_up_exps + (size_t)e * up_slice_bytes;
+    const uint8_t* rg0 = base_g + (size_t)row0 * row_bytes;
+    const uint8_t* ru0 = base_u + (size_t)row0 * row_bytes;
+    const uint8_t* rg1 = has_row1 ? (rg0 + row_bytes) : rg0;
+    const uint8_t* ru1 = has_row1 ? (ru0 + row_bytes) : ru0;
+
+    float sg0 = 0.0f, su0 = 0.0f;
+    float sg1 = 0.0f, su1 = 0.0f;
+
+    int half_warp = lane_id >> 4;
+    int l = lane_id & 15;
+
+    if (has_row1) {
+        #pragma unroll 4
+        for (int blk = half_warp; blk < nb; blk += 2) {
+            const float* xb = x + (size_t)blk * 32 + l;
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+            float xlo = __ldg(xb);
+            float xhi = __ldg(xb + 16);
+#else
+            float xlo = xb[0];
+            float xhi = xb[16];
+#endif
+            size_t boff = (size_t)blk * 17;
+            sg0 += mxfp4_block_dot_16lane(rg0 + boff, l, xlo, xhi);
+            su0 += mxfp4_block_dot_16lane(ru0 + boff, l, xlo, xhi);
+            sg1 += mxfp4_block_dot_16lane(rg1 + boff, l, xlo, xhi);
+            su1 += mxfp4_block_dot_16lane(ru1 + boff, l, xlo, xhi);
+        }
+    } else {
+        #pragma unroll 4
+        for (int blk = half_warp; blk < nb; blk += 2) {
+            const float* xb = x + (size_t)blk * 32 + l;
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+            float xlo = __ldg(xb);
+            float xhi = __ldg(xb + 16);
+#else
+            float xlo = xb[0];
+            float xhi = xb[16];
+#endif
+            size_t boff = (size_t)blk * 17;
+            sg0 += mxfp4_block_dot_16lane(rg0 + boff, l, xlo, xhi);
+            su0 += mxfp4_block_dot_16lane(ru0 + boff, l, xlo, xhi);
+        }
+    }
+
+    sg0 = warp_reduce_sum(sg0);
+    su0 = warp_reduce_sum(su0);
+    if (has_row1) {
+        sg1 = warp_reduce_sum(sg1);
+        su1 = warp_reduce_sum(su1);
+    }
+
+    if (lane_id == 0) {
+        float* dst = dst_acts + (size_t)k_slot * m_rows;
+        const float* bg = (bias_gate_exps != nullptr) ? (bias_gate_exps + (size_t)e * m_rows) : nullptr;
+        const float* bu = (bias_up_exps != nullptr) ? (bias_up_exps + (size_t)e * m_rows) : nullptr;
+
+        if (bg != nullptr) sg0 += bg[row0];
+        if (bu != nullptr) su0 += bu[row0];
+        float g0 = fminf(sg0, limit);
+        float u0 = fmaxf(-limit, fminf(su0, limit));
+        dst[row0] = (g0 / (1.0f + expf(-alpha * g0))) * (u0 + 1.0f);
+
+        if (has_row1) {
+            if (bg != nullptr) sg1 += bg[row1];
+            if (bu != nullptr) su1 += bu[row1];
+            float g1 = fminf(sg1, limit);
+            float u1 = fmaxf(-limit, fminf(su1, limit));
+            dst[row1] = (g1 / (1.0f + expf(-alpha * g1))) * (u1 + 1.0f);
+        }
+    }
+}
+
+// =========================================================================
+// Zero-Sync Multi-Expert MXFP4 Down-Projection + Weighted Residual Reduce
+// Single launch across all topK experts: zero atomics, zero intermediate write!
+// =========================================================================
+__global__ void __launch_bounds__(128) gemv_mxfp4_moe_down_reduce(
+    float* __restrict__ residual,
+    const float* __restrict__ acts,
+    const uint8_t* __restrict__ W_down_exps,
+    const float* __restrict__ bias_down_exps,
+    const int* __restrict__ d_selected_indices,
+    const float* __restrict__ d_selected_weights,
+    size_t down_slice_bytes,
+    int k_cols,
+    int m_rows,
+    int top_k
+) {
+    int row = (int)(blockIdx.x * blockDim.x + threadIdx.x) / WARP_SIZE;
+    int lane_id = (int)threadIdx.x % WARP_SIZE;
+    if (row >= m_rows) return;
+
+    int nb = k_cols >> 5;
+    size_t row_bytes = (size_t)nb * 17;
+    int half_warp = lane_id >> 4;
+    int l = lane_id & 15;
+
+    float total = 0.0f;
+    for (int k = 0; k < top_k; k++) {
+        int e = d_selected_indices[k];
+        float w = d_selected_weights[k];
+        const uint8_t* row_w = W_down_exps + (size_t)e * down_slice_bytes + (size_t)row * row_bytes;
+        const float* xk = acts + (size_t)k * k_cols;
+
+        float ksum = 0.0f;
+        #pragma unroll 4
+        for (int blk = half_warp; blk < nb; blk += 2) {
+            const float* xb = xk + (size_t)blk * 32 + l;
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+            float xlo = __ldg(xb);
+            float xhi = __ldg(xb + 16);
+#else
+            float xlo = xb[0];
+            float xhi = xb[16];
+#endif
+            ksum += mxfp4_block_dot_16lane(row_w + (size_t)blk * 17, l, xlo, xhi);
+        }
+
+        ksum = warp_reduce_sum(ksum);
+        if (lane_id == 0) {
+            if (bias_down_exps != nullptr) {
+                ksum += bias_down_exps[(size_t)e * m_rows + row];
+            }
+            total = fmaf(w, ksum, total);
+        }
+    }
+
+    if (lane_id == 0) {
+        residual[row] += total;
     }
 }
 

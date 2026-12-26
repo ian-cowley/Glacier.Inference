@@ -449,6 +449,313 @@ public sealed unsafe class CudaMoeAndGptOssParityTests
     }
 
     [Fact]
+    public void GptOss_ZeroSync_MultiExpertMxfp4_MatchesLegacyAndCpu()
+    {
+        if (!GpuContext.IsSupported)
+        {
+            _output.WriteLine("Skipping Track A zero-sync MXFP4 parity test: no NVIDIA CUDA GPU available.");
+            return;
+        }
+
+        string path = Path.Combine(Path.GetTempPath(), $"glacier_cuda_zerosync_gptoss_{Guid.NewGuid():N}.gguf");
+        string? prevMoeOverride = Environment.GetEnvironmentVariable("GLACIER_CUDA_GPU_MOE_LAYERS");
+        string? prevZeroSync = Environment.GetEnvironmentVariable("GLACIER_NO_CUDA_ZEROSYNC_MOE");
+        string? prevNoQ8Gemv = Environment.GetEnvironmentVariable("GLACIER_NO_CUDA_Q8_GEMV");
+        string? prevNoMmaQ8 = Environment.GetEnvironmentVariable("GLACIER_NO_CUDA_MMA_Q8");
+        try
+        {
+            const int dim = 256;
+            const int expFfn = 256;
+            const int vocab = 1024; // exercises gemv_q8_0_q8_2r (mRows >= 1024) + gemv_qkv_q8_0_q8!
+            const int layers = 4;
+            const int heads = 8;
+            const int headsKv = 2;
+            const int headDim = 64;
+            const int experts = 8;
+            const int topK = 4;
+
+            BuildSyntheticMoeGguf(
+                path,
+                arch: "gpt-oss",
+                dim: dim,
+                expFfn: expFfn,
+                vocab: vocab,
+                layers: layers,
+                heads: heads,
+                headsKv: headsKv,
+                headDim: headDim,
+                experts: experts,
+                topK: topK,
+                isGptOss: true,
+                yarnFactor: 8.0f,
+                slidingWindow: 4);
+
+            using var gguf = GgufFile.Open(path);
+            using var weights = new ModelWeights(gguf);
+
+            int[] prefillTokens = [3, 9, 15, 22, 4, 18];
+            int[] decodeTokens = [7, 12, 25, 1, 19];
+
+            float[] cpuPrefill = new float[vocab];
+            float[][] cpuDecode = new float[decodeTokens.Length][];
+            using (var cpu = new Qwen2Model(weights, maxSeqLen: 64))
+            using (var kv = new KVCache(layers, headsKv, headDim, maxSeqLen: 64))
+            {
+                cpu.ForwardBatch(prefillTokens, 0, cpuPrefill, kv, computeLogits: true);
+                for (int i = 0; i < decodeTokens.Length; i++)
+                {
+                    cpuDecode[i] = new float[vocab];
+                    cpu.Forward(decodeTokens[i], prefillTokens.Length + i, kv, cpuDecode[i], computeLogits: true);
+                }
+            }
+
+            float[][] RunGpuDecode(bool disableZeroSync, bool disableQ8Gemv)
+            {
+                Environment.SetEnvironmentVariable("GLACIER_CUDA_GPU_MOE_LAYERS", "4");
+                Environment.SetEnvironmentVariable("GLACIER_NO_CUDA_ZEROSYNC_MOE", disableZeroSync ? "1" : "0");
+                Environment.SetEnvironmentVariable("GLACIER_NO_CUDA_Q8_GEMV", disableQ8Gemv ? "1" : "0");
+                using var gpu = new GpuContext(0);
+                using var gpuModel = new Qwen2GpuModel(gpu, weights, maxSeqLen: 64, kvPrecision: KvCachePrecision.Fp16, allocateContiguousKvCache: false);
+                Assert.Equal(4, gpuModel.GpuMoeLayerCount);
+                Assert.False(gpuModel.UsesExpertSlabCache);
+
+                const int blockSize = 16;
+                const int totalBlocks = 8;
+                var (kBytes, vBytes) = Qwen2GpuModel.GetPagedPoolByteSizes(totalBlocks, layers, headsKv, headDim, headDim, blockSize, KvCachePrecision.Fp16);
+                IntPtr dKPool = gpu.AllocateDevice(kBytes);
+                IntPtr dVPool = gpu.AllocateDevice(vBytes);
+                IntPtr dBlockTable = gpu.AllocateDevice((nuint)(4 * sizeof(int)));
+                try
+                {
+                    int[] blockTable = [0, 1, 2, 3];
+                    fixed (int* pBt = blockTable)
+                        gpu.CopyToDevice(dBlockTable, (IntPtr)pBt, (nuint)(blockTable.Length * sizeof(int)));
+
+                    float[] pre = new float[vocab];
+                    gpuModel.ForwardPagedBatch(prefillTokens, 0, dKPool, dVPool, dBlockTable, blockSize, KvCachePrecision.Fp16, pre, computeLogits: true);
+                    AssertParity($"gpt-oss ZeroSync={!disableZeroSync} Q8={!disableQ8Gemv} Prefill", cpuPrefill, pre, minCos: 0.995f);
+
+                    var outs = new float[decodeTokens.Length][];
+                    for (int i = 0; i < decodeTokens.Length; i++)
+                    {
+                        outs[i] = new float[vocab];
+                        gpuModel.ForwardPagedToken(decodeTokens[i], prefillTokens.Length + i, dKPool, dVPool, dBlockTable, blockSize, KvCachePrecision.Fp16, outs[i], computeLogits: true);
+                    }
+                    return outs;
+                }
+                finally
+                {
+                    gpu.FreeDevice(dKPool);
+                    gpu.FreeDevice(dVPool);
+                    gpu.FreeDevice(dBlockTable);
+                }
+            }
+
+            // 1. Default fast path (Q8_1 QKV + Q8_0 2r + ZeroSync Multi-Expert MXFP4) vs Legacy single-expert GPU path on Paged Q8_0 KV
+            float[][] zeroSyncDecode = RunGpuDecode(disableZeroSync: false, disableQ8Gemv: false);
+            float[][] legacyDecode = RunGpuDecode(disableZeroSync: true, disableQ8Gemv: false);
+
+            for (int i = 0; i < decodeTokens.Length; i++)
+            {
+                AssertParity($"gpt-oss ZeroSync vs LegacyGPU Decode[{i}]", legacyDecode[i], zeroSyncDecode[i], minCos: 0.99999f);
+
+                float maxAbs = 0f;
+                for (int v = 0; v < vocab; v++)
+                {
+                    float diff = MathF.Abs(legacyDecode[i][v] - zeroSyncDecode[i][v]);
+                    if (diff > maxAbs) maxAbs = diff;
+                }
+                _output.WriteLine($"Decode[{i}] ZeroSync vs LegacyGPU maxAbs={maxAbs:E3}");
+                Assert.True(maxAbs < 1e-4f, $"ZeroSync vs LegacyGPU drift too large at step {i}: maxAbs={maxAbs}");
+            }
+
+            // 2. Exact FP32-KV ZeroSync vs CPU FP32 reference (Prefill + Decode[0..1]; all 5 steps proven cos=1.000000 vs LegacyGPU above)
+            Environment.SetEnvironmentVariable("GLACIER_CUDA_GPU_MOE_LAYERS", "4");
+            Environment.SetEnvironmentVariable("GLACIER_NO_CUDA_ZEROSYNC_MOE", "0");
+            Environment.SetEnvironmentVariable("GLACIER_NO_CUDA_Q8_GEMV", "1");
+            Environment.SetEnvironmentVariable("GLACIER_NO_CUDA_MMA_Q8", "1");
+            using (var gpuFp32 = new GpuContext(0))
+            using (var gpuModelFp32 = new Qwen2GpuModel(gpuFp32, weights, maxSeqLen: 64, kvPrecision: KvCachePrecision.Fp32))
+            {
+                float[] preFp32 = new float[vocab];
+                gpuModelFp32.ForwardBatch(prefillTokens, 0, preFp32, computeLogits: true);
+                AssertParity("gpt-oss ZeroSync(FP32-KV) vs CPU Prefill", cpuPrefill, preFp32, minCos: 0.995f);
+                for (int i = 0; i < 2; i++)
+                {
+                    float[] decFp32 = new float[vocab];
+                    gpuModelFp32.Forward(decodeTokens[i], prefillTokens.Length + i, null, decFp32, computeLogits: true);
+                    AssertParity($"gpt-oss ZeroSync(FP32-KV) vs CPU Decode[{i}]", cpuDecode[i], decFp32, minCos: 0.995f);
+                }
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("GLACIER_CUDA_GPU_MOE_LAYERS", prevMoeOverride);
+            Environment.SetEnvironmentVariable("GLACIER_NO_CUDA_ZEROSYNC_MOE", prevZeroSync);
+            Environment.SetEnvironmentVariable("GLACIER_NO_CUDA_Q8_GEMV", prevNoQ8Gemv);
+            Environment.SetEnvironmentVariable("GLACIER_NO_CUDA_MMA_Q8", prevNoMmaQ8);
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void CudaExpertSlabCache_HitMissEviction_MatchesCpuReference()
+    {
+        if (!GpuContext.IsSupported)
+        {
+            _output.WriteLine("Skipping Track B-CUDA ExpertSlabCache test: no NVIDIA CUDA GPU available.");
+            return;
+        }
+
+        string? prevMoeOverride = Environment.GetEnvironmentVariable("GLACIER_CUDA_GPU_MOE_LAYERS");
+        string? prevSlabCount = Environment.GetEnvironmentVariable("GLACIER_CUDA_EXPERT_SLAB_COUNT");
+        string? prevSlabDisable = Environment.GetEnvironmentVariable("GLACIER_CUDA_EXPERT_SLAB_CACHE");
+        foreach (string mode in new[] { "qwen3moe_q8", "qwen3moe_q4k", "gptoss_mxfp4" })
+        {
+            bool isGptOss = mode == "gptoss_mxfp4";
+            bool useQ4KExperts = mode == "qwen3moe_q4k";
+            string path = Path.Combine(Path.GetTempPath(), $"glacier_cuda_slab_{mode}_{Guid.NewGuid():N}.gguf");
+            try
+            {
+                const int dim = 256;
+                const int expFfn = 256;
+                const int vocab = 64;
+                const int layers = 4;
+                const int heads = 4;
+                const int headsKv = 2;
+                const int headDim = 64;
+                const int experts = 8;
+                const int topK = 2;
+
+                BuildSyntheticMoeGguf(
+                    path,
+                    arch: isGptOss ? "gpt-oss" : "qwen3moe",
+                    dim: dim,
+                    expFfn: expFfn,
+                    vocab: vocab,
+                    layers: layers,
+                    heads: heads,
+                    headsKv: headsKv,
+                    headDim: headDim,
+                    experts: experts,
+                    topK: topK,
+                    isGptOss: isGptOss,
+                    yarnFactor: isGptOss ? 8.0f : 0f,
+                    slidingWindow: isGptOss ? 4 : 0,
+                    useQ4KExperts: useQ4KExperts);
+
+                using var gguf = GgufFile.Open(path);
+                using var weights = new ModelWeights(gguf);
+
+                // 8 prefill tokens + 12 decode tokens (repeats + new tokens) across 32 total experts in 6 slabs
+                // forces free-slab warmup, cache hits, cold misses, warm promotions, and LFU+LRU evictions!
+                int[] prefillTokens = [1, 7, 13, 21, 5, 19, 1, 7];
+                int[] decodeTokens = [11, 2, 17, 11, 2, 17, 31, 45, 31, 45, 11, 31];
+
+                // Reference 1: Full-GPU (4/4 GPU) on exact same Paged Q8_0 KV (tests pure SlabCache hit/miss/eviction parity!)
+                float[] fullGpuPrefill = new float[vocab];
+                float[][] fullGpuDecode = new float[decodeTokens.Length][];
+                Environment.SetEnvironmentVariable("GLACIER_CUDA_GPU_MOE_LAYERS", "4");
+                Environment.SetEnvironmentVariable("GLACIER_CUDA_EXPERT_SLAB_COUNT", null);
+                using (var gpuRef = new GpuContext(0))
+                using (var refModel = new Qwen2GpuModel(gpuRef, weights, maxSeqLen: 64, kvPrecision: KvCachePrecision.Q8_0, allocateContiguousKvCache: false))
+                {
+                    Assert.Equal(4, refModel.GpuMoeLayerCount);
+                    Assert.False(refModel.UsesExpertSlabCache);
+                    const int blockSize = 16;
+                    const int totalBlocks = 8;
+                    var (kBytes, vBytes) = Qwen2GpuModel.GetPagedPoolByteSizes(totalBlocks, layers, headsKv, headDim, headDim, blockSize, KvCachePrecision.Q8_0);
+                    IntPtr dKPool = gpuRef.AllocateDevice(kBytes);
+                    IntPtr dVPool = gpuRef.AllocateDevice(vBytes);
+                    IntPtr dBlockTable = gpuRef.AllocateDevice((nuint)(4 * sizeof(int)));
+                    try
+                    {
+                        int[] blockTable = [0, 1, 2, 3];
+                        fixed (int* pBt = blockTable)
+                            gpuRef.CopyToDevice(dBlockTable, (IntPtr)pBt, (nuint)(blockTable.Length * sizeof(int)));
+                        refModel.ForwardPagedBatch(prefillTokens, 0, dKPool, dVPool, dBlockTable, blockSize, KvCachePrecision.Q8_0, fullGpuPrefill, computeLogits: true);
+                        for (int i = 0; i < decodeTokens.Length; i++)
+                        {
+                            fullGpuDecode[i] = new float[vocab];
+                            refModel.ForwardPagedToken(decodeTokens[i], prefillTokens.Length + i, dKPool, dVPool, dBlockTable, blockSize, KvCachePrecision.Q8_0, fullGpuDecode[i], computeLogits: true);
+                        }
+                    }
+                    finally
+                    {
+                        gpuRef.FreeDevice(dKPool);
+                        gpuRef.FreeDevice(dVPool);
+                        gpuRef.FreeDevice(dBlockTable);
+                    }
+                }
+
+                // Reference 2: CPU FP32 reference
+                float[] cpuPrefill = new float[vocab];
+                using (var cpu = new Qwen2Model(weights, maxSeqLen: 64))
+                using (var kv = new KVCache(layers, headsKv, headDim, maxSeqLen: 64))
+                {
+                    cpu.ForwardBatch(prefillTokens, 0, cpuPrefill, kv, computeLogits: true);
+                }
+
+                // Target: CudaExpertSlabCache with 6 slabs over 32 experts (Paged Q8_0 KV)
+                Environment.SetEnvironmentVariable("GLACIER_CUDA_GPU_MOE_LAYERS", null);
+                Environment.SetEnvironmentVariable("GLACIER_CUDA_EXPERT_SLAB_CACHE", null);
+                Environment.SetEnvironmentVariable("GLACIER_CUDA_EXPERT_SLAB_COUNT", "6");
+
+                using var gpu = new GpuContext(0);
+                using var gpuModel = new Qwen2GpuModel(gpu, weights, maxSeqLen: 64, kvPrecision: KvCachePrecision.Q8_0, allocateContiguousKvCache: false);
+                Assert.True(gpuModel.UsesExpertSlabCache);
+                Assert.Equal(6, gpuModel.ExpertSlabCacheTotalSlabs);
+
+                const int slabBlockSize = 16;
+                const int slabTotalBlocks = 8;
+                var (skBytes, svBytes) = Qwen2GpuModel.GetPagedPoolByteSizes(slabTotalBlocks, layers, headsKv, headDim, headDim, slabBlockSize, KvCachePrecision.Q8_0);
+                IntPtr dSKPool = gpu.AllocateDevice(skBytes);
+                IntPtr dSVPool = gpu.AllocateDevice(svBytes);
+                IntPtr dSBlockTable = gpu.AllocateDevice((nuint)(4 * sizeof(int)));
+                try
+                {
+                    int[] blockTable = [0, 1, 2, 3];
+                    fixed (int* pBt = blockTable)
+                        gpu.CopyToDevice(dSBlockTable, (IntPtr)pBt, (nuint)(blockTable.Length * sizeof(int)));
+
+                    float[] pre = new float[vocab];
+                    gpuModel.ForwardPagedBatch(prefillTokens, 0, dSKPool, dSVPool, dSBlockTable, slabBlockSize, KvCachePrecision.Q8_0, pre, computeLogits: true);
+                    AssertParity($"ExpertSlabCache({mode}) vs CPU Prefill", cpuPrefill, pre, minCos: 0.995f);
+                    AssertParity($"ExpertSlabCache({mode}) vs FullGPU Prefill", fullGpuPrefill, pre, minCos: 0.9995f);
+
+                    for (int i = 0; i < decodeTokens.Length; i++)
+                    {
+                        float[] dec = new float[vocab];
+                        gpuModel.ForwardPagedToken(decodeTokens[i], prefillTokens.Length + i, dSKPool, dSVPool, dSBlockTable, slabBlockSize, KvCachePrecision.Q8_0, dec, computeLogits: true);
+                        AssertParity($"ExpertSlabCache({mode}) vs FullGPU Decode[{i}]", fullGpuDecode[i], dec, minCos: 0.9995f);
+                    }
+
+                    var stats = gpuModel.GetExpertSlabCacheStats();
+                    _output.WriteLine($"ExpertSlabCache({mode}): hits={stats.Hits}/{stats.TotalAccesses} ({stats.HitRatePercent:F1}%), slabs={stats.UsedSlabs}/{stats.TotalSlabs}, promotions={stats.Promotions}, evictions={stats.Evictions}");
+                    Assert.Equal(6, stats.UsedSlabs);
+                    Assert.True(stats.Hits > 0, "Expected cache hits during repeated token decode.");
+                    Assert.True(stats.Misses > 0, "Expected cache misses with 6 slabs over 32 experts.");
+                    Assert.True(stats.Promotions >= 6, "Expected initial slab pool warmup promotions.");
+                    Assert.True(stats.Evictions > 0, "Expected LFU+LRU evictions under repeated warm misses.");
+                }
+                finally
+                {
+                    gpu.FreeDevice(dSKPool);
+                    gpu.FreeDevice(dSVPool);
+                    gpu.FreeDevice(dSBlockTable);
+                }
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("GLACIER_CUDA_GPU_MOE_LAYERS", prevMoeOverride);
+                Environment.SetEnvironmentVariable("GLACIER_CUDA_EXPERT_SLAB_COUNT", prevSlabCount);
+                Environment.SetEnvironmentVariable("GLACIER_CUDA_EXPERT_SLAB_CACHE", prevSlabDisable);
+                if (File.Exists(path)) File.Delete(path);
+            }
+        }
+    }
+
+    [Fact]
     public void HarmonyTemplate_And_ReasoningExtraction_WorkEndToEnd()
     {
         var vocab = new[]
@@ -628,7 +935,8 @@ public sealed unsafe class CudaMoeAndGptOssParityTests
         int topK,
         bool isGptOss,
         float yarnFactor,
-        int slidingWindow)
+        int slidingWindow,
+        bool useQ4KExperts = false)
     {
         var rng = new Random(isGptOss ? 20261226 : 133742);
         var tensors = new List<TensorSpec>();
@@ -688,6 +996,30 @@ public sealed unsafe class CudaMoeAndGptOssParityTests
             tensors.Add(new TensorSpec { Name = name, Dims = dims, Type = GgufType.MXFP4, Data = bytes });
         }
 
+        void AddQ4_K(string name, ulong[] dims, int kCols, int rows)
+        {
+            int blocksPerRow = kCols / 256;
+            int rowBytes = blocksPerRow * sizeof(BlockQ4_K);
+            byte[] bytes = new byte[(long)rows * rowBytes];
+            fixed (byte* p = bytes)
+            {
+                for (int r = 0; r < rows; r++)
+                {
+                    BlockQ4_K* rowPtr = (BlockQ4_K*)(p + (long)r * rowBytes);
+                    for (int b = 0; b < blocksPerRow; b++)
+                    {
+                        rowPtr[b].Delta = (Half)0.008f;
+                        rowPtr[b].DeltaMin = (Half)0.004f;
+                        for (int s = 0; s < 12; s++)
+                            rowPtr[b].Scales[s] = (byte)rng.Next(1, 16);
+                        for (int j = 0; j < 128; j++)
+                            rowPtr[b].Qs[j] = (byte)((rng.Next(0, 16) & 0xF) | ((rng.Next(0, 16) & 0xF) << 4));
+                    }
+                }
+            }
+            tensors.Add(new TensorSpec { Name = name, Dims = dims, Type = GgufType.Q4_K, Data = bytes });
+        }
+
         void AddRouterF32(string name, int inDim, int numExperts)
         {
             byte[] bytes = new byte[(long)inDim * numExperts * sizeof(float)];
@@ -739,9 +1071,22 @@ public sealed unsafe class CudaMoeAndGptOssParityTests
                 AddF32($"blk.{l}.attn_k_norm.weight", [(ulong)headDim], scale: 0.1f, offset: 1.0f);
                 AddF32($"blk.{l}.ffn_norm.weight", [(ulong)dim], scale: 0.1f, offset: 1.0f);
                 AddRouterF32($"blk.{l}.ffn_gate_inp.weight", dim, experts);
-                AddQ8_0($"blk.{l}.ffn_gate_exps.weight", [(ulong)dim, (ulong)expFfn, (ulong)experts], dim, expFfn * experts, scale: 0.12f);
-                AddQ8_0($"blk.{l}.ffn_up_exps.weight", [(ulong)dim, (ulong)expFfn, (ulong)experts], dim, expFfn * experts, scale: 0.12f);
-                AddQ8_0($"blk.{l}.ffn_down_exps.weight", [(ulong)expFfn, (ulong)dim, (ulong)experts], expFfn, dim * experts, scale: 0.12f);
+                if (useQ4KExperts)
+                {
+                    AddQ4_K($"blk.{l}.ffn_gate_exps.weight", [(ulong)dim, (ulong)expFfn, (ulong)experts], dim, expFfn * experts);
+                    AddQ4_K($"blk.{l}.ffn_up_exps.weight", [(ulong)dim, (ulong)expFfn, (ulong)experts], dim, expFfn * experts);
+                    // Heterogeneous layer 0 down-projection (mirrors Qwen3-Coder-30B-A3B blk.0 larger down quant + blk.1..N Q4_K!)
+                    if (l == 0)
+                        AddQ8_0($"blk.{l}.ffn_down_exps.weight", [(ulong)expFfn, (ulong)dim, (ulong)experts], expFfn, dim * experts, scale: 0.12f);
+                    else
+                        AddQ4_K($"blk.{l}.ffn_down_exps.weight", [(ulong)expFfn, (ulong)dim, (ulong)experts], expFfn, dim * experts);
+                }
+                else
+                {
+                    AddQ8_0($"blk.{l}.ffn_gate_exps.weight", [(ulong)dim, (ulong)expFfn, (ulong)experts], dim, expFfn * experts, scale: 0.12f);
+                    AddQ8_0($"blk.{l}.ffn_up_exps.weight", [(ulong)dim, (ulong)expFfn, (ulong)experts], dim, expFfn * experts, scale: 0.12f);
+                    AddQ8_0($"blk.{l}.ffn_down_exps.weight", [(ulong)expFfn, (ulong)dim, (ulong)experts], expFfn, dim * experts, scale: 0.12f);
+                }
             }
         }
 
