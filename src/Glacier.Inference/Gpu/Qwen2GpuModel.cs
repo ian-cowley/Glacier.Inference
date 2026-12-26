@@ -221,6 +221,7 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     private readonly bool _allocateContiguousKvCache;
     private readonly nuint _kvBytesPerLayer;
 
+    public bool HasContiguousKvCache => _allocateContiguousKvCache;
     public long KvCacheBytesPerLayer => (long)_kvBytesPerLayer;
     public long TotalKvCacheBytes => (long)_kvBytesPerLayer * 2L * LayerCount;
 

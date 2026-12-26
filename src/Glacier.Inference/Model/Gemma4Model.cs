@@ -249,6 +249,8 @@ public sealed unsafe class Gemma4KvCache : IDisposable
 /// </summary>
 public sealed unsafe class Gemma4Model : CpuModelBase
 {
+    public override bool SupportsClaspSelfSpeculation => false;
+
     private readonly Gemma4KvCache _gemmaKvCache;
     private readonly int _sharedFfnDim;
     private readonly int _expertFfnDim;

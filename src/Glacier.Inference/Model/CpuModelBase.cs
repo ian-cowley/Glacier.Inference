@@ -86,6 +86,7 @@ public abstract unsafe class CpuModelBase : ICpuModel, IHiddenStateSource
     public int StartLayer { get; }
     public int LayerCount { get; }
     public bool IsLastStage { get; }
+    public virtual bool SupportsClaspSelfSpeculation => true;
     public LoraAdapterWeights? LoraWeights { get; set; }
 
     public int MoeTailSkipMinRank
@@ -283,6 +284,126 @@ public abstract unsafe class CpuModelBase : ICpuModel, IHiddenStateSource
     public virtual void Forward(int token, int pos, KVCache kvCache, Span<float> logits, bool computeLogits = true)
     {
         ForwardStage(token, pos, default, default, logits, computeLogits, kvCache);
+    }
+
+    /// <summary>
+    /// CLaSp (arXiv:2505.24178) trajectory capture: executes a full-layer forward pass while recording
+    /// all <c>LayerCount + 1</c> residual states <c>[h_0, h_1, ..., h_L]</c> into <paramref name="flatTrajectoryOut"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public void ForwardCaptureLayerTrajectory(
+        int token,
+        int pos,
+        KVCache kvCache,
+        Span<float> flatTrajectoryOut,
+        Span<float> logits)
+    {
+        if (flatTrajectoryOut.Length < (LayerCount + 1) * _dim)
+            throw new ArgumentException($"Trajectory buffer too small ({flatTrajectoryOut.Length} < {(LayerCount + 1) * _dim}).", nameof(flatTrajectoryOut));
+
+        if (StartLayer == 0)
+        {
+            QuantKernels.ExtractEmbedding(_weights.EmbdType, _weights.EmbdWeight, token, _x, _dim);
+            if (_weights.EmbeddingScale is > 0f and not 1f) ScaleVector(_x, _weights.EmbeddingScale, _dim);
+        }
+
+        new ReadOnlySpan<float>(_x, _dim).CopyTo(flatTrajectoryOut.Slice(0, _dim));
+
+        int maxTopK = _weights.ExpertUsedCount > 0 ? _weights.ExpertUsedCount : 1;
+        int* selectedIndices = stackalloc int[maxTopK];
+        float* selectedWeights = stackalloc float[maxTopK];
+
+        for (int l = 0; l < LayerCount; l++)
+        {
+            int modelLayer = StartLayer + l;
+            var layer = _weights.Layers[modelLayer];
+
+            QuantKernels.RMSNorm(_x, layer.AttnNormWeight, _normX, _dim, _weights.RmsNormEps);
+            QuantKernels.ComputeBlockSums32(_normX, _normXSums, _dim);
+            ForwardAttention(l, modelLayer, pos, _x, kvCache);
+
+            QuantKernels.RMSNorm(_x, layer.FfnNormWeight, _normX, _dim, _weights.RmsNormEps);
+            QuantKernels.ComputeBlockSums32(_normX, _normXSums, _dim);
+            ForwardFfn(l, modelLayer, selectedIndices, selectedWeights);
+
+            new ReadOnlySpan<float>(_x, _dim).CopyTo(flatTrajectoryOut.Slice((l + 1) * _dim, _dim));
+        }
+
+        if (IsLastStage)
+        {
+            RecordHiddenStateForPosition(pos, _x);
+            if (logits.Length > 0)
+            {
+                if (_weights.OutNormWeight != null)
+                    QuantKernels.RMSNorm(_x, _weights.OutNormWeight, _normX, _dim, _weights.RmsNormEps);
+                else
+                    Buffer.MemoryCopy(_x, _normX, (ulong)(_dim * sizeof(float)), (ulong)(_dim * sizeof(float)));
+                QuantKernels.ComputeBlockSums32(_normX, _normXSums, _dim);
+
+                fixed (float* pLogits = logits)
+                {
+                    QuantKernels.MatVecMul(_weights.OutType, _weights.OutWeight, _normX, pLogits, _dim, _weights.VocabSize, _normXSums);
+                    if (_weights.LogitScale is > 0f and not 1f) ScaleVector(pLogits, 1.0f / _weights.LogitScale, _weights.VocabSize);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// CLaSp (arXiv:2505.24178) fast layer-skip draft forward pass: executes strictly the layers where
+    /// <paramref name="activeLayerMask"/>[l] is <c>true</c> and skips inactive layers with zero compute.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public void ForwardLayerSkip(
+        int token,
+        int pos,
+        KVCache kvCache,
+        ReadOnlySpan<bool> activeLayerMask,
+        Span<float> logits)
+    {
+        if (activeLayerMask.Length < LayerCount)
+            throw new ArgumentException($"Active layer mask length {activeLayerMask.Length} < LayerCount {LayerCount}.", nameof(activeLayerMask));
+
+        if (StartLayer == 0)
+        {
+            QuantKernels.ExtractEmbedding(_weights.EmbdType, _weights.EmbdWeight, token, _x, _dim);
+            if (_weights.EmbeddingScale is > 0f and not 1f) ScaleVector(_x, _weights.EmbeddingScale, _dim);
+        }
+
+        int maxTopK = _weights.ExpertUsedCount > 0 ? _weights.ExpertUsedCount : 1;
+        int* selectedIndices = stackalloc int[maxTopK];
+        float* selectedWeights = stackalloc float[maxTopK];
+
+        for (int l = 0; l < LayerCount; l++)
+        {
+            if (!activeLayerMask[l]) continue;
+
+            int modelLayer = StartLayer + l;
+            var layer = _weights.Layers[modelLayer];
+
+            QuantKernels.RMSNorm(_x, layer.AttnNormWeight, _normX, _dim, _weights.RmsNormEps);
+            QuantKernels.ComputeBlockSums32(_normX, _normXSums, _dim);
+            ForwardAttention(l, modelLayer, pos, _x, kvCache);
+
+            QuantKernels.RMSNorm(_x, layer.FfnNormWeight, _normX, _dim, _weights.RmsNormEps);
+            QuantKernels.ComputeBlockSums32(_normX, _normXSums, _dim);
+            ForwardFfn(l, modelLayer, selectedIndices, selectedWeights);
+        }
+
+        if (IsLastStage && logits.Length > 0)
+        {
+            if (_weights.OutNormWeight != null)
+                QuantKernels.RMSNorm(_x, _weights.OutNormWeight, _normX, _dim, _weights.RmsNormEps);
+            else
+                Buffer.MemoryCopy(_x, _normX, (ulong)(_dim * sizeof(float)), (ulong)(_dim * sizeof(float)));
+            QuantKernels.ComputeBlockSums32(_normX, _normXSums, _dim);
+
+            fixed (float* pLogits = logits)
+            {
+                QuantKernels.MatVecMul(_weights.OutType, _weights.OutWeight, _normX, pLogits, _dim, _weights.VocabSize, _normXSums);
+                if (_weights.LogitScale is > 0f and not 1f) ScaleVector(pLogits, 1.0f / _weights.LogitScale, _weights.VocabSize);
+            }
+        }
     }
 
     /// <summary>

@@ -32,6 +32,7 @@ public sealed unsafe partial class Qwen2GpuModel
     private IntPtr _dMoeRowWeights;    // [MaxBatchSize] float
     private CudaExpertSlabCache? _expertSlabCache;
     private int _firstMoeLocalLayer = -1;
+    private bool _fatePrefetchEnabled = true;
 
     // Pinned host staging & CPU-SIMD scratch buffers for Tiered MoE
     private IntPtr _hRouterLogits;
@@ -355,6 +356,7 @@ public sealed unsafe partial class Qwen2GpuModel
         }
 
         bool slabDisabled = string.Equals(Environment.GetEnvironmentVariable("GLACIER_CUDA_EXPERT_SLAB_CACHE"), "0", StringComparison.Ordinal);
+        _fatePrefetchEnabled = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_CUDA_FATE_PREFETCH"), "0", StringComparison.Ordinal);
         int explicitSlabCount = 0;
         string? envSlabCount = Environment.GetEnvironmentVariable("GLACIER_CUDA_EXPERT_SLAB_COUNT");
         if (!string.IsNullOrWhiteSpace(envSlabCount) && int.TryParse(envSlabCount, out int parsedSlabCount) && parsedSlabCount > 0)
@@ -1309,6 +1311,7 @@ public sealed unsafe partial class Qwen2GpuModel
             CuDriver.Check(CuDriver.StreamSynchronize(stream), "StreamSynchronize(slabRouterLogits)");
 
             QuantKernels.SoftmaxTopK((float*)_hRouterLogits, expertCount, topK, selectedIndices, selectedWeights, _weights.NormTopK);
+            _expertSlabCache.RecordActualExpertsForFateRecall(localLayer, selectedIndices, topK);
 
             _expertSlabCache.BeginLayerPinEpoch();
 
@@ -1501,6 +1504,36 @@ public sealed unsafe partial class Qwen2GpuModel
                 for (int m = 0; m < cpuMissCount; m++)
                 {
                     _expertSlabCache.TryScheduleAsyncPromoteMiss(localLayer, cpuMissIndices[m], hostLayer, allowEviction: true, accessWeight: 1);
+                }
+            }
+
+            // Step 4 (I1 Research #3): Fate zero-weight cross-layer MoE gate prefetch!
+            // Uses Layer L's already-staged _hMoeNormX with Layer L+1's host router weights on CPU while GPU
+            // finishes Layer L MoE + Layer L+1 Attention, prefetching predicted L+1 misses asynchronously on _copyStream.
+            int nextLocalLayer = localLayer + 1;
+            if (nextLocalLayer < LayerCount && _fatePrefetchEnabled)
+            {
+                var nextHostLayer = _weights.Layers[StartLayer + nextLocalLayer];
+                if (nextHostLayer.IsMoe && nextHostLayer.FfnGateInpWeight != null)
+                {
+                    int* fatePredIdx = stackalloc int[topK];
+                    float* fatePredW = stackalloc float[topK];
+                    QuantKernels.RouterTopK(
+                        (float*)_hMoeNormX,
+                        nextHostLayer.FfnGateInpWeight,
+                        nextHostLayer.FfnGateInpBias,
+                        _dim,
+                        expertCount,
+                        topK,
+                        fatePredIdx,
+                        fatePredW,
+                        _weights.NormTopK);
+
+                    _expertSlabCache.RecordFatePredictions(nextLocalLayer, fatePredIdx, topK);
+                    for (int k = 0; k < topK; k++)
+                    {
+                        _expertSlabCache.TryScheduleFatePrefetch(nextLocalLayer, fatePredIdx[k], nextHostLayer);
+                    }
                 }
             }
         }

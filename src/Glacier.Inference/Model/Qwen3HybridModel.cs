@@ -18,6 +18,8 @@ using Glacier.Inference.Quant;
 /// </summary>
 public sealed unsafe class Qwen3HybridModel : CpuModelBase
 {
+    public override bool SupportsClaspSelfSpeculation => false;
+
     private readonly SsmStateCache _ssmCache;
     private readonly int _ssmConvKernel;
     private readonly int _ssmStateDim;

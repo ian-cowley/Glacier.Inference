@@ -65,7 +65,7 @@ public sealed record GenerationResult
 /// High-performance LLM generation session managing KV cache, model forward passes, and token streaming.
 /// Supports both Bare-Metal GPU execution on NVIDIA GPUs and multi-threaded SIMD CPU fallback.
 /// </summary>
-public sealed class InferenceSession : IDisposable, ISpeculativeTarget
+public sealed class InferenceSession : IDisposable, IClaspSelfSpeculationTarget
 {
     private readonly GgufFile _gguf;
     private readonly ModelWeights _weights;
@@ -164,6 +164,14 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
     public UniversalArchitecture Architecture => _weights.ArchitectureFamily;
     public int MaxSeqLen => _maxSeqLen;
     public int VocabSize => _weights.VocabSize;
+    public int LayerCount => _weights.BlockCount;
+    public int HiddenDim => _weights.EmbeddingLength;
+    public bool SupportsClaspSelfSpeculation =>
+        _pipelineSession == null
+        && !IsRingBufferEnabled
+        && !HasUnsnapshottableRecurrentState
+        && ((_gpuModel != null && _gpuModel.HasContiguousKvCache)
+            || (_cpuModel is CpuModelBase cpuBase && cpuBase.SupportsClaspSelfSpeculation && _kvCache != null));
     public bool SupportsLogitVerification => true;
     public bool SupportsPerStepVerificationSnapshots =>
         (_cpuModel?.SupportsPerStepVerificationSnapshots ?? false)
@@ -1557,6 +1565,56 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
             _cpuModel!.Forward(token, pos, _kvCache!, _logits.AsSpan(), computeLogits);
         }
         _prefixCache.RecordLiveTokens(pos, new ReadOnlySpan<int>(ref token));
+    }
+
+    public void ForwardCaptureLayerTrajectory(
+        int token,
+        int pos,
+        Span<float> flatTrajectoryOut,
+        Span<float> logitsOut)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ValidatePositionRange(pos, 1, nameof(pos));
+        _stateDirty = true;
+        _deviceLogitsValid = false;
+
+        if (_gpuModel != null)
+        {
+            _gpuModel.ForwardCaptureLayerTrajectory(token, pos, flatTrajectoryOut, logitsOut);
+        }
+        else if (_cpuModel is CpuModelBase cpuBase && _kvCache != null)
+        {
+            cpuBase.ForwardCaptureLayerTrajectory(token, pos, _kvCache, flatTrajectoryOut, logitsOut);
+        }
+        else
+        {
+            throw new NotSupportedException("Active backend does not support CLaSp layer trajectory capture.");
+        }
+    }
+
+    public void ForwardLayerSkipDraft(
+        int token,
+        int pos,
+        ReadOnlySpan<bool> activeLayerMask,
+        Span<float> logitsOut)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ValidatePositionRange(pos, 1, nameof(pos));
+        _stateDirty = true;
+        _deviceLogitsValid = false;
+
+        if (_gpuModel != null)
+        {
+            _gpuModel.ForwardLayerSkip(token, pos, activeLayerMask, logitsOut);
+        }
+        else if (_cpuModel is CpuModelBase cpuBase && _kvCache != null)
+        {
+            cpuBase.ForwardLayerSkip(token, pos, _kvCache, activeLayerMask, logitsOut);
+        }
+        else
+        {
+            throw new NotSupportedException("Active backend does not support CLaSp layer-skip drafting.");
+        }
     }
 
     public void AttachLora(string loraPath)
