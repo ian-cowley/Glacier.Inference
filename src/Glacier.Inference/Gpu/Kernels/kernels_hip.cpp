@@ -12,6 +12,7 @@
 #include "attention.cuh"
 #include "attention_paged_train.cuh"
 #include "turboquant_lean_attn.cuh"
+#include "i3_research_kernels.cuh"
 #include "gemm_batch.cuh"
 #include "gemm_mma.cuh"
 #include "gemm_mma_kquants.cuh"
