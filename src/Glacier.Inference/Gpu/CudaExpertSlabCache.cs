@@ -60,7 +60,8 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
 {
     private const long AlignmentBytes = 256L;
     private const int EvictSampleCount = 64;
-    private const long DecayAccessInterval = 8192L;
+    private const long DecayAccessInterval = 65536L;
+    private const int MaxEvictionsPerLayer = 1;
     private const long FirstLogAccessThreshold = 1024L;
     private const long PeriodicLogInterval = 16384L;
 
@@ -86,6 +87,8 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
 
     private IntPtr _dPool;
     private IntPtr _hStagingPool;
+    private IntPtr _copyStream;
+    private IntPtr _eventCopyDone;
     private readonly int _stagingSlotCount;
     private int _stagingSlotCursor;
 
@@ -94,9 +97,13 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
     private readonly int[] _slabToKey;
     private readonly ulong[] _slabLastUsed;
     private readonly ulong[] _slabPinEpoch;
+    private readonly ulong[] _slabInFlightToken;
 
     private readonly ulong _staleAgeSteps;
     private ulong _currentPinEpoch;
+    private ulong _tokenEpoch = 1;
+    private bool _hasPendingAsyncUploads;
+    private int _layerEvictions;
     private ulong _step;
     private int _usedSlabs;
     private int _evictClock;
@@ -140,6 +147,8 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
         long[] layerCopyBytes,
         IntPtr dPool,
         IntPtr hStagingPool,
+        IntPtr copyStream,
+        IntPtr eventCopyDone,
         int stagingSlotCount)
     {
         _gpu = gpu;
@@ -164,6 +173,8 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
 
         _dPool = dPool;
         _hStagingPool = hStagingPool;
+        _copyStream = copyStream;
+        _eventCopyDone = eventCopyDone;
         _stagingSlotCount = stagingSlotCount;
 
         int totalKeys = checked(layerCount * expertCount);
@@ -174,8 +185,9 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
         Array.Fill(_slabToKey, -1);
         _slabLastUsed = new ulong[totalSlabs];
         _slabPinEpoch = new ulong[totalSlabs];
+        _slabInFlightToken = new ulong[totalSlabs];
 
-        _staleAgeSteps = (ulong)Math.Max(16, totalSlabs * 2);
+        _staleAgeSteps = (ulong)Math.Max(64, totalSlabs * 4);
         _nextLogAccess = FirstLogAccessThreshold;
     }
 
@@ -301,8 +313,8 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
         if (dPool == IntPtr.Zero)
             return null;
 
-        // Allocate pinned host staging ring so multiple misses in the same layer pipeline asynchronously
-        int stagingSlots = Math.Clamp(topK, 1, 8);
+        // Allocate pinned host staging ring + dedicated async H2D copy stream so promotions overlap GPU compute
+        int stagingSlots = Math.Clamp(topK * 2, 4, 16);
         IntPtr hStaging = IntPtr.Zero;
         while (stagingSlots >= 1)
         {
@@ -311,7 +323,7 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
             if (err == 0 && hStaging != IntPtr.Zero)
                 break;
             hStaging = IntPtr.Zero;
-            stagingSlots = stagingSlots > 1 ? 1 : 0;
+            stagingSlots = stagingSlots > 2 ? stagingSlots / 2 : (stagingSlots == 2 ? 1 : 0);
         }
 
         if (hStaging == IntPtr.Zero)
@@ -320,11 +332,24 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
             return null;
         }
 
+        IntPtr copyStream = IntPtr.Zero;
+        IntPtr eventCopyDone = IntPtr.Zero;
+        // CU_STREAM_NON_BLOCKING = 1u, CU_EVENT_DISABLE_TIMING = 2u
+        if (CuDriver.StreamCreate(out copyStream, 1u) != 0
+            || CuDriver.EventCreate(out eventCopyDone, 2u) != 0)
+        {
+            if (eventCopyDone != IntPtr.Zero) CuDriver.EventDestroy(eventCopyDone);
+            if (copyStream != IntPtr.Zero) CuDriver.StreamDestroy(copyStream);
+            CuDriver.MemFreeHost(hStaging);
+            gpu.FreeDevice(dPool);
+            return null;
+        }
+
         double poolMiB = (double)((long)allocatedSlabs * slabBytes) / (1024.0 * 1024.0);
         double slabMiB = (double)slabBytes / (1024.0 * 1024.0);
         double coveragePct = (100.0 * allocatedSlabs) / maxPossibleSlabs;
         GlacierDiagnostics.LogInformation(
-            $"[CUDA ExpertSlabCache] Initialized unified LFU+LRU pool: {allocatedSlabs}/{maxPossibleSlabs} expert slabs ({coveragePct:F1}% capacity, {slabMiB:F2} MiB/slab, {poolMiB:F0} MiB VRAM, {stagingSlots} pinned staging slots).");
+            $"[CUDA ExpertSlabCache] Initialized unified LFU+LRU pool: {allocatedSlabs}/{maxPossibleSlabs} expert slabs ({coveragePct:F1}% capacity, {slabMiB:F2} MiB/slab, {poolMiB:F0} MiB VRAM, {stagingSlots} async staging slots).");
 
         return new CudaExpertSlabCache(
             gpu,
@@ -347,7 +372,30 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
             layerCopyBytes,
             dPool,
             hStaging,
+            copyStream,
+            eventCopyDone,
             stagingSlots);
+    }
+
+    /// <summary>
+    /// Synchronizes any prior token's asynchronous H2D slab promotions onto <paramref name="computeStream"/>
+    /// via a GPU-side event wait (zero CPU stall!) and advances the token epoch.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void BeginTokenEpoch(IntPtr computeStream)
+    {
+        if (_hasPendingAsyncUploads)
+        {
+            CuDriver.Check(CuDriver.EventRecord(_eventCopyDone, _copyStream), "EventRecord(slabCopyDone)");
+            CuDriver.Check(CuDriver.StreamWaitEvent(computeStream, _eventCopyDone, 0), "StreamWaitEvent(slabCopyDone)");
+            _hasPendingAsyncUploads = false;
+        }
+        _tokenEpoch++;
+        if (_tokenEpoch == 0)
+        {
+            Array.Clear(_slabInFlightToken);
+            _tokenEpoch = 1;
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -359,11 +407,11 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
             Array.Clear(_slabPinEpoch);
             _currentPinEpoch = 1;
         }
-        _stagingSlotCursor = 0;
+        _layerEvictions = 0;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public bool TryGetHit(int localLayer, int expertId, out ExpertSlabPointers ptrs)
+    public bool TryGetHit(int localLayer, int expertId, IntPtr computeStream, out ExpertSlabPointers ptrs)
     {
         int key = localLayer * _expertCount + expertId;
         int slab = _keyToSlab[key];
@@ -371,6 +419,13 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
         {
             ptrs = default;
             return false;
+        }
+
+        // Race-free guard: if this slab was promoted asynchronously within the same token epoch (e.g. 1-layer model),
+        // order computeStream after the async copy stream via GPU-side event wait.
+        if (_slabInFlightToken[slab] == _tokenEpoch)
+        {
+            BeginTokenEpoch(computeStream);
         }
 
         _hits++;
@@ -385,11 +440,70 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
     }
 
     /// <summary>
-    /// Handles a cache miss for <c>(localLayer, expertId)</c>.
-    /// Immediately promotes when free slabs exist; once full, promotes warm misses into the coldest
-    /// unpinned LFU+LRU victim slab when <paramref name="allowEviction"/> is true.
-    /// Caller must ensure any prior GPU work reading an evictable slab has already completed
-    /// (satisfied automatically on single-token decode after router sync).
+    /// Records a cache miss during single-token decode and opportunistically schedules an asynchronous
+    /// H2D promotion on the dedicated copy stream (overlapped with GPU compute — zero stall on current token!).
+    /// Strict hysteresis + per-layer eviction cap + shallow-layer retention eliminate thrashing.
+    /// </summary>
+    public bool TryScheduleAsyncPromoteMiss(
+        int localLayer,
+        int expertId,
+        LayerWeights hostLayer,
+        bool allowEviction,
+        int accessWeight = 1)
+    {
+        int key = localLayer * _expertCount + expertId;
+        _misses++;
+        _step++;
+        _keyFreq[key] += (uint)Math.Max(1, accessWeight);
+        MaybeDecayAndLog();
+
+        int targetSlab = -1;
+        if (_usedSlabs < _totalSlabs)
+        {
+            targetSlab = _usedSlabs++;
+        }
+        else if (allowEviction && _layerEvictions < MaxEvictionsPerLayer)
+        {
+            int victim = SelectColdestUnpinnedSlab();
+            if (victim >= 0)
+            {
+                int victimKey = _slabToKey[victim];
+                uint victimEffFreq = GetEffectiveFrequency(victimKey);
+                ulong victimAge = _step - _slabLastUsed[victim];
+                uint candidateEffFreq = GetEffectiveFrequency(key);
+
+                // Strict hysteresis + thrash-proof admission: reject cold noise and avoid ping-pong evictions
+                if (_keyFreq[key] >= 3u
+                    && (candidateEffFreq >= victimEffFreq + 3u
+                        || (victimAge > _staleAgeSteps && candidateEffFreq >= victimEffFreq + 1u)))
+                {
+                    if (victimKey >= 0)
+                    {
+                        _keyToSlab[victimKey] = -1;
+                    }
+                    _evictions++;
+                    _layerEvictions++;
+                    targetSlab = victim;
+                }
+            }
+        }
+
+        if (targetSlab < 0)
+            return false;
+
+        UploadExpertToSlab(localLayer, expertId, targetSlab, hostLayer, _copyStream);
+
+        _keyToSlab[key] = targetSlab;
+        _slabToKey[targetSlab] = key;
+        _slabLastUsed[targetSlab] = _step;
+        _slabInFlightToken[targetSlab] = _tokenEpoch;
+        _hasPendingAsyncUploads = true;
+        _promotions++;
+        return true;
+    }
+
+    /// <summary>
+    /// Synchronous-stream free-slab warmup promotion (used by batched prefill for hot multi-token experts).
     /// </summary>
     public bool TryPromoteMiss(
         int localLayer,
@@ -411,24 +525,26 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
         {
             targetSlab = _usedSlabs++;
         }
-        else if (allowEviction)
+        else if (allowEviction && _layerEvictions < MaxEvictionsPerLayer)
         {
             int victim = SelectColdestUnpinnedSlab();
             if (victim >= 0)
             {
                 int victimKey = _slabToKey[victim];
-                uint victimFreq = victimKey >= 0 ? _keyFreq[victimKey] : 0u;
+                uint victimEffFreq = GetEffectiveFrequency(victimKey);
                 ulong victimAge = _step - _slabLastUsed[victim];
-                uint candidateFreq = _keyFreq[key];
+                uint candidateEffFreq = GetEffectiveFrequency(key);
 
-                // Thrash-proof admission: reject one-shot cold noise unless the victim is genuinely stale
-                if (candidateFreq >= 2u && (candidateFreq >= victimFreq || victimAge > _staleAgeSteps))
+                if (_keyFreq[key] >= 3u
+                    && (candidateEffFreq >= victimEffFreq + 2u
+                        || (victimAge > _staleAgeSteps && candidateEffFreq >= victimEffFreq)))
                 {
                     if (victimKey >= 0)
                     {
                         _keyToSlab[victimKey] = -1;
                     }
                     _evictions++;
+                    _layerEvictions++;
                     targetSlab = victim;
                 }
             }
@@ -455,6 +571,17 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
     public ExpertSlabCacheStats GetStats() =>
         new(_totalSlabs, _usedSlabs, _hits, _misses, _promotions, _evictions);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private uint GetEffectiveFrequency(int key)
+    {
+        if (key < 0) return 0u;
+        uint freq = _keyFreq[key];
+        // Fate/Strata shallow-layer retention priority: shallow MoE layers exhibit stronger routing skewness
+        int layer = key / _expertCount;
+        uint depthBonus = layer < (_layerCount / 3) ? 2u : (layer < ((2 * _layerCount) / 3) ? 1u : 0u);
+        return freq + depthBonus;
+    }
+
     private int SelectColdestUnpinnedSlab()
     {
         int sampleCount = Math.Min(_totalSlabs, EvictSampleCount);
@@ -469,19 +596,19 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
             cursor++;
             if (cursor >= _totalSlabs) cursor = 0;
 
-            if (_slabPinEpoch[s] == _currentPinEpoch)
+            if (_slabPinEpoch[s] == _currentPinEpoch || _slabInFlightToken[s] == _tokenEpoch)
                 continue;
 
             int ownerKey = _slabToKey[s];
-            uint freq = ownerKey >= 0 ? _keyFreq[ownerKey] : 0u;
+            uint effFreq = GetEffectiveFrequency(ownerKey);
             ulong lastUsed = _slabLastUsed[s];
 
-            if (bestSlab < 0 || freq < bestFreq || (freq == bestFreq && lastUsed < bestLastUsed))
+            if (bestSlab < 0 || effFreq < bestFreq || (effFreq == bestFreq && lastUsed < bestLastUsed))
             {
                 bestSlab = s;
-                bestFreq = freq;
+                bestFreq = effFreq;
                 bestLastUsed = lastUsed;
-                if (freq == 0u)
+                if (effFreq == 0u)
                     break;
             }
         }
@@ -499,8 +626,11 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
     {
         if (_stagingSlotCursor >= _stagingSlotCount)
         {
-            // Wrap staging ring safely when a single layer promotes more than _stagingSlotCount experts (e.g. warmup prefill)
-            CuDriver.Check(CuDriver.StreamSynchronize(stream), "StreamSynchronize(slabStagingWrap)");
+            // Wrap staging ring safely: synchronize BOTH async copy stream and target stream before reusing slot 0
+            if (_copyStream != IntPtr.Zero)
+                CuDriver.Check(CuDriver.StreamSynchronize(_copyStream), "StreamSynchronize(slabStagingWrapCopy)");
+            if (stream != _copyStream)
+                CuDriver.Check(CuDriver.StreamSynchronize(stream), "StreamSynchronize(slabStagingWrap)");
             _stagingSlotCursor = 0;
         }
 
@@ -566,8 +696,10 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
         {
             _nextLogAccess = total + PeriodicLogInterval;
             double hitPct = (100.0 * _hits) / total;
-            GlacierDiagnostics.LogInformation(
-                $"[CUDA ExpertSlabCache] hits={_hits}/{total} ({hitPct:F1}%), slabs={_usedSlabs}/{_totalSlabs}, promotions={_promotions}, evictions={_evictions}.");
+            string msg = $"[CUDA ExpertSlabCache] hits={_hits}/{total} ({hitPct:F1}%), slabs={_usedSlabs}/{_totalSlabs}, promotions={_promotions}, evictions={_evictions}.";
+            GlacierDiagnostics.LogInformation(msg);
+            if (string.Equals(Environment.GetEnvironmentVariable("GLACIER_CUDA_EXPERT_SLAB_TRACE"), "1", StringComparison.Ordinal))
+                Console.Error.WriteLine(msg);
         }
     }
 
@@ -586,6 +718,19 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
             double hitPct = (100.0 * _hits) / total;
             GlacierDiagnostics.LogInformation(
                 $"[CUDA ExpertSlabCache] Final session telemetry: hits={_hits}/{total} ({hitPct:F1}%), slabs={_usedSlabs}/{_totalSlabs}, promotions={_promotions}, evictions={_evictions}.");
+        }
+
+        if (_copyStream != IntPtr.Zero)
+        {
+            CuDriver.StreamSynchronize(_copyStream);
+            CuDriver.StreamDestroy(_copyStream);
+            _copyStream = IntPtr.Zero;
+        }
+
+        if (_eventCopyDone != IntPtr.Zero)
+        {
+            CuDriver.EventDestroy(_eventCopyDone);
+            _eventCopyDone = IntPtr.Zero;
         }
 
         if (_dPool != IntPtr.Zero && _gpu.Handle != IntPtr.Zero)
