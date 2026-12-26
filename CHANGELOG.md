@@ -5,6 +5,77 @@ All notable changes to Glacier.Inference are recorded here. Versions follow the 
 
 > **Note:** `ian-cowley/Glacier.Strix` has been renamed in-place to `ian-cowley/Glacier.Engine` (historical entries below retain the name used at release time).
 
+## [1.17.7] - 2026-12-26
+
+### Added
+- **Milestone I3 (`PR #88`):**
+  - **SageAttention2++ SmoothK INT8 `dp4a` + SmoothV Prefill (`CudaSageAttention2`):** Added bare-metal CUDA/HIP `sage_attn2_{quant_q,smooth_quant_k,prefill_int8_dp4a}_kernel` prefill kernels.
+  - **GPU P-EAGLE / EAGLE-3 Parallel Draft Head (`CudaEagle3DraftHead`):** Added GPU parallel multi-step feature fusion & LM-head projection (`eagle3_{fuse_rmsnorm,lmhead_logits}_kernel`).
+  - **FlatQuant Kronecker Rotation & Frozen `STRIXE2` SoA HTQ2 (`2.25 bpw`):** Added `FlatQuantConfig`, `Strixe2Container`, and `CudaFlatQuantAndStrixe2` (`P_L x P_R^T` rotation and cold-expert parser/CUDA GEMV).
+  - **Quest Page Pruning & MFlashKV 2-Layer Async Lookahead (`RamTieredQsaKvPool`):** Added page-level min/max key-bound pruning and 2-layer async lookahead prefetch.
+
+## [1.17.6] - 2026-12-26
+
+### Added
+- **Milestone I2 (`PR #86`):**
+  - **True 3-bit TurboQuant KV Cache (`KvCachePrecision.TurboQuant3` / `Tq3`):** Added orthonormal Rademacher + FWHT 2-bit Beta Lloyd-Max MSE + 1-bit QJL unbiased residual inner-product correction for `K` and 3-bit bit-plane rotated `V` with single post-softmax inverse FWHT (`4.57x–5.22x` VRAM compression vs FP16 across `head_dim 64/128/256/512`).
+  - **LeanAttention Stream-K Split-Sequence Paged Decode (`turboquant_lean_attn.cuh`):** Added CUDA and Wave32/Wave64-clean HIP Stream-K paged decode across `FP16`, `Q8_0`, and `TurboQuant3` with 64-bit tile mapping, associative online-softmax merge, attention sinks, and SWA.
+  - **Wave 2 Compact SWA Ring-Buffer KV (`Gemma4D3D12Model`):** Propagated compact SWA ring-buffer KV storage to D3D12 Gemma 4 (up to `94%` KV VRAM savings at 32K).
+
+## [1.17.5] - 2026-12-26
+
+### Added
+- **Milestone I1 (`PR #84`):**
+  - **Fate Zero-Weight Cross-Layer MoE Gate Prefetch:** Overlapped `h_L -> W_router_{L+1}` CPU prediction with thrash-proof 2x-hysteresis async `_copyStream` H2D prefetch and `FateRecallPercent` telemetry in `ExpertSlabCacheStats`.
+  - **CLaSp Training-Free In-Context Layer-Skip Self-Speculation:** Added exact `O(L^2 * M)` sub-0.1 ms DP solver (`ClaspLayerSkipSolver`), `ClaspSelfSpeculationDraftProvider` (`IDraftProvider` for greedy + Leviathan `SpeculativeEngine` with zero extra weights or KV RAM), and `IClaspSelfSpeculationTarget` across `CpuModelBase`, `Qwen2GpuModel`, and `InferenceSession`.
+
+## [1.17.4] - 2026-12-26
+
+### Changed & Optimized
+- **4-Lane `Q8_1` `dp4a` MXFP4 & Branchless `Q8_0` CUDA Kernels (`PR #82`):** Replaced 16-lane FP32 MXFP4 MoE kernels with exact-integer 4-lane `Q8_1` `dp4a` MXFP4 kernels using a 512 B shared-memory byte LUT (`gemv_mxfp4_q8`, `gemv_mxfp4_q8_moe_gate_up_swiglu_oai`, `gemv_mxfp4_q8_moe_down_reduce`, plus 4-lane `float4` FP32 fallback) and branchless 4-lane 8-weights/lane `Q8_0` `dp4a` kernels (`gemv_q8_0_q8`, `gemv_qkv_q8_0_q8`, `gemv_q8_0_q8_moe_{swiglu,down_reduce}`).
+- **Async Overlapping `CudaExpertSlabCache`:** Added dedicated async H2D copy stream with GPU-side event wait (zero CPU stall), concurrent GPU-hit/CPU-miss execution, zero-alloc thread-local CPU MoE scratch, strict LFU hysteresis, per-layer eviction cap, 65K decay, shallow-layer retention priority, and Windows WDDM 512 MiB slab headroom.
+
+## [1.17.3] - 2026-12-26
+
+### Added
+- **Track A Zero-Sync Multi-Expert CUDA MoE Fusion (`PR #80`):** Added `moe_router_topk_softmax_kernel`, coalesced pure-ALU E2M1 MXFP4 multi-expert kernels, unified multi-expert `Q4_K`/`Q8_0` MoE kernels, `gemv_q8_0_q8_2r`, and fused `gemv_qkv_q8_0_q8`.
+- **Track B-CUDA Dynamic Expert Slab Cache (`CudaExpertSlabCache`):** Added Strata-style per-expert LFU+LRU VRAM slab cache with pinned async staging ring, thrash-proof admission, prefill warmup, and telemetry.
+- **HIP Wave32/Wave64 Parity:** Added Wave32/Wave64 HIP-clean `gemm_mxfp4_batch` and router kernels.
+
+## [1.17.2] - 2026-12-26
+
+### Added & Changed
+- **SM80+ Tensor Core FlashAttention-2 Paged Prefill (`PR #78`):** Added `paged_attention_gqa_batch_{f16,q8_0}_mma_kernel` (`mma.sync.m16n8k16` + `ldmatrix.x4.trans`) plus SM75 shared-memory Flash-Tiled Paged Prefill fallback.
+- **WDDM VRAM Budgeting:** Honored explicit `GLACIER_CUDA_GPU_MOE_LAYERS` overrides and switched to post-KV WDDM VRAM budgeting for 24/24 GPU `gpt-oss-20b-MXFP4` fit.
+
+## [1.17.1] - 2026-12-26
+
+### Added & Changed
+- **Compact SWA-128 Paged KV & Fused MXFP4 (`PR #76`):** Added compact SWA ring-buffer PagedAttention overloads, trimmed MoE batch/embedding scratch (`~780 MiB` recovered), added fused MXFP4 CUDA kernels (`gemv_mxfp4_swiglu_oai`, `gemv_mxfp4_weighted_add`), and added 2-barrier fused `Q8` CPU-SIMD Tiered MoE + AVX2+FMA `VecDotMXFP4`.
+- **Reasoning Parsers:** Added OpenAI Harmony chat template & channel reasoning parser and DeepSeek implicit leading `</think>` extraction.
+
+## [1.17.0] - 2026-12-26
+
+### Added
+- **Native CUDA Tiered MoE & OpenAI `gpt-oss` MXFP4 (`PR #74`):** Added VRAM-budgeted automatic GPU/CPU expert placement for `Qwen3-MoE` and `gpt-oss`, YaRN/`inv_freq` RoPE CUDA kernels, attention sinks + alternating sliding window + Split-KV PagedAttention kernels, OpenAI clamped SwiGLU (`swiglu_oai`), MXFP4 batched GEMM + `gemv_mxfp4` E8M0 scale parity, and `attn_output.bias` fusion in `Qwen2GpuModel`.
+
+## [1.16.3] - 2026-12-25
+
+### Added
+- **LFM3 / LFM2 Model Metadata & Weights (`PR #71`, `PR #72`):** Added `ShortConvLCache` GGUF metadata and `LayerWeights` ShortConv + standard GQA `AttnGate` loading with safe `post_attention_norm` and `KeyLengthSwa` guards.
+
+## [1.16.2] - 2026-12-24
+
+### Added & Fixed
+- **Qwen3-TTS FP16 SpeechDecoder GPU Kernels (`PR #69`):** Added CUDA/HIP `audio_decoder.cuh` kernels (`SnakeBeta`, causal im2col/col2im, causal hist update, Wave32+Wave64-safe WMMA 64x64) and rebuilt `kernels.cubin` and `kernels_gfx1150.hsaco`.
+- **Security Hygiene (`PR #67`):** Aligned bounce CLI help default to loopback and sanitized manual example IPs.
+
+## [1.16.1] - 2026-12-22
+
+### Added & Changed
+- **Gemma 4 Native Multimodal C ABI v3 (`PR #57`, `PR #63`, `PR #65`):** Implemented `GLACIER-SPEC-18` (`Gemma4StrixNativeModel` ABI v3, Direct PLE, shared KV), exposed `PrefillEmbeddings`, `EncodeImageTokens`, and `EncodeAudioTokens` bridge methods, and added architecture docs.
+- **Pillar 17 Metal 4 & CUDA/HIP Kernel Wave (`PR #59`, `PR #61`):** Promoted Pillar 17 Metal 4 MSL and RTX 4060 CUDA GEMM/GEMV winners (`gemm_q4_k_swiglu_batch`, `gemm_q5_k_batch`, `gemm_q6_k_batch`, `gemv_q4_k_q8_2r`) and rebuilt `kernels.cubin` + 5-arch HIP `kernels_gfx1150.hsaco`.
+
 ## [1.16.0] - 2026-12-21
 
 ### Added
