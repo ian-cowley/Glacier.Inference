@@ -35,6 +35,89 @@ __device__ __forceinline__ float i3_subwarp_max(float val) {
 extern "C" {
 
 // =========================================================================
+// 0. SageAttention2++ On-Device SmoothK/SmoothV Channel-Mean & V-Centering
+//    Grid = (n_heads_kv, 1, 1), Block = min(256, head_dim) (1+ dims per thread)
+//    Computes mu_k[h, d] = mean_t K[t, h, d], mu_v[h, d] = mean_t V[t, h, d],
+//    and writes v_centered[t, h, d] = V[t, h, d] - mu_v[h, d] in one GPU launch.
+// =========================================================================
+__global__ void sage_attn2_smooth_kv_means_kernel(
+    const float* __restrict__ k_in,        // [seq_k, n_heads_kv, head_dim]
+    const float* __restrict__ v_in,        // [seq_k, n_heads_kv, head_dim]
+    float* __restrict__ mu_k_out,          // [n_heads_kv, head_dim] (nullable)
+    float* __restrict__ mu_v_out,          // [n_heads_kv, head_dim] (nullable)
+    float* __restrict__ v_centered_out,    // [seq_k, n_heads_kv, head_dim] (nullable)
+    int seq_k,
+    int n_heads_kv,
+    int head_dim
+) {
+    int h = (int)blockIdx.x;
+    if (h >= n_heads_kv || seq_k <= 0 || head_dim <= 0) return;
+
+    size_t row_stride = (size_t)n_heads_kv * (size_t)head_dim;
+    size_t head_off = (size_t)h * (size_t)head_dim;
+    float inv_seq = 1.0f / (float)seq_k;
+
+    for (int d = (int)threadIdx.x; d < head_dim; d += blockDim.x) {
+        if (mu_k_out != nullptr && k_in != nullptr) {
+            float sum_k = 0.0f;
+            for (int t = 0; t < seq_k; ++t) {
+                sum_k += k_in[(size_t)t * row_stride + head_off + (size_t)d];
+            }
+            mu_k_out[head_off + (size_t)d] = sum_k * inv_seq;
+        }
+        if (mu_v_out != nullptr && v_in != nullptr) {
+            float sum_v = 0.0f;
+            for (int t = 0; t < seq_k; ++t) {
+                sum_v += v_in[(size_t)t * row_stride + head_off + (size_t)d];
+            }
+            float mv = sum_v * inv_seq;
+            mu_v_out[head_off + (size_t)d] = mv;
+            if (v_centered_out != nullptr) {
+                for (int t = 0; t < seq_k; ++t) {
+                    size_t idx = (size_t)t * row_stride + head_off + (size_t)d;
+                    v_centered_out[idx] = v_in[idx] - mv;
+                }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// 0b. Normalized Block-64 Walsh-Hadamard Transform (WHT-64, 1/sqrt(64) = 0.125)
+//     Grid = (k_cols / 64, batch_size, 1), Block = 32 (1 subwarp per 64-block).
+//     Wave32 & Wave64 safe; supports in-place (y_out == x_in) or out-of-place.
+// =========================================================================
+__global__ void wht64_transform_f32_kernel(
+    const float* __restrict__ x_in,   // [batch_size, k_cols]
+    float* __restrict__ y_out,        // [batch_size, k_cols]
+    int k_cols,
+    int batch_size
+) {
+    int blk = (int)blockIdx.x;
+    int b = (int)blockIdx.y;
+    int lane = (int)threadIdx.x & 31;
+    if (b >= batch_size || k_cols <= 0 || (k_cols & 63) != 0 || (blk << 6) >= k_cols) return;
+
+    size_t base = (size_t)b * (size_t)k_cols + (size_t)(blk << 6);
+    float a = x_in[base + (size_t)lane];
+    float bval = x_in[base + (size_t)(lane + 32)];
+
+    #pragma unroll
+    for (int stride = 1; stride < 32; stride <<= 1) {
+        float a_peer = glacier_subwarp_shfl_xor(a, stride, WARP_SIZE);
+        float b_peer = glacier_subwarp_shfl_xor(bval, stride, WARP_SIZE);
+        bool upper = (lane & stride) != 0;
+        a = upper ? (a_peer - a) : (a + a_peer);
+        bval = upper ? (b_peer - bval) : (bval + b_peer);
+    }
+
+    float na = (a + bval) * 0.125f;
+    float nb = (a - bval) * 0.125f;
+    y_out[base + (size_t)lane] = na;
+    y_out[base + (size_t)(lane + 32)] = nb;
+}
+
+// =========================================================================
 // 1. SageAttention2++ SmoothK / Per-Token INT8 Quantization Kernels
 //    Grid = (seq_len, n_heads), Block = 32 (1 subwarp per (token, head) vector)
 //    Requires head_dim % 4 == 0 and head_dim <= 512.

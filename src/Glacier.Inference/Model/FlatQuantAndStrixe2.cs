@@ -232,6 +232,62 @@ public sealed class Strixe2Container
         return new Strixe2Container(version, layerId, dim, interDim, nTotal, nHot, nCold, stride, hotOff, coldOff, flags, ids, buffer);
     }
 
+    /// <summary>
+    /// Looks up the cold-expert slot index for <paramref name="expertId"/>, returning <c>true</c> if present.
+    /// </summary>
+    public bool TryFindColdSlot(int expertId, out int coldSlot)
+    {
+        if (expertId >= 0)
+        {
+            uint target = (uint)expertId;
+            for (int i = 0; i < _coldExpertIds.Length; i++)
+            {
+                if (_coldExpertIds[i] == target)
+                {
+                    coldSlot = i;
+                    return true;
+                }
+            }
+        }
+        coldSlot = -1;
+        return false;
+    }
+
+    /// <summary>
+    /// Normalized block-64 Walsh-Hadamard Transform (<c>H_64 / sqrt(64)</c>) matching the GPU
+    /// <c>wht64_transform_f32_kernel</c> and <c>STRIXE2</c> HTQ2 encoding contract.
+    /// Supports both in-place (<paramref name="src"/> == <paramref name="dst"/>) and out-of-place execution.
+    /// </summary>
+    public static void TransformWht64Cpu(ReadOnlySpan<float> src, Span<float> dst)
+    {
+        if (src.IsEmpty || (src.Length & 63) != 0)
+            throw new ArgumentException($"WHT-64 vector length ({src.Length}) must be a positive multiple of 64.", nameof(src));
+        if (dst.Length < src.Length)
+            throw new ArgumentException($"Destination span too small ({dst.Length} < {src.Length}).", nameof(dst));
+
+        Span<float> buf = stackalloc float[64];
+        for (int offset = 0; offset < src.Length; offset += 64)
+        {
+            src.Slice(offset, 64).CopyTo(buf);
+            for (int stride = 1; stride < 64; stride <<= 1)
+            {
+                int step = stride << 1;
+                for (int i = 0; i < 64; i += step)
+                {
+                    for (int j = 0; j < stride; j++)
+                    {
+                        float u = buf[i + j];
+                        float v = buf[i + j + stride];
+                        buf[i + j] = u + v;
+                        buf[i + j + stride] = u - v;
+                    }
+                }
+            }
+            for (int i = 0; i < 64; i++)
+                dst[offset + i] = buf[i] * 0.125f;
+        }
+    }
+
     /// <summary>Gets raw read-only spans for a cold slot's Gate, Up, or Down SoA HTQ2 planes.</summary>
     public void GetColdMatrixPlanes(
         int coldSlot,
@@ -352,6 +408,7 @@ public sealed unsafe class CudaFlatQuantAndStrixe2 : IDisposable
     private readonly GpuContext _gpu;
     private IntPtr _module;
     private IntPtr _fnKroneckerRotate;
+    private IntPtr _fnWht64Transform;
     private IntPtr _fnGemvStrixe2Htq2;
     private bool _disposed;
 
@@ -365,12 +422,56 @@ public sealed unsafe class CudaFlatQuantAndStrixe2 : IDisposable
         try
         {
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnKroneckerRotate, _module, "flatquant_kronecker_rotate_kernel"), "ModuleGetFunction(flatquant_kronecker_rotate_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnWht64Transform, _module, "wht64_transform_f32_kernel"), "ModuleGetFunction(wht64_transform_f32_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvStrixe2Htq2, _module, "gemv_strixe2_htq2_kernel"), "ModuleGetFunction(gemv_strixe2_htq2_kernel)");
         }
         catch
         {
             if (_module != IntPtr.Zero) { CuDriver.ModuleUnload(_module); _module = IntPtr.Zero; }
             throw;
+        }
+    }
+
+    /// <summary>
+    /// Runs normalized block-64 Walsh-Hadamard Transform on GPU across <paramref name="batchSize"/> vectors of length <paramref name="kCols"/>.
+    /// </summary>
+    public void TransformWht64(ReadOnlySpan<float> xBatch, Span<float> yBatch, int kCols, int batchSize = 1)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
+        if (kCols <= 0 || (kCols & 63) != 0)
+            throw new ArgumentException($"kCols ({kCols}) must be a positive multiple of 64.", nameof(kCols));
+        int total = checked(batchSize * kCols);
+        if (xBatch.Length < total) throw new ArgumentException($"xBatch too small ({xBatch.Length} < {total}).", nameof(xBatch));
+        if (yBatch.Length < total) throw new ArgumentException($"yBatch too small ({yBatch.Length} < {total}).", nameof(yBatch));
+
+        _gpu.MakeCurrent();
+        IntPtr dX = IntPtr.Zero, dY = IntPtr.Zero;
+        try
+        {
+            nuint bytes = (nuint)((long)total * sizeof(float));
+            dX = _gpu.AllocateDevice(bytes);
+            dY = _gpu.AllocateDevice(bytes);
+            fixed (float* pX = xBatch) _gpu.CopyToDevice(dX, (IntPtr)pX, bytes);
+
+            void** pArgs = stackalloc void*[4];
+            pArgs[0] = &dX;
+            pArgs[1] = &dY;
+            pArgs[2] = &kCols;
+            pArgs[3] = &batchSize;
+
+            uint gridX = (uint)(kCols >> 6);
+            CuDriver.Check(CuDriver.LaunchKernel(
+                _fnWht64Transform, gridX, (uint)batchSize, 1, 32u, 1, 1, 0, IntPtr.Zero, (IntPtr)pArgs, IntPtr.Zero),
+                "LaunchKernel(wht64_transform_f32_kernel)");
+            _gpu.Synchronize();
+
+            fixed (float* pY = yBatch) _gpu.CopyToHost((IntPtr)pY, dY, bytes);
+        }
+        finally
+        {
+            if (dX != IntPtr.Zero) _gpu.FreeDevice(dX);
+            if (dY != IntPtr.Zero) _gpu.FreeDevice(dY);
         }
     }
 
