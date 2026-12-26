@@ -426,7 +426,7 @@ public sealed unsafe partial class Qwen2GpuModel
                 if (_dEmbdCache != IntPtr.Zero && _embdTokenToSlot != null && _embdCacheTokens != null)
                 {
                     int slot = _embdCacheHead;
-                    _embdCacheHead = (_embdCacheHead + 1) % EmbdCacheCapacity;
+                    _embdCacheHead = (_embdCacheHead + 1) % _embdCacheCapacity;
 
                     int evictedToken = _embdCacheTokens[slot];
                     if (evictedToken >= 0)
@@ -664,7 +664,7 @@ public sealed unsafe partial class Qwen2GpuModel
         int offset = 0;
         while (offset < totalTokens)
         {
-            int batchSize = Math.Min(totalTokens - offset, MaxBatchSize);
+            int batchSize = Math.Min(totalTokens - offset, _effectiveBatchSize);
             bool isLastChunk = (offset + batchSize == totalTokens);
             var inSlice = !inputXBatch.IsEmpty ? inputXBatch.Slice(offset * _dim, batchSize * _dim) : default;
             var outSlice = !outputXBatch.IsEmpty ? outputXBatch.Slice(offset * _dim, batchSize * _dim) : default;
@@ -693,8 +693,8 @@ public sealed unsafe partial class Qwen2GpuModel
         if (batchSize == 0) return;
         if (!_allocateContiguousKvCache)
             throw new InvalidOperationException("Contiguous KV cache was disabled on this Qwen2GpuModel instance.");
-        if (batchSize > MaxBatchSize)
-            throw new ArgumentException($"Batch size {batchSize} exceeds MaxBatchSize {MaxBatchSize}");
+        if (batchSize > _effectiveBatchSize)
+            throw new ArgumentException($"Batch size {batchSize} exceeds EffectiveBatchSize {_effectiveBatchSize}");
         if (startPos < 0 || startPos + batchSize > _maxSeqLen)
             throw new ArgumentOutOfRangeException(nameof(startPos), startPos, $"Batch range [{startPos}, {startPos + batchSize}) exceeds maximum sequence length {_maxSeqLen}.");
         if (StartLayer == 0)
@@ -1025,8 +1025,8 @@ public sealed unsafe partial class Qwen2GpuModel
         ForwardBatch(tokens, 0, Span<float>.Empty, computeLogits: false);
 
         int totalTokens = tokens.Length;
-        int lastBatchSize = totalTokens % MaxBatchSize;
-        if (lastBatchSize == 0 && totalTokens > 0) lastBatchSize = MaxBatchSize;
+        int lastBatchSize = totalTokens % _effectiveBatchSize;
+        if (lastBatchSize == 0 && totalTokens > 0) lastBatchSize = _effectiveBatchSize;
 
         // Last token hidden state on GPU
         int lastTokenIdx = lastBatchSize - 1;
@@ -1075,6 +1075,27 @@ public sealed unsafe partial class Qwen2GpuModel
         Span<float> logits = default,
         bool computeLogits = true)
     {
+        ForwardPagedToken(token, pos, dKPool, dVPool, dBlockTable, blockSize, kvPrecision, logits, computeLogits, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    /// <summary>
+    /// Executes a single-token decode step against an external PagedAttention KV block pool,
+    /// optionally routing sliding-window attention layers to a compact SWA ring-buffer pool.
+    /// </summary>
+    public void ForwardPagedToken(
+        int token,
+        int pos,
+        IntPtr dKPool,
+        IntPtr dVPool,
+        IntPtr dBlockTable,
+        int blockSize,
+        KvCachePrecision kvPrecision,
+        Span<float> logits,
+        bool computeLogits,
+        IntPtr dSwaKPool,
+        IntPtr dSwaVPool,
+        IntPtr dSwaBlockTable)
+    {
         if (pos < 0)
             throw new ArgumentOutOfRangeException(nameof(pos), pos, "Token position must be non-negative.");
         if (blockSize <= 0)
@@ -1102,7 +1123,7 @@ public sealed unsafe partial class Qwen2GpuModel
             if (_dEmbdCache != IntPtr.Zero && _embdTokenToSlot != null && _embdCacheTokens != null)
             {
                 int slot = _embdCacheHead;
-                _embdCacheHead = (_embdCacheHead + 1) % EmbdCacheCapacity;
+                _embdCacheHead = (_embdCacheHead + 1) % _embdCacheCapacity;
                 int evictedToken = _embdCacheTokens[slot];
                 if (evictedToken >= 0) _embdTokenToSlot.Remove(evictedToken);
                 _embdCacheTokens[slot] = token;
@@ -1115,6 +1136,7 @@ public sealed unsafe partial class Qwen2GpuModel
         int qDim = _nHeads * _headDim;
         int kvDim = _nHeadsKv * _headDim;
         int numLayers = _weights.BlockCount;
+        bool useCompactSwa = dSwaKPool != IntPtr.Zero && dSwaVPool != IntPtr.Zero && dSwaBlockTable != IntPtr.Zero && SwaLayerCount > 0;
 
         for (int l = 0; l < LayerCount; l++)
         {
@@ -1129,8 +1151,26 @@ public sealed unsafe partial class Qwen2GpuModel
                 LaunchRmsNormHeads(_dK, lw.AttnKNormWeight, _nHeadsKv, _headDim, _weights.RmsNormEps);
 
             LaunchRope(_dQ, _dK, pos);
-            LaunchPagedKvStore(dKPool, dVPool, dBlockTable, pos, modelLayer, numLayers, blockSize, resolvedPrecision);
-            LaunchPagedAttention(dKPool, dVPool, dBlockTable, pos, modelLayer, numLayers, blockSize, resolvedPrecision, lw.AttnSinksWeight, lw.SlidingWindow);
+            if (useCompactSwa)
+            {
+                if (lw.SlidingWindow > 0)
+                {
+                    int swaLayerIdx = _pagedSwaLayerIndex[l];
+                    LaunchPagedKvStore(dSwaKPool, dSwaVPool, dSwaBlockTable, pos, swaLayerIdx, SwaLayerCount, blockSize, resolvedPrecision);
+                    LaunchPagedAttention(dSwaKPool, dSwaVPool, dSwaBlockTable, pos, swaLayerIdx, SwaLayerCount, blockSize, resolvedPrecision, lw.AttnSinksWeight, lw.SlidingWindow);
+                }
+                else
+                {
+                    int fullLayerIdx = _pagedFullLayerIndex[l];
+                    LaunchPagedKvStore(dKPool, dVPool, dBlockTable, pos, fullLayerIdx, FullAttentionLayerCount, blockSize, resolvedPrecision);
+                    LaunchPagedAttention(dKPool, dVPool, dBlockTable, pos, fullLayerIdx, FullAttentionLayerCount, blockSize, resolvedPrecision, lw.AttnSinksWeight, 0);
+                }
+            }
+            else
+            {
+                LaunchPagedKvStore(dKPool, dVPool, dBlockTable, pos, modelLayer, numLayers, blockSize, resolvedPrecision);
+                LaunchPagedAttention(dKPool, dVPool, dBlockTable, pos, modelLayer, numLayers, blockSize, resolvedPrecision, lw.AttnSinksWeight, lw.SlidingWindow);
+            }
 
             LaunchResidualProjSingle(lw.AttnOutType, _dAttnOut, lw.AttnOutWeight, _dAttnProj, qDim, dBias: lw.AttnOutBias);
 
@@ -1156,7 +1196,7 @@ public sealed unsafe partial class Qwen2GpuModel
     }
 
     /// <summary>
-    /// Executes batched prefill (chunked internally by MaxBatchSize) against an external PagedAttention KV block pool using <see cref="KvPrecision"/>.
+    /// Executes batched prefill (chunked internally by EffectiveBatchSize) against an external PagedAttention KV block pool using <see cref="KvPrecision"/>.
     /// </summary>
     public void ForwardPagedBatch(
         ReadOnlySpan<int> tokens,
@@ -1172,7 +1212,7 @@ public sealed unsafe partial class Qwen2GpuModel
     }
 
     /// <summary>
-    /// Executes batched prefill (chunked internally by MaxBatchSize) against an external PagedAttention KV block pool using <paramref name="kvPrecision"/>.
+    /// Executes batched prefill (chunked internally by EffectiveBatchSize) against an external PagedAttention KV block pool using <paramref name="kvPrecision"/>.
     /// </summary>
     public void ForwardPagedBatch(
         ReadOnlySpan<int> tokens,
@@ -1184,6 +1224,27 @@ public sealed unsafe partial class Qwen2GpuModel
         KvCachePrecision kvPrecision,
         Span<float> logits = default,
         bool computeLogits = true)
+    {
+        ForwardPagedBatch(tokens, startPos, dKPool, dVPool, dBlockTable, blockSize, kvPrecision, logits, computeLogits, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    /// <summary>
+    /// Executes batched prefill (chunked internally by EffectiveBatchSize) against an external PagedAttention KV block pool,
+    /// optionally routing sliding-window attention layers to a compact SWA ring-buffer pool.
+    /// </summary>
+    public void ForwardPagedBatch(
+        ReadOnlySpan<int> tokens,
+        int startPos,
+        IntPtr dKPool,
+        IntPtr dVPool,
+        IntPtr dBlockTable,
+        int blockSize,
+        KvCachePrecision kvPrecision,
+        Span<float> logits,
+        bool computeLogits,
+        IntPtr dSwaKPool,
+        IntPtr dSwaVPool,
+        IntPtr dSwaBlockTable)
     {
         if (tokens.IsEmpty) return;
         if (startPos < 0)
@@ -1201,7 +1262,7 @@ public sealed unsafe partial class Qwen2GpuModel
         int offset = 0;
         while (offset < totalTokens)
         {
-            int batchSize = Math.Min(totalTokens - offset, MaxBatchSize);
+            int batchSize = Math.Min(totalTokens - offset, _effectiveBatchSize);
             bool isLastChunk = (offset + batchSize == totalTokens);
             ForwardPagedBatchChunk(
                 tokens.Slice(offset, batchSize),
@@ -1212,7 +1273,10 @@ public sealed unsafe partial class Qwen2GpuModel
                 blockSize,
                 resolvedPrecision,
                 isLastChunk && computeLogits ? logits : Span<float>.Empty,
-                isLastChunk && computeLogits);
+                isLastChunk && computeLogits,
+                dSwaKPool,
+                dSwaVPool,
+                dSwaBlockTable);
             offset += batchSize;
         }
     }
@@ -1226,12 +1290,16 @@ public sealed unsafe partial class Qwen2GpuModel
         int blockSize,
         KvCachePrecision kvPrecision,
         Span<float> logits,
-        bool computeLogits)
+        bool computeLogits,
+        IntPtr dSwaKPool,
+        IntPtr dSwaVPool,
+        IntPtr dSwaBlockTable)
     {
         int batchSize = chunkTokens.Length;
         int qDim = _nHeads * _headDim;
         int kvDim = _nHeadsKv * _headDim;
         int numLayers = _weights.BlockCount;
+        bool useCompactSwa = dSwaKPool != IntPtr.Zero && dSwaVPool != IntPtr.Zero && dSwaBlockTable != IntPtr.Zero && SwaLayerCount > 0;
 
         ValidateTokenIds(chunkTokens, nameof(chunkTokens));
         fixed (float* pXBatch = _hXBatch)
@@ -1258,8 +1326,26 @@ public sealed unsafe partial class Qwen2GpuModel
                 LaunchRmsNormBatchHeads(_dKBatch, lw.AttnKNormWeight, _nHeadsKv, _headDim, batchSize, _weights.RmsNormEps);
 
             LaunchRopeBatch(_dQBatch, _dKBatch, chunkStartPos, batchSize);
-            LaunchPagedKvStoreBatch(dKPool, dVPool, dBlockTable, chunkStartPos, batchSize, modelLayer, numLayers, blockSize, kvPrecision);
-            LaunchPagedAttentionBatch(dKPool, dVPool, dBlockTable, chunkStartPos, batchSize, modelLayer, numLayers, blockSize, kvPrecision, lw.AttnSinksWeight, lw.SlidingWindow);
+            if (useCompactSwa)
+            {
+                if (lw.SlidingWindow > 0)
+                {
+                    int swaLayerIdx = _pagedSwaLayerIndex[l];
+                    LaunchPagedKvStoreBatch(dSwaKPool, dSwaVPool, dSwaBlockTable, chunkStartPos, batchSize, swaLayerIdx, SwaLayerCount, blockSize, kvPrecision);
+                    LaunchPagedAttentionBatch(dSwaKPool, dSwaVPool, dSwaBlockTable, chunkStartPos, batchSize, swaLayerIdx, SwaLayerCount, blockSize, kvPrecision, lw.AttnSinksWeight, lw.SlidingWindow);
+                }
+                else
+                {
+                    int fullLayerIdx = _pagedFullLayerIndex[l];
+                    LaunchPagedKvStoreBatch(dKPool, dVPool, dBlockTable, chunkStartPos, batchSize, fullLayerIdx, FullAttentionLayerCount, blockSize, kvPrecision);
+                    LaunchPagedAttentionBatch(dKPool, dVPool, dBlockTable, chunkStartPos, batchSize, fullLayerIdx, FullAttentionLayerCount, blockSize, kvPrecision, lw.AttnSinksWeight, 0);
+                }
+            }
+            else
+            {
+                LaunchPagedKvStoreBatch(dKPool, dVPool, dBlockTable, chunkStartPos, batchSize, modelLayer, numLayers, blockSize, kvPrecision);
+                LaunchPagedAttentionBatch(dKPool, dVPool, dBlockTable, chunkStartPos, batchSize, modelLayer, numLayers, blockSize, kvPrecision, lw.AttnSinksWeight, lw.SlidingWindow);
+            }
 
             LaunchResidualProjBatch(lw.AttnOutType, _dAttnOutBatch, lw.AttnOutWeight, _dAttnProjBatch, qDim, batchSize, dBias: lw.AttnOutBias);
 

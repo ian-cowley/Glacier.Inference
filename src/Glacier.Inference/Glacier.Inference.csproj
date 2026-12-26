@@ -15,8 +15,9 @@
 
     <!-- NuGet Package Properties -->
     <PackageId>Glacier.Inference</PackageId>
-    <Version>1.17.0</Version>
-    <PackageReleaseNotes>v1.17.0: Added native NVIDIA CUDA Tiered MoE (Qwen3-MoE + OpenAI gpt-oss) with VRAM-budgeted automatic GPU/CPU expert placement, YaRN/inv_freq RoPE CUDA kernels, attention sinks + alternating sliding window + Split-KV PagedAttention kernels, OpenAI gpt-oss clamped SwiGLU (swiglu_oai), MXFP4 batched GEMM + fixed gemv_mxfp4 E8M0 scale parity, and attn_output.bias fusion in Qwen2GpuModel.
+    <Version>1.17.1</Version>
+    <PackageReleaseNotes>v1.17.1: Added compact SWA ring-buffer PagedAttention overloads + VRAM-trimmed MoE batch/embedding scratch (recovering ~780 MiB for 24/24 GPU gpt-oss-20b at 36K Q8_0 KV), fused MXFP4 CUDA kernels (gemv_mxfp4_swiglu_oai + gemv_mxfp4_weighted_add), 2-barrier fused Q8 CPU-SIMD Tiered MoE + AVX2+FMA VecDotMXFP4, OpenAI Harmony chat template &amp; channel reasoning parser, and DeepSeek implicit leading &lt;/think&gt; extraction.
+v1.17.0: Added native NVIDIA CUDA Tiered MoE (Qwen3-MoE + OpenAI gpt-oss) with VRAM-budgeted automatic GPU/CPU expert placement, YaRN/inv_freq RoPE CUDA kernels, attention sinks + alternating sliding window + Split-KV PagedAttention kernels, OpenAI gpt-oss clamped SwiGLU (swiglu_oai), MXFP4 batched GEMM + fixed gemv_mxfp4 E8M0 scale parity, and attn_output.bias fusion in Qwen2GpuModel.
 v1.16.3: Added LFM3/LFM2 GGUF metadata (ShortConvLCache) and LayerWeights ShortConv + standard GQA AttnGate loading with safe post_attention_norm/KeyLengthSwa guards.
 v1.16.2: Added Qwen3-TTS FP16 SpeechDecoder CUDA/HIP kernels (audio_decoder.cuh: SnakeBeta, causal im2col/col2im, causal hist update, Wave32+Wave64-safe WMMA 64x64) and rebuilt kernels.cubin + kernels_gfx1150.hsaco.
 v1.16.1: Exposed Gemma 4 native multimodal C ABI v3 bridge methods (PrefillEmbeddings, EncodeImageTokens, EncodeAudioTokens) and Direct PLE / shared_kv_layers docs; updated coverlet.collector to 10.1.1.

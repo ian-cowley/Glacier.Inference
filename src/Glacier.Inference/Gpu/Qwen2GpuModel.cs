@@ -74,6 +74,8 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     private IntPtr _fnGemvIQ4_NL;
     private IntPtr _fnGemvIQ4_XS;
     private IntPtr _fnGemvMXFP4;
+    private IntPtr _fnGemvMXFP4SwigluOai;
+    private IntPtr _fnGemvMXFP4WeightedAdd;
     private IntPtr _fnGemvF16;
     private IntPtr _fnGemvBf16;
     private IntPtr _fnGemvFp32;
@@ -106,8 +108,16 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     private IntPtr _fnAttentionGqaFp8Dpos;
     private IntPtr _fnRmsNormHeads;
 
-    // Batched Prefill Kernels & Buffers (batchSize <= 512)
+    // Batched Prefill Kernels & Buffers (batchSize <= _effectiveBatchSize)
     public const int MaxBatchSize = 512;
+    public const int MoeMaxBatchSize = 128;
+    private readonly int _effectiveBatchSize;
+    private readonly int _embdCacheCapacity;
+    private readonly int[] _pagedFullLayerIndex;
+    private readonly int[] _pagedSwaLayerIndex;
+    public int EffectiveBatchSize => _effectiveBatchSize;
+    public int FullAttentionLayerCount { get; }
+    public int SwaLayerCount { get; }
     private IntPtr _fnGemmQ4KMma;
     private IntPtr _fnGemmQ5KMma;
     private IntPtr _fnGemmQ6KMma;
@@ -270,6 +280,7 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
 
     // VRAM Token Embedding Cache (eliminates host-to-device PCIe copy per token)
     private const int EmbdCacheCapacity = 4096;
+    private const int MoeEmbdCacheCapacity = 512;
     private IntPtr _dEmbdCache = IntPtr.Zero;
     private int[]? _embdCacheTokens;
     private int _embdCacheHead = 0;
@@ -333,6 +344,55 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
         return (bytesK, bytesV);
     }
 
+    public static int GetEffectiveBatchSize(ModelWeights weights)
+    {
+        ArgumentNullException.ThrowIfNull(weights);
+        return weights.IsMoe ? MoeMaxBatchSize : MaxBatchSize;
+    }
+
+    public static int CountFullAttentionLayers(ModelWeights weights, int startLayer = 0, int layerCount = -1)
+    {
+        ArgumentNullException.ThrowIfNull(weights);
+        int count = layerCount < 0 ? weights.BlockCount - startLayer : layerCount;
+        int full = 0;
+        for (int l = 0; l < count; l++)
+        {
+            var lw = weights.Layers[startLayer + l];
+            if (!(weights.SlidingWindow > 0 && lw.IsSwa))
+                full++;
+        }
+        return full;
+    }
+
+    public static int CountSwaLayers(ModelWeights weights, int startLayer = 0, int layerCount = -1)
+    {
+        ArgumentNullException.ThrowIfNull(weights);
+        int count = layerCount < 0 ? weights.BlockCount - startLayer : layerCount;
+        int swa = 0;
+        for (int l = 0; l < count; l++)
+        {
+            var lw = weights.Layers[startLayer + l];
+            if (weights.SlidingWindow > 0 && lw.IsSwa)
+                swa++;
+        }
+        return swa;
+    }
+
+    /// <summary>
+    /// Computes the exact minimum ring-buffer physical block count per sequence needed for SWA layers
+    /// so batched prefill chunks never alias tokens still inside the active sliding window.
+    /// </summary>
+    public static int GetSwaRingBlocksPerSequence(ModelWeights weights, int blockSize)
+    {
+        ArgumentNullException.ThrowIfNull(weights);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(blockSize);
+        if (weights.SlidingWindow <= 0)
+            return 0;
+        int batchCap = GetEffectiveBatchSize(weights);
+        int spanTokens = weights.SlidingWindow + batchCap - 1;
+        return (spanTokens + blockSize - 1) / blockSize + 1;
+    }
+
     public Qwen2GpuModel(
         GpuContext gpu,
         ModelWeights weights,
@@ -353,6 +413,28 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
         LayerCount = layerCount < 0 ? weights.BlockCount - startLayer : layerCount;
         IsLastStage = isLastStage;
         _allocateContiguousKvCache = allocateContiguousKvCache;
+        _effectiveBatchSize = GetEffectiveBatchSize(weights);
+        _embdCacheCapacity = weights.IsMoe ? MoeEmbdCacheCapacity : EmbdCacheCapacity;
+        _pagedFullLayerIndex = new int[LayerCount];
+        _pagedSwaLayerIndex = new int[LayerCount];
+        int fullIdx = 0;
+        int swaIdx = 0;
+        for (int l = 0; l < LayerCount; l++)
+        {
+            var lwMeta = weights.Layers[StartLayer + l];
+            if (weights.SlidingWindow > 0 && lwMeta.IsSwa)
+            {
+                _pagedFullLayerIndex[l] = -1;
+                _pagedSwaLayerIndex[l] = swaIdx++;
+            }
+            else
+            {
+                _pagedFullLayerIndex[l] = fullIdx++;
+                _pagedSwaLayerIndex[l] = -1;
+            }
+        }
+        FullAttentionLayerCount = fullIdx;
+        SwaLayerCount = swaIdx;
         _dim = weights.EmbeddingLength;
         _ffnDim = weights.FeedForwardLength;
         _scratchFfnDim = Math.Max(_ffnDim, weights.IsMoe ? Math.Max(weights.ExpertFeedForwardLength, weights.SharedExpertFeedForwardLength) : 0);
@@ -439,7 +521,7 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
         _kvBytesPerLayer = kvBytes;
 
         _hX = new float[_dim];
-        _hXBatch = new float[MaxBatchSize * _dim];
+        _hXBatch = new float[_effectiveBatchSize * _dim];
         _dKeyCache = new IntPtr[LayerCount];
         _dValCache = new IntPtr[LayerCount];
         _layerWeights = new GpuLayerWeights[LayerCount];
@@ -481,6 +563,8 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvIQ4_NL, _module, "gemv_iq4_nl"), "ModuleGetFunction(gemv_iq4_nl)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvIQ4_XS, _module, "gemv_iq4_xs"), "ModuleGetFunction(gemv_iq4_xs)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvMXFP4, _module, "gemv_mxfp4"), "ModuleGetFunction(gemv_mxfp4)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvMXFP4SwigluOai, _module, "gemv_mxfp4_swiglu_oai"), "ModuleGetFunction(gemv_mxfp4_swiglu_oai)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvMXFP4WeightedAdd, _module, "gemv_mxfp4_weighted_add"), "ModuleGetFunction(gemv_mxfp4_weighted_add)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvF16, _module, "gemv_f16"), "ModuleGetFunction(gemv_f16)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvBf16, _module, "gemv_bf16"), "ModuleGetFunction(gemv_bf16)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvFp32, _module, "gemv_fp32"), "ModuleGetFunction(gemv_fp32)");
@@ -677,23 +761,23 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             _dBestLogit = _gpu.AllocateDevice((nuint)sizeof(float));
             _dRecentTokens = _gpu.AllocateDevice((nuint)(1024 * sizeof(int)));
 
-            // 3b. Allocate GPU VRAM batch scratch buffers (prefill batch <= MaxBatchSize)
-            _dXBatch = _gpu.AllocateDevice((nuint)(MaxBatchSize * _dim * sizeof(float)));
-            _dNormXBatch = _gpu.AllocateDevice((nuint)(MaxBatchSize * _dim * sizeof(float)));
-            _dQBatch = _gpu.AllocateDevice((nuint)(MaxBatchSize * _nHeads * _headDim * sizeof(float)));
-            _dKBatch = _gpu.AllocateDevice((nuint)(MaxBatchSize * _nHeadsKv * _headDim * sizeof(float)));
-            _dVBatch = _gpu.AllocateDevice((nuint)(MaxBatchSize * _nHeadsKv * _headDim * sizeof(float)));
-            _dAttnOutBatch = _gpu.AllocateDevice((nuint)(MaxBatchSize * maxAttnOut * sizeof(float)));
-            _dAttnProjBatch = _gpu.AllocateDevice((nuint)(MaxBatchSize * _dim * sizeof(float)));
-            _dGateBatch = _gpu.AllocateDevice((nuint)(MaxBatchSize * _scratchFfnDim * sizeof(float)));
-            _dUpBatch = _gpu.AllocateDevice((nuint)(MaxBatchSize * _scratchFfnDim * sizeof(float)));
-            _dFfnActBatch = _gpu.AllocateDevice((nuint)(MaxBatchSize * _scratchFfnDim * sizeof(float)));
-            _dFfnOutBatch = _gpu.AllocateDevice((nuint)(MaxBatchSize * _dim * sizeof(float)));
-            _dBatchQ8Q = _gpu.AllocateDevice((nuint)(MaxBatchSize * maxQ8K));
-            _dBatchQ8DS = _gpu.AllocateDevice((nuint)(MaxBatchSize * ((maxQ8K + 31) / 32) * 8));
+            // 3b. Allocate GPU VRAM batch scratch buffers (prefill batch <= _effectiveBatchSize)
+            _dXBatch = _gpu.AllocateDevice((nuint)(_effectiveBatchSize * _dim * sizeof(float)));
+            _dNormXBatch = _gpu.AllocateDevice((nuint)(_effectiveBatchSize * _dim * sizeof(float)));
+            _dQBatch = _gpu.AllocateDevice((nuint)(_effectiveBatchSize * _nHeads * _headDim * sizeof(float)));
+            _dKBatch = _gpu.AllocateDevice((nuint)(_effectiveBatchSize * _nHeadsKv * _headDim * sizeof(float)));
+            _dVBatch = _gpu.AllocateDevice((nuint)(_effectiveBatchSize * _nHeadsKv * _headDim * sizeof(float)));
+            _dAttnOutBatch = _gpu.AllocateDevice((nuint)(_effectiveBatchSize * maxAttnOut * sizeof(float)));
+            _dAttnProjBatch = _gpu.AllocateDevice((nuint)(_effectiveBatchSize * _dim * sizeof(float)));
+            _dGateBatch = _gpu.AllocateDevice((nuint)(_effectiveBatchSize * _scratchFfnDim * sizeof(float)));
+            _dUpBatch = _gpu.AllocateDevice((nuint)(_effectiveBatchSize * _scratchFfnDim * sizeof(float)));
+            _dFfnActBatch = _gpu.AllocateDevice((nuint)(_effectiveBatchSize * _scratchFfnDim * sizeof(float)));
+            _dFfnOutBatch = _gpu.AllocateDevice((nuint)(_effectiveBatchSize * _dim * sizeof(float)));
+            _dBatchQ8Q = _gpu.AllocateDevice((nuint)(_effectiveBatchSize * maxQ8K));
+            _dBatchQ8DS = _gpu.AllocateDevice((nuint)(_effectiveBatchSize * ((maxQ8K + 31) / 32) * 8));
             int maxQ8KBlocks = (maxQ8K + 255) / 256;
-            _dBatchQ8KD = _gpu.AllocateDevice((nuint)(MaxBatchSize * maxQ8KBlocks * sizeof(float)));
-            _dBatchQ8KBsum = _gpu.AllocateDevice((nuint)(MaxBatchSize * maxQ8KBlocks * 8 * sizeof(short)));
+            _dBatchQ8KD = _gpu.AllocateDevice((nuint)(_effectiveBatchSize * maxQ8KBlocks * sizeof(float)));
+            _dBatchQ8KBsum = _gpu.AllocateDevice((nuint)(_effectiveBatchSize * maxQ8KBlocks * 8 * sizeof(short)));
 
             if (_weights.IsMoe)
             {
@@ -710,15 +794,15 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
                 }
             }
 
-            // Allocate VRAM token embedding cache (4096 tokens * dim * 4 bytes)
+            // Allocate VRAM token embedding cache (_embdCacheCapacity tokens * dim * 4 bytes)
             if (StartLayer == 0)
             {
-                nuint cacheBytes = (nuint)(EmbdCacheCapacity * _dim * sizeof(float));
+                nuint cacheBytes = (nuint)(_embdCacheCapacity * _dim * sizeof(float));
                 if (CuDriver.MemAlloc(out _dEmbdCache, cacheBytes) == 0)
                 {
-                    _embdCacheTokens = new int[EmbdCacheCapacity];
+                    _embdCacheTokens = new int[_embdCacheCapacity];
                     Array.Fill(_embdCacheTokens, -1);
-                    _embdTokenToSlot = new System.Collections.Generic.Dictionary<int, int>(EmbdCacheCapacity);
+                    _embdTokenToSlot = new System.Collections.Generic.Dictionary<int, int>(_embdCacheCapacity);
                 }
                 CuDriver.MemHostAlloc(out _hXPinned, (nuint)(_dim * sizeof(float)), 0);
             }

@@ -5,11 +5,13 @@ using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using Glacier.Inference.Engine;
 using Glacier.Inference.Gguf;
 using Glacier.Inference.Gpu;
 using Glacier.Inference.Memory;
 using Glacier.Inference.Model;
 using Glacier.Inference.Quant;
+using Glacier.Inference.Tokenizer;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -335,12 +337,157 @@ public sealed unsafe class CudaMoeAndGptOssParityTests
                     AssertParity($"gpt-oss Tiered 2/4 Contiguous-Fp16 Decode[{i}]", cpuDecode[i], dec, minCos: 0.995f);
                 }
             }
+
+            // 3. Compact SWA Ring-Buffer Paged Q8_0 KV (2 full layers in dKPool, 2 SWA layers in 3-block ring dSwaKPool; blockSize=4 wraps ring!)
+            Environment.SetEnvironmentVariable("GLACIER_CUDA_GPU_MOE_LAYERS", "4");
+            using (var gpu = new GpuContext(0))
+            using (var gpuModel = new Qwen2GpuModel(gpu, weights, maxSeqLen: 64, kvPrecision: KvCachePrecision.Q8_0, allocateContiguousKvCache: false))
+            {
+                Assert.Equal(2, gpuModel.FullAttentionLayerCount);
+                Assert.Equal(2, gpuModel.SwaLayerCount);
+
+                const int blockSize = 4;
+                const int fullBlocks = 8;
+                const int swaRingBlocks = 3; // 12 slots -> prefill(6)+decode(4)=10 tokens, and with chunked prefill wraps ring cleanly!
+                var (kBytes, vBytes) = Qwen2GpuModel.GetPagedPoolByteSizes(fullBlocks, gpuModel.FullAttentionLayerCount, headsKv, headDim, headDim, blockSize, KvCachePrecision.Q8_0);
+                var (swaKBytes, swaVBytes) = Qwen2GpuModel.GetPagedPoolByteSizes(swaRingBlocks, gpuModel.SwaLayerCount, headsKv, headDim, headDim, blockSize, KvCachePrecision.Q8_0);
+                Assert.True(kBytes < Qwen2GpuModel.GetPagedPoolByteSizes(fullBlocks, layers, headsKv, headDim, headDim, blockSize, KvCachePrecision.Q8_0).PoolBytesK);
+
+                IntPtr dKPool = gpu.AllocateDevice(kBytes);
+                IntPtr dVPool = gpu.AllocateDevice(vBytes);
+                IntPtr dSwaKPool = gpu.AllocateDevice(swaKBytes);
+                IntPtr dSwaVPool = gpu.AllocateDevice(swaVBytes);
+                IntPtr dBlockTable = gpu.AllocateDevice((nuint)(fullBlocks * sizeof(int)));
+                IntPtr dSwaBlockTable = gpu.AllocateDevice((nuint)(fullBlocks * sizeof(int)));
+                try
+                {
+                    int[] blockTable = [0, 1, 2, 3, 4, 5, 6, 7];
+                    int[] swaBlockTable = new int[fullBlocks];
+                    for (int lb = 0; lb < fullBlocks; lb++) swaBlockTable[lb] = lb % swaRingBlocks;
+                    fixed (int* pBt = blockTable)
+                        gpu.CopyToDevice(dBlockTable, (IntPtr)pBt, (nuint)(blockTable.Length * sizeof(int)));
+                    fixed (int* pSwaBt = swaBlockTable)
+                        gpu.CopyToDevice(dSwaBlockTable, (IntPtr)pSwaBt, (nuint)(swaBlockTable.Length * sizeof(int)));
+
+                    float[] compactPrefill = new float[vocab];
+                    gpuModel.ForwardPagedBatch(prefillTokens, 0, dKPool, dVPool, dBlockTable, blockSize, KvCachePrecision.Q8_0, compactPrefill, computeLogits: true, dSwaKPool, dSwaVPool, dSwaBlockTable);
+                    AssertParity("gpt-oss Compact-SWA Paged-Q8 Prefill", cpuPrefill, compactPrefill, minCos: 0.995f);
+
+                    for (int i = 0; i < decodeTokens.Length; i++)
+                    {
+                        float[] dec = new float[vocab];
+                        gpuModel.ForwardPagedToken(decodeTokens[i], prefillTokens.Length + i, dKPool, dVPool, dBlockTable, blockSize, KvCachePrecision.Q8_0, dec, computeLogits: true, dSwaKPool, dSwaVPool, dSwaBlockTable);
+                        AssertParity($"gpt-oss Compact-SWA Paged-Q8 Decode[{i}]", cpuDecode[i], dec, minCos: 0.995f);
+                    }
+                }
+                finally
+                {
+                    gpu.FreeDevice(dKPool);
+                    gpu.FreeDevice(dVPool);
+                    gpu.FreeDevice(dSwaKPool);
+                    gpu.FreeDevice(dSwaVPool);
+                    gpu.FreeDevice(dBlockTable);
+                    gpu.FreeDevice(dSwaBlockTable);
+                }
+            }
         }
         finally
         {
             Environment.SetEnvironmentVariable("GLACIER_CUDA_GPU_MOE_LAYERS", prevOverride);
             if (File.Exists(path)) File.Delete(path);
         }
+    }
+
+    [Fact]
+    public void VecDotMxfp4_Avx2_MatchesScalarReference()
+    {
+        var rng = new Random(1337);
+        const int blocks = 16;
+        const int k = blocks * 32;
+        var row = new BlockMXFP4[blocks];
+        var x = new float[k];
+        byte[] scales = [0, 1, 120, 126, 127, 128, 130, 135, 118, 127, 129, 0, 125, 127, 131, 124];
+        for (int b = 0; b < blocks; b++)
+        {
+            row[b].Scale = scales[b];
+            for (int j = 0; j < 16; j++)
+            {
+                row[b].Qs[j] = (byte)((rng.Next(16) << 4) | rng.Next(16));
+            }
+        }
+        for (int i = 0; i < k; i++)
+            x[i] = (float)(rng.NextDouble() * 4.0 - 2.0);
+
+        double[] e2m1 = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0];
+        double expected = 0.0;
+        for (int b = 0; b < blocks; b++)
+        {
+            double sc = Math.ScaleB(1.0, row[b].Scale - 127);
+            double bsum = 0.0;
+            for (int l = 0; l < 16; l++)
+            {
+                int v0 = row[b].Qs[l] & 0x0F;
+                int v1 = (row[b].Qs[l] >> 4) & 0x0F;
+                bsum += e2m1[v0] * (double)x[b * 32 + l]
+                      + e2m1[v1] * (double)x[b * 32 + l + 16];
+            }
+            expected += sc * bsum;
+        }
+
+        float actual;
+        fixed (BlockMXFP4* pRow = row)
+        fixed (float* pX = x)
+        {
+            actual = QuantKernels.VecDotMXFP4(pRow, pX, k);
+        }
+
+        double absErr = Math.Abs(actual - expected);
+        double relErr = absErr / Math.Max(1e-6, Math.Abs(expected));
+        _output.WriteLine($"VecDotMXFP4: expected={expected:G9}, actual={actual:G9}, relErr={relErr:E3}");
+        Assert.True(float.IsFinite(actual));
+        Assert.True(relErr < 1e-5, $"MXFP4 AVX2 mismatch: expected={expected}, actual={actual}, relErr={relErr}");
+    }
+
+    [Fact]
+    public void HarmonyTemplate_And_ReasoningExtraction_WorkEndToEnd()
+    {
+        var vocab = new[]
+        {
+            "<|startoftext|>", "<|endoftext|>", "<|return|>", "<|constrain|>",
+            "<|channel|>", "<|start|>", "<|end|>", "<|message|>", "<|call|>",
+            "hello", "world", " "
+        };
+        var tok = new BpeTokenizer(vocab, merges: null, isSentencePiece: false, eosTokenId: 2, bosTokenId: 0);
+        Assert.True(tok.IsStopToken(2)); // <|return|>
+        Assert.True(tok.IsStopToken(8)); // <|call|>
+        Assert.False(tok.IsStopToken(6)); // <|end|> MUST NOT stop generation mid-turn!
+
+        string prompt = tok.FormatConversation([("system", "Be concise."), ("user", "2+2?")], thinkingMode: true);
+        Assert.Contains("<|start|>system<|message|>", prompt);
+        Assert.Contains("Reasoning: medium", prompt);
+        Assert.Contains("<|start|>developer<|message|># Instructions\n\nBe concise.<|end|>", prompt);
+        Assert.Contains("<|start|>user<|message|>2+2?<|end|>", prompt);
+        Assert.EndsWith("<|start|>assistant", prompt);
+
+        // Harmony analysis + final extraction
+        string harmonyRaw = "<|channel|>analysis<|message|>2 plus 2 equals 4.<|end|><|start|>assistant<|channel|>final<|message|>4<|return|>";
+        var (hContent, hReason, hCalls) = OpenAiToolCallHelper.ExtractToolCallsAndReasoning(harmonyRaw);
+        Assert.Equal("4", hContent);
+        Assert.Equal("2 plus 2 equals 4.", hReason);
+        Assert.Empty(hCalls);
+
+        // DeepSeek-R1 implicit leading </think> extraction (prompt ended with <think>\n)
+        string deepseekRaw = "Let me check 2 + 2 = 4.\n</think>\n\nThe answer is 4.";
+        var (dContent, dReason, dCalls) = OpenAiToolCallHelper.ExtractToolCallsAndReasoning(deepseekRaw);
+        Assert.Equal("The answer is 4.", dContent);
+        Assert.Equal("Let me check 2 + 2 = 4.", dReason);
+        Assert.Empty(dCalls);
+
+        // Explicit <think>...</think> still works identically
+        string explicitRaw = "<think>step 1</think>Final answer";
+        var (eContent, eReason, _) = OpenAiToolCallHelper.ExtractToolCallsAndReasoning(explicitRaw);
+        Assert.Equal("Final answer", eContent);
+        Assert.Equal("step 1", eReason);
     }
 
     private void AssertParity(string label, float[] expected, float[] actual, float minCos)
