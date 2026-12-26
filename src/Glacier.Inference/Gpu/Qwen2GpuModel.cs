@@ -251,11 +251,19 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     private int _flatQuantN;
     private IntPtr _dFlatQuantPl;
     private IntPtr _dFlatQuantPr;
+    private IntPtr[]? _dFlatQuantPlPerLayer;
+    private IntPtr[]? _dFlatQuantPrPerLayer;
     private IntPtr _dFlatQuantX;
     private float[]? _hFlatQuantPl;
     private float[]? _hFlatQuantPr;
+    private float[]?[]? _hFlatQuantPlPerLayer;
+    private float[]?[]? _hFlatQuantPrPerLayer;
+    private int _flatQuantPerLayerCount;
     private IntPtr _dStrixeWhtDim;
     private IntPtr _dStrixeWhtFfn;
+
+    /// <summary>Underlying CUDA context owned by this model (sharable with sidecars such as <see cref="CudaEagle3DraftHead"/>).</summary>
+    public GpuContext Gpu => _gpu;
 
     /// <summary>
     /// Active prompt prefill attention precision (<see cref="PrefillAttentionPrecision.Auto"/>,
@@ -263,11 +271,26 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     /// </summary>
     public PrefillAttentionPrecision PrefillPrecision { get; set; }
 
-    /// <summary>True when FlatQuant orthogonal Kronecker matrices (<c>P_L</c>, <c>P_R</c>) are attached on GPU.</summary>
-    public bool IsFlatQuantEnabled => _dFlatQuantPl != IntPtr.Zero && _dFlatQuantPr != IntPtr.Zero;
+    /// <summary>True when global or per-layer FlatQuant orthogonal Kronecker matrices (<c>P_L</c>, <c>P_R</c>) are attached on GPU.</summary>
+    public bool IsFlatQuantEnabled => (_dFlatQuantPl != IntPtr.Zero && _dFlatQuantPr != IntPtr.Zero) || _flatQuantPerLayerCount > 0;
+    public int FlatQuantPerLayerCount => _flatQuantPerLayerCount;
     public int FlatQuantKronM => _flatQuantM;
     public int FlatQuantKronN => _flatQuantN;
     public FlatQuantConfig? FlatQuantConfiguration => _flatQuantConfig;
+
+    /// <summary>Returns true when <paramref name="localLayer"/> has either per-layer or global FlatQuant Kronecker factors attached.</summary>
+    public bool HasFlatQuantForLayer(int localLayer)
+    {
+        if ((uint)localLayer < (uint)LayerCount
+            && _dFlatQuantPlPerLayer != null
+            && _dFlatQuantPrPerLayer != null
+            && _dFlatQuantPlPerLayer[localLayer] != IntPtr.Zero
+            && _dFlatQuantPrPerLayer[localLayer] != IntPtr.Zero)
+        {
+            return true;
+        }
+        return _dFlatQuantPl != IntPtr.Zero && _dFlatQuantPr != IntPtr.Zero;
+    }
     private IntPtr _fnArgmax;
     private IntPtr _fnRepetitionPenalty;
 

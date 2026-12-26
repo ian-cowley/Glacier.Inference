@@ -294,6 +294,133 @@ public sealed class PhaseA3B1CudaWiringTests
         }
     }
 
+    [Fact]
+    public unsafe void Qwen2GpuModel_Strixe2ColdDirectory_LoadsSafetensorsFactors_And_BatchedPrefill_MatchesSingleToken()
+    {
+        if (!GpuContext.IsSupported) return;
+
+        string? prevSlab = Environment.GetEnvironmentVariable("GLACIER_CUDA_EXPERT_SLAB_COUNT");
+        Environment.SetEnvironmentVariable("GLACIER_CUDA_EXPERT_SLAB_COUNT", "4");
+
+        string path = WriteSyntheticMoeGguf(layers: 1, dim: 128, nHeads: 4, nHeadsKv: 2, headDim: 32, expFfn: 128, expertCount: 4, topK: 2, vocab: 32);
+        string strixeDir = Path.Combine(Path.GetTempPath(), $"glacier_strixe2_dir_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(strixeDir);
+        try
+        {
+            byte[] strixeBytes = BuildSyntheticStrixe2Layer(layerId: 0, dim: 128, interDim: 128, nTotal: 4, coldIds: [0u, 1u, 2u, 3u]);
+            File.WriteAllBytes(Path.Combine(strixeDir, "layer_00_cold.strixe"), strixeBytes);
+
+            // 1) Fail-fast guard: attaching FlatQuant-absorbed STRIXE2 without flatquant_factors.safetensors must throw!
+            using (var ggufGuard = GgufFile.Open(path))
+            using (var weightsGuard = new ModelWeights(ggufGuard))
+            using (var gpuGuard = new GpuContext(0))
+            using (var modelGuard = new Qwen2GpuModel(gpuGuard, weightsGuard, maxSeqLen: 64, kvPrecision: KvCachePrecision.Fp16))
+            {
+                Assert.Throws<InvalidOperationException>(() => modelGuard.AttachStrixe2ColdDirectory(strixeDir));
+            }
+
+            // 2) Write real orthogonal per-layer FlatQuant Kronecker factors (signed permutation: P^T P = I)
+            int m = 8, n = 16;
+            float[] pL = new float[m * m];
+            float[] pR = new float[n * n];
+            for (int i = 0; i < m; i++) pL[i * m + ((i + 3) % m)] = (i % 2 == 0) ? 1.0f : -1.0f;
+            for (int i = 0; i < n; i++) pR[i * n + ((i + 5) % n)] = (i % 2 == 0) ? -1.0f : 1.0f;
+            WriteMinimalSafetensors(
+                Path.Combine(strixeDir, "flatquant_factors.safetensors"),
+                ("blk.0.flatquant_ffn_pl.weight", [m, m], pL),
+                ("blk.0.flatquant_ffn_pr.weight", [n, n], pR));
+
+            int[] prompt = [1, 2, 3, 4];
+            float[] singleLogits = new float[32];
+            float[] batchLogits = new float[32];
+            float[] singleHidden = new float[128];
+            float[] batchHidden = new float[prompt.Length * 128];
+
+            using var gguf = GgufFile.Open(path);
+            using var weights = new ModelWeights(gguf);
+            using var gpu = new GpuContext(0);
+            using var model = new Qwen2GpuModel(gpu, weights, maxSeqLen: 64, kvPrecision: KvCachePrecision.Fp16, allocateContiguousKvCache: false);
+
+            int attached = model.AttachStrixe2ColdDirectory(strixeDir);
+            Assert.Equal(1, attached);
+            Assert.True(model.IsFlatQuantEnabled);
+            Assert.Equal(1, model.FlatQuantPerLayerCount);
+            Assert.True(model.HasFlatQuantForLayer(0));
+
+            int blockSize = 16;
+            int totalBlocks = 4;
+            var (kBytes, vBytes) = Qwen2GpuModel.GetPagedPoolByteSizes(totalBlocks, 1, 2, 32, 32, blockSize, KvCachePrecision.Fp16);
+            IntPtr dK1 = gpu.AllocateDevice(kBytes);
+            IntPtr dV1 = gpu.AllocateDevice(vBytes);
+            IntPtr dK2 = gpu.AllocateDevice(kBytes);
+            IntPtr dV2 = gpu.AllocateDevice(vBytes);
+            IntPtr dBt = gpu.AllocateDevice((nuint)(4 * sizeof(int)));
+            try
+            {
+                int[] bt = [0, 1, 2, 3];
+                fixed (int* pBt = bt) gpu.CopyToDevice(dBt, (IntPtr)pBt, (nuint)(4 * sizeof(int)));
+
+                // Warm all 4 STRIXE2 slabs into VRAM so BOTH single-token and batched prefill hit GPU STRIXE2 slabs!
+                float[] warmLogits = new float[32];
+                for (int t = 0; t < prompt.Length; t++)
+                    model.ForwardPagedToken(prompt[t], t, dK1, dV1, dBt, blockSize, KvCachePrecision.Fp16, warmLogits);
+
+                // Reset KV1 and run sequential ForwardPagedToken (hits STRIXE2 GPU slabs)
+                CuDriver.Check(CuDriver.MemsetD8(dK1, 0, kBytes), "zeroK1");
+                CuDriver.Check(CuDriver.MemsetD8(dV1, 0, vBytes), "zeroV1");
+                for (int t = 0; t < prompt.Length; t++)
+                    model.ForwardPagedToken(prompt[t], t, dK1, dV1, dBt, blockSize, KvCachePrecision.Fp16, t == prompt.Length - 1 ? singleLogits : Span<float>.Empty, computeLogits: t == prompt.Length - 1);
+                model.CopyLastHiddenState(singleHidden);
+
+                // Run batched ForwardPagedBatch (hits STRIXE2 GPU slabs inside LaunchMoeFfnBatch!)
+                CuDriver.Check(CuDriver.MemsetD8(dK2, 0, kBytes), "zeroK2");
+                CuDriver.Check(CuDriver.MemsetD8(dV2, 0, vBytes), "zeroV2");
+                model.ForwardPagedBatch(prompt, 0, dK2, dV2, dBt, blockSize, KvCachePrecision.Fp16, batchLogits, computeLogits: true, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, batchHidden);
+
+                double cosLogits = CosineSimilarity(singleLogits, batchLogits);
+                double cosHidden = CosineSimilarity(singleHidden, batchHidden.AsSpan((prompt.Length - 1) * 128, 128));
+                _output.WriteLine($"STRIXE2+FlatQuant batched prefill vs single-token: cosLogits={cosLogits:F8}, cosHidden={cosHidden:F8}");
+                Assert.True(cosLogits > 0.9999, $"STRIXE2 batched prefill diverged from single-token! cosLogits={cosLogits}");
+                Assert.True(cosHidden > 0.9999, $"Hidden state capture mismatch! cosHidden={cosHidden}");
+            }
+            finally
+            {
+                gpu.FreeDevice(dK1); gpu.FreeDevice(dV1);
+                gpu.FreeDevice(dK2); gpu.FreeDevice(dV2);
+                gpu.FreeDevice(dBt);
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("GLACIER_CUDA_EXPERT_SLAB_COUNT", string.IsNullOrEmpty(prevSlab) ? null : prevSlab);
+            if (File.Exists(path)) File.Delete(path);
+            if (Directory.Exists(strixeDir)) Directory.Delete(strixeDir, recursive: true);
+        }
+    }
+
+    private static void WriteMinimalSafetensors(string path, params (string Name, int[] Shape, float[] Data)[] tensors)
+    {
+        var sb = new StringBuilder();
+        sb.Append('{');
+        ulong off = 0;
+        for (int i = 0; i < tensors.Length; i++)
+        {
+            var t = tensors[i];
+            ulong len = (ulong)t.Data.Length * sizeof(float);
+            if (i > 0) sb.Append(',');
+            sb.Append($"\"{t.Name}\":{{\"dtype\":\"F32\",\"shape\":[{string.Join(',', t.Shape)}],\"data_offsets\":[{off},{off + len}]}}");
+            off += len;
+        }
+        sb.Append('}');
+        byte[] hdr = Encoding.UTF8.GetBytes(sb.ToString());
+        using var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
+        using var bw = new BinaryWriter(fs);
+        bw.Write((ulong)hdr.Length);
+        bw.Write(hdr);
+        foreach (var t in tensors)
+            bw.Write(MemoryMarshal.AsBytes(t.Data.AsSpan()));
+    }
+
     private sealed class StubHiddenStateSource : IHiddenStateSource
     {
         private readonly int _dim;

@@ -186,7 +186,11 @@ public sealed unsafe class Eagle3DraftProvider : IDraftProvider
 
         long expectedLmHeadElems = checked((long)vocabSize * hiddenSize);
         float[] lmHead;
-        if (gguf.TryGetTensor("lm_head.weight", out var lmTensor) && lmTensor != null)
+        if (gguf.TryGetTensor("blk.0.nextn.lm_head.weight", out var nextnLmTensor) && nextnLmTensor != null)
+        {
+            lmHead = ExtractTensorAsF32(gguf, nextnLmTensor, expectedLmHeadElems);
+        }
+        else if (gguf.TryGetTensor("lm_head.weight", out var lmTensor) && lmTensor != null)
         {
             lmHead = ExtractTensorAsF32(gguf, lmTensor, expectedLmHeadElems);
         }
