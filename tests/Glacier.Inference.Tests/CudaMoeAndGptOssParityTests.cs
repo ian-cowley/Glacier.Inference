@@ -490,6 +490,111 @@ public sealed unsafe class CudaMoeAndGptOssParityTests
         Assert.Equal("step 1", eReason);
     }
 
+    [Fact]
+    public void PagedAttention_TensorCoreMma_HeadDim128_MatchesCpuReference()
+    {
+        if (!GpuContext.IsSupported)
+        {
+            _output.WriteLine("Skipping CUDA Tensor Core Paged MMA parity test: no NVIDIA CUDA GPU available.");
+            return;
+        }
+
+        string path = Path.Combine(Path.GetTempPath(), $"glacier_cuda_paged_mma128_{Guid.NewGuid():N}.gguf");
+        string? prevOverride = Environment.GetEnvironmentVariable("GLACIER_CUDA_GPU_MOE_LAYERS");
+        try
+        {
+            const int dim = 256;
+            const int expFfn = 256;
+            const int vocab = 64;
+            const int layers = 2;
+            const int heads = 4;
+            const int headsKv = 2;
+            const int headDim = 128; // Triggers SM80+ paged_attention_gqa_batch_{f16,q8_0}_mma_kernel!
+            const int experts = 4;
+            const int topK = 2;
+
+            BuildSyntheticMoeGguf(
+                path,
+                arch: "qwen3moe",
+                dim: dim,
+                expFfn: expFfn,
+                vocab: vocab,
+                layers: layers,
+                heads: heads,
+                headsKv: headsKv,
+                headDim: headDim,
+                experts: experts,
+                topK: topK,
+                isGptOss: false,
+                yarnFactor: 0f,
+                slidingWindow: 0);
+
+            using var gguf = GgufFile.Open(path);
+            using var weights = new ModelWeights(gguf);
+
+            // 72 prefill tokens (crosses 64-token Q-tile & 32-token KV-tile boundaries!) + 2 decode tokens
+            int[] prefillTokens = new int[72];
+            for (int i = 0; i < prefillTokens.Length; i++) prefillTokens[i] = (i * 7 + 3) % vocab;
+            int[] decodeTokens = [11, 29];
+
+            float[] cpuPrefill = new float[vocab];
+            float[][] cpuDecode = new float[decodeTokens.Length][];
+            using (var cpu = new Qwen2Model(weights, maxSeqLen: 128))
+            using (var kv = new KVCache(layers, headsKv, headDim, maxSeqLen: 128))
+            {
+                cpu.ForwardBatch(prefillTokens, 0, cpuPrefill, kv, computeLogits: true);
+                for (int i = 0; i < decodeTokens.Length; i++)
+                {
+                    cpuDecode[i] = new float[vocab];
+                    cpu.Forward(decodeTokens[i], prefillTokens.Length + i, kv, cpuDecode[i], computeLogits: true);
+                }
+            }
+
+            Environment.SetEnvironmentVariable("GLACIER_CUDA_GPU_MOE_LAYERS", "2");
+            foreach (var prec in new[] { KvCachePrecision.Fp16, KvCachePrecision.Q8_0 })
+            {
+                using var gpu = new GpuContext(0);
+                using var gpuModel = new Qwen2GpuModel(gpu, weights, maxSeqLen: 128, kvPrecision: prec, allocateContiguousKvCache: false);
+                const int blockSize = 16;
+                const int totalBlocks = 8;
+                var (kBytes, vBytes) = Qwen2GpuModel.GetPagedPoolByteSizes(totalBlocks, layers, headsKv, headDim, headDim, blockSize, prec);
+                IntPtr dKPool = gpu.AllocateDevice(kBytes);
+                IntPtr dVPool = gpu.AllocateDevice(vBytes);
+                IntPtr dBlockTable = gpu.AllocateDevice((nuint)(totalBlocks * sizeof(int)));
+                try
+                {
+                    int[] blockTable = [0, 1, 2, 3, 4, 5, 6, 7];
+                    fixed (int* pBt = blockTable)
+                        gpu.CopyToDevice(dBlockTable, (IntPtr)pBt, (nuint)(blockTable.Length * sizeof(int)));
+
+                    // Multi-chunk prefill (40 + 32) to verify non-zero startPos in MMA kernel too!
+                    gpuModel.ForwardPagedBatch(prefillTokens.AsSpan(0, 40), 0, dKPool, dVPool, dBlockTable, blockSize, prec, Span<float>.Empty, computeLogits: false);
+                    float[] gpuPrefill = new float[vocab];
+                    gpuModel.ForwardPagedBatch(prefillTokens.AsSpan(40), 40, dKPool, dVPool, dBlockTable, blockSize, prec, gpuPrefill, computeLogits: true);
+                    AssertParity($"Paged-MMA-128 {prec} Prefill(72)", cpuPrefill, gpuPrefill, minCos: 0.995f);
+
+                    for (int i = 0; i < decodeTokens.Length; i++)
+                    {
+                        float[] dec = new float[vocab];
+                        gpuModel.ForwardPagedToken(decodeTokens[i], prefillTokens.Length + i, dKPool, dVPool, dBlockTable, blockSize, prec, dec, computeLogits: true);
+                        AssertParity($"Paged-MMA-128 {prec} Decode[{i}]", cpuDecode[i], dec, minCos: 0.995f);
+                    }
+                }
+                finally
+                {
+                    gpu.FreeDevice(dKPool);
+                    gpu.FreeDevice(dVPool);
+                    gpu.FreeDevice(dBlockTable);
+                }
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("GLACIER_CUDA_GPU_MOE_LAYERS", prevOverride);
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
     private void AssertParity(string label, float[] expected, float[] actual, float minCos)
     {
         Assert.Equal(expected.Length, actual.Length);

@@ -11,7 +11,7 @@ using Glacier.Inference.Quant;
 public sealed unsafe partial class Qwen2GpuModel
 {
     private const ulong MoeAutoSafetyMarginBytes = 192UL * 1024 * 1024;
-    private const ulong MoeCallerReservedGuardBytes = 32UL * 1024 * 1024;
+    private const ulong MoeCallerReservedGuardBytes = 0UL;
 
     public int GpuMoeLayerCount { get; private set; }
     public int CpuMoeLayerCount { get; private set; }
@@ -297,16 +297,28 @@ public sealed unsafe partial class Qwen2GpuModel
             return;
 
         int maxAllowedGpuLayers = totalMoeLayers;
+        bool hasExplicitOverride = false;
         string? envOverride = Environment.GetEnvironmentVariable("GLACIER_CUDA_GPU_MOE_LAYERS");
         if (!string.IsNullOrWhiteSpace(envOverride) && int.TryParse(envOverride, out int parsedOverride))
         {
             maxAllowedGpuLayers = Math.Clamp(parsedOverride, 0, totalMoeLayers);
+            hasExplicitOverride = true;
         }
 
-        var (freeBytes, _) = _gpu.GetMemoryInfo();
+        // On Windows WDDM, cuMemGetInfo conservatively withholds ~650-800 MiB of physical VRAM below nvidia-smi free.
+        // When KV pools are already pre-allocated (reservedVramBytes in (0, 64 MiB]) on >= 10 GiB GPUs, allow a bounded
+        // 448 MiB slack so the final MoE layer fits cleanly in physical VRAM without spilling to shared host memory.
+        var (freeBytes, totalBytes) = _gpu.GetMemoryInfo();
         ulong safetyMargin = reservedVramBytes > 0UL ? MoeCallerReservedGuardBytes : MoeAutoSafetyMarginBytes;
-        ulong usableBudget = freeBytes > (reservedVramBytes + safetyMargin)
-            ? freeBytes - reservedVramBytes - safetyMargin
+        ulong wddmPostKvSlack = (OperatingSystem.IsWindows()
+            && reservedVramBytes > 0UL
+            && reservedVramBytes <= 64UL * 1024 * 1024
+            && totalBytes >= 10UL * 1024 * 1024 * 1024)
+            ? 448UL * 1024 * 1024
+            : 0UL;
+        ulong effectiveFree = freeBytes + wddmPostKvSlack;
+        ulong usableBudget = effectiveFree > (reservedVramBytes + safetyMargin)
+            ? effectiveFree - reservedVramBytes - safetyMargin
             : 0UL;
 
         int dim = _dim;
@@ -328,7 +340,7 @@ public sealed unsafe partial class Qwen2GpuModel
                 && src.FfnUpExpsWeight != null
                 && src.FfnDownExpsWeight != null
                 && layerBytes > 0UL
-                && usedExpertBytes + layerBytes <= usableBudget;
+                && (hasExplicitOverride || usedExpertBytes + layerBytes <= usableBudget);
 
             if (!canFit)
             {

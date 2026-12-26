@@ -184,6 +184,8 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     private IntPtr _fnPagedAttnGqaBatchF16;
     private IntPtr _fnPagedAttnGqaF16Ext;
     private IntPtr _fnPagedAttnGqaBatchF16Ext;
+    private IntPtr _fnPagedAttnGqaBatchF16Flash;
+    private IntPtr _fnPagedAttnGqaBatchF16Mma;
     private IntPtr _fnPagedKvStoreQ4_0;
     private IntPtr _fnPagedKvStoreBatchQ4_0;
     private IntPtr _fnPagedAttnGqaQ4_0;
@@ -196,6 +198,8 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     private IntPtr _fnPagedAttnGqaBatchQ8_0;
     private IntPtr _fnPagedAttnGqaQ8_0Ext;
     private IntPtr _fnPagedAttnGqaBatchQ8_0Ext;
+    private IntPtr _fnPagedAttnGqaBatchQ8_0Flash;
+    private IntPtr _fnPagedAttnGqaBatchQ8_0Mma;
     private IntPtr _fnArgmax;
     private IntPtr _fnRepetitionPenalty;
 
@@ -681,6 +685,8 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaBatchF16, _module, "paged_attention_gqa_batch_f16_kernel"), "ModuleGetFunction(paged_attention_gqa_batch_f16_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaF16Ext, _module, "paged_attention_gqa_f16_ext_kernel"), "ModuleGetFunction(paged_attention_gqa_f16_ext_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaBatchF16Ext, _module, "paged_attention_gqa_batch_f16_ext_kernel"), "ModuleGetFunction(paged_attention_gqa_batch_f16_ext_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaBatchF16Flash, _module, "paged_attention_gqa_batch_f16_flash_kernel"), "ModuleGetFunction(paged_attention_gqa_batch_f16_flash_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaBatchF16Mma, _module, "paged_attention_gqa_batch_f16_mma_kernel"), "ModuleGetFunction(paged_attention_gqa_batch_f16_mma_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedKvStoreQ4_0, _module, "paged_kv_cache_store_q4_0_kernel"), "ModuleGetFunction(paged_kv_cache_store_q4_0_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedKvStoreBatchQ4_0, _module, "paged_kv_cache_store_batch_q4_0_kernel"), "ModuleGetFunction(paged_kv_cache_store_batch_q4_0_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaQ4_0, _module, "paged_attention_gqa_q4_0_kernel"), "ModuleGetFunction(paged_attention_gqa_q4_0_kernel)");
@@ -693,6 +699,8 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaBatchQ8_0, _module, "paged_attention_gqa_batch_q8_0_kernel"), "ModuleGetFunction(paged_attention_gqa_batch_q8_0_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaQ8_0Ext, _module, "paged_attention_gqa_q8_0_ext_kernel"), "ModuleGetFunction(paged_attention_gqa_q8_0_ext_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaBatchQ8_0Ext, _module, "paged_attention_gqa_batch_q8_0_ext_kernel"), "ModuleGetFunction(paged_attention_gqa_batch_q8_0_ext_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaBatchQ8_0Flash, _module, "paged_attention_gqa_batch_q8_0_flash_kernel"), "ModuleGetFunction(paged_attention_gqa_batch_q8_0_flash_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaBatchQ8_0Mma, _module, "paged_attention_gqa_batch_q8_0_mma_kernel"), "ModuleGetFunction(paged_attention_gqa_batch_q8_0_mma_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnArgmax, _module, "argmax_kernel"), "ModuleGetFunction(argmax_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnRepetitionPenalty, _module, "apply_repetition_penalty_kernel"), "ModuleGetFunction(apply_repetition_penalty_kernel)");
 
