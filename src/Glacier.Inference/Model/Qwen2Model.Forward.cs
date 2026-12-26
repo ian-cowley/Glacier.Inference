@@ -68,8 +68,8 @@ public sealed unsafe partial class Qwen2Model
                 }
             }
 
-            bool isNeox = !string.Equals(_weights.Gguf.Architecture, "granite", StringComparison.OrdinalIgnoreCase)
-                && _weights.ArchitectureFamily is not UniversalArchitecture.Generic;
+            bool isNeox = _weights.IsGptOss || (!string.Equals(_weights.Gguf.Architecture, "granite", StringComparison.OrdinalIgnoreCase)
+                && _weights.ArchitectureFamily is not UniversalArchitecture.Generic);
             QuantKernels.RoPE(_q, _k, _nHeads, _nHeadsKv, _headDim, pos, _weights.RopeFreqBase, ropeFreqs: _weights.RopeFreqsWeight, ropeDim: _weights.RopeDimensionCount, invFreqTable: _yarnInvFreq, mscale: _yarnMscale, isNeox: isNeox);
             kvCache?.Store(stageLayer, pos, _k, _v);
 
@@ -170,8 +170,8 @@ public sealed unsafe partial class Qwen2Model
                     }
                 }
 
-                bool isNeox = !string.Equals(_weights.Gguf.Architecture, "granite", StringComparison.OrdinalIgnoreCase)
-                    && _weights.ArchitectureFamily is not UniversalArchitecture.Generic;
+                bool isNeox = _weights.IsGptOss || (!string.Equals(_weights.Gguf.Architecture, "granite", StringComparison.OrdinalIgnoreCase)
+                    && _weights.ArchitectureFamily is not UniversalArchitecture.Generic);
                 QuantKernels.RoPE(q, k, _nHeads, _nHeadsKv, _headDim, pos, _weights.RopeFreqBase, ropeFreqs: _weights.RopeFreqsWeight, ropeDim: _weights.RopeDimensionCount, invFreqTable: _yarnInvFreq, mscale: _yarnMscale, isNeox: isNeox);
                 kvCache?.Store(stageLayer, pos, k, v);
 

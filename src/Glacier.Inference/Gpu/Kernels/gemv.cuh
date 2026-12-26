@@ -750,15 +750,23 @@ __global__ void gemv_mxfp4(
     for (int blk = lane_id >> 2; blk < nb; blk += 8) {
         const uint8_t* bo = row_w + (size_t)blk * 17;
         uint32_t e = bo[0];
-        uint32_t fbits = (e == 0u) ? 0u : (e << 23);
-        float d = __uint_as_float(fbits) * 0.5f;
+        uint32_t fbits = (e == 0u) ? 0x00400000u : (e << 23);
+        float d = __uint_as_float(fbits);
         const uint8_t* qs = bo + 1 + blk_lane * 4;
         const float* xb = x + blk * 32 + blk_lane * 4;
-        #pragma unroll
-        for (int j = 0; j < 4; j++) {
-            uint8_t q = qs[j];
-            row_sum += d * (kvalues_mxfp4[q & 0xF] * xb[j] + kvalues_mxfp4[q >> 4] * xb[j + 16]);
-        }
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+        float4 xlo = __ldg((const float4*)xb);
+        float4 xhi = __ldg((const float4*)(xb + 16));
+#else
+        float4 xlo = *((const float4*)xb);
+        float4 xhi = *((const float4*)(xb + 16));
+#endif
+        uint8_t q0 = qs[0], q1 = qs[1], q2 = qs[2], q3 = qs[3];
+        float bsum = kvalues_mxfp4[q0 & 0xF] * xlo.x + kvalues_mxfp4[q0 >> 4] * xhi.x
+                   + kvalues_mxfp4[q1 & 0xF] * xlo.y + kvalues_mxfp4[q1 >> 4] * xhi.y
+                   + kvalues_mxfp4[q2 & 0xF] * xlo.z + kvalues_mxfp4[q2 >> 4] * xhi.z
+                   + kvalues_mxfp4[q3 & 0xF] * xlo.w + kvalues_mxfp4[q3 >> 4] * xhi.w;
+        row_sum = fmaf(d, bsum, row_sum);
     }
 
     row_sum = warp_reduce_sum(row_sum);

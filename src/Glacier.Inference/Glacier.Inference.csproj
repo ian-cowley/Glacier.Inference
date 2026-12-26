@@ -15,8 +15,9 @@
 
     <!-- NuGet Package Properties -->
     <PackageId>Glacier.Inference</PackageId>
-    <Version>1.16.3</Version>
-    <PackageReleaseNotes>v1.16.3: Added LFM3/LFM2 GGUF metadata (ShortConvLCache) and LayerWeights ShortConv + standard GQA AttnGate loading with safe post_attention_norm/KeyLengthSwa guards.
+    <Version>1.17.0</Version>
+    <PackageReleaseNotes>v1.17.0: Added native NVIDIA CUDA Tiered MoE (Qwen3-MoE + OpenAI gpt-oss) with VRAM-budgeted automatic GPU/CPU expert placement, YaRN/inv_freq RoPE CUDA kernels, attention sinks + alternating sliding window + Split-KV PagedAttention kernels, OpenAI gpt-oss clamped SwiGLU (swiglu_oai), MXFP4 batched GEMM + fixed gemv_mxfp4 E8M0 scale parity, and attn_output.bias fusion in Qwen2GpuModel.
+v1.16.3: Added LFM3/LFM2 GGUF metadata (ShortConvLCache) and LayerWeights ShortConv + standard GQA AttnGate loading with safe post_attention_norm/KeyLengthSwa guards.
 v1.16.2: Added Qwen3-TTS FP16 SpeechDecoder CUDA/HIP kernels (audio_decoder.cuh: SnakeBeta, causal im2col/col2im, causal hist update, Wave32+Wave64-safe WMMA 64x64) and rebuilt kernels.cubin + kernels_gfx1150.hsaco.
 v1.16.1: Exposed Gemma 4 native multimodal C ABI v3 bridge methods (PrefillEmbeddings, EncodeImageTokens, EncodeAudioTokens) and Direct PLE / shared_kv_layers docs; updated coverlet.collector to 10.1.1.
 v1.16.0: Added bare-metal Apple Silicon Metal 4 driver and core LLM inference MSL kernels (matvec_fp16/q8_0/q4_k, gemm_f16_simdgroup_f32, rmsnorm_f32, gqa_decode_attention_f32); aligned Glacier.Codec 1.8.0 dependency.

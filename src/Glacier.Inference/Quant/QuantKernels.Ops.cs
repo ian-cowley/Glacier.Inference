@@ -589,6 +589,23 @@ public static unsafe partial class QuantKernels
     }
 
     /// <summary>
+    /// OpenAI gpt-oss clamped SwiGLU activation:
+    /// gate = min(gate, limit); up = clamp(up, -limit, limit);
+    /// dst[i] = (gate / (1 + exp(-gate * alpha))) * (1 + up)
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static void SwiGLUOai(float* gate, float* up, float* dst, int size, float alpha = 1.702f, float limit = 7.0f)
+    {
+        for (int i = 0; i < size; i++)
+        {
+            float g = MathF.Min(gate[i], limit);
+            float u = Math.Clamp(up[i], -limit, limit);
+            float glu = g / (1.0f + MathF.Exp(-g * alpha));
+            dst[i] = glu * (1.0f + u);
+        }
+    }
+
+    /// <summary>
     /// Computes GeLU approximation: x / (1 + exp(-1.5957691216 * x * (1 + 0.044715 * x^2)))
     /// Mathematically identical to 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3))) but eliminates transcendental tanh.
     /// </summary>

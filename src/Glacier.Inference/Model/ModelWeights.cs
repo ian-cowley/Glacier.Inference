@@ -255,6 +255,7 @@ public sealed unsafe class ModelWeights : IDisposable
     public int ShortConvLCache => Gguf.ShortConvLCache;
 
     public bool IsMoe => Gguf.IsMoe;
+    public bool IsGptOss => Gguf.Architecture.Equals("gpt-oss", StringComparison.OrdinalIgnoreCase);
     public bool NormTopK => Gguf.NormTopK;
     public int ExpertCount => Gguf.ExpertCount;
     public int ExpertUsedCount => Gguf.ExpertUsedCount;
@@ -1144,9 +1145,10 @@ public sealed unsafe class ModelWeights : IDisposable
                 isSwa = gguf.SlidingWindowPattern[l];
             }
             else if (gguf.Architecture.Equals("gemma2", StringComparison.OrdinalIgnoreCase) ||
-                     gguf.Architecture.Equals("gemma", StringComparison.OrdinalIgnoreCase))
+                     gguf.Architecture.Equals("gemma", StringComparison.OrdinalIgnoreCase) ||
+                     gguf.Architecture.Equals("gpt-oss", StringComparison.OrdinalIgnoreCase))
             {
-                // Gemma 2 alternates sliding window attention on even layers (0, 2, 4...)
+                // Gemma 2 and OpenAI gpt-oss alternate sliding window attention on even layers (0, 2, 4...)
                 isSwa = (l % 2 == 0);
             }
             else if (gguf.Architecture.StartsWith("gemma", StringComparison.OrdinalIgnoreCase))

@@ -21,11 +21,16 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     private readonly ModelWeights _weights;
     private readonly int _dim;
     private readonly int _ffnDim;
+    private readonly int _scratchFfnDim;
     private readonly int _headDim;
     private readonly int _nHeads;
     private readonly int _nHeadsKv;
     private readonly int _groupSize;
     private readonly float _attnScale;
+    private readonly bool _isNeoxRope;
+    private readonly bool _isGptOss;
+    private readonly float _yarnMscale;
+    private IntPtr _dYarnInvFreq;
     private readonly bool _useEmbeddingScale;
     private readonly bool _useResidualScale;
     private readonly bool _useLogitScale;
@@ -75,12 +80,18 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     private IntPtr _fnSwigluFused;
     private IntPtr _fnRmsNorm;
     private IntPtr _fnSwiglu;
+    private IntPtr _fnSwigluOai;
+    private IntPtr _fnMoeGatherRows;
+    private IntPtr _fnMoeScatterAddRows;
     private IntPtr _fnAddBias;
     private IntPtr _fnVecAdd;
     private IntPtr _fnVecAddWeighted;
     private IntPtr _fnVecScale;
     private IntPtr _fnRope;
     private IntPtr _fnRopeDpos;
+    private IntPtr _fnRopeInvFreq;
+    private IntPtr _fnRopeInvFreqDpos;
+    private IntPtr _fnRopeInvFreqBatch;
     private IntPtr _fnKvCacheStore;
     private IntPtr _fnKvCacheStoreDpos;
     private IntPtr _fnKvCacheStoreF16;
@@ -127,6 +138,7 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     private IntPtr _fnGemmQ6KBatch;
     private IntPtr _fnGemmQ8_0Batch;
     private IntPtr _fnGemmQ4_0Batch;
+    private IntPtr _fnGemmMxfp4Batch;
     private IntPtr _fnGemmF16Batch;
     private IntPtr _fnGemmBf16Batch;
     private IntPtr _fnGemmFp32Batch;
@@ -146,6 +158,12 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     private IntPtr _fnAttentionGqaBatchF16Mma;
     private IntPtr _fnAttentionGqaBatchFp8;
     private IntPtr _fnAttentionGqaBatchQ4_0;
+    private IntPtr _fnAttentionGqaExt;
+    private IntPtr _fnAttentionGqaExtDpos;
+    private IntPtr _fnAttentionGqaF16Ext;
+    private IntPtr _fnAttentionGqaF16ExtDpos;
+    private IntPtr _fnAttentionGqaBatchExt;
+    private IntPtr _fnAttentionGqaBatchF16Ext;
     private IntPtr _fnKvCacheStoreQ4_0;
     private IntPtr _fnKvCacheStoreQ4_0Dpos;
     private IntPtr _fnAttentionGqaQ4_0;
@@ -154,14 +172,20 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     private IntPtr _fnPagedKvStoreBatchF16;
     private IntPtr _fnPagedAttnGqaF16;
     private IntPtr _fnPagedAttnGqaBatchF16;
+    private IntPtr _fnPagedAttnGqaF16Ext;
+    private IntPtr _fnPagedAttnGqaBatchF16Ext;
     private IntPtr _fnPagedKvStoreQ4_0;
     private IntPtr _fnPagedKvStoreBatchQ4_0;
     private IntPtr _fnPagedAttnGqaQ4_0;
     private IntPtr _fnPagedAttnGqaBatchQ4_0;
+    private IntPtr _fnPagedAttnGqaQ4_0Ext;
+    private IntPtr _fnPagedAttnGqaBatchQ4_0Ext;
     private IntPtr _fnPagedKvStoreQ8_0;
     private IntPtr _fnPagedKvStoreBatchQ8_0;
     private IntPtr _fnPagedAttnGqaQ8_0;
     private IntPtr _fnPagedAttnGqaBatchQ8_0;
+    private IntPtr _fnPagedAttnGqaQ8_0Ext;
+    private IntPtr _fnPagedAttnGqaBatchQ8_0Ext;
     private IntPtr _fnArgmax;
     private IntPtr _fnRepetitionPenalty;
 
@@ -317,7 +341,8 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
         int startLayer = 0,
         int layerCount = -1,
         bool isLastStage = true,
-        bool allocateContiguousKvCache = true)
+        bool allocateContiguousKvCache = true,
+        ulong reservedVramBytes = 0)
     {
         ArgumentNullException.ThrowIfNull(gpu);
         ArgumentNullException.ThrowIfNull(weights);
@@ -330,7 +355,19 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
         _allocateContiguousKvCache = allocateContiguousKvCache;
         _dim = weights.EmbeddingLength;
         _ffnDim = weights.FeedForwardLength;
+        _scratchFfnDim = Math.Max(_ffnDim, weights.IsMoe ? Math.Max(weights.ExpertFeedForwardLength, weights.SharedExpertFeedForwardLength) : 0);
+        for (int l = 0; l < LayerCount; l++)
+        {
+            int modelLayer = StartLayer + l;
+            if ((uint)modelLayer < (uint)weights.Layers.Length && weights.Layers[modelLayer].FfnGateShexpWeight != null)
+            {
+                int shexpDim = GetSharedExpertFfnDimStatic(weights, modelLayer);
+                if (shexpDim > _scratchFfnDim) _scratchFfnDim = shexpDim;
+            }
+        }
         _headDim = weights.HeadDim;
+        _isGptOss = weights.IsGptOss;
+        _isNeoxRope = _isGptOss || (weights.ArchitectureFamily is UniversalArchitecture.Qwen or UniversalArchitecture.HybridSsm);
         if (weights.ValueDim != _headDim)
         {
             throw new NotSupportedException(
@@ -341,6 +378,7 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
         _nHeadsKv = weights.HeadCountKv;
         _groupSize = _nHeads / _nHeadsKv;
         _attnScale = weights.AttentionScale > 0f ? weights.AttentionScale : (1.0f / MathF.Sqrt(_headDim));
+        _yarnMscale = 1.0f;
         _useEmbeddingScale = weights.EmbeddingScale is > 0f and not 1f;
         _useResidualScale = weights.ResidualScale is > 0f and not 1f;
         _useLogitScale = weights.LogitScale is > 0f and not 1f;
@@ -454,16 +492,21 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnSwigluFused, _module, "gemv_q4_k_swiglu_fused"), "ModuleGetFunction(gemv_q4_k_swiglu_fused)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnRmsNorm, _module, "rms_norm_kernel"), "ModuleGetFunction(rms_norm_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnSwiglu, _module, "swiglu_kernel"), "ModuleGetFunction(swiglu_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnSwigluOai, _module, "swiglu_oai_kernel"), "ModuleGetFunction(swiglu_oai_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnMoeGatherRows, _module, "moe_gather_rows_kernel"), "ModuleGetFunction(moe_gather_rows_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnMoeScatterAddRows, _module, "moe_scatter_add_rows_kernel"), "ModuleGetFunction(moe_scatter_add_rows_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnAddBias, _module, "add_bias_kernel"), "ModuleGetFunction(add_bias_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnVecAdd, _module, "vec_add_kernel"), "ModuleGetFunction(vec_add_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnVecAddWeighted, _module, "vec_add_weighted_kernel"), "ModuleGetFunction(vec_add_weighted_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnVecScale, _module, "vec_scale_kernel"), "ModuleGetFunction(vec_scale_kernel)");
-            bool isNeoxRope = weights.ArchitectureFamily is UniversalArchitecture.Qwen or UniversalArchitecture.HybridSsm;
-            string ropeName = isNeoxRope ? "rope_kernel" : "rope_kernel_interleaved";
-            string ropeDposName = isNeoxRope ? "rope_kernel_dpos" : "rope_kernel_dpos_interleaved";
-            string ropeBatchName = isNeoxRope ? "rope_batch" : "rope_batch_interleaved";
+            string ropeName = _isNeoxRope ? "rope_kernel" : "rope_kernel_interleaved";
+            string ropeDposName = _isNeoxRope ? "rope_kernel_dpos" : "rope_kernel_dpos_interleaved";
+            string ropeBatchName = _isNeoxRope ? "rope_batch" : "rope_batch_interleaved";
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnRope, _module, ropeName), $"ModuleGetFunction({ropeName})");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnRopeDpos, _module, ropeDposName), $"ModuleGetFunction({ropeDposName})");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnRopeInvFreq, _module, "rope_inv_freq_kernel"), "ModuleGetFunction(rope_inv_freq_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnRopeInvFreqDpos, _module, "rope_inv_freq_dpos"), "ModuleGetFunction(rope_inv_freq_dpos)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnRopeInvFreqBatch, _module, "rope_inv_freq_batch"), "ModuleGetFunction(rope_inv_freq_batch)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnKvCacheStore, _module, "kv_cache_store_kernel"), "ModuleGetFunction(kv_cache_store_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnKvCacheStoreDpos, _module, "kv_cache_store_dpos"), "ModuleGetFunction(kv_cache_store_dpos)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnKvCacheStoreF16, _module, "kv_cache_store_f16"), "ModuleGetFunction(kv_cache_store_f16)");
@@ -522,6 +565,7 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmQ6KBatch, _module, "gemm_q6_k_batch"), "ModuleGetFunction(gemm_q6_k_batch)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmQ8_0Batch, _module, "gemm_q8_0_batch"), "ModuleGetFunction(gemm_q8_0_batch)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmQ4_0Batch, _module, "gemm_q4_0_batch"), "ModuleGetFunction(gemm_q4_0_batch)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmMxfp4Batch, _module, "gemm_mxfp4_batch"), "ModuleGetFunction(gemm_mxfp4_batch)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmF16Batch, _module, "gemm_f16_batch"), "ModuleGetFunction(gemm_f16_batch)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmBf16Batch, _module, "gemm_bf16_batch"), "ModuleGetFunction(gemm_bf16_batch)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemmFp32Batch, _module, "gemm_fp32_batch"), "ModuleGetFunction(gemm_fp32_batch)");
@@ -541,18 +585,30 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnAttentionGqaBatchF16Mma, _module, "attention_gqa_batch_f16_mma"), "ModuleGetFunction(attention_gqa_batch_f16_mma)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnAttentionGqaBatchFp8, _module, "attention_gqa_batch_fp8"), "ModuleGetFunction(attention_gqa_batch_fp8)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnAttentionGqaBatchQ4_0, _module, "attention_gqa_batch_q4_0"), "ModuleGetFunction(attention_gqa_batch_q4_0)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnAttentionGqaExt, _module, "attention_gqa_ext_kernel"), "ModuleGetFunction(attention_gqa_ext_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnAttentionGqaExtDpos, _module, "attention_gqa_ext_dpos"), "ModuleGetFunction(attention_gqa_ext_dpos)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnAttentionGqaF16Ext, _module, "attention_gqa_f16_ext"), "ModuleGetFunction(attention_gqa_f16_ext)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnAttentionGqaF16ExtDpos, _module, "attention_gqa_f16_ext_dpos"), "ModuleGetFunction(attention_gqa_f16_ext_dpos)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnAttentionGqaBatchExt, _module, "attention_gqa_batch_ext"), "ModuleGetFunction(attention_gqa_batch_ext)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnAttentionGqaBatchF16Ext, _module, "attention_gqa_batch_f16_ext"), "ModuleGetFunction(attention_gqa_batch_f16_ext)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedKvStoreF16, _module, "paged_kv_cache_store_f16_kernel"), "ModuleGetFunction(paged_kv_cache_store_f16_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedKvStoreBatchF16, _module, "paged_kv_cache_store_batch_f16_kernel"), "ModuleGetFunction(paged_kv_cache_store_batch_f16_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaF16, _module, "paged_attention_gqa_f16_kernel"), "ModuleGetFunction(paged_attention_gqa_f16_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaBatchF16, _module, "paged_attention_gqa_batch_f16_kernel"), "ModuleGetFunction(paged_attention_gqa_batch_f16_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaF16Ext, _module, "paged_attention_gqa_f16_ext_kernel"), "ModuleGetFunction(paged_attention_gqa_f16_ext_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaBatchF16Ext, _module, "paged_attention_gqa_batch_f16_ext_kernel"), "ModuleGetFunction(paged_attention_gqa_batch_f16_ext_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedKvStoreQ4_0, _module, "paged_kv_cache_store_q4_0_kernel"), "ModuleGetFunction(paged_kv_cache_store_q4_0_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedKvStoreBatchQ4_0, _module, "paged_kv_cache_store_batch_q4_0_kernel"), "ModuleGetFunction(paged_kv_cache_store_batch_q4_0_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaQ4_0, _module, "paged_attention_gqa_q4_0_kernel"), "ModuleGetFunction(paged_attention_gqa_q4_0_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaBatchQ4_0, _module, "paged_attention_gqa_batch_q4_0_kernel"), "ModuleGetFunction(paged_attention_gqa_batch_q4_0_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaQ4_0Ext, _module, "paged_attention_gqa_q4_0_ext_kernel"), "ModuleGetFunction(paged_attention_gqa_q4_0_ext_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaBatchQ4_0Ext, _module, "paged_attention_gqa_batch_q4_0_ext_kernel"), "ModuleGetFunction(paged_attention_gqa_batch_q4_0_ext_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedKvStoreQ8_0, _module, "paged_kv_cache_store_q8_0_kernel"), "ModuleGetFunction(paged_kv_cache_store_q8_0_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedKvStoreBatchQ8_0, _module, "paged_kv_cache_store_batch_q8_0_kernel"), "ModuleGetFunction(paged_kv_cache_store_batch_q8_0_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaQ8_0, _module, "paged_attention_gqa_q8_0_kernel"), "ModuleGetFunction(paged_attention_gqa_q8_0_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaBatchQ8_0, _module, "paged_attention_gqa_batch_q8_0_kernel"), "ModuleGetFunction(paged_attention_gqa_batch_q8_0_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaQ8_0Ext, _module, "paged_attention_gqa_q8_0_ext_kernel"), "ModuleGetFunction(paged_attention_gqa_q8_0_ext_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaBatchQ8_0Ext, _module, "paged_attention_gqa_batch_q8_0_ext_kernel"), "ModuleGetFunction(paged_attention_gqa_batch_q8_0_ext_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnArgmax, _module, "argmax_kernel"), "ModuleGetFunction(argmax_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnRepetitionPenalty, _module, "apply_repetition_penalty_kernel"), "ModuleGetFunction(apply_repetition_penalty_kernel)");
 
@@ -565,7 +621,38 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             CuDriver.Check(CuDriver.EventCreate(out _eventNormDone, 2), "EventCreate(eventNormDone)");
             CuDriver.Check(CuDriver.EventCreate(out _eventKDone, 2), "EventCreate(eventKDone)");
             CuDriver.Check(CuDriver.EventCreate(out _eventVDone, 2), "EventCreate(eventVDone)");
-            _graphDisabled = Environment.GetEnvironmentVariable("GLACIER_CUDA_NO_GRAPH") == "1";
+            _graphDisabled = Environment.GetEnvironmentVariable("GLACIER_CUDA_NO_GRAPH") == "1" || _weights.IsMoe;
+
+            // Optional YaRN or custom rope_freqs inv_freq table upload
+            bool isYarn = weights.Gguf.RopeScalingType.Equals("yarn", StringComparison.OrdinalIgnoreCase) || weights.Gguf.RopeScalingFactor > 1.0f;
+            if (isYarn || weights.RopeFreqsWeight != null)
+            {
+                int halfDim = _headDim / 2;
+                float[] invFreqHost = new float[halfDim];
+                if (isYarn)
+                {
+                    float factor = weights.Gguf.RopeScalingFactor > 0 ? weights.Gguf.RopeScalingFactor : 1.0f;
+                    int origCtx = weights.Gguf.RopeScalingOriginalContextLength > 0 ? weights.Gguf.RopeScalingOriginalContextLength : 4096;
+                    QuantKernels.PrecomputeYarnFrequencies(invFreqHost, _headDim, weights.RopeFreqBase, factor, origCtx);
+                    bool hasExplicitLogMul = weights.Gguf.Metadata.ContainsKey($"{weights.Gguf.Architecture}.rope.scaling.yarn_log_multiplier");
+                    float mscaleAllDim = hasExplicitLogMul ? (weights.Gguf.RopeScalingYarnLogMultiplier / 0.1f) : 0.0f;
+                    _yarnMscale = QuantKernels.ComputeYarnMscale(factor, mscale: 1.0f, mscaleAllDim: mscaleAllDim);
+                }
+                else
+                {
+                    for (int i = 0; i < halfDim; i++)
+                    {
+                        float baseFreq = 1.0f / MathF.Pow(weights.RopeFreqBase, (float)(2 * i) / _headDim);
+                        invFreqHost[i] = baseFreq / weights.RopeFreqsWeight![i];
+                    }
+                    _yarnMscale = 1.0f;
+                }
+                _dYarnInvFreq = _gpu.AllocateDevice((nuint)(halfDim * sizeof(float)));
+                fixed (float* pInv = invFreqHost)
+                {
+                    _gpu.CopyToDevice(_dYarnInvFreq, (IntPtr)pInv, (nuint)(halfDim * sizeof(float)));
+                }
+            }
 
             // 3. Allocate GPU VRAM scratch buffers (single token)
             int maxAttnOut = Math.Max(_dim, _nHeads * _headDim);
@@ -578,11 +665,11 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             _dV = _gpu.AllocateDevice((nuint)(_nHeadsKv * _headDim * sizeof(float)));
             _dAttnOut = _gpu.AllocateDevice((nuint)(maxAttnOut * sizeof(float)));
             _dAttnProj = _gpu.AllocateDevice((nuint)(_dim * sizeof(float)));
-            _dGate = _gpu.AllocateDevice((nuint)(_ffnDim * sizeof(float)));
-            _dUp = _gpu.AllocateDevice((nuint)(_ffnDim * sizeof(float)));
-            _dFfnAct = _gpu.AllocateDevice((nuint)(_ffnDim * sizeof(float)));
+            _dGate = _gpu.AllocateDevice((nuint)(_scratchFfnDim * sizeof(float)));
+            _dUp = _gpu.AllocateDevice((nuint)(_scratchFfnDim * sizeof(float)));
+            _dFfnAct = _gpu.AllocateDevice((nuint)(_scratchFfnDim * sizeof(float)));
             _dFfnOut = _gpu.AllocateDevice((nuint)(_dim * sizeof(float)));
-            int maxQ8K = Math.Max(_dim, Math.Max(_nHeads * _headDim, _ffnDim));
+            int maxQ8K = Math.Max(_dim, Math.Max(_nHeads * _headDim, _scratchFfnDim));
             _dQ8Q = _gpu.AllocateDevice((nuint)maxQ8K);
             _dQ8DS = _gpu.AllocateDevice((nuint)(((maxQ8K + 31) / 32) * 8));
             _dLogits = _gpu.AllocateDevice((nuint)(_weights.VocabSize * sizeof(float)));
@@ -598,15 +685,20 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             _dVBatch = _gpu.AllocateDevice((nuint)(MaxBatchSize * _nHeadsKv * _headDim * sizeof(float)));
             _dAttnOutBatch = _gpu.AllocateDevice((nuint)(MaxBatchSize * maxAttnOut * sizeof(float)));
             _dAttnProjBatch = _gpu.AllocateDevice((nuint)(MaxBatchSize * _dim * sizeof(float)));
-            _dGateBatch = _gpu.AllocateDevice((nuint)(MaxBatchSize * _ffnDim * sizeof(float)));
-            _dUpBatch = _gpu.AllocateDevice((nuint)(MaxBatchSize * _ffnDim * sizeof(float)));
-            _dFfnActBatch = _gpu.AllocateDevice((nuint)(MaxBatchSize * _ffnDim * sizeof(float)));
+            _dGateBatch = _gpu.AllocateDevice((nuint)(MaxBatchSize * _scratchFfnDim * sizeof(float)));
+            _dUpBatch = _gpu.AllocateDevice((nuint)(MaxBatchSize * _scratchFfnDim * sizeof(float)));
+            _dFfnActBatch = _gpu.AllocateDevice((nuint)(MaxBatchSize * _scratchFfnDim * sizeof(float)));
             _dFfnOutBatch = _gpu.AllocateDevice((nuint)(MaxBatchSize * _dim * sizeof(float)));
             _dBatchQ8Q = _gpu.AllocateDevice((nuint)(MaxBatchSize * maxQ8K));
             _dBatchQ8DS = _gpu.AllocateDevice((nuint)(MaxBatchSize * ((maxQ8K + 31) / 32) * 8));
             int maxQ8KBlocks = (maxQ8K + 255) / 256;
             _dBatchQ8KD = _gpu.AllocateDevice((nuint)(MaxBatchSize * maxQ8KBlocks * sizeof(float)));
             _dBatchQ8KBsum = _gpu.AllocateDevice((nuint)(MaxBatchSize * maxQ8KBlocks * 8 * sizeof(short)));
+
+            if (_weights.IsMoe)
+            {
+                AllocateMoeResources();
+            }
 
             // 4. Allocate GPU VRAM KV Cache per layer with precision-specific byte footprint (skipped in PagedAttention pool mode)
             if (_allocateContiguousKvCache)
@@ -661,10 +753,6 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
                 nuint vBytes = (nuint)GgufTypes.GetRowBytes(lw.VType, _dim) * kvDim;
                 nuint attnOutBytes = (nuint)GgufTypes.GetRowBytes(lw.AttnOutType, (int)qDim) * (nuint)_dim;
 
-                nuint ffnGateBytes = (nuint)GgufTypes.GetRowBytes(lw.FfnGateType, _dim) * (nuint)_ffnDim;
-                nuint ffnUpBytes = (nuint)GgufTypes.GetRowBytes(lw.FfnUpType, _dim) * (nuint)_ffnDim;
-                nuint ffnDownBytes = (nuint)GgufTypes.GetRowBytes(lw.FfnDownType, _ffnDim) * (nuint)_dim;
-
                 IntPtr dAttnNorm = IntPtr.Zero;
                 IntPtr dQ = IntPtr.Zero;
                 IntPtr dQBias = IntPtr.Zero;
@@ -674,11 +762,20 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
                 IntPtr dVBias = IntPtr.Zero;
                 IntPtr dAttnQNorm = IntPtr.Zero;
                 IntPtr dAttnKNorm = IntPtr.Zero;
+                IntPtr dAttnSinks = IntPtr.Zero;
                 IntPtr dAttnOut = IntPtr.Zero;
+                IntPtr dAttnOutBias = IntPtr.Zero;
                 IntPtr dFfnNorm = IntPtr.Zero;
                 IntPtr dFfnGate = IntPtr.Zero;
                 IntPtr dFfnUp = IntPtr.Zero;
                 IntPtr dFfnDown = IntPtr.Zero;
+                IntPtr dFfnGateInp = IntPtr.Zero;
+                IntPtr dFfnGateInpBias = IntPtr.Zero;
+                IntPtr dFfnGateShexp = IntPtr.Zero;
+                IntPtr dFfnUpShexp = IntPtr.Zero;
+                IntPtr dFfnDownShexp = IntPtr.Zero;
+                IntPtr dFfnGateInpShexp = IntPtr.Zero;
+                int shexpFfnDim = 0;
 
                 try
                 {
@@ -723,20 +820,75 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
                         _gpu.CopyToDevice(dAttnKNorm, (IntPtr)lw.AttnKNormWeight, kNormBytes);
                     }
 
+                    if (lw.AttnSinksWeight != null)
+                    {
+                        nuint sinksBytes = (nuint)(_nHeads * sizeof(float));
+                        dAttnSinks = _gpu.AllocateDevice(sinksBytes);
+                        _gpu.CopyToDevice(dAttnSinks, (IntPtr)lw.AttnSinksWeight, sinksBytes);
+                    }
+
                     dAttnOut = _gpu.AllocateDevice(attnOutBytes);
                     _gpu.CopyToDevice(dAttnOut, (IntPtr)lw.AttnOutWeight, attnOutBytes);
+                    if (lw.AttnOutBias != null)
+                    {
+                        nuint aoBiasBytes = (nuint)(_dim * sizeof(float));
+                        dAttnOutBias = _gpu.AllocateDevice(aoBiasBytes);
+                        _gpu.CopyToDevice(dAttnOutBias, (IntPtr)lw.AttnOutBias, aoBiasBytes);
+                    }
 
                     dFfnNorm = _gpu.AllocateDevice((nuint)(_dim * sizeof(float)));
                     _gpu.CopyToDevice(dFfnNorm, (IntPtr)lw.FfnNormWeight, (nuint)(_dim * sizeof(float)));
 
-                    dFfnGate = _gpu.AllocateDevice(ffnGateBytes);
-                    _gpu.CopyToDevice(dFfnGate, (IntPtr)lw.FfnGateWeight, ffnGateBytes);
+                    if (lw.IsMoe)
+                    {
+                        if (lw.FfnGateInpWeight != null)
+                        {
+                            nuint rBytes = (nuint)((long)_dim * _weights.ExpertCount * sizeof(float));
+                            dFfnGateInp = _gpu.AllocateDevice(rBytes);
+                            _gpu.CopyToDevice(dFfnGateInp, (IntPtr)lw.FfnGateInpWeight, rBytes);
+                        }
+                        if (lw.FfnGateInpBias != null)
+                        {
+                            nuint rbBytes = (nuint)(_weights.ExpertCount * sizeof(float));
+                            dFfnGateInpBias = _gpu.AllocateDevice(rbBytes);
+                            _gpu.CopyToDevice(dFfnGateInpBias, (IntPtr)lw.FfnGateInpBias, rbBytes);
+                        }
+                        if (lw.FfnGateShexpWeight != null)
+                        {
+                            shexpFfnDim = GetSharedExpertFfnDimStatic(_weights, modelLayer);
+                            nuint sgBytes = (nuint)GgufTypes.GetRowBytes(lw.FfnGateShexpType, _dim) * (nuint)shexpFfnDim;
+                            nuint suBytes = (nuint)GgufTypes.GetRowBytes(lw.FfnUpShexpType, _dim) * (nuint)shexpFfnDim;
+                            nuint sdBytes = (nuint)GgufTypes.GetRowBytes(lw.FfnDownShexpType, shexpFfnDim) * (nuint)_dim;
+                            dFfnGateShexp = _gpu.AllocateDevice(sgBytes);
+                            _gpu.CopyToDevice(dFfnGateShexp, (IntPtr)lw.FfnGateShexpWeight, sgBytes);
+                            dFfnUpShexp = _gpu.AllocateDevice(suBytes);
+                            _gpu.CopyToDevice(dFfnUpShexp, (IntPtr)lw.FfnUpShexpWeight, suBytes);
+                            dFfnDownShexp = _gpu.AllocateDevice(sdBytes);
+                            _gpu.CopyToDevice(dFfnDownShexp, (IntPtr)lw.FfnDownShexpWeight, sdBytes);
+                            if (lw.FfnGateInpShexpWeight != null)
+                            {
+                                dFfnGateInpShexp = _gpu.AllocateDevice((nuint)(_dim * sizeof(float)));
+                                _gpu.CopyToDevice(dFfnGateInpShexp, (IntPtr)lw.FfnGateInpShexpWeight, (nuint)(_dim * sizeof(float)));
+                            }
+                        }
+                    }
+                    else
+                    {
+                        nuint ffnGateBytes = (nuint)GgufTypes.GetRowBytes(lw.FfnGateType, _dim) * (nuint)_ffnDim;
+                        nuint ffnUpBytes = (nuint)GgufTypes.GetRowBytes(lw.FfnUpType, _dim) * (nuint)_ffnDim;
+                        nuint ffnDownBytes = (nuint)GgufTypes.GetRowBytes(lw.FfnDownType, _ffnDim) * (nuint)_dim;
 
-                    dFfnUp = _gpu.AllocateDevice(ffnUpBytes);
-                    _gpu.CopyToDevice(dFfnUp, (IntPtr)lw.FfnUpWeight, ffnUpBytes);
+                        dFfnGate = _gpu.AllocateDevice(ffnGateBytes);
+                        _gpu.CopyToDevice(dFfnGate, (IntPtr)lw.FfnGateWeight, ffnGateBytes);
 
-                    dFfnDown = _gpu.AllocateDevice(ffnDownBytes);
-                    _gpu.CopyToDevice(dFfnDown, (IntPtr)lw.FfnDownWeight, ffnDownBytes);
+                        dFfnUp = _gpu.AllocateDevice(ffnUpBytes);
+                        _gpu.CopyToDevice(dFfnUp, (IntPtr)lw.FfnUpWeight, ffnUpBytes);
+
+                        dFfnDown = _gpu.AllocateDevice(ffnDownBytes);
+                        _gpu.CopyToDevice(dFfnDown, (IntPtr)lw.FfnDownWeight, ffnDownBytes);
+                    }
+
+                    int layerSlidingWindow = (_weights.SlidingWindow > 0 && lw.IsSwa) ? _weights.SlidingWindow : 0;
 
                     _layerWeights[l] = new GpuLayerWeights
                     {
@@ -748,19 +900,35 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
                         VWeight = dV,
                         VBias = dVBias,
                         AttnOutWeight = dAttnOut,
+                        AttnOutBias = dAttnOutBias,
                         AttnQNormWeight = dAttnQNorm,
                         AttnKNormWeight = dAttnKNorm,
+                        AttnSinksWeight = dAttnSinks,
+                        IsSwa = lw.IsSwa,
+                        SlidingWindow = layerSlidingWindow,
                         FfnNormWeight = dFfnNorm,
                         FfnGateWeight = dFfnGate,
                         FfnUpWeight = dFfnUp,
                         FfnDownWeight = dFfnDown,
+                        IsMoe = lw.IsMoe,
+                        MoeOnGpu = false,
+                        FfnGateInpWeight = dFfnGateInp,
+                        FfnGateInpBias = dFfnGateInpBias,
+                        FfnGateShexpWeight = dFfnGateShexp,
+                        FfnUpShexpWeight = dFfnUpShexp,
+                        FfnDownShexpWeight = dFfnDownShexp,
+                        FfnGateInpShexpWeight = dFfnGateInpShexp,
+                        SharedExpertFfnDim = shexpFfnDim,
+                        FfnGateShexpType = lw.FfnGateShexpType,
+                        FfnUpShexpType = lw.FfnUpShexpType,
+                        FfnDownShexpType = lw.FfnDownShexpType,
                         QType = lw.QType,
                         KType = lw.KType,
                         VType = lw.VType,
                         AttnOutType = lw.AttnOutType,
-                        FfnGateType = lw.FfnGateType,
-                        FfnUpType = lw.FfnUpType,
-                        FfnDownType = lw.FfnDownType
+                        FfnGateType = lw.IsMoe ? lw.FfnGateExpsType : lw.FfnGateType,
+                        FfnUpType = lw.IsMoe ? lw.FfnUpExpsType : lw.FfnUpType,
+                        FfnDownType = lw.IsMoe ? lw.FfnDownExpsType : lw.FfnDownType
                     };
                 }
                 catch
@@ -774,13 +942,26 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
                     _gpu.FreeDevice(dVBias);
                     _gpu.FreeDevice(dAttnQNorm);
                     _gpu.FreeDevice(dAttnKNorm);
+                    _gpu.FreeDevice(dAttnSinks);
                     _gpu.FreeDevice(dAttnOut);
+                    _gpu.FreeDevice(dAttnOutBias);
                     _gpu.FreeDevice(dFfnNorm);
                     _gpu.FreeDevice(dFfnGate);
                     _gpu.FreeDevice(dFfnUp);
                     _gpu.FreeDevice(dFfnDown);
+                    _gpu.FreeDevice(dFfnGateInp);
+                    _gpu.FreeDevice(dFfnGateInpBias);
+                    _gpu.FreeDevice(dFfnGateShexp);
+                    _gpu.FreeDevice(dFfnUpShexp);
+                    _gpu.FreeDevice(dFfnDownShexp);
+                    _gpu.FreeDevice(dFfnGateInpShexp);
                     throw;
                 }
+            }
+
+            if (_weights.IsMoe)
+            {
+                UploadTieredMoeExperts(reservedVramBytes);
             }
 
             sw.Stop();
@@ -832,6 +1013,8 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
 
             if (_gpu != null && _gpu.Handle != IntPtr.Zero)
             {
+                if (_dYarnInvFreq != IntPtr.Zero) { _gpu.FreeDevice(_dYarnInvFreq); _dYarnInvFreq = IntPtr.Zero; }
+                DisposeMoeResources();
                 _gpu.FreeDevice(_dPos); _dPos = IntPtr.Zero;
                 _gpu.FreeDevice(_dX); _dX = IntPtr.Zero;
                 _gpu.FreeDevice(_dNormX); _dNormX = IntPtr.Zero;
@@ -903,12 +1086,26 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
                             _gpu.FreeDevice(lw.VWeight);
                             if (lw.VBias != IntPtr.Zero) _gpu.FreeDevice(lw.VBias);
                             _gpu.FreeDevice(lw.AttnOutWeight);
+                            if (lw.AttnOutBias != IntPtr.Zero) _gpu.FreeDevice(lw.AttnOutBias);
                             if (lw.AttnQNormWeight != IntPtr.Zero) _gpu.FreeDevice(lw.AttnQNormWeight);
                             if (lw.AttnKNormWeight != IntPtr.Zero) _gpu.FreeDevice(lw.AttnKNormWeight);
+                            if (lw.AttnSinksWeight != IntPtr.Zero) _gpu.FreeDevice(lw.AttnSinksWeight);
                             _gpu.FreeDevice(lw.FfnNormWeight);
-                            _gpu.FreeDevice(lw.FfnGateWeight);
-                            _gpu.FreeDevice(lw.FfnUpWeight);
-                            _gpu.FreeDevice(lw.FfnDownWeight);
+                            if (lw.FfnGateWeight != IntPtr.Zero) _gpu.FreeDevice(lw.FfnGateWeight);
+                            if (lw.FfnUpWeight != IntPtr.Zero) _gpu.FreeDevice(lw.FfnUpWeight);
+                            if (lw.FfnDownWeight != IntPtr.Zero) _gpu.FreeDevice(lw.FfnDownWeight);
+                            if (lw.FfnGateInpWeight != IntPtr.Zero) _gpu.FreeDevice(lw.FfnGateInpWeight);
+                            if (lw.FfnGateInpBias != IntPtr.Zero) _gpu.FreeDevice(lw.FfnGateInpBias);
+                            if (lw.FfnGateExpsWeight != IntPtr.Zero) _gpu.FreeDevice(lw.FfnGateExpsWeight);
+                            if (lw.FfnGateExpsBias != IntPtr.Zero) _gpu.FreeDevice(lw.FfnGateExpsBias);
+                            if (lw.FfnUpExpsWeight != IntPtr.Zero) _gpu.FreeDevice(lw.FfnUpExpsWeight);
+                            if (lw.FfnUpExpsBias != IntPtr.Zero) _gpu.FreeDevice(lw.FfnUpExpsBias);
+                            if (lw.FfnDownExpsWeight != IntPtr.Zero) _gpu.FreeDevice(lw.FfnDownExpsWeight);
+                            if (lw.FfnDownExpsBias != IntPtr.Zero) _gpu.FreeDevice(lw.FfnDownExpsBias);
+                            if (lw.FfnGateShexpWeight != IntPtr.Zero) _gpu.FreeDevice(lw.FfnGateShexpWeight);
+                            if (lw.FfnUpShexpWeight != IntPtr.Zero) _gpu.FreeDevice(lw.FfnUpShexpWeight);
+                            if (lw.FfnDownShexpWeight != IntPtr.Zero) _gpu.FreeDevice(lw.FfnDownShexpWeight);
+                            if (lw.FfnGateInpShexpWeight != IntPtr.Zero) _gpu.FreeDevice(lw.FfnGateInpShexpWeight);
                             _layerWeights[l] = null!;
                         }
                     }

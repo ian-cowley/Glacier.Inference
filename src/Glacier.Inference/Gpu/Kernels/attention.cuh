@@ -1437,4 +1437,405 @@ __global__ void attention_gqa_batch_q4_0(
     }
 }
 
+// =========================================================================
+// 9z. Extended GQA Attention Kernels with Attention Sinks & Sliding Window
+// =========================================================================
+__device__ __forceinline__ void attention_gqa_ext_impl(
+    const float* __restrict__ q,
+    const float* __restrict__ k_cache,
+    const float* __restrict__ v_cache,
+    float* __restrict__ attn_out,
+    const float* __restrict__ attn_sinks,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int max_seq_len,
+    int pos,
+    int sliding_window,
+    float attn_scale
+) {
+    int h = blockIdx.x;
+    if (h >= n_heads_q || pos < 0 || pos >= max_seq_len) return;
+
+    int tid = threadIdx.x;
+    int group_size = n_heads_q / n_heads_kv;
+    int h_kv = h / group_size;
+
+    float q_reg[MAX_ATTN_CHUNKS];
+    float acc[MAX_ATTN_CHUNKS];
+    #pragma unroll
+    for (int c = 0; c < MAX_ATTN_CHUNKS; c++) {
+        int d = tid + c * blockDim.x;
+        q_reg[c] = (d < head_dim) ? q[(size_t)h * head_dim + d] : 0.0f;
+        acc[c] = 0.0f;
+    }
+
+    float m = (attn_sinks != nullptr) ? attn_sinks[h] : -1e30f;
+    float l = (attn_sinks != nullptr) ? 1.0f : 0.0f;
+    int t_start = (sliding_window > 0 && pos >= sliding_window) ? (pos - sliding_window + 1) : 0;
+
+    for (int t = t_start; t <= pos; t++) {
+        size_t kv_base = ((size_t)h_kv * max_seq_len + t) * head_dim;
+        float dot_part = 0.0f;
+        for (int d = tid, c = 0; d < head_dim && c < MAX_ATTN_CHUNKS; d += blockDim.x, c++) {
+            dot_part += q_reg[c] * k_cache[kv_base + d];
+        }
+
+        float s_t = block_reduce_sum(dot_part) * attn_scale;
+        float m_new = fmaxf(m, s_t);
+        float alpha = (l > 0.0f) ? expf(m - m_new) : 0.0f;
+        float w_t = expf(s_t - m_new);
+
+        for (int d = tid, c = 0; d < head_dim && c < MAX_ATTN_CHUNKS; d += blockDim.x, c++) {
+            acc[c] = acc[c] * alpha + w_t * v_cache[kv_base + d];
+        }
+        l = l * alpha + w_t;
+        m = m_new;
+    }
+
+    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    for (int d = tid, c = 0; d < head_dim && c < MAX_ATTN_CHUNKS; d += blockDim.x, c++) {
+        attn_out[(size_t)h * head_dim + d] = acc[c] * inv_l;
+    }
+}
+
+__global__ void attention_gqa_ext_kernel(
+    const float* __restrict__ q,
+    const float* __restrict__ k_cache,
+    const float* __restrict__ v_cache,
+    float* __restrict__ attn_out,
+    const float* __restrict__ attn_sinks,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int max_seq_len,
+    int pos,
+    int sliding_window,
+    float attn_scale
+) {
+    attention_gqa_ext_impl(q, k_cache, v_cache, attn_out, attn_sinks, n_heads_q, n_heads_kv, head_dim, max_seq_len, pos, sliding_window, attn_scale);
+}
+
+__global__ void attention_gqa_ext_dpos(
+    const float* __restrict__ q,
+    const float* __restrict__ k_cache,
+    const float* __restrict__ v_cache,
+    float* __restrict__ attn_out,
+    const float* __restrict__ attn_sinks,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int max_seq_len,
+    const int* __restrict__ d_pos,
+    int sliding_window,
+    float attn_scale
+) {
+    attention_gqa_ext_impl(q, k_cache, v_cache, attn_out, attn_sinks, n_heads_q, n_heads_kv, head_dim, max_seq_len, *d_pos, sliding_window, attn_scale);
+}
+
+__device__ __forceinline__ void attention_gqa_f16_ext_impl(
+    const float* __restrict__ q,
+    const half* __restrict__ k_cache,
+    const half* __restrict__ v_cache,
+    float* __restrict__ attn_out,
+    const float* __restrict__ attn_sinks,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int max_seq_len,
+    int pos,
+    int sliding_window,
+    float attn_scale
+) {
+    int h = blockIdx.x;
+    if (h >= n_heads_q || pos < 0 || pos >= max_seq_len) return;
+
+    int tid = threadIdx.x;
+    int group_size = n_heads_q / n_heads_kv;
+    int h_kv = h / group_size;
+    int t_start = (sliding_window > 0 && pos >= sliding_window) ? (pos - sliding_window + 1) : 0;
+
+    if (head_dim <= 128 && (blockDim.x == 128 || blockDim.x == 256)) {
+        int num_warps = blockDim.x >> 5;
+        int warp_id = tid >> 5;
+        int lane_id = tid & 31;
+
+        __shared__ float s_m[8];
+        __shared__ float s_l[8];
+        __shared__ float s_acc[8][128];
+
+        float q_reg[4];
+        float acc[4];
+        #pragma unroll
+        for (int c = 0; c < 4; c++) {
+            int d = lane_id + c * 32;
+            q_reg[c] = (d < head_dim) ? q[(size_t)h * head_dim + d] : 0.0f;
+            acc[c] = 0.0f;
+        }
+        float m = -1e30f;
+        float l = 0.0f;
+
+        for (int t = t_start + warp_id; t <= pos; t += num_warps) {
+            size_t kv_base = ((size_t)h_kv * max_seq_len + t) * head_dim;
+            float dot_part = 0.0f;
+            #pragma unroll
+            for (int c = 0; c < 4; c++) {
+                int d = lane_id + c * 32;
+                if (d < head_dim) {
+                    dot_part = fmaf(q_reg[c], __half2float(k_cache[kv_base + d]), dot_part);
+                }
+            }
+            float s_t = attn_warp_allreduce_sum(dot_part) * attn_scale;
+            float alpha = 0.0f;
+            float w_t = 0.0f;
+            if (lane_id == 0) {
+                float m_new = fmaxf(m, s_t);
+                alpha = (l > 0.0f) ? expf(m - m_new) : 0.0f;
+                w_t = expf(s_t - m_new);
+                l = l * alpha + w_t;
+                m = m_new;
+            }
+            alpha = glacier_subwarp_shfl(alpha, 0, WARP_SIZE);
+            w_t = glacier_subwarp_shfl(w_t, 0, WARP_SIZE);
+
+            #pragma unroll
+            for (int c = 0; c < 4; c++) {
+                int d = lane_id + c * 32;
+                float v_val = (d < head_dim) ? __half2float(v_cache[kv_base + d]) : 0.0f;
+                acc[c] = fmaf(w_t, v_val, acc[c] * alpha);
+            }
+        }
+
+        if (lane_id == 0) {
+            s_m[warp_id] = m;
+            s_l[warp_id] = l;
+        }
+        #pragma unroll
+        for (int c = 0; c < 4; c++) {
+            int d = lane_id + c * 32;
+            if (d < head_dim) s_acc[warp_id][d] = acc[c];
+        }
+        __syncthreads();
+
+        if (tid < head_dim) {
+            float m_all = (attn_sinks != nullptr) ? attn_sinks[h] : -1e30f;
+            for (int w = 0; w < num_warps; w++) {
+                if (s_l[w] > 0.0f) m_all = fmaxf(m_all, s_m[w]);
+            }
+            float num = 0.0f;
+            float den = (attn_sinks != nullptr) ? expf(attn_sinks[h] - m_all) : 0.0f;
+            for (int w = 0; w < num_warps; w++) {
+                float lw = s_l[w];
+                if (lw > 0.0f) {
+                    float scale_w = expf(s_m[w] - m_all);
+                    num += scale_w * s_acc[w][tid];
+                    den += scale_w * lw;
+                }
+            }
+            attn_out[(size_t)h * head_dim + tid] = (den > 0.0f) ? (num / den) : 0.0f;
+        }
+        return;
+    }
+
+    float q_reg[MAX_ATTN_CHUNKS];
+    float acc[MAX_ATTN_CHUNKS];
+    #pragma unroll
+    for (int c = 0; c < MAX_ATTN_CHUNKS; c++) {
+        int d = tid + c * blockDim.x;
+        q_reg[c] = (d < head_dim) ? q[(size_t)h * head_dim + d] : 0.0f;
+        acc[c] = 0.0f;
+    }
+
+    float m = (attn_sinks != nullptr) ? attn_sinks[h] : -1e30f;
+    float l = (attn_sinks != nullptr) ? 1.0f : 0.0f;
+
+    for (int t = t_start; t <= pos; t++) {
+        size_t kv_base = ((size_t)h_kv * max_seq_len + t) * head_dim;
+        float dot_part = 0.0f;
+        for (int d = tid, c = 0; d < head_dim && c < MAX_ATTN_CHUNKS; d += blockDim.x, c++) {
+            dot_part += q_reg[c] * __half2float(k_cache[kv_base + d]);
+        }
+
+        float s_t = block_reduce_sum(dot_part) * attn_scale;
+        float m_new = fmaxf(m, s_t);
+        float alpha = (l > 0.0f) ? expf(m - m_new) : 0.0f;
+        float w_t = expf(s_t - m_new);
+
+        for (int d = tid, c = 0; d < head_dim && c < MAX_ATTN_CHUNKS; d += blockDim.x, c++) {
+            acc[c] = acc[c] * alpha + w_t * __half2float(v_cache[kv_base + d]);
+        }
+        l = l * alpha + w_t;
+        m = m_new;
+    }
+
+    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    for (int d = tid, c = 0; d < head_dim && c < MAX_ATTN_CHUNKS; d += blockDim.x, c++) {
+        attn_out[(size_t)h * head_dim + d] = acc[c] * inv_l;
+    }
+}
+
+__global__ void attention_gqa_f16_ext(
+    const float* __restrict__ q,
+    const half* __restrict__ k_cache,
+    const half* __restrict__ v_cache,
+    float* __restrict__ attn_out,
+    const float* __restrict__ attn_sinks,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int max_seq_len,
+    int pos,
+    int sliding_window,
+    float attn_scale
+) {
+    attention_gqa_f16_ext_impl(q, k_cache, v_cache, attn_out, attn_sinks, n_heads_q, n_heads_kv, head_dim, max_seq_len, pos, sliding_window, attn_scale);
+}
+
+__global__ void attention_gqa_f16_ext_dpos(
+    const float* __restrict__ q,
+    const half* __restrict__ k_cache,
+    const half* __restrict__ v_cache,
+    float* __restrict__ attn_out,
+    const float* __restrict__ attn_sinks,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int max_seq_len,
+    const int* __restrict__ d_pos,
+    int sliding_window,
+    float attn_scale
+) {
+    attention_gqa_f16_ext_impl(q, k_cache, v_cache, attn_out, attn_sinks, n_heads_q, n_heads_kv, head_dim, max_seq_len, *d_pos, sliding_window, attn_scale);
+}
+
+__global__ void attention_gqa_batch_ext(
+    const float* __restrict__ q_batch,
+    const float* __restrict__ k_cache,
+    const float* __restrict__ v_cache,
+    float* __restrict__ attn_out_batch,
+    const float* __restrict__ attn_sinks,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int max_seq_len,
+    int chunk_start_pos,
+    int batch_size,
+    int sliding_window,
+    float attn_scale
+) {
+    int h = blockIdx.x;
+    int b = blockIdx.y;
+    if (h >= n_heads_q || b >= batch_size) return;
+
+    int pos = chunk_start_pos + b;
+    if (pos < 0 || pos >= max_seq_len) return;
+
+    int tid = threadIdx.x;
+    int group_size = n_heads_q / n_heads_kv;
+    int h_kv = h / group_size;
+    int t_start = (sliding_window > 0 && pos >= sliding_window) ? (pos - sliding_window + 1) : 0;
+
+    size_t q_base = ((size_t)b * n_heads_q + h) * head_dim;
+    float q_reg[MAX_ATTN_CHUNKS];
+    float acc[MAX_ATTN_CHUNKS];
+    #pragma unroll
+    for (int c = 0; c < MAX_ATTN_CHUNKS; c++) {
+        int d = tid + c * blockDim.x;
+        q_reg[c] = (d < head_dim) ? q_batch[q_base + d] : 0.0f;
+        acc[c] = 0.0f;
+    }
+
+    float m = (attn_sinks != nullptr) ? attn_sinks[h] : -1e30f;
+    float l = (attn_sinks != nullptr) ? 1.0f : 0.0f;
+
+    for (int t = t_start; t <= pos; t++) {
+        size_t kv_base = ((size_t)h_kv * max_seq_len + t) * head_dim;
+        float dot_part = 0.0f;
+        for (int d = tid, c = 0; d < head_dim && c < MAX_ATTN_CHUNKS; d += blockDim.x, c++) {
+            dot_part += q_reg[c] * k_cache[kv_base + d];
+        }
+
+        float s_t = block_reduce_sum(dot_part) * attn_scale;
+        float m_new = fmaxf(m, s_t);
+        float alpha = (l > 0.0f) ? expf(m - m_new) : 0.0f;
+        float w_t = expf(s_t - m_new);
+
+        for (int d = tid, c = 0; d < head_dim && c < MAX_ATTN_CHUNKS; d += blockDim.x, c++) {
+            acc[c] = acc[c] * alpha + w_t * v_cache[kv_base + d];
+        }
+        l = l * alpha + w_t;
+        m = m_new;
+    }
+
+    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    for (int d = tid, c = 0; d < head_dim && c < MAX_ATTN_CHUNKS; d += blockDim.x, c++) {
+        attn_out_batch[q_base + d] = acc[c] * inv_l;
+    }
+}
+
+__global__ void attention_gqa_batch_f16_ext(
+    const float* __restrict__ q_batch,
+    const half* __restrict__ k_cache,
+    const half* __restrict__ v_cache,
+    float* __restrict__ attn_out_batch,
+    const float* __restrict__ attn_sinks,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int max_seq_len,
+    int chunk_start_pos,
+    int batch_size,
+    int sliding_window,
+    float attn_scale
+) {
+    int h = blockIdx.x;
+    int b = blockIdx.y;
+    if (h >= n_heads_q || b >= batch_size) return;
+
+    int pos = chunk_start_pos + b;
+    if (pos < 0 || pos >= max_seq_len) return;
+
+    int tid = threadIdx.x;
+    int group_size = n_heads_q / n_heads_kv;
+    int h_kv = h / group_size;
+    int t_start = (sliding_window > 0 && pos >= sliding_window) ? (pos - sliding_window + 1) : 0;
+
+    size_t q_base = ((size_t)b * n_heads_q + h) * head_dim;
+    float q_reg[MAX_ATTN_CHUNKS];
+    float acc[MAX_ATTN_CHUNKS];
+    #pragma unroll
+    for (int c = 0; c < MAX_ATTN_CHUNKS; c++) {
+        int d = tid + c * blockDim.x;
+        q_reg[c] = (d < head_dim) ? q_batch[q_base + d] : 0.0f;
+        acc[c] = 0.0f;
+    }
+
+    float m = (attn_sinks != nullptr) ? attn_sinks[h] : -1e30f;
+    float l = (attn_sinks != nullptr) ? 1.0f : 0.0f;
+
+    for (int t = t_start; t <= pos; t++) {
+        size_t kv_base = ((size_t)h_kv * max_seq_len + t) * head_dim;
+        float dot_part = 0.0f;
+        for (int d = tid, c = 0; d < head_dim && c < MAX_ATTN_CHUNKS; d += blockDim.x, c++) {
+            dot_part += q_reg[c] * __half2float(k_cache[kv_base + d]);
+        }
+
+        float s_t = block_reduce_sum(dot_part) * attn_scale;
+        float m_new = fmaxf(m, s_t);
+        float alpha = (l > 0.0f) ? expf(m - m_new) : 0.0f;
+        float w_t = expf(s_t - m_new);
+
+        for (int d = tid, c = 0; d < head_dim && c < MAX_ATTN_CHUNKS; d += blockDim.x, c++) {
+            acc[c] = acc[c] * alpha + w_t * __half2float(v_cache[kv_base + d]);
+        }
+        l = l * alpha + w_t;
+        m = m_new;
+    }
+
+    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    for (int d = tid, c = 0; d < head_dim && c < MAX_ATTN_CHUNKS; d += blockDim.x, c++) {
+        attn_out_batch[q_base + d] = acc[c] * inv_l;
+    }
+}
+
 } // extern "C"

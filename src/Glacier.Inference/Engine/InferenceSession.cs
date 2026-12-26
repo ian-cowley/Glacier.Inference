@@ -490,14 +490,23 @@ public sealed class InferenceSession : IDisposable, ISpeculativeTarget
                     ActiveDevice = $"{Device.Name} [Fallback from Apple Metal | Arch: {_weights.ArchitectureFamily}]";
                 }
             }
-            else if (!_weights.IsHybridSsm && !_weights.IsMoe && !_weights.IsMla && !_weights.Layers[0].HasFusedQkv && targetEngine == InferenceEngineType.BareMetal && GpuContext.IsSupported && targetDevice.Vendor == GpuVendor.Nvidia)
+            else if (!_weights.IsHybridSsm && !_weights.IsMla && !_weights.HasTrellisWeights && _weights.PrismHadamard == null &&
+                     _weights.ArchitectureFamily is not (UniversalArchitecture.Gemma4 or UniversalArchitecture.Mamba2) &&
+                     !_weights.Layers[0].HasFusedQkv && !_weights.Layers[0].HasFusedGateUp &&
+                     (_weights.ValueDim == 0 || _weights.ValueDim == _weights.HeadDim) &&
+                     targetEngine == InferenceEngineType.BareMetal && GpuContext.IsSupported && targetDevice.Vendor == GpuVendor.Nvidia)
             {
                 try
                 {
                     _gpu = new GpuContext(targetDevice.Index);
-                    _gpuModel = new Qwen2GpuModel(_gpu, _weights, maxSeqLen, kvPrecision);
+                    _gpuModel = new Qwen2GpuModel(_gpu, _weights, maxSeqLen, kvPrecision, reservedVramBytes: explicitVramReserveBytes ?? 0UL);
                     _kvCache = null; // GPU maintains all KV states in device VRAM
-                    ActiveDevice = $"{targetDevice.Name} [Engine: Pure C# Bare-Metal SASS | KV: {_gpuModel.KvPrecision.ToDisplayName()} | Arch: {_weights.ArchitectureFamily}]";
+                    string moeLabel = _weights.IsMoe
+                        ? (_gpuModel.CpuMoeLayerCount > 0
+                            ? $" + Tiered MoE ({_gpuModel.GpuMoeLayerCount}/{_weights.BlockCount} GPU)"
+                            : $" + MoE ({_gpuModel.GpuMoeLayerCount}/{_weights.BlockCount} GPU)")
+                        : "";
+                    ActiveDevice = $"{targetDevice.Name} [Engine: Pure C# Bare-Metal SASS{moeLabel} | KV: {_gpuModel.KvPrecision.ToDisplayName()} | Arch: {_weights.ArchitectureFamily}]";
                 }
                 catch (Exception ex)
                 {
