@@ -564,6 +564,179 @@ public sealed unsafe partial class Qwen2GpuModel
         }
     }
 
+    /// <summary>
+    /// CLaSp (arXiv:2505.24178) CUDA trajectory capture: executes all layers on GPU while copying
+    /// all <c>LayerCount + 1</c> residual states <c>[h_0 .. h_L]</c> into <paramref name="flatTrajectoryOut"/>.
+    /// </summary>
+    public void ForwardCaptureLayerTrajectory(
+        int token,
+        int pos,
+        Span<float> flatTrajectoryOut,
+        Span<float> logits)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (!_allocateContiguousKvCache)
+            throw new InvalidOperationException("CLaSp self-speculation requires a contiguous GPU KV cache.");
+        ValidateTokenId(token);
+        if ((uint)pos >= (uint)_maxSeqLen)
+            throw new ArgumentOutOfRangeException(nameof(pos), pos, $"Position must be in [0, {_maxSeqLen}).");
+        if (flatTrajectoryOut.Length < (LayerCount + 1) * _dim)
+            throw new ArgumentException($"Trajectory buffer too small ({flatTrajectoryOut.Length} < {(LayerCount + 1) * _dim}).", nameof(flatTrajectoryOut));
+        if (IsLastStage && !logits.IsEmpty && logits.Length < _weights.VocabSize)
+            throw new ArgumentException($"Logits buffer too small ({logits.Length} < {_weights.VocabSize}).", nameof(logits));
+
+        _gpu.MakeCurrent();
+        _fusedArgmaxReady = false;
+
+        UploadSingleTokenEmbedding(token, _streamMain);
+        UploadDecodePos(pos, _streamMain);
+
+        nuint stateBytes = (nuint)(_dim * sizeof(float));
+        fixed (float* pTraj = flatTrajectoryOut)
+        {
+            CuDriver.Check(CuDriver.MemcpyDtoHAsync((IntPtr)pTraj, _dX, stateBytes, _streamMain), "MemcpyDtoHAsync(clasp_h0)");
+            int qDim = _nHeads * _headDim;
+            int kvDim = _nHeadsKv * _headDim;
+
+            for (int l = 0; l < LayerCount; l++)
+            {
+                EnqueueSingleLayerDecode(l, qDim, kvDim, _streamMain);
+                CuDriver.Check(CuDriver.MemcpyDtoHAsync((IntPtr)(pTraj + (l + 1) * _dim), _dX, stateBytes, _streamMain), "MemcpyDtoHAsync(clasp_hl)");
+            }
+
+            if (IsLastStage && !logits.IsEmpty)
+            {
+                LaunchLmHeadAndScale(_dX, _streamMain);
+            }
+
+            CuDriver.Check(CuDriver.StreamSynchronize(_streamMain), "StreamSynchronize(clasp_traj)");
+        }
+
+        if (IsLastStage && !logits.IsEmpty)
+        {
+            fixed (float* pLogits = logits)
+            {
+                _gpu.CopyToHost((IntPtr)pLogits, _dLogits, (nuint)(_weights.VocabSize * sizeof(float)));
+            }
+        }
+    }
+
+    /// <summary>
+    /// CLaSp (arXiv:2505.24178) CUDA fast layer-skip draft pass: executes strictly the layers where
+    /// <paramref name="activeLayerMask"/>[l] is <c>true</c> directly on GPU (zero extra VRAM weights or KV).
+    /// </summary>
+    public void ForwardLayerSkip(
+        int token,
+        int pos,
+        ReadOnlySpan<bool> activeLayerMask,
+        Span<float> logits)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (!_allocateContiguousKvCache)
+            throw new InvalidOperationException("CLaSp self-speculation requires a contiguous GPU KV cache.");
+        ValidateTokenId(token);
+        if ((uint)pos >= (uint)_maxSeqLen)
+            throw new ArgumentOutOfRangeException(nameof(pos), pos, $"Position must be in [0, {_maxSeqLen}).");
+        if (activeLayerMask.Length < LayerCount)
+            throw new ArgumentException($"Active layer mask length {activeLayerMask.Length} < LayerCount {LayerCount}.", nameof(activeLayerMask));
+        if (IsLastStage && !logits.IsEmpty && logits.Length < _weights.VocabSize)
+            throw new ArgumentException($"Logits buffer too small ({logits.Length} < {_weights.VocabSize}).", nameof(logits));
+
+        _gpu.MakeCurrent();
+        _fusedArgmaxReady = false;
+        if (_expertSlabCache != null && (_firstMoeLocalLayer < 0 || !activeLayerMask[_firstMoeLocalLayer]))
+        {
+            _expertSlabCache.BeginTokenEpoch(_streamMain);
+        }
+
+        UploadSingleTokenEmbedding(token, _streamMain);
+        UploadDecodePos(pos, _streamMain);
+
+        int qDim = _nHeads * _headDim;
+        int kvDim = _nHeadsKv * _headDim;
+        for (int l = 0; l < LayerCount; l++)
+        {
+            if (!activeLayerMask[l]) continue;
+            EnqueueSingleLayerDecode(l, qDim, kvDim, _streamMain);
+        }
+
+        if (IsLastStage && !logits.IsEmpty)
+        {
+            LaunchLmHeadAndScale(_dX, _streamMain);
+            CuDriver.Check(CuDriver.StreamSynchronize(_streamMain), "StreamSynchronize(clasp_draft)");
+            fixed (float* pLogits = logits)
+            {
+                _gpu.CopyToHost((IntPtr)pLogits, _dLogits, (nuint)(_weights.VocabSize * sizeof(float)));
+            }
+        }
+        else
+        {
+            CuDriver.Check(CuDriver.StreamSynchronize(_streamMain), "StreamSynchronize(clasp_draft_nologits)");
+        }
+    }
+
+    private void UploadSingleTokenEmbedding(int token, IntPtr stream)
+    {
+        if (StartLayer != 0) return;
+        if (_embdTokenToSlot != null && _embdTokenToSlot.TryGetValue(token, out int cachedSlot))
+        {
+            IntPtr dSrc = _dEmbdCache + (nint)cachedSlot * _dim * sizeof(float);
+            CuDriver.Check(CuDriver.MemcpyDtoDAsync(_dX, dSrc, (nuint)(_dim * sizeof(float)), stream), "MemcpyDtoDAsync(claspEmbdHit)");
+        }
+        else if (_hXPinned != IntPtr.Zero)
+        {
+            ExtractScaledEmbedding(token, (float*)_hXPinned);
+            CuDriver.Check(CuDriver.MemcpyHtoDAsync(_dX, _hXPinned, (nuint)(_dim * sizeof(float)), stream), "MemcpyHtoDAsync(claspEmbdPinned)");
+        }
+        else
+        {
+            fixed (float* pX = _hX)
+            {
+                ExtractScaledEmbedding(token, pX);
+                _gpu.CopyToDevice(_dX, (IntPtr)pX, (nuint)(_dim * sizeof(float)));
+            }
+        }
+    }
+
+    private void UploadDecodePos(int pos, IntPtr stream)
+    {
+        if (_hPosPinned != IntPtr.Zero)
+        {
+            *(int*)_hPosPinned = pos;
+            CuDriver.Check(CuDriver.MemcpyHtoDAsync(_dPos, _hPosPinned, sizeof(int), stream), "MemcpyHtoDAsync(claspPos)");
+        }
+        else
+        {
+            int posLocal = pos;
+            _gpu.CopyToDevice(_dPos, (IntPtr)(&posLocal), sizeof(int));
+        }
+    }
+
+    private void EnqueueSingleLayerDecode(int l, int qDim, int kvDim, IntPtr stream)
+    {
+        var lw = _layerWeights[l];
+        LaunchQkvSingle(lw, qDim, kvDim, stream);
+        if (lw.AttnQNormWeight != IntPtr.Zero)
+            LaunchRmsNormHeads(_dQ, lw.AttnQNormWeight, _nHeads, _headDim, _weights.RmsNormEps, hStream: stream);
+        if (lw.AttnKNormWeight != IntPtr.Zero)
+            LaunchRmsNormHeads(_dK, lw.AttnKNormWeight, _nHeadsKv, _headDim, _weights.RmsNormEps, hStream: stream);
+
+        LaunchRopeDpos(_dQ, _dK, _dPos, hStream: stream);
+        LaunchKvStoreDpos(l, _dPos, hStream: stream);
+        LaunchAttentionDpos(l, _dPos, hStream: stream);
+        LaunchResidualProjSingle(lw.AttnOutType, _dAttnOut, lw.AttnOutWeight, _dAttnProj, qDim, stream, lw.AttnOutBias);
+
+        if (lw.IsMoe)
+        {
+            LaunchMoeFfnSingle(StartLayer + l, lw, stream);
+        }
+        else
+        {
+            LaunchFfnSingle(lw, stream);
+            LaunchResidualProjSingle(lw.FfnDownType, _dFfnAct, lw.FfnDownWeight, _dFfnOut, _ffnDim, stream);
+        }
+    }
+
     private bool _graphCapturesArgmaxDtoH;
 
     private IntPtr EnsureDecodeGraph(bool wantHead)

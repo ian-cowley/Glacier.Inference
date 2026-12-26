@@ -7,7 +7,7 @@ using Glacier.Inference.Gguf;
 using Glacier.Inference.Model;
 
 /// <summary>
-/// Snapshot of dynamic per-expert VRAM slab cache telemetry.
+/// Snapshot of dynamic per-expert VRAM slab cache telemetry (including Fate cross-layer prefetch recall).
 /// </summary>
 public readonly record struct ExpertSlabCacheStats(
     int TotalSlabs,
@@ -15,10 +15,15 @@ public readonly record struct ExpertSlabCacheStats(
     long Hits,
     long Misses,
     long Promotions,
-    long Evictions)
+    long Evictions,
+    long FatePrefetchesIssued = 0,
+    long FatePrefetchHits = 0,
+    long FateRouterEvals = 0,
+    long FateRouterHits = 0)
 {
     public long TotalAccesses => Hits + Misses;
     public double HitRatePercent => TotalAccesses > 0 ? (100.0 * Hits) / TotalAccesses : 0.0;
+    public double FateRecallPercent => FateRouterEvals > 0 ? (100.0 * FateRouterHits) / FateRouterEvals : 0.0;
 }
 
 internal readonly struct ExpertSlabPointers
@@ -62,6 +67,7 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
     private const int EvictSampleCount = 64;
     private const long DecayAccessInterval = 65536L;
     private const int MaxEvictionsPerLayer = 1;
+    private const int MaxFatePrefetchesPerLayer = 2;
     private const long FirstLogAccessThreshold = 1024L;
     private const long PeriodicLogInterval = 16384L;
 
@@ -98,12 +104,17 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
     private readonly ulong[] _slabLastUsed;
     private readonly ulong[] _slabPinEpoch;
     private readonly ulong[] _slabInFlightToken;
+    private readonly bool[] _slabIsFatePrefetched;
+    private readonly int[] _lastFatePredicted;
+    private readonly int[] _lastFateCount;
+    private readonly int _topK;
 
     private readonly ulong _staleAgeSteps;
     private ulong _currentPinEpoch;
     private ulong _tokenEpoch = 1;
     private bool _hasPendingAsyncUploads;
     private int _layerEvictions;
+    private int _fatePrefetchesThisLayer;
     private ulong _step;
     private int _usedSlabs;
     private int _evictClock;
@@ -112,6 +123,10 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
     private long _misses;
     private long _promotions;
     private long _evictions;
+    private long _fatePrefetchesIssued;
+    private long _fatePrefetchHits;
+    private long _fateRouterEvals;
+    private long _fateRouterHits;
     private long _nextLogAccess;
     private bool _disposed;
 
@@ -149,7 +164,8 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
         IntPtr hStagingPool,
         IntPtr copyStream,
         IntPtr eventCopyDone,
-        int stagingSlotCount)
+        int stagingSlotCount,
+        int topK)
     {
         _gpu = gpu;
         _layerCount = layerCount;
@@ -176,6 +192,7 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
         _copyStream = copyStream;
         _eventCopyDone = eventCopyDone;
         _stagingSlotCount = stagingSlotCount;
+        _topK = Math.Max(1, topK);
 
         int totalKeys = checked(layerCount * expertCount);
         _keyToSlab = new int[totalKeys];
@@ -186,6 +203,9 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
         _slabLastUsed = new ulong[totalSlabs];
         _slabPinEpoch = new ulong[totalSlabs];
         _slabInFlightToken = new ulong[totalSlabs];
+        _slabIsFatePrefetched = new bool[totalSlabs];
+        _lastFatePredicted = new int[checked(layerCount * _topK)];
+        _lastFateCount = new int[layerCount];
 
         _staleAgeSteps = (ulong)Math.Max(64, totalSlabs * 4);
         _nextLogAccess = FirstLogAccessThreshold;
@@ -374,7 +394,8 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
             hStaging,
             copyStream,
             eventCopyDone,
-            stagingSlots);
+            stagingSlots,
+            topK);
     }
 
     /// <summary>
@@ -408,6 +429,105 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
             _currentPinEpoch = 1;
         }
         _layerEvictions = 0;
+        _fatePrefetchesThisLayer = 0;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void RecordFatePredictions(int targetLocalLayer, int* predictedIndices, int count)
+    {
+        if ((uint)targetLocalLayer >= (uint)_layerCount || count <= 0) return;
+        int n = Math.Min(count, _topK);
+        int baseOff = targetLocalLayer * _topK;
+        for (int i = 0; i < n; i++)
+            _lastFatePredicted[baseOff + i] = predictedIndices[i];
+        _lastFateCount[targetLocalLayer] = n;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void RecordActualExpertsForFateRecall(int localLayer, int* actualIndices, int count)
+    {
+        if ((uint)localLayer >= (uint)_layerCount || count <= 0) return;
+        int predCount = _lastFateCount[localLayer];
+        if (predCount <= 0) return;
+        _lastFateCount[localLayer] = 0;
+
+        int baseOff = localLayer * _topK;
+        int hits = 0;
+        for (int a = 0; a < count; a++)
+        {
+            int act = actualIndices[a];
+            for (int p = 0; p < predCount; p++)
+            {
+                if (_lastFatePredicted[baseOff + p] == act)
+                {
+                    hits++;
+                    break;
+                }
+            }
+        }
+        _fateRouterEvals += count;
+        _fateRouterHits += hits;
+    }
+
+    /// <summary>
+    /// Speculative Fate cross-layer async H2D prefetch onto the dedicated copy stream.
+    /// Fills free slabs immediately; once full, enforces strict 2x shallow-weighted victim hysteresis
+    /// and a per-layer cap so router mispredictions never thrash hot resident experts.
+    /// </summary>
+    public bool TryScheduleFatePrefetch(
+        int targetLocalLayer,
+        int expertId,
+        LayerWeights targetHostLayer)
+    {
+        if ((uint)targetLocalLayer >= (uint)_layerCount || (uint)expertId >= (uint)_expertCount)
+            return false;
+        if (_fatePrefetchesThisLayer >= MaxFatePrefetchesPerLayer)
+            return false;
+
+        int key = targetLocalLayer * _expertCount + expertId;
+        if (_keyToSlab[key] >= 0)
+            return false; // Already VRAM resident!
+
+        int targetSlab = -1;
+        if (_usedSlabs < _totalSlabs)
+        {
+            targetSlab = _usedSlabs++;
+        }
+        else
+        {
+            int victim = SelectColdestUnpinnedSlab();
+            if (victim >= 0)
+            {
+                int victimKey = _slabToKey[victim];
+                uint victimEffFreq = GetEffectiveFrequency(victimKey);
+                uint candidateEffFreq = GetEffectiveFrequency(key);
+
+                // Strict 2x shallow-weighted victim hysteresis prevents speculative thrashing
+                if (_keyFreq[key] >= 2u && candidateEffFreq >= victimEffFreq * 2u)
+                {
+                    if (victimKey >= 0)
+                        _keyToSlab[victimKey] = -1;
+                    _evictions++;
+                    targetSlab = victim;
+                }
+            }
+        }
+
+        if (targetSlab < 0)
+            return false;
+
+        UploadExpertToSlab(targetLocalLayer, expertId, targetSlab, targetHostLayer, _copyStream);
+
+        _keyToSlab[key] = targetSlab;
+        _slabToKey[targetSlab] = key;
+        _slabLastUsed[targetSlab] = _step;
+        _slabInFlightToken[targetSlab] = _tokenEpoch;
+        _slabIsFatePrefetched[targetSlab] = true;
+        _hasPendingAsyncUploads = true;
+        _promotions++;
+        _fatePrefetchesIssued++;
+        _fatePrefetchesThisLayer++;
+        return true;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -421,11 +541,17 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
             return false;
         }
 
-        // Race-free guard: if this slab was promoted asynchronously within the same token epoch (e.g. 1-layer model),
+        // Race-free guard: if this slab was promoted asynchronously within the same token epoch (e.g. Fate prefetch or 1-layer model),
         // order computeStream after the async copy stream via GPU-side event wait.
         if (_slabInFlightToken[slab] == _tokenEpoch)
         {
             BeginTokenEpoch(computeStream);
+        }
+
+        if (_slabIsFatePrefetched[slab])
+        {
+            _fatePrefetchHits++;
+            _slabIsFatePrefetched[slab] = false;
         }
 
         _hits++;
@@ -497,6 +623,7 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
         _slabToKey[targetSlab] = key;
         _slabLastUsed[targetSlab] = _step;
         _slabInFlightToken[targetSlab] = _tokenEpoch;
+        _slabIsFatePrefetched[targetSlab] = false;
         _hasPendingAsyncUploads = true;
         _promotions++;
         return true;
@@ -562,6 +689,7 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
         _slabToKey[targetSlab] = key;
         _slabLastUsed[targetSlab] = _step;
         _slabPinEpoch[targetSlab] = _currentPinEpoch;
+        _slabIsFatePrefetched[targetSlab] = false;
         _promotions++;
 
         ptrs = GetSlabPointers(localLayer, targetSlab);
@@ -569,7 +697,8 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
     }
 
     public ExpertSlabCacheStats GetStats() =>
-        new(_totalSlabs, _usedSlabs, _hits, _misses, _promotions, _evictions);
+        new(_totalSlabs, _usedSlabs, _hits, _misses, _promotions, _evictions,
+            _fatePrefetchesIssued, _fatePrefetchHits, _fateRouterEvals, _fateRouterHits);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private uint GetEffectiveFrequency(int key)
@@ -696,7 +825,10 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
         {
             _nextLogAccess = total + PeriodicLogInterval;
             double hitPct = (100.0 * _hits) / total;
-            string msg = $"[CUDA ExpertSlabCache] hits={_hits}/{total} ({hitPct:F1}%), slabs={_usedSlabs}/{_totalSlabs}, promotions={_promotions}, evictions={_evictions}.";
+            string fateSuffix = _fateRouterEvals > 0
+                ? $", fate_recall={(100.0 * _fateRouterHits) / _fateRouterEvals:F1}% ({_fatePrefetchHits}/{_fatePrefetchesIssued} prefetches)"
+                : "";
+            string msg = $"[CUDA ExpertSlabCache] hits={_hits}/{total} ({hitPct:F1}%), slabs={_usedSlabs}/{_totalSlabs}, promotions={_promotions}, evictions={_evictions}{fateSuffix}.";
             GlacierDiagnostics.LogInformation(msg);
             if (string.Equals(Environment.GetEnvironmentVariable("GLACIER_CUDA_EXPERT_SLAB_TRACE"), "1", StringComparison.Ordinal))
                 Console.Error.WriteLine(msg);
