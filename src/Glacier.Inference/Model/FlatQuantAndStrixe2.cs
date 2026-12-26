@@ -288,6 +288,17 @@ public sealed class Strixe2Container
         }
     }
 
+    /// <summary>Gets the contiguous raw read-only span for an entire cold expert (Gate + Up + Down SoA HTQ2 planes).</summary>
+    public ReadOnlySpan<byte> GetColdExpertSpan(int coldSlot)
+    {
+        if ((uint)coldSlot >= ColdExperts)
+            throw new ArgumentOutOfRangeException(nameof(coldSlot));
+
+        long dataBase = checked((long)(ColdDataOffset != 0 ? ColdDataOffset : HotDataOffset));
+        long expertBase = checked(dataBase + (long)coldSlot * ExpertStrideBytes);
+        return _raw.AsSpan(checked((int)expertBase), checked((int)ExpertStrideBytes));
+    }
+
     /// <summary>Gets raw read-only spans for a cold slot's Gate, Up, or Down SoA HTQ2 planes.</summary>
     public void GetColdMatrixPlanes(
         int coldSlot,

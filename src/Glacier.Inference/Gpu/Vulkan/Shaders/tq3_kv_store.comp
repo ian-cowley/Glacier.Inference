@@ -1,0 +1,112 @@
+#version 450
+// Phase B2-CrossBackend: True 3-bit TurboQuant KV-cache store compute shader (Vulkan 1.1+, head_dim = 64).
+// Applies Rademacher sign flip + 64-pt Walsh-Hadamard transform, packs 2-bit Beta Lloyd-Max + 1-bit QJL
+// residual for K (7 uints = 28 B/slot), and 3-bit bit-plane rotated V (7 uints = 28 B/slot).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConsts {
+    uint num_kv_heads;
+    uint pos;
+    uint max_seq_len;
+    uint seed;
+} pc;
+
+layout(set = 0, binding = 0) readonly buffer BufKIn  { float k_in[]; };
+layout(set = 0, binding = 1) readonly buffer BufVIn  { float v_in[]; };
+layout(set = 0, binding = 2) writeonly buffer BufKOut { uint k_out[]; };
+layout(set = 0, binding = 3) writeonly buffer BufVOut { uint v_out[]; };
+
+shared float s_k[64];
+shared float s_v[64];
+shared float s_red[64];
+shared uint s_q2[64];
+shared uint s_qjl[64];
+shared uint s_v3[64];
+
+float rademacher_sign(uint h, uint d, uint s) {
+    uint x = (s ^ (h * 1315423911u) ^ (d * 2654435761u));
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    return ((x & 1u) == 0u) ? 1.0 : -1.0;
+}
+
+void main() {
+    uint hkv = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (hkv >= pc.num_kv_heads || pc.pos >= pc.max_seq_len) return;
+
+    float sgn = rademacher_sign(hkv, tid, pc.seed);
+    s_k[tid] = k_in[hkv * 64u + tid] * sgn;
+    s_v[tid] = v_in[hkv * 64u + tid] * sgn;
+    barrier();
+
+    for (uint h = 1u; h < 64u; h <<= 1u) {
+        uint pair = tid ^ h;
+        float ks = s_k[tid]; float ko = s_k[pair];
+        float vs = s_v[tid]; float vo = s_v[pair];
+        float kn = ((tid & h) == 0u) ? (ks + ko) : (ko - ks);
+        float vn = ((tid & h) == 0u) ? (vs + vo) : (vo - vs);
+        barrier();
+        s_k[tid] = kn;
+        s_v[tid] = vn;
+        barrier();
+    }
+
+    float kr = s_k[tid] * 0.125;
+    float vr = s_v[tid] * 0.125;
+
+    s_red[tid] = kr * kr;
+    barrier();
+    for (uint st = 32u; st > 0u; st >>= 1u) { if (tid < st) s_red[tid] += s_red[tid + st]; barrier(); }
+    float k_rms = sqrt(s_red[0] / 64.0);
+    float k_inv = (k_rms > 1e-12) ? (1.0 / k_rms) : 0.0;
+    float knorm = kr * k_inv;
+    uint q2 = (knorm < 0.0) ? ((knorm < -0.9815988) ? 0u : 1u) : ((knorm >= 0.9815988) ? 3u : 2u);
+    float c2 = ((q2 == 1u || q2 == 2u) ? 0.4527800 : 1.5104176) * ((q2 >= 2u) ? 1.0 : -1.0);
+    float resid = kr - c2 * k_rms;
+    uint qjl = (resid >= 0.0) ? 1u : 0u;
+
+    barrier();
+    s_red[tid] = resid * resid;
+    barrier();
+    for (uint st = 32u; st > 0u; st >>= 1u) { if (tid < st) s_red[tid] += s_red[tid + st]; barrier(); }
+    float r_norm = sqrt(s_red[0] / 64.0);
+
+    barrier();
+    s_red[tid] = vr * vr;
+    barrier();
+    for (uint st = 32u; st > 0u; st >>= 1u) { if (tid < st) s_red[tid] += s_red[tid + st]; barrier(); }
+    float v_rms = sqrt(s_red[0] / 64.0);
+    float v_inv = (v_rms > 1e-12) ? (1.0 / v_rms) : 0.0;
+    float vnorm = clamp(vr * v_inv, -2.15, 2.15);
+    uint q3 = uint(clamp(int(floor((vnorm + 2.15) * (7.0 / 4.30) + 0.5)), 0, 7));
+
+    s_q2[tid] = q2;
+    s_qjl[tid] = qjl;
+    s_v3[tid] = q3;
+    barrier();
+
+    uint slot = (hkv * pc.max_seq_len + pc.pos) * 7u;
+    if (tid < 4u) {
+        uint w2 = 0u;
+        for (uint i = 0u; i < 16u; ++i) w2 |= (s_q2[tid * 16u + i] & 3u) << (i * 2u);
+        k_out[slot + tid] = w2;
+    }
+    if (tid < 2u) {
+        uint wq = 0u;
+        for (uint i = 0u; i < 32u; ++i) wq |= (s_qjl[tid * 32u + i] & 1u) << i;
+        k_out[slot + 4u + tid] = wq;
+    }
+    if (tid == 0u) {
+        k_out[slot + 6u] = packHalf2x16(vec2(k_rms, r_norm));
+        v_out[slot + 6u] = floatBitsToUint(v_rms);
+    }
+    if (tid < 6u) {
+        uint plane = tid >> 1u;
+        uint half_idx = tid & 1u;
+        uint wp = 0u;
+        for (uint i = 0u; i < 32u; ++i) wp |= ((s_v3[half_idx * 32u + i] >> plane) & 1u) << i;
+        v_out[slot + tid] = wp;
+    }
+}

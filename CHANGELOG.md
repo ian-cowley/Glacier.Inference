@@ -5,6 +5,15 @@ All notable changes to Glacier.Inference are recorded here. Versions follow the 
 
 > **Note:** `ian-cowley/Glacier.Strix` has been renamed in-place to `ian-cowley/Glacier.Engine` (historical entries below retain the name used at release time).
 
+## [1.18.1] - 2026-12-26
+
+### Added
+- **Phase B2-CrossBackend Propagation:**
+  - **D3D12 True 3-bit `TurboQuant` (`TQ3`) + `LeanAttention` Stream-K (`D3D12Shaders.SageAndTurboQuant.cs`):** Added `cs_5_0` HLSL shaders `TurboQuant3KvStore`, `TurboQuant3LeanAttentionStreamK`, and `LeanAttentionStreamKMerge` (D3DCompiler verified).
+  - **Vulkan True 3-bit `TurboQuant` (`TQ3`) + `LeanAttention` Stream-K (`Gpu/Vulkan/Shaders/`):** Added GLSL 4.50 shaders and embedded precompiled SPIR-V binaries `tq3_kv_store.spv`, `tq3_lean_attn_streamk.spv`, and `lean_attn_merge.spv`.
+  - **Apple Metal 4 True 3-bit `TurboQuant` (`TQ3`) + `LeanAttention` Stream-K (`MetalInferenceKernels.cs`):** Added MSL 3.1/4 kernels `kv_cache_store_tq3_f32`, `gqa_decode_tq3_lean_streamk`, and `lean_attn_streamk_merge_f32` (`<= 1.5 KiB` TG memory, zero `double`) with dispatch APIs.
+  - **Cross-Backend Dynamic `ExpertSlabCache` + `Fate` Prefetch (`DynamicExpertSlabManager.cs`):** Added backend-agnostic Strata LFU+LRU slab cache, Fate cross-layer router prefetch/recall tracking, and `STRIXE2` cold-expert `HTQ2` lifecycle with `HipExpertSlabTransport` (`NativeGpuDriver`) and `DelegateExpertSlabTransport` (Vulkan / D3D12).
+
 ## [1.18.0] - 2026-12-26
 
 ### Added

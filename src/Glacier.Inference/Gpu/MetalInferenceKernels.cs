@@ -59,6 +59,9 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
             float scale;
         };
         struct VecScaleParams { uint count; float scale; };
+        struct Tq3StoreParams { uint nHeadsKv; uint pos; uint maxSeq; uint seed; };
+        struct Tq3StreamKParams { uint nHeadsQ; uint nHeadsKv; uint seqLen; uint maxSeq; uint numSplits; uint seed; float scale; };
+        struct LeanMergeParams { uint nHeadsQ; uint nHeadsKv; uint numSplits; uint seed; uint applyInverseFwht; };
 
         inline float bf16_to_f32(ushort bits) {
             return as_type<float>(uint(bits) << 16);
@@ -1823,6 +1826,249 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
                 outIdx[0] = gI;
             }
         }
+
+        // =====================================================================
+        // 16. Phase B2-CrossBackend: True 3-bit TurboQuant (TQ3) + LeanAttention Stream-K
+        //     HeadDim = 64, Threadgroup Memory <= 1.5 KiB (well under 32 KiB Apple Silicon limit),
+        //     zero double precision, 32-lane simdgroup reductions.
+        // =====================================================================
+
+        inline float tq3_rademacher_sign(uint h, uint d, uint s) {
+            uint x = (s ^ (h * 1315423911u) ^ (d * 2654435761u));
+            x ^= x >> 16;
+            x *= 0x7feb352du;
+            x ^= x >> 15;
+            return ((x & 1u) == 0u) ? 1.0f : -1.0f;
+        }
+
+        kernel void kv_cache_store_tq3_f32(
+            device const float* kIn [[buffer(0)]],
+            device const float* vIn [[buffer(1)]],
+            device uint* kOut [[buffer(2)]],
+            device uint* vOut [[buffer(3)]],
+            constant Tq3StoreParams& p [[buffer(4)]],
+            uint hkv [[threadgroup_position_in_grid]],
+            uint tid [[thread_index_in_threadgroup]])
+        {
+            threadgroup float s_k[64];
+            threadgroup float s_v[64];
+            threadgroup float s_red[64];
+            threadgroup uint s_q2[64];
+            threadgroup uint s_qjl[64];
+            threadgroup uint s_v3[64];
+
+            if (hkv >= p.nHeadsKv || p.pos >= p.maxSeq) return;
+            float sgn = tq3_rademacher_sign(hkv, tid, p.seed);
+            s_k[tid] = kIn[hkv * 64u + tid] * sgn;
+            s_v[tid] = vIn[hkv * 64u + tid] * sgn;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint h = 1u; h < 64u; h <<= 1u) {
+                uint pair = tid ^ h;
+                float ks = s_k[tid]; float ko = s_k[pair];
+                float vs = s_v[tid]; float vo = s_v[pair];
+                float kn = ((tid & h) == 0u) ? (ks + ko) : (ko - ks);
+                float vn = ((tid & h) == 0u) ? (vs + vo) : (vo - vs);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                s_k[tid] = kn;
+                s_v[tid] = vn;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            float kr = s_k[tid] * 0.125f;
+            float vr = s_v[tid] * 0.125f;
+
+            s_red[tid] = kr * kr;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint st = 32u; st > 0u; st >>= 1u) { if (tid < st) s_red[tid] += s_red[tid + st]; threadgroup_barrier(mem_flags::mem_threadgroup); }
+            float k_rms = sqrt(s_red[0] / 64.0f);
+            float k_inv = (k_rms > 1e-12f) ? (1.0f / k_rms) : 0.0f;
+            float knorm = kr * k_inv;
+            uint q2 = (knorm < 0.0f) ? ((knorm < -0.9815988f) ? 0u : 1u) : ((knorm >= 0.9815988f) ? 3u : 2u);
+            float c2 = ((q2 == 1u || q2 == 2u) ? 0.4527800f : 1.5104176f) * ((q2 >= 2u) ? 1.0f : -1.0f);
+            float resid = kr - c2 * k_rms;
+            uint qjl = (resid >= 0.0f) ? 1u : 0u;
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            s_red[tid] = resid * resid;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint st = 32u; st > 0u; st >>= 1u) { if (tid < st) s_red[tid] += s_red[tid + st]; threadgroup_barrier(mem_flags::mem_threadgroup); }
+            float r_norm = sqrt(s_red[0] / 64.0f);
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            s_red[tid] = vr * vr;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint st = 32u; st > 0u; st >>= 1u) { if (tid < st) s_red[tid] += s_red[tid + st]; threadgroup_barrier(mem_flags::mem_threadgroup); }
+            float v_rms = sqrt(s_red[0] / 64.0f);
+            float v_inv = (v_rms > 1e-12f) ? (1.0f / v_rms) : 0.0f;
+            float vnorm = clamp(vr * v_inv, -2.15f, 2.15f);
+            uint q3 = uint(clamp(int(floor((vnorm + 2.15f) * (7.0f / 4.30f) + 0.5f)), 0, 7));
+
+            s_q2[tid] = q2; s_qjl[tid] = qjl; s_v3[tid] = q3;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            ulong slot = (ulong(hkv) * p.maxSeq + p.pos) * 7ul;
+            if (tid < 4u) {
+                uint w2 = 0u;
+                for (uint i = 0u; i < 16u; ++i) w2 |= (s_q2[tid * 16u + i] & 3u) << (i * 2u);
+                kOut[slot + tid] = w2;
+            }
+            if (tid < 2u) {
+                uint wq = 0u;
+                for (uint i = 0u; i < 32u; ++i) wq |= (s_qjl[tid * 32u + i] & 1u) << i;
+                kOut[slot + 4u + tid] = wq;
+            }
+            if (tid == 0u) {
+                ushort kh = as_type<ushort>(half(k_rms));
+                ushort rh = as_type<ushort>(half(r_norm));
+                kOut[slot + 6u] = uint(kh) | (uint(rh) << 16u);
+                vOut[slot + 6u] = as_type<uint>(v_rms);
+            }
+            if (tid < 6u) {
+                uint plane = tid >> 1u;
+                uint halfIdx = tid & 1u;
+                uint wp = 0u;
+                for (uint i = 0u; i < 32u; ++i) wp |= ((s_v3[halfIdx * 32u + i] >> plane) & 1u) << i;
+                vOut[slot + tid] = wp;
+            }
+        }
+
+        kernel void gqa_decode_tq3_lean_streamk(
+            device const float* qIn [[buffer(0)]],
+            device const uint* kPool [[buffer(1)]],
+            device const uint* vPool [[buffer(2)]],
+            device float* partialM [[buffer(3)]],
+            device float* partialL [[buffer(4)]],
+            device float* partialO [[buffer(5)]],
+            constant Tq3StreamKParams& p [[buffer(6)]],
+            uint2 tgid [[threadgroup_position_in_grid]],
+            uint tid [[thread_index_in_threadgroup]])
+        {
+            threadgroup float s_q[64];
+            threadgroup float s_red[64];
+            threadgroup float s_acc[64];
+
+            uint hq = tgid.x;
+            uint splitId = tgid.y;
+            if (hq >= p.nHeadsQ || splitId >= p.numSplits || p.nHeadsKv == 0u) return;
+
+            uint hkv = hq / max(1u, p.nHeadsQ / p.nHeadsKv);
+            uint tileSz = (p.seqLen + p.numSplits - 1u) / p.numSplits;
+            uint tStart = splitId * tileSz;
+            uint tEnd = min(p.seqLen, tStart + tileSz);
+            uint outSlot = hq * p.numSplits + splitId;
+
+            if (tStart >= tEnd) {
+                if (tid == 0u) { partialM[outSlot] = -INFINITY; partialL[outSlot] = 0.0f; }
+                partialO[ulong(outSlot) * 64ul + tid] = 0.0f;
+                return;
+            }
+
+            s_q[tid] = qIn[ulong(hq) * 64ul + tid] * tq3_rademacher_sign(hkv, tid, p.seed);
+            s_acc[tid] = 0.0f;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint h = 1u; h < 64u; h <<= 1u) {
+                uint pair = tid ^ h;
+                float sv = s_q[tid]; float ov = s_q[pair];
+                float nv = ((tid & h) == 0u) ? (sv + ov) : (ov - sv);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                s_q[tid] = nv;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            float qReg = s_q[tid] * 0.125f;
+
+            float m = -INFINITY;
+            float l = 0.0f;
+            uint wIdx = tid >> 4u;
+            uint wShift = (tid & 15u) * 2u;
+            uint halfIdx = tid >> 5u;
+            uint bitIdx = tid & 31u;
+
+            for (uint t = tStart; t < tEnd; ++t) {
+                ulong slot = (ulong(hkv) * p.maxSeq + t) * 7ul;
+                uint q2 = (kPool[slot + wIdx] >> wShift) & 3u;
+                float c2 = ((q2 == 1u || q2 == 2u) ? 0.4527800f : 1.5104176f) * ((q2 >= 2u) ? 1.0f : -1.0f);
+                float qjlS = (((kPool[slot + 4u + halfIdx] >> bitIdx) & 1u) != 0u) ? 1.0f : -1.0f;
+                uint scPack = kPool[slot + 6u];
+                float kRms = float(as_type<half>(ushort(scPack & 0xFFFFu)));
+                float rNorm = float(as_type<half>(ushort(scPack >> 16u)));
+                float kHat = c2 * kRms + qjlS * (rNorm * 0.79788456f);
+
+                s_red[tid] = qReg * kHat;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                for (uint st = 32u; st > 0u; st >>= 1u) { if (tid < st) s_red[tid] += s_red[tid + st]; threadgroup_barrier(mem_flags::mem_threadgroup); }
+
+                float score = s_red[0] * p.scale;
+                float mNew = fmax(m, score);
+                float alpha = (l == 0.0f) ? 0.0f : exp(m - mNew);
+                float w = exp(score - mNew);
+
+                uint b0 = (vPool[slot + halfIdx] >> bitIdx) & 1u;
+                uint b1 = (vPool[slot + 2u + halfIdx] >> bitIdx) & 1u;
+                uint b2 = (vPool[slot + 4u + halfIdx] >> bitIdx) & 1u;
+                uint q3 = b0 | (b1 << 1u) | (b2 << 2u);
+                float vRms = as_type<float>(vPool[slot + 6u]);
+                float vVal = (float(q3) * (4.30f / 7.0f) - 2.15f) * vRms;
+
+                s_acc[tid] = fma(w, vVal, s_acc[tid] * alpha);
+                l = l * alpha + w;
+                m = mNew;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            if (tid == 0u) { partialM[outSlot] = m; partialL[outSlot] = l; }
+            partialO[ulong(outSlot) * 64ul + tid] = s_acc[tid];
+        }
+
+        kernel void lean_attn_streamk_merge_f32(
+            device const float* partialM [[buffer(0)]],
+            device const float* partialL [[buffer(1)]],
+            device const float* partialO [[buffer(2)]],
+            device float* outBuf [[buffer(3)]],
+            constant LeanMergeParams& p [[buffer(4)]],
+            uint hq [[threadgroup_position_in_grid]],
+            uint tid [[thread_index_in_threadgroup]])
+        {
+            threadgroup float s_out[64];
+            if (hq >= p.nHeadsQ || p.nHeadsKv == 0u) return;
+
+            float gM = -INFINITY;
+            for (uint s = 0u; s < p.numSplits; ++s) {
+                uint slot = hq * p.numSplits + s;
+                if (partialL[slot] > 0.0f) gM = fmax(gM, partialM[slot]);
+            }
+
+            float gL = 0.0f;
+            float acc = 0.0f;
+            for (uint s = 0u; s < p.numSplits; ++s) {
+                uint slot = hq * p.numSplits + s;
+                float lS = partialL[slot];
+                if (lS > 0.0f) {
+                    float w = exp(partialM[slot] - gM);
+                    gL += lS * w;
+                    acc = fma(partialO[ulong(slot) * 64ul + tid], w, acc);
+                }
+            }
+
+            s_out[tid] = (gL > 0.0f) ? (acc / gL) : 0.0f;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (p.applyInverseFwht != 0u) {
+                for (uint h = 1u; h < 64u; h <<= 1u) {
+                    uint pair = tid ^ h;
+                    float sv = s_out[tid]; float ov = s_out[pair];
+                    float nv = ((tid & h) == 0u) ? (sv + ov) : (ov - sv);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    s_out[tid] = nv;
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                uint hkv = hq / max(1u, p.nHeadsQ / p.nHeadsKv);
+                s_out[tid] = (s_out[tid] * 0.125f) * tq3_rademacher_sign(hkv, tid, p.seed);
+            }
+
+            outBuf[ulong(hq) * 64ul + tid] = s_out[tid];
+        }
         """;
 
     private static readonly Lazy<string> s_rmsNormMsl = new(() => LoadEmbeddedMsl("metal.rmsnorm_f32.metal"));
@@ -1880,6 +2126,9 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
     private readonly IntPtr _psoGqaBatchAttnF16;
     private readonly IntPtr _psoVecScale;
     private readonly IntPtr _psoArgmax;
+    private readonly IntPtr _psoKvStoreTq3;
+    private readonly IntPtr _psoGqaDecodeTq3StreamK;
+    private readonly IntPtr _psoLeanAttnMerge;
 
     private bool _disposed;
 
@@ -1933,6 +2182,9 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
             _psoGqaBatchAttnF16 = _ctx.CreatePipeline(_library, "gqa_batch_attention_f16", out _, out _);
             _psoVecScale = _ctx.CreatePipeline(_library, "vec_scale_f32", out _, out _);
             _psoArgmax = _ctx.CreatePipeline(_library, "argmax_f32", out _, out _);
+            _psoKvStoreTq3 = _ctx.CreatePipeline(_library, "kv_cache_store_tq3_f32", out _, out _);
+            _psoGqaDecodeTq3StreamK = _ctx.CreatePipeline(_library, "gqa_decode_tq3_lean_streamk", out _, out _);
+            _psoLeanAttnMerge = _ctx.CreatePipeline(_library, "lean_attn_streamk_merge_f32", out _, out _);
         }
         catch
         {
@@ -2296,6 +2548,9 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
         MetalDriver.ReleaseObject(_psoGqaBatchAttnF16);
         MetalDriver.ReleaseObject(_psoVecScale);
         MetalDriver.ReleaseObject(_psoArgmax);
+        MetalDriver.ReleaseObject(_psoKvStoreTq3);
+        MetalDriver.ReleaseObject(_psoGqaDecodeTq3StreamK);
+        MetalDriver.ReleaseObject(_psoLeanAttnMerge);
 
         MetalDriver.ReleaseObject(_libraryMatvecQ4K);
         MetalDriver.ReleaseObject(_libraryRmsNorm);
@@ -2316,5 +2571,29 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
     [StructLayout(LayoutKind.Sequential)]
     private readonly record struct GqaBatchAttnParams(
         uint NHeadsQ, uint NHeadsKv, uint HeadDim, uint MaxSeq, uint StartPos, uint BatchSize, uint Window, float Scale);
+    public void KvCacheStoreTq3(IntPtr kInPtr, IntPtr vInPtr, IntPtr kOutPtr, IntPtr vOutPtr, uint nHeadsKv, uint pos, uint maxSeq, uint seed = 0x51A7C0DEu)
+    {
+        var p = new Tq3StoreParams(nHeadsKv, pos, maxSeq, seed);
+        Span<(IntPtr, nuint, nuint)> b = [Bind(kInPtr, 0), Bind(vInPtr, 1), Bind(kOutPtr, 2), Bind(vOutPtr, 3)];
+        _ctx.DispatchCompute(_psoKvStoreTq3, MetalSize.Create1D(Math.Max(1u, nHeadsKv)), MetalSize.Create1D(64), b, AsBytes(ref p), 4);
+    }
+
+    public void GqaDecodeTq3LeanStreamK(IntPtr qPtr, IntPtr kPoolPtr, IntPtr vPoolPtr, IntPtr partialMPtr, IntPtr partialLPtr, IntPtr partialOPtr, uint nHeadsQ, uint nHeadsKv, uint seqLen, uint maxSeq, uint numSplits, float scale, uint seed = 0x51A7C0DEu)
+    {
+        var p = new Tq3StreamKParams(nHeadsQ, nHeadsKv, seqLen, maxSeq, numSplits, seed, scale);
+        Span<(IntPtr, nuint, nuint)> b = [Bind(qPtr, 0), Bind(kPoolPtr, 1), Bind(vPoolPtr, 2), Bind(partialMPtr, 3), Bind(partialLPtr, 4), Bind(partialOPtr, 5)];
+        _ctx.DispatchCompute(_psoGqaDecodeTq3StreamK, new MetalSize(Math.Max(1u, nHeadsQ), Math.Max(1u, numSplits), 1), MetalSize.Create1D(64), b, AsBytes(ref p), 6);
+    }
+
+    public void LeanAttnStreamKMerge(IntPtr partialMPtr, IntPtr partialLPtr, IntPtr partialOPtr, IntPtr outPtr, uint nHeadsQ, uint nHeadsKv, uint numSplits, bool applyInverseFwht = true, uint seed = 0x51A7C0DEu)
+    {
+        var p = new LeanMergeParams(nHeadsQ, nHeadsKv, numSplits, seed, applyInverseFwht ? 1u : 0u);
+        Span<(IntPtr, nuint, nuint)> b = [Bind(partialMPtr, 0), Bind(partialLPtr, 1), Bind(partialOPtr, 2), Bind(outPtr, 3)];
+        _ctx.DispatchCompute(_psoLeanAttnMerge, MetalSize.Create1D(Math.Max(1u, nHeadsQ)), MetalSize.Create1D(64), b, AsBytes(ref p), 4);
+    }
+
     [StructLayout(LayoutKind.Sequential)] private readonly record struct VecScaleParams(uint Count, float Scale);
+    [StructLayout(LayoutKind.Sequential)] private readonly record struct Tq3StoreParams(uint NHeadsKv, uint Pos, uint MaxSeq, uint Seed);
+    [StructLayout(LayoutKind.Sequential)] private readonly record struct Tq3StreamKParams(uint NHeadsQ, uint NHeadsKv, uint SeqLen, uint MaxSeq, uint NumSplits, uint Seed, float Scale);
+    [StructLayout(LayoutKind.Sequential)] private readonly record struct LeanMergeParams(uint NHeadsQ, uint NHeadsKv, uint NumSplits, uint Seed, uint ApplyInverseFwht);
 }

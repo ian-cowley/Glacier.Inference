@@ -38,7 +38,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 {
     uint hq = gid.x;
     uint tid = gtid.x;
-    if (hq >= num_q_heads) return;
+    if (hq >= num_q_heads || num_kv_heads == 0u) return;
 
     uint group_size = num_q_heads / num_kv_heads;
     uint hkv = hq / group_size;
@@ -253,6 +253,348 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             Output[q_row_idx * head_dim + d] = 0.0f;
         }
     }
+}
+";
+
+    /// <summary>
+    /// Phase B2-CrossBackend: True 3-bit TurboQuant KV-cache store shader (<c>cs_5_0</c>, <c>head_dim = 64</c>):
+    /// applies orthonormal Rademacher + 64-point Walsh-Hadamard transform, packs 2-bit Beta Lloyd-Max MSE +
+    /// 1-bit QJL unbiased residual sign bits for <c>K</c> (<c>28 B/slot</c>), and 3-bit Beta Lloyd-Max bit-planes for <c>V</c>.
+    /// </summary>
+    public const string TurboQuant3KvStore = @"
+cbuffer Params : register(b0)
+{
+    uint num_kv_heads;
+    uint pos;
+    uint max_seq_len;
+    uint seed;
+};
+
+StructuredBuffer<float> KIn : register(t0);      // [num_kv_heads, 64]
+StructuredBuffer<float> VIn : register(t1);      // [num_kv_heads, 64]
+RWByteAddressBuffer KOut : register(u0);         // [num_kv_heads, max_seq_len, 28 bytes] = [q2(16B), qjl(8B), scale_lo/hi(4B)]
+RWByteAddressBuffer VOut : register(u1);         // [num_kv_heads, max_seq_len, 28 bytes] = [q3(24B), scale(4B)]
+
+groupshared float s_k[64];
+groupshared float s_v[64];
+groupshared float s_red[64];
+groupshared uint s_q2_bits[64];
+groupshared uint s_qjl_bits[64];
+groupshared uint s_v3_bits[64];
+
+float RademacherSign(uint h, uint d, uint s)
+{
+    uint x = (s ^ (h * 1315423911u) ^ (d * 2654435761u));
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    return ((x & 1u) == 0u) ? 1.0f : -1.0f;
+}
+
+[numthreads(64, 1, 1)]
+void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
+{
+    uint hkv = gid.x;
+    uint tid = gtid.x;
+    if (hkv >= num_kv_heads || pos >= max_seq_len) return;
+
+    float sgn = RademacherSign(hkv, tid, seed);
+    s_k[tid] = KIn[hkv * 64u + tid] * sgn;
+    s_v[tid] = VIn[hkv * 64u + tid] * sgn;
+    GroupMemoryBarrierWithGroupSync();
+
+    [unroll]
+    for (uint h = 1u; h < 64u; h <<= 1u)
+    {
+        uint pair = tid ^ h;
+        float ks = s_k[tid]; float ko = s_k[pair];
+        float vs = s_v[tid]; float vo = s_v[pair];
+        float kn = ((tid & h) == 0u) ? (ks + ko) : (ko - ks);
+        float vn = ((tid & h) == 0u) ? (vs + vo) : (vo - vs);
+        GroupMemoryBarrierWithGroupSync();
+        s_k[tid] = kn;
+        s_v[tid] = vn;
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    float kr = s_k[tid] * 0.125f;
+    float vr = s_v[tid] * 0.125f;
+
+    s_red[tid] = kr * kr;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll]
+    for (uint st = 32u; st > 0u; st >>= 1u) { if (tid < st) s_red[tid] += s_red[tid + st]; GroupMemoryBarrierWithGroupSync(); }
+    float k_rms = sqrt(s_red[0] / 64.0f);
+    float k_inv = (k_rms > 1e-12f) ? (1.0f / k_rms) : 0.0f;
+    float knorm = kr * k_inv;
+    uint q2 = (knorm < 0.0f) ? ((knorm < -0.9815988f) ? 0u : 1u) : ((knorm >= 0.9815988f) ? 3u : 2u);
+    float c2 = ((q2 == 1u || q2 == 2u) ? 0.4527800f : 1.5104176f) * ((q2 >= 2u) ? 1.0f : -1.0f);
+    float resid = kr - c2 * k_rms;
+    uint qjl = (resid >= 0.0f) ? 1u : 0u;
+
+    GroupMemoryBarrierWithGroupSync();
+    s_red[tid] = resid * resid;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll]
+    for (uint st2 = 32u; st2 > 0u; st2 >>= 1u) { if (tid < st2) s_red[tid] += s_red[tid + st2]; GroupMemoryBarrierWithGroupSync(); }
+    float r_norm = sqrt(s_red[0] / 64.0f);
+
+    GroupMemoryBarrierWithGroupSync();
+    s_red[tid] = vr * vr;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll]
+    for (uint st3 = 32u; st3 > 0u; st3 >>= 1u) { if (tid < st3) s_red[tid] += s_red[tid + st3]; GroupMemoryBarrierWithGroupSync(); }
+    float v_rms = sqrt(s_red[0] / 64.0f);
+    float v_inv = (v_rms > 1e-12f) ? (1.0f / v_rms) : 0.0f;
+    float vnorm = clamp(vr * v_inv, -2.15f, 2.15f);
+    uint q3 = (uint)clamp((int)floor((vnorm + 2.15f) * (7.0f / 4.30f) + 0.5f), 0, 7);
+
+    s_q2_bits[tid] = q2;
+    s_qjl_bits[tid] = qjl;
+    s_v3_bits[tid] = q3;
+    GroupMemoryBarrierWithGroupSync();
+
+    uint slot = hkv * max_seq_len + pos;
+    uint k_base = slot * 28u;
+    uint v_base = slot * 28u;
+    if (tid < 4u)
+    {
+        uint w2 = 0u;
+        [unroll]
+        for (uint i = 0u; i < 16u; i++) w2 |= (s_q2_bits[tid * 16u + i] & 3u) << (i * 2u);
+        KOut.Store(k_base + tid * 4u, w2);
+    }
+    if (tid < 2u)
+    {
+        uint wq = 0u;
+        [unroll]
+        for (uint i = 0u; i < 32u; i++) wq |= (s_qjl_bits[tid * 32u + i] & 1u) << i;
+        KOut.Store(k_base + 16u + tid * 4u, wq);
+    }
+    if (tid == 0u)
+    {
+        uint sc_pack = (f32tof16(k_rms) & 0xFFFFu) | ((f32tof16(r_norm) & 0xFFFFu) << 16u);
+        KOut.Store(k_base + 24u, sc_pack);
+        VOut.Store(v_base + 24u, asuint(v_rms));
+    }
+    if (tid < 6u)
+    {
+        uint plane = tid >> 1u;
+        uint half_idx = tid & 1u;
+        uint wp = 0u;
+        [unroll]
+        for (uint i = 0u; i < 32u; i++) wp |= ((s_v3_bits[half_idx * 32u + i] >> plane) & 1u) << i;
+        VOut.Store(v_base + tid * 4u, wp);
+    }
+}
+";
+
+    /// <summary>
+    /// Phase B2-CrossBackend: True 3-bit TurboQuant + LeanAttention Stream-K split-sequence partial decode shader
+    /// (<c>cs_5_0</c>, <c>head_dim = 64</c>). Each threadgroup evaluates a contiguous KV tile <c>[t_start, t_end)</c>
+    /// and writes <c>(partial_m, partial_l, partial_o[64])</c> for associative merge in <see cref="LeanAttentionStreamKMerge"/>.
+    /// </summary>
+    public const string TurboQuant3LeanAttentionStreamK = @"
+cbuffer Params : register(b0)
+{
+    uint num_q_heads;
+    uint num_kv_heads;
+    uint seq_len;
+    uint max_seq_len;
+    uint num_splits;
+    uint seed;
+    float attn_scale;
+    uint pad0;
+};
+
+StructuredBuffer<float> Q : register(t0);         // [num_q_heads, 64]
+ByteAddressBuffer KPool : register(t1);           // [num_kv_heads, max_seq_len, 28 bytes]
+ByteAddressBuffer VPool : register(t2);           // [num_kv_heads, max_seq_len, 28 bytes]
+RWStructuredBuffer<float> PartialM : register(u0);// [num_q_heads * num_splits]
+RWStructuredBuffer<float> PartialL : register(u1);// [num_q_heads * num_splits]
+RWStructuredBuffer<float> PartialO : register(u2);// [num_q_heads * num_splits, 64]
+
+groupshared float s_q[64];
+groupshared float s_red[64];
+groupshared float s_acc[64];
+
+float RademacherSign(uint h, uint d, uint s)
+{
+    uint x = (s ^ (h * 1315423911u) ^ (d * 2654435761u));
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    return ((x & 1u) == 0u) ? 1.0f : -1.0f;
+}
+
+[numthreads(64, 1, 1)]
+void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
+{
+    uint hq = gid.x;
+    uint split_id = gid.y;
+    uint tid = gtid.x;
+    if (hq >= num_q_heads || split_id >= num_splits || num_kv_heads == 0u) return;
+
+    uint hkv = hq / max(1u, num_q_heads / num_kv_heads);
+    uint tile_sz = (seq_len + num_splits - 1u) / num_splits;
+    uint t_start = split_id * tile_sz;
+    uint t_end = min(seq_len, t_start + tile_sz);
+    uint out_slot = hq * num_splits + split_id;
+
+    if (t_start >= t_end)
+    {
+        if (tid == 0u) { PartialM[out_slot] = -3.402823466e+38f; PartialL[out_slot] = 0.0f; }
+        PartialO[out_slot * 64u + tid] = 0.0f;
+        return;
+    }
+
+    s_q[tid] = Q[hq * 64u + tid] * RademacherSign(hkv, tid, seed);
+    s_acc[tid] = 0.0f;
+    GroupMemoryBarrierWithGroupSync();
+
+    [unroll]
+    for (uint h = 1u; h < 64u; h <<= 1u)
+    {
+        uint pair = tid ^ h;
+        float sv = s_q[tid]; float ov = s_q[pair];
+        float nv = ((tid & h) == 0u) ? (sv + ov) : (ov - sv);
+        GroupMemoryBarrierWithGroupSync();
+        s_q[tid] = nv;
+        GroupMemoryBarrierWithGroupSync();
+    }
+    float q_reg = s_q[tid] * 0.125f;
+
+    float m = -3.402823466e+38f;
+    float l = 0.0f;
+    uint w_idx = tid >> 4u;
+    uint w_shift = (tid & 15u) * 2u;
+    uint half_idx = tid >> 5u;
+    uint bit_idx = tid & 31u;
+
+    for (uint t = t_start; t < t_end; t++)
+    {
+        uint slot = hkv * max_seq_len + t;
+        uint kb = slot * 28u;
+        uint q2_word = KPool.Load(kb + w_idx * 4u);
+        uint q2 = (q2_word >> w_shift) & 3u;
+        float c2 = ((q2 == 1u || q2 == 2u) ? 0.4527800f : 1.5104176f) * ((q2 >= 2u) ? 1.0f : -1.0f);
+        uint qjl_word = KPool.Load(kb + 16u + half_idx * 4u);
+        float qjl_s = (((qjl_word >> bit_idx) & 1u) != 0u) ? 1.0f : -1.0f;
+        uint sc_pack = KPool.Load(kb + 24u);
+        float k_rms = f16tof32(sc_pack & 0xFFFFu);
+        float r_norm = f16tof32(sc_pack >> 16u);
+        float k_hat = c2 * k_rms + qjl_s * (r_norm * 0.79788456f);
+
+        s_red[tid] = q_reg * k_hat;
+        GroupMemoryBarrierWithGroupSync();
+        [unroll]
+        for (uint st = 32u; st > 0u; st >>= 1u) { if (tid < st) s_red[tid] += s_red[tid + st]; GroupMemoryBarrierWithGroupSync(); }
+
+        float score = s_red[0] * attn_scale;
+        float m_new = max(m, score);
+        float alpha = (l == 0.0f) ? 0.0f : exp(m - m_new);
+        float w = exp(score - m_new);
+
+        uint vb = slot * 28u;
+        uint b0 = (VPool.Load(vb + half_idx * 4u) >> bit_idx) & 1u;
+        uint b1 = (VPool.Load(vb + (2u + half_idx) * 4u) >> bit_idx) & 1u;
+        uint b2 = (VPool.Load(vb + (4u + half_idx) * 4u) >> bit_idx) & 1u;
+        uint q3 = b0 | (b1 << 1u) | (b2 << 2u);
+        float v_rms = asfloat(VPool.Load(vb + 24u));
+        float v_val = ((float)q3 * (4.30f / 7.0f) - 2.15f) * v_rms;
+
+        s_acc[tid] = s_acc[tid] * alpha + w * v_val;
+        l = l * alpha + w;
+        m = m_new;
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (tid == 0u) { PartialM[out_slot] = m; PartialL[out_slot] = l; }
+    PartialO[out_slot * 64u + tid] = s_acc[tid];
+}
+";
+
+    /// <summary>
+    /// Phase B2-CrossBackend: Associative LeanAttention Stream-K online-softmax merge + single inverse FWHT +
+    /// Rademacher unflip shader (<c>cs_5_0</c>, <c>head_dim = 64</c>).
+    /// </summary>
+    public const string LeanAttentionStreamKMerge = @"
+cbuffer Params : register(b0)
+{
+    uint num_q_heads;
+    uint num_kv_heads;
+    uint num_splits;
+    uint seed;
+    uint apply_inverse_fwht;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+StructuredBuffer<float> PartialM : register(t0);
+StructuredBuffer<float> PartialL : register(t1);
+StructuredBuffer<float> PartialO : register(t2);
+RWStructuredBuffer<float> Output : register(u0);
+
+groupshared float s_out[64];
+
+float RademacherSign(uint h, uint d, uint s)
+{
+    uint x = (s ^ (h * 1315423911u) ^ (d * 2654435761u));
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    return ((x & 1u) == 0u) ? 1.0f : -1.0f;
+}
+
+[numthreads(64, 1, 1)]
+void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
+{
+    uint hq = gid.x;
+    uint tid = gtid.x;
+    if (hq >= num_q_heads || num_kv_heads == 0u) return;
+
+    float g_m = -3.402823466e+38f;
+    for (uint s = 0u; s < num_splits; s++)
+    {
+        uint slot = hq * num_splits + s;
+        if (PartialL[slot] > 0.0f) g_m = max(g_m, PartialM[slot]);
+    }
+
+    float g_l = 0.0f;
+    float acc = 0.0f;
+    for (uint s = 0u; s < num_splits; s++)
+    {
+        uint slot = hq * num_splits + s;
+        float l_s = PartialL[slot];
+        if (l_s > 0.0f)
+        {
+            float w = exp(PartialM[slot] - g_m);
+            g_l += l_s * w;
+            acc += PartialO[slot * 64u + tid] * w;
+        }
+    }
+
+    s_out[tid] = (g_l > 0.0f) ? (acc / g_l) : 0.0f;
+    GroupMemoryBarrierWithGroupSync();
+
+    if (apply_inverse_fwht != 0u)
+    {
+        [unroll]
+        for (uint h = 1u; h < 64u; h <<= 1u)
+        {
+            uint pair = tid ^ h;
+            float sv = s_out[tid]; float ov = s_out[pair];
+            float nv = ((tid & h) == 0u) ? (sv + ov) : (ov - sv);
+            GroupMemoryBarrierWithGroupSync();
+            s_out[tid] = nv;
+            GroupMemoryBarrierWithGroupSync();
+        }
+        uint hkv = hq / max(1u, num_q_heads / num_kv_heads);
+        s_out[tid] = (s_out[tid] * 0.125f) * RademacherSign(hkv, tid, seed);
+    }
+
+    Output[hq * 64u + tid] = s_out[tid];
 }
 ";
 }

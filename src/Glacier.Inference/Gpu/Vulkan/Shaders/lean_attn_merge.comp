@@ -1,0 +1,68 @@
+#version 450
+// Phase B2-CrossBackend: Associative LeanAttention Stream-K online-softmax merge + single inverse FWHT (Vulkan 1.1+).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConsts {
+    uint num_q_heads;
+    uint num_kv_heads;
+    uint num_splits;
+    uint seed;
+    uint apply_inverse_fwht;
+} pc;
+
+layout(set = 0, binding = 0) readonly buffer BufPartM { float partial_m[]; };
+layout(set = 0, binding = 1) readonly buffer BufPartL { float partial_l[]; };
+layout(set = 0, binding = 2) readonly buffer BufPartO { float partial_o[]; };
+layout(set = 0, binding = 3) writeonly buffer BufOut  { float out_buf[]; };
+
+shared float s_out[64];
+
+float rademacher_sign(uint h, uint d, uint s) {
+    uint x = (s ^ (h * 1315423911u) ^ (d * 2654435761u));
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    return ((x & 1u) == 0u) ? 1.0 : -1.0;
+}
+
+void main() {
+    uint hq = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (hq >= pc.num_q_heads || pc.num_kv_heads == 0u) return;
+
+    float g_m = -3.402823466e+38;
+    for (uint s = 0u; s < pc.num_splits; ++s) {
+        uint slot = hq * pc.num_splits + s;
+        if (partial_l[slot] > 0.0) g_m = max(g_m, partial_m[slot]);
+    }
+
+    float g_l = 0.0;
+    float acc = 0.0;
+    for (uint s = 0u; s < pc.num_splits; ++s) {
+        uint slot = hq * pc.num_splits + s;
+        float l_s = partial_l[slot];
+        if (l_s > 0.0) {
+            float w = exp(partial_m[slot] - g_m);
+            g_l += l_s * w;
+            acc += partial_o[slot * 64u + tid] * w;
+        }
+    }
+
+    s_out[tid] = (g_l > 0.0) ? (acc / g_l) : 0.0;
+    barrier();
+
+    if (pc.apply_inverse_fwht != 0u) {
+        for (uint h = 1u; h < 64u; h <<= 1u) {
+            uint pair = tid ^ h;
+            float sv = s_out[tid]; float ov = s_out[pair];
+            float nv = ((tid & h) == 0u) ? (sv + ov) : (ov - sv);
+            barrier();
+            s_out[tid] = nv;
+            barrier();
+        }
+        uint hkv = hq / max(1u, pc.num_q_heads / pc.num_kv_heads);
+        s_out[tid] = (s_out[tid] * 0.125) * rademacher_sign(hkv, tid, pc.seed);
+    }
+
+    out_buf[hq * 64u + tid] = s_out[tid];
+}
