@@ -1030,4 +1030,459 @@ __global__ void __launch_bounds__(128) gemv_q6_k_q8_2r(
     }
 }
 
+// =========================================================================
+// 11. 2-Row/Warp GEMV Q8_0 (Q8_1 dp4a, 2 rows/warp, 8 rows/block)
+//     Halves xQ/xDS L1/L2 traffic & block count on large Q8_0 projections (e.g. LMHead, Q/O)
+// =========================================================================
+__global__ void __launch_bounds__(128) gemv_q8_0_q8_2r(
+    float* __restrict__ y,
+    const int8_t* __restrict__ xQ,
+    const float2* __restrict__ xDS,
+    const BlockQ8_0* __restrict__ W,
+    int k_cols,
+    int m_rows,
+    const float* __restrict__ bias,
+    float* __restrict__ residual
+) {
+    int row0 = ((int)(blockIdx.x * blockDim.x + threadIdx.x) / WARP_SIZE) * 2;
+    int lane_id = (int)threadIdx.x % WARP_SIZE;
+    if (row0 >= m_rows) return;
+    int row1 = row0 + 1;
+    bool has_row1 = (row1 < m_rows);
+
+    int nb = k_cols / QK8_0;
+    const BlockQ8_0* w0 = W + (size_t)row0 * nb;
+    const BlockQ8_0* w1 = has_row1 ? (w0 + nb) : w0;
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+    int l4 = (lane_id & 7) * 4;
+
+    if (has_row1) {
+        #pragma unroll 4
+        for (int b = lane_id >> 3; b < nb; b += 4) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+            int x4 = __ldg((const int*)(xQ + (size_t)b * 32 + l4));
+            float dx = __ldg(&xDS[b].x);
+            float dw0 = __half2float(__ldg(&w0[b].d));
+            float dw1 = __half2float(__ldg(&w1[b].d));
+#else
+            int x4 = *(const int*)(xQ + (size_t)b * 32 + l4);
+            float dx = xDS[b].x;
+            float dw0 = __half2float(w0[b].d);
+            float dw1 = __half2float(w1[b].d);
+#endif
+            uint32_t q0 = load_u32_unaligned_2b((const uint8_t*)(w0[b].qs + l4));
+            uint32_t q1 = load_u32_unaligned_2b((const uint8_t*)(w1[b].qs + l4));
+            sum0 = fmaf(dw0 * dx, (float)glacier_dp4a((int)q0, x4, 0), sum0);
+            sum1 = fmaf(dw1 * dx, (float)glacier_dp4a((int)q1, x4, 0), sum1);
+        }
+    } else {
+        #pragma unroll 4
+        for (int b = lane_id >> 3; b < nb; b += 4) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+            int x4 = __ldg((const int*)(xQ + (size_t)b * 32 + l4));
+            float dx = __ldg(&xDS[b].x);
+            float dw0 = __half2float(__ldg(&w0[b].d));
+#else
+            int x4 = *(const int*)(xQ + (size_t)b * 32 + l4);
+            float dx = xDS[b].x;
+            float dw0 = __half2float(w0[b].d);
+#endif
+            uint32_t q0 = load_u32_unaligned_2b((const uint8_t*)(w0[b].qs + l4));
+            sum0 = fmaf(dw0 * dx, (float)glacier_dp4a((int)q0, x4, 0), sum0);
+        }
+    }
+
+    sum0 = warp_reduce_sum(sum0);
+    sum1 = warp_reduce_sum(sum1);
+
+    if (lane_id == 0) {
+        if (bias != nullptr) sum0 += bias[row0];
+        if (residual != nullptr) residual[row0] += sum0;
+        if (y != nullptr) y[row0] = sum0;
+        if (has_row1) {
+            if (bias != nullptr) sum1 += bias[row1];
+            if (residual != nullptr) residual[row1] += sum1;
+            if (y != nullptr) y[row1] = sum1;
+        }
+    }
+}
+
+// =========================================================================
+// 12. Fused Q/K/V GEMV Q8_0 (Q8_1 dp4a, 1 row/warp, 4 rows/block)
+//     Eliminates 2 launches + 7 multi-stream event driver calls per layer
+// =========================================================================
+__global__ void __launch_bounds__(128) gemv_qkv_q8_0_q8(
+    float* __restrict__ y_q,
+    float* __restrict__ y_k,
+    float* __restrict__ y_v,
+    const int8_t* __restrict__ xQ,
+    const float2* __restrict__ xDS,
+    const BlockQ8_0* __restrict__ W_q,
+    const BlockQ8_0* __restrict__ W_k,
+    const BlockQ8_0* __restrict__ W_v,
+    const float* __restrict__ bias_q,
+    const float* __restrict__ bias_k,
+    const float* __restrict__ bias_v,
+    int k_cols,
+    int q_rows,
+    int kv_rows
+) {
+    int global_row = (int)(blockIdx.x * blockDim.x + threadIdx.x) / WARP_SIZE;
+    int lane_id = (int)threadIdx.x % WARP_SIZE;
+    int total_rows = q_rows + 2 * kv_rows;
+    if (global_row >= total_rows) return;
+
+    const BlockQ8_0* W;
+    float* y;
+    const float* bias;
+    int local_row;
+    if (global_row < q_rows) {
+        local_row = global_row;
+        W = W_q;
+        y = y_q;
+        bias = bias_q;
+    } else if (global_row < q_rows + kv_rows) {
+        local_row = global_row - q_rows;
+        W = W_k;
+        y = y_k;
+        bias = bias_k;
+    } else {
+        local_row = global_row - q_rows - kv_rows;
+        W = W_v;
+        y = y_v;
+        bias = bias_v;
+    }
+
+    int nb = k_cols / QK8_0;
+    const BlockQ8_0* row_w = W + (size_t)local_row * nb;
+    float sum = 0.0f;
+    int l4 = (lane_id & 7) * 4;
+
+    #pragma unroll 4
+    for (int b = lane_id >> 3; b < nb; b += 4) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+        int x4 = __ldg((const int*)(xQ + (size_t)b * 32 + l4));
+        float dx = __ldg(&xDS[b].x);
+        float dw = __half2float(__ldg(&row_w[b].d));
+#else
+        int x4 = *(const int*)(xQ + (size_t)b * 32 + l4);
+        float dx = xDS[b].x;
+        float dw = __half2float(row_w[b].d);
+#endif
+        uint32_t q4 = load_u32_unaligned_2b((const uint8_t*)(row_w[b].qs + l4));
+        sum = fmaf(dw * dx, (float)glacier_dp4a((int)q4, x4, 0), sum);
+    }
+
+    sum = warp_reduce_sum(sum);
+
+    if (lane_id == 0) {
+        if (bias != nullptr) sum += bias[local_row];
+        y[local_row] = sum;
+    }
+}
+
+// =========================================================================
+// 13. Fused Q4_K Down-Projection + Weighted Residual Accumulate (Q8_1 dp4a)
+//     residual[row] += weight * (W[row] * x + bias[row])
+//     Eliminates vec_add_weighted + intermediate write per MoE expert!
+// =========================================================================
+__global__ void __launch_bounds__(128) gemv_q4_k_q8_weighted_add(
+    float* __restrict__ residual,
+    const int8_t* __restrict__ xQ,
+    const float2* __restrict__ xDS,
+    const BlockQ4_K* __restrict__ W,
+    const float* __restrict__ bias,
+    int k_cols,
+    int m_rows,
+    float weight
+) {
+    int row = (int)(blockIdx.x * blockDim.x + threadIdx.x) / WARP_SIZE;
+    int lane_id = (int)threadIdx.x % WARP_SIZE;
+    if (row >= m_rows) return;
+
+    int nb = k_cols / QK_K;
+    const BlockQ4_K* row_w = W + (size_t)row * nb;
+    float sum = 0.0f;
+
+    int chunk = lane_id >> 3;
+    int chunk_lane = lane_id & 7;
+    int x_offset1 = chunk * 64 + chunk_lane * 4;
+    int x_offset2 = x_offset1 + 32;
+
+    #pragma unroll 4
+    for (int b = 0; b < nb; b++) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+        int x1 = __ldg((const int*)(xQ + (size_t)b * QK_K + x_offset1));
+        int x2 = __ldg((const int*)(xQ + (size_t)b * QK_K + x_offset2));
+        float2 ds1 = __ldg(&xDS[(size_t)b * 8 + 2 * chunk]);
+        float2 ds2 = __ldg(&xDS[(size_t)b * 8 + 2 * chunk + 1]);
+#else
+        int x1 = *(const int*)(xQ + (size_t)b * QK_K + x_offset1);
+        int x2 = *(const int*)(xQ + (size_t)b * QK_K + x_offset2);
+        float2 ds1 = xDS[(size_t)b * 8 + 2 * chunk];
+        float2 ds2 = xDS[(size_t)b * 8 + 2 * chunk + 1];
+#endif
+        sum += q4k_block_dp4a(&row_w[b], chunk, chunk_lane, lane_id, x1, x2, ds1, ds2);
+    }
+
+    sum = warp_reduce_sum(sum);
+
+    if (lane_id == 0) {
+        if (bias != nullptr) sum += bias[row];
+        residual[row] += weight * sum;
+    }
+}
+
+// =========================================================================
+// 14. Multi-Expert Q4_K Fused Gate+Up+SwiGLU (Q8_1 dp4a, grid.y = num_experts)
+//     Unified addressing: works for BOTH full-GPU zero-sync MoE (stride = slice_bytes)
+//     AND CudaExpertSlabCache slab pool (base = dPool + offGate/offUp, stride = slab_bytes)!
+// =========================================================================
+__global__ void __launch_bounds__(128) gemv_q4_k_q8_moe_swiglu(
+    float* __restrict__ dst_acts,
+    const int8_t* __restrict__ xQ,
+    const float2* __restrict__ xDS,
+    const uint8_t* __restrict__ W_gate_base,
+    const uint8_t* __restrict__ W_up_base,
+    const int* __restrict__ d_indices,
+    size_t gate_stride_bytes,
+    size_t up_stride_bytes,
+    int k_cols,
+    int m_rows
+) {
+    int k_slot = (int)blockIdx.y;
+    int row = (int)(blockIdx.x * blockDim.x + threadIdx.x) / WARP_SIZE;
+    int lane_id = (int)threadIdx.x % WARP_SIZE;
+    if (row >= m_rows) return;
+
+    int idx = d_indices[k_slot];
+    int nb = k_cols / QK_K;
+    const BlockQ4_K* g = (const BlockQ4_K*)(W_gate_base + (size_t)idx * gate_stride_bytes) + (size_t)row * nb;
+    const BlockQ4_K* u = (const BlockQ4_K*)(W_up_base + (size_t)idx * up_stride_bytes) + (size_t)row * nb;
+    float sg = 0.0f, su = 0.0f;
+
+    int chunk = lane_id >> 3;
+    int chunk_lane = lane_id & 7;
+    int x_offset1 = chunk * 64 + chunk_lane * 4;
+    int x_offset2 = x_offset1 + 32;
+
+    #pragma unroll 4
+    for (int b = 0; b < nb; b++) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+        int x1 = __ldg((const int*)(xQ + (size_t)b * QK_K + x_offset1));
+        int x2 = __ldg((const int*)(xQ + (size_t)b * QK_K + x_offset2));
+        float2 ds1 = __ldg(&xDS[(size_t)b * 8 + 2 * chunk]);
+        float2 ds2 = __ldg(&xDS[(size_t)b * 8 + 2 * chunk + 1]);
+#else
+        int x1 = *(const int*)(xQ + (size_t)b * QK_K + x_offset1);
+        int x2 = *(const int*)(xQ + (size_t)b * QK_K + x_offset2);
+        float2 ds1 = xDS[(size_t)b * 8 + 2 * chunk];
+        float2 ds2 = xDS[(size_t)b * 8 + 2 * chunk + 1];
+#endif
+        sg += q4k_block_dp4a(&g[b], chunk, chunk_lane, lane_id, x1, x2, ds1, ds2);
+        su += q4k_block_dp4a(&u[b], chunk, chunk_lane, lane_id, x1, x2, ds1, ds2);
+    }
+
+    sg = warp_reduce_sum(sg);
+    su = warp_reduce_sum(su);
+
+    if (lane_id == 0) {
+        dst_acts[(size_t)k_slot * m_rows + row] = (sg / (1.0f + __expf(-sg))) * su;
+    }
+}
+
+// =========================================================================
+// 15. Multi-Expert Q4_K Down-Projection + Weighted Residual Reduce (Q8_1 dp4a)
+//     Single launch across all active GPU experts (zero atomics, zero intermediate write).
+//     Unified addressing: works for BOTH full-GPU zero-sync MoE AND CudaExpertSlabCache!
+// =========================================================================
+__global__ void __launch_bounds__(128) gemv_q4_k_q8_moe_down_reduce(
+    float* __restrict__ residual,
+    const int8_t* __restrict__ xQ_batch,
+    const float2* __restrict__ xDS_batch,
+    const uint8_t* __restrict__ W_down_base,
+    const uint8_t* __restrict__ bias_down_base,
+    const int* __restrict__ d_indices,
+    const float* __restrict__ d_weights,
+    size_t down_stride_bytes,
+    size_t bias_stride_bytes,
+    int k_cols,
+    int m_rows,
+    int num_experts
+) {
+    int row = (int)(blockIdx.x * blockDim.x + threadIdx.x) / WARP_SIZE;
+    int lane_id = (int)threadIdx.x % WARP_SIZE;
+    if (row >= m_rows) return;
+
+    int nb = k_cols / QK_K;
+    int nb32 = k_cols >> 5;
+    int chunk = lane_id >> 3;
+    int chunk_lane = lane_id & 7;
+    int x_offset1 = chunk * 64 + chunk_lane * 4;
+    int x_offset2 = x_offset1 + 32;
+
+    float total = 0.0f;
+    for (int k = 0; k < num_experts; k++) {
+        int idx = d_indices[k];
+        float w = d_weights[k];
+        const BlockQ4_K* row_w = (const BlockQ4_K*)(W_down_base + (size_t)idx * down_stride_bytes) + (size_t)row * nb;
+        const int8_t* xQ = xQ_batch + (size_t)k * k_cols;
+        const float2* xDS = xDS_batch + (size_t)k * nb32;
+
+        float ksum = 0.0f;
+        #pragma unroll 4
+        for (int b = 0; b < nb; b++) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+            int x1 = __ldg((const int*)(xQ + (size_t)b * QK_K + x_offset1));
+            int x2 = __ldg((const int*)(xQ + (size_t)b * QK_K + x_offset2));
+            float2 ds1 = __ldg(&xDS[(size_t)b * 8 + 2 * chunk]);
+            float2 ds2 = __ldg(&xDS[(size_t)b * 8 + 2 * chunk + 1]);
+#else
+            int x1 = *(const int*)(xQ + (size_t)b * QK_K + x_offset1);
+            int x2 = *(const int*)(xQ + (size_t)b * QK_K + x_offset2);
+            float2 ds1 = xDS[(size_t)b * 8 + 2 * chunk];
+            float2 ds2 = xDS[(size_t)b * 8 + 2 * chunk + 1];
+#endif
+            ksum += q4k_block_dp4a(&row_w[b], chunk, chunk_lane, lane_id, x1, x2, ds1, ds2);
+        }
+
+        ksum = warp_reduce_sum(ksum);
+        if (lane_id == 0) {
+            if (bias_down_base != nullptr) {
+                const float* b_row = (const float*)(bias_down_base + (size_t)idx * bias_stride_bytes);
+                ksum += b_row[row];
+            }
+            total = fmaf(w, ksum, total);
+        }
+    }
+
+    if (lane_id == 0) {
+        residual[row] += total;
+    }
+}
+
+// =========================================================================
+// 16. Multi-Expert Q8_0 Fused Gate+Up+SwiGLU (Q8_1 dp4a, grid.y = num_experts)
+//     Unified addressing: works for BOTH full-GPU zero-sync MoE AND CudaExpertSlabCache!
+// =========================================================================
+__global__ void __launch_bounds__(128) gemv_q8_0_q8_moe_swiglu(
+    float* __restrict__ dst_acts,
+    const int8_t* __restrict__ xQ,
+    const float2* __restrict__ xDS,
+    const uint8_t* __restrict__ W_gate_base,
+    const uint8_t* __restrict__ W_up_base,
+    const uint8_t* __restrict__ bias_gate_base,
+    const uint8_t* __restrict__ bias_up_base,
+    const int* __restrict__ d_indices,
+    size_t gate_stride_bytes,
+    size_t up_stride_bytes,
+    size_t bias_stride_bytes,
+    int k_cols,
+    int m_rows
+) {
+    int k_slot = (int)blockIdx.y;
+    int row = (int)(blockIdx.x * blockDim.x + threadIdx.x) / WARP_SIZE;
+    int lane_id = (int)threadIdx.x % WARP_SIZE;
+    if (row >= m_rows) return;
+
+    int idx = d_indices[k_slot];
+    int nb = k_cols / QK8_0;
+    const BlockQ8_0* g = (const BlockQ8_0*)(W_gate_base + (size_t)idx * gate_stride_bytes) + (size_t)row * nb;
+    const BlockQ8_0* u = (const BlockQ8_0*)(W_up_base + (size_t)idx * up_stride_bytes) + (size_t)row * nb;
+    float sg = 0.0f, su = 0.0f;
+    int l4 = (lane_id & 7) * 4;
+
+    #pragma unroll 4
+    for (int b = lane_id >> 3; b < nb; b += 4) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+        int x4 = __ldg((const int*)(xQ + (size_t)b * 32 + l4));
+        float dx = __ldg(&xDS[b].x);
+        float dg = __half2float(__ldg(&g[b].d));
+        float du = __half2float(__ldg(&u[b].d));
+#else
+        int x4 = *(const int*)(xQ + (size_t)b * 32 + l4);
+        float dx = xDS[b].x;
+        float dg = __half2float(g[b].d);
+        float du = __half2float(u[b].d);
+#endif
+        uint32_t qg = load_u32_unaligned_2b((const uint8_t*)(g[b].qs + l4));
+        uint32_t qu = load_u32_unaligned_2b((const uint8_t*)(u[b].qs + l4));
+        sg = fmaf(dg * dx, (float)glacier_dp4a((int)qg, x4, 0), sg);
+        su = fmaf(du * dx, (float)glacier_dp4a((int)qu, x4, 0), su);
+    }
+
+    sg = warp_reduce_sum(sg);
+    su = warp_reduce_sum(su);
+
+    if (lane_id == 0) {
+        if (bias_gate_base != nullptr) sg += ((const float*)(bias_gate_base + (size_t)idx * bias_stride_bytes))[row];
+        if (bias_up_base != nullptr) su += ((const float*)(bias_up_base + (size_t)idx * bias_stride_bytes))[row];
+        dst_acts[(size_t)k_slot * m_rows + row] = (sg / (1.0f + __expf(-sg))) * su;
+    }
+}
+
+// =========================================================================
+// 17. Multi-Expert Q8_0 Down-Projection + Weighted Residual Reduce (Q8_1 dp4a)
+//     Unified addressing: works for BOTH full-GPU zero-sync MoE AND CudaExpertSlabCache!
+// =========================================================================
+__global__ void __launch_bounds__(128) gemv_q8_0_q8_moe_down_reduce(
+    float* __restrict__ residual,
+    const int8_t* __restrict__ xQ_batch,
+    const float2* __restrict__ xDS_batch,
+    const uint8_t* __restrict__ W_down_base,
+    const uint8_t* __restrict__ bias_down_base,
+    const int* __restrict__ d_indices,
+    const float* __restrict__ d_weights,
+    size_t down_stride_bytes,
+    size_t bias_stride_bytes,
+    int k_cols,
+    int m_rows,
+    int num_experts
+) {
+    int row = (int)(blockIdx.x * blockDim.x + threadIdx.x) / WARP_SIZE;
+    int lane_id = (int)threadIdx.x % WARP_SIZE;
+    if (row >= m_rows) return;
+
+    int nb = k_cols / QK8_0;
+    int l4 = (lane_id & 7) * 4;
+
+    float total = 0.0f;
+    for (int k = 0; k < num_experts; k++) {
+        int idx = d_indices[k];
+        float w = d_weights[k];
+        const BlockQ8_0* row_w = (const BlockQ8_0*)(W_down_base + (size_t)idx * down_stride_bytes) + (size_t)row * nb;
+        const int8_t* xQ = xQ_batch + (size_t)k * k_cols;
+        const float2* xDS = xDS_batch + (size_t)k * nb;
+
+        float ksum = 0.0f;
+        #pragma unroll 4
+        for (int b = lane_id >> 3; b < nb; b += 4) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+            int x4 = __ldg((const int*)(xQ + (size_t)b * 32 + l4));
+            float dx = __ldg(&xDS[b].x);
+            float dw = __half2float(__ldg(&row_w[b].d));
+#else
+            int x4 = *(const int*)(xQ + (size_t)b * 32 + l4);
+            float dx = xDS[b].x;
+            float dw = __half2float(row_w[b].d);
+#endif
+            uint32_t q4 = load_u32_unaligned_2b((const uint8_t*)(row_w[b].qs + l4));
+            ksum = fmaf(dw * dx, (float)glacier_dp4a((int)q4, x4, 0), ksum);
+        }
+
+        ksum = warp_reduce_sum(ksum);
+        if (lane_id == 0) {
+            if (bias_down_base != nullptr) {
+                ksum += ((const float*)(bias_down_base + (size_t)idx * bias_stride_bytes))[row];
+            }
+            total = fmaf(w, ksum, total);
+        }
+    }
+
+    if (lane_id == 0) {
+        residual[row] += total;
+    }
+}
+
 } // extern "C"

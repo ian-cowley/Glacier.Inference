@@ -1950,11 +1950,11 @@ __global__ void __launch_bounds__(128) gemm_mxfp4_batch(
     const float* __restrict__ bias,
     float* __restrict__ residual
 ) {
-    static constexpr float kvalues_mxfp4[16] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f, -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f };
-    int warp_id = threadIdx.x / WARP_SIZE;
-    int lane_id = threadIdx.x % WARP_SIZE;
-    int row = blockIdx.x * 4 + warp_id;
-    int tile = blockIdx.y;
+    // Wave32/Wave64 portable: 4 logical 32-lane sub-warps per 128-thread block
+    int warp_id = (int)threadIdx.x / WARP_SIZE;
+    int lane_id = (int)threadIdx.x % WARP_SIZE;
+    int row = (int)blockIdx.x * ((int)blockDim.x / WARP_SIZE) + warp_id;
+    int tile = (int)blockIdx.y;
     if (row >= m_rows) return;
     int t_base = tile * 8;
     int rem = batch_size - t_base;
@@ -1964,49 +1964,49 @@ __global__ void __launch_bounds__(128) gemm_mxfp4_batch(
     int nb = k_cols >> 5;
     const uint8_t* row_w = W + (size_t)row * nb * 17;
     const float* x_base = X + (size_t)t_base * k_cols;
-    int blk_lane = lane_id & 3;
+    int half_warp = lane_id >> 4; // 0 or 1 (2 blocks per sub-warp iter)
+    int l = lane_id & 15;         // 0..15 (16 contiguous bytes per half-warp)
 
     float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
 
-    for (int blk = lane_id >> 2; blk < nb; blk += 8) {
+    #pragma unroll 4
+    for (int blk = half_warp; blk < nb; blk += 2) {
         const uint8_t* bo = row_w + (size_t)blk * 17;
-        uint32_t e = bo[0];
-        uint32_t fbits = (e == 0u) ? 0x00400000u : (e << 23);
-        float d = __uint_as_float(fbits);
-        const uint8_t* qs = bo + 1 + blk_lane * 4;
-        uint8_t q0 = qs[0], q1 = qs[1], q2 = qs[2], q3 = qs[3];
-        float wlo0 = d * kvalues_mxfp4[q0 & 0xF], whi0 = d * kvalues_mxfp4[q0 >> 4];
-        float wlo1 = d * kvalues_mxfp4[q1 & 0xF], whi1 = d * kvalues_mxfp4[q1 >> 4];
-        float wlo2 = d * kvalues_mxfp4[q2 & 0xF], whi2 = d * kvalues_mxfp4[q2 >> 4];
-        float wlo3 = d * kvalues_mxfp4[q3 & 0xF], whi3 = d * kvalues_mxfp4[q3 >> 4];
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+        float d = decode_e8m0_scale(__ldg(&bo[0]));
+        uint8_t q = __ldg(&bo[1 + l]);
+#else
+        float d = decode_e8m0_scale(bo[0]);
+        uint8_t q = bo[1 + l];
+#endif
+        float wlo = d * decode_mxfp4_alu(q & 0xFu);
+        float whi = d * decode_mxfp4_alu(q >> 4);
 
-        size_t x_off = (size_t)blk * 32 + blk_lane * 4;
+        size_t x_off = (size_t)blk * 32 + l;
         if (rem == 8) {
             #pragma unroll
             for (int i = 0; i < 8; i++) {
                 const float* xb = x_base + (size_t)i * k_cols + x_off;
 #if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
-                float4 xlo = __ldg((const float4*)xb);
-                float4 xhi = __ldg((const float4*)(xb + 16));
+                float xlo = __ldg(xb);
+                float xhi = __ldg(xb + 16);
 #else
-                float4 xlo = *((const float4*)xb);
-                float4 xhi = *((const float4*)(xb + 16));
+                float xlo = xb[0];
+                float xhi = xb[16];
 #endif
-                acc[i] = fmaf(wlo0, xlo.x, fmaf(whi0, xhi.x, fmaf(wlo1, xlo.y, fmaf(whi1, xhi.y,
-                         fmaf(wlo2, xlo.z, fmaf(whi2, xhi.z, fmaf(wlo3, xlo.w, fmaf(whi3, xhi.w, acc[i]))))))));
+                acc[i] = fmaf(wlo, xlo, fmaf(whi, xhi, acc[i]));
             }
         } else {
             for (int i = 0; i < rem; i++) {
                 const float* xb = x_base + (size_t)i * k_cols + x_off;
 #if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
-                float4 xlo = __ldg((const float4*)xb);
-                float4 xhi = __ldg((const float4*)(xb + 16));
+                float xlo = __ldg(xb);
+                float xhi = __ldg(xb + 16);
 #else
-                float4 xlo = *((const float4*)xb);
-                float4 xhi = *((const float4*)(xb + 16));
+                float xlo = xb[0];
+                float xhi = xb[16];
 #endif
-                acc[i] = fmaf(wlo0, xlo.x, fmaf(whi0, xhi.x, fmaf(wlo1, xlo.y, fmaf(whi1, xhi.y,
-                         fmaf(wlo2, xlo.z, fmaf(whi2, xhi.z, fmaf(wlo3, xlo.w, fmaf(whi3, xhi.w, acc[i]))))))));
+                acc[i] = fmaf(wlo, xlo, fmaf(whi, xhi, acc[i]));
             }
         }
     }

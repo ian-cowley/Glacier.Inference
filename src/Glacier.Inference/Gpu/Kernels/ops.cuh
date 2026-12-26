@@ -852,6 +852,139 @@ __global__ void moe_scatter_add_rows_kernel(
     dst[(size_t)dst_row * dim + c] += row_weights[r] * src[idx];
 }
 
+// =========================================================================
+// 25. Zero-Sync Device-Side MoE Router Softmax + Top-K Selection (1 Warp)
+//     Matches QuantKernels.SoftmaxTopK (including NaN/Inf guard, left-to-right
+//     tie-breaking, optional norm_top_k, and fused res_scale multiplication).
+//     Launch: grid=(1,1,1), block=(32,1,1); supports expert_count <= 512.
+// =========================================================================
+__global__ void __launch_bounds__(32) moe_router_topk_softmax_kernel(
+    const float* __restrict__ logits,
+    int expert_count,
+    int top_k,
+    int norm_top_k,
+    float res_scale,
+    int* __restrict__ out_indices,
+    float* __restrict__ out_weights
+) {
+    __shared__ float s_probs[512];
+    __shared__ float s_top_w[32];
+
+    int lane = (int)threadIdx.x;
+    if (lane >= WARP_SIZE) return;
+    if (expert_count <= 0 || expert_count > 512 || top_k <= 0) return;
+    if (top_k > expert_count) top_k = expert_count;
+
+    // 1. Find max finite logit
+    float local_max = -3.402823466e38f;
+    int has_finite = 0;
+    for (int e = lane; e < expert_count; e += WARP_SIZE) {
+        float v = logits[e];
+        if (isfinite(v)) {
+            if (!has_finite || v > local_max) {
+                local_max = v;
+                has_finite = 1;
+            }
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float other_max = glacier_subwarp_shfl_xor(local_max, off, WARP_SIZE);
+        int other_fin = glacier_subwarp_shfl_xor(has_finite, off, WARP_SIZE);
+        if (other_fin && (!has_finite || other_max > local_max)) {
+            local_max = other_max;
+            has_finite = 1;
+        }
+    }
+
+    // 2. Softmax over all experts (broadcast sum_exp to ALL lanes in sub-warp!)
+    float local_sum = 0.0f;
+    if (has_finite) {
+        for (int e = lane; e < expert_count; e += WARP_SIZE) {
+            float v = logits[e];
+            float ep = isnan(v) ? 0.0f : expf(v - local_max);
+            if (!isfinite(ep)) ep = 0.0f;
+            s_probs[e] = ep;
+            local_sum += ep;
+        }
+    }
+    float sum_exp = local_sum;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum_exp += glacier_subwarp_shfl_xor(sum_exp, off, WARP_SIZE);
+    }
+
+    if (sum_exp > 0.0f && isfinite(sum_exp)) {
+        float inv_sum = 1.0f / sum_exp;
+        for (int e = lane; e < expert_count; e += WARP_SIZE) {
+            s_probs[e] *= inv_sum;
+        }
+    } else {
+        float uniform = 1.0f / (float)expert_count;
+        for (int e = lane; e < expert_count; e += WARP_SIZE) {
+            s_probs[e] = uniform;
+        }
+    }
+    __syncthreads();
+
+    // 3. Select top-K experts (exact left-to-right tie-breaking)
+    for (int k = 0; k < top_k; k++) {
+        float best_val = -1.0f;
+        int best_idx = -1;
+        for (int e = lane; e < expert_count; e += WARP_SIZE) {
+            float p = s_probs[e];
+            if (p > best_val || (p == best_val && best_idx >= 0 && e < best_idx)) {
+                best_val = p;
+                best_idx = e;
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float other_val = glacier_subwarp_shfl_xor(best_val, off, WARP_SIZE);
+            int other_idx = glacier_subwarp_shfl_xor(best_idx, off, WARP_SIZE);
+            if (other_idx >= 0 && (best_idx < 0 || other_val > best_val || (other_val == best_val && other_idx < best_idx))) {
+                best_val = other_val;
+                best_idx = other_idx;
+            }
+        }
+        if (lane == 0) {
+            if (best_idx < 0) {
+                best_idx = (k < expert_count) ? k : 0;
+                best_val = 0.0f;
+            }
+            out_indices[k] = best_idx;
+            if (k < 32) s_top_w[k] = best_val;
+            s_probs[best_idx] = -2.0f;
+        }
+        __syncthreads();
+    }
+
+    // 4. Optional top-K renormalization + fused res_scale
+    if (lane == 0) {
+        if (norm_top_k != 0) {
+            float sum_w = 0.0f;
+            for (int k = 0; k < top_k; k++) {
+                sum_w += s_top_w[k];
+            }
+            if (sum_w > 0.0f && isfinite(sum_w)) {
+                float inv_w = 1.0f / sum_w;
+                for (int k = 0; k < top_k; k++) {
+                    out_weights[k] = s_top_w[k] * inv_w * res_scale;
+                }
+            } else {
+                float uni = (1.0f / (float)top_k) * res_scale;
+                for (int k = 0; k < top_k; k++) {
+                    out_weights[k] = uni;
+                }
+            }
+        } else {
+            for (int k = 0; k < top_k; k++) {
+                out_weights[k] = s_top_w[k] * res_scale;
+            }
+        }
+    }
+}
+
 } // extern "C"
 
 

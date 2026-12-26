@@ -906,6 +906,43 @@ public sealed unsafe partial class Qwen2GpuModel
             IntPtr.Zero), "LaunchKernel(gemv_qkv_q8)");
     }
 
+    private void LaunchQkvFusedQ8_0(GpuLayerWeights lw, int qDim, int kvDim, IntPtr hStream = default)
+    {
+        int totalRows = qDim + 2 * kvDim;
+        uint blockSize = 128;
+        uint gridSize = (uint)((totalRows + 3) / 4);
+        IntPtr dQ = _dQ8Q;
+        IntPtr dDS = _dQ8DS;
+        IntPtr dYq = _dQ, dYk = _dK, dYv = _dV;
+        IntPtr wQ = lw.QWeight, wK = lw.KWeight, wV = lw.VWeight;
+        IntPtr bQ = lw.QBias, bK = lw.KBias, bV = lw.VBias;
+        int kCols = _dim;
+
+        void** pArgs = stackalloc void*[14];
+        pArgs[0] = &dYq;
+        pArgs[1] = &dYk;
+        pArgs[2] = &dYv;
+        pArgs[3] = &dQ;
+        pArgs[4] = &dDS;
+        pArgs[5] = &wQ;
+        pArgs[6] = &wK;
+        pArgs[7] = &wV;
+        pArgs[8] = &bQ;
+        pArgs[9] = &bK;
+        pArgs[10] = &bV;
+        pArgs[11] = &kCols;
+        pArgs[12] = &qDim;
+        pArgs[13] = &kvDim;
+
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnGemvQkvQ8_0Q8,
+            gridSize, 1, 1,
+            blockSize, 1, 1,
+            0, hStream,
+            (IntPtr)pArgs,
+            IntPtr.Zero), "LaunchKernel(gemv_qkv_q8_0_q8)");
+    }
+
     private void LaunchQuantQ8_1(IntPtr dX, int kCols, IntPtr hStream = default)
     {
         uint blockSize = 256;
@@ -970,6 +1007,11 @@ public sealed unsafe partial class Qwen2GpuModel
             fn = _fnGemvQ6KQ8_2r;
             rowsPerBlock = 8; // 4 warps/block x 2 rows/warp (faster on large LM Head)
         }
+        else if (_useGemv2r && type == GgufType.Q8_0 && mRows >= 1024)
+        {
+            fn = _fnGemvQ8_0Q8_2r;
+            rowsPerBlock = 8; // 4 warps/block x 2 rows/warp (faster on Q/O/LMHead)
+        }
         else
         {
             fn = type switch
@@ -1031,6 +1073,40 @@ public sealed unsafe partial class Qwen2GpuModel
             0, hStream,
             (IntPtr)pArgs,
             IntPtr.Zero), "LaunchKernel(gemv_q4_k_q8_swiglu)");
+    }
+
+    private void LaunchGemvQ4KWeightedAddQ8(
+        IntPtr dResidual,
+        IntPtr dW,
+        IntPtr dBias,
+        int kCols,
+        int mRows,
+        float weight,
+        IntPtr hStream = default)
+    {
+        uint blockSize = 128;
+        uint rowsPerBlock = 4;
+        uint gridSize = (uint)((mRows + (int)rowsPerBlock - 1) / (int)rowsPerBlock);
+        IntPtr dQ = _dQ8Q;
+        IntPtr dDS = _dQ8DS;
+
+        void** pArgs = stackalloc void*[8];
+        pArgs[0] = &dResidual;
+        pArgs[1] = &dQ;
+        pArgs[2] = &dDS;
+        pArgs[3] = &dW;
+        pArgs[4] = &dBias;
+        pArgs[5] = &kCols;
+        pArgs[6] = &mRows;
+        pArgs[7] = &weight;
+
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnGemvQ4KQ8WeightedAdd,
+            gridSize, 1, 1,
+            blockSize, 1, 1,
+            0, hStream,
+            (IntPtr)pArgs,
+            IntPtr.Zero), "LaunchKernel(gemv_q4_k_q8_weighted_add)");
     }
 
     private void LaunchLinearSingle(

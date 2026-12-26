@@ -38,6 +38,7 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     private readonly bool _useMmaQ8;
     private readonly bool _useMmaQ8K;
     private readonly bool _useFusedQkvQ8;
+    private readonly bool _useFusedQkvQ8_0;
     private readonly bool _useDequantF16Mma;
     private readonly bool _useF16MmaFast;
     private readonly bool _useFlashAttnPrefill;
@@ -54,10 +55,17 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     private IntPtr _fnGemvQkvQ4KQ8;
     private IntPtr _fnGemvQkvQ4KQ6KQ8;
     private IntPtr _fnGemvQ4KQ8Swiglu;
+    private IntPtr _fnGemvQ4KQ8WeightedAdd;
+    private IntPtr _fnGemvQ4KQ8MoeSwiglu;
+    private IntPtr _fnGemvQ4KQ8MoeDownReduce;
     private IntPtr _fnGemvQ5KQ8;
     private IntPtr _fnGemvQ6KQ8;
     private IntPtr _fnGemvQ6KQ8_2r;
     private IntPtr _fnGemvQ8_0Q8;
+    private IntPtr _fnGemvQ8_0Q8_2r;
+    private IntPtr _fnGemvQkvQ8_0Q8;
+    private IntPtr _fnGemvQ8_0Q8MoeSwiglu;
+    private IntPtr _fnGemvQ8_0Q8MoeDownReduce;
     private IntPtr _fnGemvQ4K;
     private IntPtr _fnGemvQ5K;
     private IntPtr _fnGemvQ3K;
@@ -76,6 +84,9 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     private IntPtr _fnGemvMXFP4;
     private IntPtr _fnGemvMXFP4SwigluOai;
     private IntPtr _fnGemvMXFP4WeightedAdd;
+    private IntPtr _fnGemvMXFP4MoeGateUpSwigluOai;
+    private IntPtr _fnGemvMXFP4MoeDownReduce;
+    private IntPtr _fnMoeRouterTopkSoftmax;
     private IntPtr _fnGemvF16;
     private IntPtr _fnGemvBf16;
     private IntPtr _fnGemvFp32;
@@ -474,6 +485,7 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             && _useMmaQ8
             && !string.Equals(Environment.GetEnvironmentVariable("GLACIER_NO_CUDA_MMA_Q8K"), "1", StringComparison.Ordinal);
         _useFusedQkvQ8 = string.Equals(Environment.GetEnvironmentVariable("GLACIER_CUDA_FUSED_QKV"), "1", StringComparison.Ordinal);
+        _useFusedQkvQ8_0 = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_NO_CUDA_FUSED_QKV_Q8"), "1", StringComparison.Ordinal);
         _useDequantF16Mma = _gpu.ComputeCapability.Major >= 8
             && string.Equals(Environment.GetEnvironmentVariable("GLACIER_CUDA_DEQUANT_F16_MMA"), "1", StringComparison.Ordinal);
         _useF16MmaFast = _gpu.ComputeCapability.Major >= 8
@@ -547,10 +559,17 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvQkvQ4KQ8, _module, "gemv_qkv_q4_k_q8"), "ModuleGetFunction(gemv_qkv_q4_k_q8)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvQkvQ4KQ6KQ8, _module, "gemv_qkv_q4k_q6k_q8"), "ModuleGetFunction(gemv_qkv_q4k_q6k_q8)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvQ4KQ8Swiglu, _module, "gemv_q4_k_q8_swiglu"), "ModuleGetFunction(gemv_q4_k_q8_swiglu)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvQ4KQ8WeightedAdd, _module, "gemv_q4_k_q8_weighted_add"), "ModuleGetFunction(gemv_q4_k_q8_weighted_add)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvQ4KQ8MoeSwiglu, _module, "gemv_q4_k_q8_moe_swiglu"), "ModuleGetFunction(gemv_q4_k_q8_moe_swiglu)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvQ4KQ8MoeDownReduce, _module, "gemv_q4_k_q8_moe_down_reduce"), "ModuleGetFunction(gemv_q4_k_q8_moe_down_reduce)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvQ5KQ8, _module, "gemv_q5_k_q8"), "ModuleGetFunction(gemv_q5_k_q8)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvQ6KQ8, _module, "gemv_q6_k_q8"), "ModuleGetFunction(gemv_q6_k_q8)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvQ6KQ8_2r, _module, "gemv_q6_k_q8_2r"), "ModuleGetFunction(gemv_q6_k_q8_2r)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvQ8_0Q8, _module, "gemv_q8_0_q8"), "ModuleGetFunction(gemv_q8_0_q8)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvQ8_0Q8_2r, _module, "gemv_q8_0_q8_2r"), "ModuleGetFunction(gemv_q8_0_q8_2r)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvQkvQ8_0Q8, _module, "gemv_qkv_q8_0_q8"), "ModuleGetFunction(gemv_qkv_q8_0_q8)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvQ8_0Q8MoeSwiglu, _module, "gemv_q8_0_q8_moe_swiglu"), "ModuleGetFunction(gemv_q8_0_q8_moe_swiglu)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvQ8_0Q8MoeDownReduce, _module, "gemv_q8_0_q8_moe_down_reduce"), "ModuleGetFunction(gemv_q8_0_q8_moe_down_reduce)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvQ4K, _module, "gemv_q4_k_fast"), "ModuleGetFunction(gemv_q4_k_fast)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvQ5K, _module, "gemv_q5_k"), "ModuleGetFunction(gemv_q5_k)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvQ3K, _module, "gemv_q3_k"), "ModuleGetFunction(gemv_q3_k)");
@@ -569,6 +588,9 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvMXFP4, _module, "gemv_mxfp4"), "ModuleGetFunction(gemv_mxfp4)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvMXFP4SwigluOai, _module, "gemv_mxfp4_swiglu_oai"), "ModuleGetFunction(gemv_mxfp4_swiglu_oai)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvMXFP4WeightedAdd, _module, "gemv_mxfp4_weighted_add"), "ModuleGetFunction(gemv_mxfp4_weighted_add)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvMXFP4MoeGateUpSwigluOai, _module, "gemv_mxfp4_moe_gate_up_swiglu_oai"), "ModuleGetFunction(gemv_mxfp4_moe_gate_up_swiglu_oai)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvMXFP4MoeDownReduce, _module, "gemv_mxfp4_moe_down_reduce"), "ModuleGetFunction(gemv_mxfp4_moe_down_reduce)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnMoeRouterTopkSoftmax, _module, "moe_router_topk_softmax_kernel"), "ModuleGetFunction(moe_router_topk_softmax_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvF16, _module, "gemv_f16"), "ModuleGetFunction(gemv_f16)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvBf16, _module, "gemv_bf16"), "ModuleGetFunction(gemv_bf16)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvFp32, _module, "gemv_fp32"), "ModuleGetFunction(gemv_fp32)");
