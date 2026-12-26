@@ -1,0 +1,105 @@
+#version 450
+// Phase B2-CrossBackend: True 3-bit TurboQuant + LeanAttention Stream-K split-sequence partial decode shader (Vulkan 1.1+).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConsts {
+    uint num_q_heads;
+    uint num_kv_heads;
+    uint seq_len;
+    uint max_seq_len;
+    uint num_splits;
+    uint seed;
+    float attn_scale;
+} pc;
+
+layout(set = 0, binding = 0) readonly buffer BufQ       { float q_in[]; };
+layout(set = 0, binding = 1) readonly buffer BufKPool   { uint k_pool[]; };
+layout(set = 0, binding = 2) readonly buffer BufVPool   { uint v_pool[]; };
+layout(set = 0, binding = 3) writeonly buffer BufPartM  { float partial_m[]; };
+layout(set = 0, binding = 4) writeonly buffer BufPartL  { float partial_l[]; };
+layout(set = 0, binding = 5) writeonly buffer BufPartO  { float partial_o[]; };
+
+shared float s_q[64];
+shared float s_red[64];
+shared float s_acc[64];
+
+float rademacher_sign(uint h, uint d, uint s) {
+    uint x = (s ^ (h * 1315423911u) ^ (d * 2654435761u));
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    return ((x & 1u) == 0u) ? 1.0 : -1.0;
+}
+
+void main() {
+    uint hq = gl_WorkGroupID.x;
+    uint split_id = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (hq >= pc.num_q_heads || split_id >= pc.num_splits || pc.num_kv_heads == 0u) return;
+
+    uint hkv = hq / max(1u, pc.num_q_heads / pc.num_kv_heads);
+    uint tile_sz = (pc.seq_len + pc.num_splits - 1u) / pc.num_splits;
+    uint t_start = split_id * tile_sz;
+    uint t_end = min(pc.seq_len, t_start + tile_sz);
+    uint out_slot = hq * pc.num_splits + split_id;
+
+    if (t_start >= t_end) {
+        if (tid == 0u) { partial_m[out_slot] = -3.402823466e+38; partial_l[out_slot] = 0.0; }
+        partial_o[out_slot * 64u + tid] = 0.0;
+        return;
+    }
+
+    s_q[tid] = q_in[hq * 64u + tid] * rademacher_sign(hkv, tid, pc.seed);
+    s_acc[tid] = 0.0;
+    barrier();
+
+    for (uint h = 1u; h < 64u; h <<= 1u) {
+        uint pair = tid ^ h;
+        float sv = s_q[tid]; float ov = s_q[pair];
+        float nv = ((tid & h) == 0u) ? (sv + ov) : (ov - sv);
+        barrier();
+        s_q[tid] = nv;
+        barrier();
+    }
+    float q_reg = s_q[tid] * 0.125;
+
+    float m = -3.402823466e+38;
+    float l = 0.0;
+    uint w_idx = tid >> 4u;
+    uint w_shift = (tid & 15u) * 2u;
+    uint half_idx = tid >> 5u;
+    uint bit_idx = tid & 31u;
+
+    for (uint t = t_start; t < t_end; ++t) {
+        uint slot = (hkv * pc.max_seq_len + t) * 7u;
+        uint q2 = (k_pool[slot + w_idx] >> w_shift) & 3u;
+        float c2 = ((q2 == 1u || q2 == 2u) ? 0.4527800 : 1.5104176) * ((q2 >= 2u) ? 1.0 : -1.0);
+        float qjl_s = (((k_pool[slot + 4u + half_idx] >> bit_idx) & 1u) != 0u) ? 1.0 : -1.0;
+        vec2 sc = unpackHalf2x16(k_pool[slot + 6u]);
+        float k_hat = c2 * sc.x + qjl_s * (sc.y * 0.79788456);
+
+        s_red[tid] = q_reg * k_hat;
+        barrier();
+        for (uint st = 32u; st > 0u; st >>= 1u) { if (tid < st) s_red[tid] += s_red[tid + st]; barrier(); }
+
+        float score = s_red[0] * pc.attn_scale;
+        float m_new = max(m, score);
+        float alpha = (l == 0.0) ? 0.0 : exp(m - m_new);
+        float w = exp(score - m_new);
+
+        uint b0 = (v_pool[slot + half_idx] >> bit_idx) & 1u;
+        uint b1 = (v_pool[slot + 2u + half_idx] >> bit_idx) & 1u;
+        uint b2 = (v_pool[slot + 4u + half_idx] >> bit_idx) & 1u;
+        uint q3 = b0 | (b1 << 1u) | (b2 << 2u);
+        float v_rms = uintBitsToFloat(v_pool[slot + 6u]);
+        float v_val = (float(q3) * (4.30 / 7.0) - 2.15) * v_rms;
+
+        s_acc[tid] = s_acc[tid] * alpha + w * v_val;
+        l = l * alpha + w;
+        m = m_new;
+        barrier();
+    }
+
+    if (tid == 0u) { partial_m[out_slot] = m; partial_l[out_slot] = l; }
+    partial_o[out_slot * 64u + tid] = s_acc[tid];
+}
