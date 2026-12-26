@@ -18,6 +18,7 @@ public sealed unsafe class CudaSageAttention2 : IDisposable
 {
     private readonly GpuContext _gpu;
     private IntPtr _module;
+    private IntPtr _fnSmoothKvMeans;
     private IntPtr _fnQuantQ;
     private IntPtr _fnSmoothQuantK;
     private IntPtr _fnPrefillDp4a;
@@ -33,6 +34,7 @@ public sealed unsafe class CudaSageAttention2 : IDisposable
         CuDriver.Check(CuDriver.ModuleLoadData(out _module, cubin), "ModuleLoadData(CudaSageAttention2)");
         try
         {
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnSmoothKvMeans, _module, "sage_attn2_smooth_kv_means_kernel"), "ModuleGetFunction(sage_attn2_smooth_kv_means_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnQuantQ, _module, "sage_attn2_quant_q_int8_kernel"), "ModuleGetFunction(sage_attn2_quant_q_int8_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnSmoothQuantK, _module, "sage_attn2_smooth_quant_k_int8_kernel"), "ModuleGetFunction(sage_attn2_smooth_quant_k_int8_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPrefillDp4a, _module, "sage_attn2_prefill_int8_dp4a_kernel"), "ModuleGetFunction(sage_attn2_prefill_int8_dp4a_kernel)");
@@ -85,49 +87,13 @@ public sealed unsafe class CudaSageAttention2 : IDisposable
         int kvHeadStride = nHeadsKv * headDim;
         int words = headDim >> 2;
 
-        // Compute SmoothK channel means mu_K[hkv, d] and SmoothV centered V + mu_V[hkv, d]
-        float[]? muKArr = smoothK ? ArrayPool<float>.Shared.Rent(kvHeadStride) : null;
-        float[]? muVArr = smoothV ? ArrayPool<float>.Shared.Rent(kvHeadStride) : null;
-        float[]? vCenteredArr = smoothV ? ArrayPool<float>.Shared.Rent(kvCount) : null;
-
-        IntPtr dQ = IntPtr.Zero, dK = IntPtr.Zero, dV = IntPtr.Zero, dOut = IntPtr.Zero;
+        IntPtr dQ = IntPtr.Zero, dK = IntPtr.Zero, dV = IntPtr.Zero, dVCentered = IntPtr.Zero, dOut = IntPtr.Zero;
         IntPtr dQPacked = IntPtr.Zero, dQScales = IntPtr.Zero;
         IntPtr dKPacked = IntPtr.Zero, dKScales = IntPtr.Zero;
         IntPtr dMuK = IntPtr.Zero, dMuV = IntPtr.Zero;
 
         try
         {
-            if (smoothK)
-            {
-                Array.Clear(muKArr!, 0, kvHeadStride);
-                float invSeqK = 1.0f / seqK;
-                for (int t = 0; t < seqK; t++)
-                {
-                    int rowOff = t * kvHeadStride;
-                    for (int i = 0; i < kvHeadStride; i++) muKArr![i] += k[rowOff + i];
-                }
-                for (int i = 0; i < kvHeadStride; i++) muKArr![i] *= invSeqK;
-            }
-
-            if (smoothV)
-            {
-                Array.Clear(muVArr!, 0, kvHeadStride);
-                float invSeqK = 1.0f / seqK;
-                for (int t = 0; t < seqK; t++)
-                {
-                    int rowOff = t * kvHeadStride;
-                    for (int i = 0; i < kvHeadStride; i++) muVArr![i] += v[rowOff + i];
-                }
-                for (int i = 0; i < kvHeadStride; i++) muVArr![i] *= invSeqK;
-
-                for (int t = 0; t < seqK; t++)
-                {
-                    int rowOff = t * kvHeadStride;
-                    for (int i = 0; i < kvHeadStride; i++)
-                        vCenteredArr![rowOff + i] = v[rowOff + i] - muVArr![i];
-                }
-            }
-
             _gpu.MakeCurrent();
 
             dQ = _gpu.AllocateDevice((nuint)((long)qCount * sizeof(float)));
@@ -141,21 +107,32 @@ public sealed unsafe class CudaSageAttention2 : IDisposable
 
             fixed (float* pQ = q) _gpu.CopyToDevice(dQ, (IntPtr)pQ, (nuint)((long)qCount * sizeof(float)));
             fixed (float* pK = k) _gpu.CopyToDevice(dK, (IntPtr)pK, (nuint)((long)kvCount * sizeof(float)));
-            if (smoothV)
-            {
-                fixed (float* pV = vCenteredArr) _gpu.CopyToDevice(dV, (IntPtr)pV, (nuint)((long)kvCount * sizeof(float)));
-                dMuV = _gpu.AllocateDevice((nuint)((long)kvHeadStride * sizeof(float)));
-                fixed (float* pMuV = muVArr) _gpu.CopyToDevice(dMuV, (IntPtr)pMuV, (nuint)((long)kvHeadStride * sizeof(float)));
-            }
-            else
-            {
-                fixed (float* pV = v) _gpu.CopyToDevice(dV, (IntPtr)pV, (nuint)((long)kvCount * sizeof(float)));
-            }
+            fixed (float* pV = v) _gpu.CopyToDevice(dV, (IntPtr)pV, (nuint)((long)kvCount * sizeof(float)));
 
             if (smoothK)
-            {
                 dMuK = _gpu.AllocateDevice((nuint)((long)kvHeadStride * sizeof(float)));
-                fixed (float* pMuK = muKArr) _gpu.CopyToDevice(dMuK, (IntPtr)pMuK, (nuint)((long)kvHeadStride * sizeof(float)));
+            if (smoothV)
+            {
+                dMuV = _gpu.AllocateDevice((nuint)((long)kvHeadStride * sizeof(float)));
+                dVCentered = _gpu.AllocateDevice((nuint)((long)kvCount * sizeof(float)));
+            }
+
+            // 0. Compute SmoothK / SmoothV channel means + center V directly on GPU (zero host pass!)
+            if (smoothK || smoothV)
+            {
+                uint meanThreads = (uint)Math.Clamp(headDim, 32, 256);
+                void** pMeanArgs = stackalloc void*[8];
+                pMeanArgs[0] = &dK;
+                pMeanArgs[1] = &dV;
+                pMeanArgs[2] = &dMuK;
+                pMeanArgs[3] = &dMuV;
+                pMeanArgs[4] = &dVCentered;
+                pMeanArgs[5] = &seqK;
+                pMeanArgs[6] = &nHeadsKv;
+                pMeanArgs[7] = &headDim;
+                CuDriver.Check(CuDriver.LaunchKernel(
+                    _fnSmoothKvMeans, (uint)nHeadsKv, 1, 1, meanThreads, 1, 1, 0, IntPtr.Zero, (IntPtr)pMeanArgs, IntPtr.Zero),
+                    "LaunchKernel(sage_attn2_smooth_kv_means_kernel)");
             }
 
             // 1. Quantize Q to packed INT8
@@ -184,13 +161,14 @@ public sealed unsafe class CudaSageAttention2 : IDisposable
                 "LaunchKernel(sage_attn2_smooth_quant_k_int8_kernel)");
 
             // 3. Hardware dp4a INT8 QK^T + online softmax + SmoothV accumulation + mu_V restore
+            IntPtr dVActive = smoothV ? dVCentered : dV;
             int causalInt = causal ? 1 : 0;
             void** pAttnArgs = stackalloc void*[15];
             pAttnArgs[0] = &dQPacked;
             pAttnArgs[1] = &dQScales;
             pAttnArgs[2] = &dKPacked;
             pAttnArgs[3] = &dKScales;
-            pAttnArgs[4] = &dV;
+            pAttnArgs[4] = &dVActive;
             pAttnArgs[5] = &dMuV;
             pAttnArgs[6] = &dOut;
             pAttnArgs[7] = &seqQ;
@@ -216,6 +194,7 @@ public sealed unsafe class CudaSageAttention2 : IDisposable
             if (dQ != IntPtr.Zero) _gpu.FreeDevice(dQ);
             if (dK != IntPtr.Zero) _gpu.FreeDevice(dK);
             if (dV != IntPtr.Zero) _gpu.FreeDevice(dV);
+            if (dVCentered != IntPtr.Zero) _gpu.FreeDevice(dVCentered);
             if (dOut != IntPtr.Zero) _gpu.FreeDevice(dOut);
             if (dQPacked != IntPtr.Zero) _gpu.FreeDevice(dQPacked);
             if (dQScales != IntPtr.Zero) _gpu.FreeDevice(dQScales);
@@ -223,9 +202,6 @@ public sealed unsafe class CudaSageAttention2 : IDisposable
             if (dKScales != IntPtr.Zero) _gpu.FreeDevice(dKScales);
             if (dMuK != IntPtr.Zero) _gpu.FreeDevice(dMuK);
             if (dMuV != IntPtr.Zero) _gpu.FreeDevice(dMuV);
-            if (muKArr != null) ArrayPool<float>.Shared.Return(muKArr);
-            if (muVArr != null) ArrayPool<float>.Shared.Return(muVArr);
-            if (vCenteredArr != null) ArrayPool<float>.Shared.Return(vCenteredArr);
         }
     }
 

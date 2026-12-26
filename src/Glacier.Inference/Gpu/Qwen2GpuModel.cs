@@ -227,6 +227,47 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     private IntPtr _fnPagedAttnLeanStreamKF16;
     private IntPtr _fnPagedAttnLeanStreamKQ8_0;
     private IntPtr _fnPagedAttnLeanMerge;
+    private IntPtr _fnSageSmoothKvMeans;
+    private IntPtr _fnSageQuantQ;
+    private IntPtr _fnSageSmoothQuantK;
+    private IntPtr _fnSagePrefillDp4a;
+    private IntPtr _fnFlatQuantKroneckerRotate;
+    private IntPtr _fnWht64Transform;
+    private IntPtr _fnGemvStrixe2Htq2;
+
+    // Lazy GPU scratch for SageAttention2++ prefill (zero host round-trip!)
+    private IntPtr _dSageQPacked;
+    private IntPtr _dSageQScales;
+    private IntPtr _dSageKPacked;
+    private IntPtr _dSageKScales;
+    private IntPtr _dSageMuK;
+    private IntPtr _dSageMuV;
+    private IntPtr _dSageVCentered;
+    private int _sageScratchBatchCap;
+
+    // FlatQuant Kronecker online rotation + STRIXE2 WHT-64 scratch
+    private FlatQuantConfig? _flatQuantConfig;
+    private int _flatQuantM;
+    private int _flatQuantN;
+    private IntPtr _dFlatQuantPl;
+    private IntPtr _dFlatQuantPr;
+    private IntPtr _dFlatQuantX;
+    private float[]? _hFlatQuantPl;
+    private float[]? _hFlatQuantPr;
+    private IntPtr _dStrixeWhtDim;
+    private IntPtr _dStrixeWhtFfn;
+
+    /// <summary>
+    /// Active prompt prefill attention precision (<see cref="PrefillAttentionPrecision.Auto"/>,
+    /// <see cref="PrefillAttentionPrecision.Fp16"/>, or <see cref="PrefillAttentionPrecision.Sage2"/>).
+    /// </summary>
+    public PrefillAttentionPrecision PrefillPrecision { get; set; }
+
+    /// <summary>True when FlatQuant orthogonal Kronecker matrices (<c>P_L</c>, <c>P_R</c>) are attached on GPU.</summary>
+    public bool IsFlatQuantEnabled => _dFlatQuantPl != IntPtr.Zero && _dFlatQuantPr != IntPtr.Zero;
+    public int FlatQuantKronM => _flatQuantM;
+    public int FlatQuantKronN => _flatQuantN;
+    public FlatQuantConfig? FlatQuantConfiguration => _flatQuantConfig;
     private IntPtr _fnArgmax;
     private IntPtr _fnRepetitionPenalty;
 
@@ -539,6 +580,10 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
         _leanAttnMinSeq = int.TryParse(Environment.GetEnvironmentVariable("GLACIER_CUDA_LEAN_ATTN_MIN_SEQ"), out int parsedLeanMin) && parsedLeanMin > 0
             ? parsedLeanMin
             : 512;
+        string? envPrefillPrec = Environment.GetEnvironmentVariable("GLACIER_PREFILL_PRECISION");
+        PrefillPrecision = !string.IsNullOrWhiteSpace(envPrefillPrec) && PrefillAttentionPrecisionExtensions.TryParse(envPrefillPrec, out var parsedPrefill)
+            ? parsedPrefill
+            : PrefillAttentionPrecision.Auto;
         _maxSeqLen = maxSeqLen;
 
         if (kvPrecision == KvCachePrecision.Auto)
@@ -788,6 +833,13 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnLeanStreamKF16, _module, "paged_attention_lean_streamk_f16_kernel"), "ModuleGetFunction(paged_attention_lean_streamk_f16_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnLeanStreamKQ8_0, _module, "paged_attention_lean_streamk_q8_0_kernel"), "ModuleGetFunction(paged_attention_lean_streamk_q8_0_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnLeanMerge, _module, "paged_attention_lean_merge_kernel"), "ModuleGetFunction(paged_attention_lean_merge_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnSageSmoothKvMeans, _module, "sage_attn2_smooth_kv_means_kernel"), "ModuleGetFunction(sage_attn2_smooth_kv_means_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnSageQuantQ, _module, "sage_attn2_quant_q_int8_kernel"), "ModuleGetFunction(sage_attn2_quant_q_int8_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnSageSmoothQuantK, _module, "sage_attn2_smooth_quant_k_int8_kernel"), "ModuleGetFunction(sage_attn2_smooth_quant_k_int8_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnSagePrefillDp4a, _module, "sage_attn2_prefill_int8_dp4a_kernel"), "ModuleGetFunction(sage_attn2_prefill_int8_dp4a_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnFlatQuantKroneckerRotate, _module, "flatquant_kronecker_rotate_kernel"), "ModuleGetFunction(flatquant_kronecker_rotate_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnWht64Transform, _module, "wht64_transform_f32_kernel"), "ModuleGetFunction(wht64_transform_f32_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvStrixe2Htq2, _module, "gemv_strixe2_htq2_kernel"), "ModuleGetFunction(gemv_strixe2_htq2_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnArgmax, _module, "argmax_kernel"), "ModuleGetFunction(argmax_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnRepetitionPenalty, _module, "apply_repetition_penalty_kernel"), "ModuleGetFunction(apply_repetition_penalty_kernel)");
 
@@ -1143,6 +1195,8 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
                 UploadTieredMoeExperts(reservedVramBytes);
             }
 
+            TryAutoLoadFlatQuantFromGguf();
+
             sw.Stop();
             GlacierDiagnostics.LogInformation($"   Weights uploaded to GPU VRAM in {sw.ElapsedMilliseconds} ms ({sw.Elapsed.TotalSeconds:F2} s)!");
             if (Environment.GetEnvironmentVariable("GLACIER_CUDA_PROFILE") == "1")
@@ -1193,6 +1247,7 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             if (_gpu != null && _gpu.Handle != IntPtr.Zero)
             {
                 if (_dYarnInvFreq != IntPtr.Zero) { _gpu.FreeDevice(_dYarnInvFreq); _dYarnInvFreq = IntPtr.Zero; }
+                DisposeSageAndFlatQuantResources();
                 DisposeMoeResources();
                 _gpu.FreeDevice(_dPos); _dPos = IntPtr.Zero;
                 _gpu.FreeDevice(_dX); _dX = IntPtr.Zero;

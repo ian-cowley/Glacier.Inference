@@ -5,6 +5,15 @@ All notable changes to Glacier.Inference are recorded here. Versions follow the 
 
 > **Note:** `ian-cowley/Glacier.Strix` has been renamed in-place to `ian-cowley/Glacier.Engine` (historical entries below retain the name used at release time).
 
+## [1.18.0] - 2026-12-26
+
+### Added
+- **Phase A3 + B1-CUDA Runtime Wiring:**
+  - **Zero-Host-Roundtrip `SageAttention2++` GPU Prefill (`PrefillAttentionPrecision.Sage2`):** Added GPU `sage_attn2_smooth_kv_means_kernel` and wired `PrefillPrecision` directly into `Qwen2GpuModel` contiguous and paged prefill paths with reusable GPU scratch buffers.
+  - **First-Class `Eagle3DraftProvider` (`IDraftProvider`):** Wrapped GPU `CudaEagle3DraftHead` (with automatic CPU `Eagle3FusionDraftHead` fallback) and GGUF sidecar loader (`LoadFromSidecar`) for `SpeculativeEngine` and continuous-batching serving.
+  - **Live `FlatQuant` Kronecker Rotation & `STRIXE2` `2.25 bpw` Cold-Expert `HTQ2` Slabs:** Added `wht64_transform_f32_kernel`, `AttachFlatQuantKronecker` / GGUF auto-load, `AttachStrixe2ColdLayer` / `AttachStrixe2ColdDirectory`, `ExpertSlabQuantTag.Strixe2Htq2` in `CudaExpertSlabCache`, and mixed native/`STRIXE2` GPU+CPU MoE execution in `Qwen2GpuModel.Moe.cs`.
+  - **Paged CLaSp Self-Speculation & `KvTierMode.RamQuest`:** Added `ForwardCaptureLayerTrajectoryPaged` and `ForwardLayerSkipPaged` on `Qwen2GpuModel` plus `KvTierMode` (`vram` / `ram-quest`), `QuestKvStats`, and `RamTieredQsaKvPool.TryCreateForModel`.
+
 ## [1.17.7] - 2026-12-26
 
 ### Added

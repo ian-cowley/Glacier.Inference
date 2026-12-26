@@ -7,7 +7,20 @@ using Glacier.Inference.Gguf;
 using Glacier.Inference.Model;
 
 /// <summary>
-/// Snapshot of dynamic per-expert VRAM slab cache telemetry (including Fate cross-layer prefetch recall).
+/// Quantization payload format stored inside a dynamic <see cref="CudaExpertSlabCache"/> VRAM slab.
+/// </summary>
+public enum ExpertSlabQuantTag : byte
+{
+    /// <summary>Native GGUF quantized expert weight slices (<c>Q4_K</c>, <c>Q8_0</c>, <c>MXFP4</c>, etc.).</summary>
+    NativeGguf = 0,
+
+    /// <summary>Frozen <c>#304</c> <c>STRIXE2</c> SoA <c>HTQ2</c> (<c>2.25 bpw</c>) cold-expert payload.</summary>
+    Strixe2Htq2 = 1
+}
+
+/// <summary>
+/// Snapshot of dynamic per-expert VRAM slab cache telemetry (including Fate cross-layer prefetch recall
+/// and mixed-bit <c>STRIXE2</c> <c>HTQ2</c> cold-expert slab activity).
 /// </summary>
 public readonly record struct ExpertSlabCacheStats(
     int TotalSlabs,
@@ -19,7 +32,9 @@ public readonly record struct ExpertSlabCacheStats(
     long FatePrefetchesIssued = 0,
     long FatePrefetchHits = 0,
     long FateRouterEvals = 0,
-    long FateRouterHits = 0)
+    long FateRouterHits = 0,
+    int Strixe2ColdLayersRegistered = 0,
+    long Strixe2Htq2SlabHits = 0)
 {
     public long TotalAccesses => Hits + Misses;
     public double HitRatePercent => TotalAccesses > 0 ? (100.0 * Hits) / TotalAccesses : 0.0;
@@ -35,6 +50,10 @@ internal readonly struct ExpertSlabPointers
     public readonly IntPtr GateBiasPtr;
     public readonly IntPtr UpBiasPtr;
     public readonly IntPtr DownBiasPtr;
+    public readonly ExpertSlabQuantTag QuantTag;
+    public readonly IntPtr GateScalesPtr;
+    public readonly IntPtr UpScalesPtr;
+    public readonly IntPtr DownScalesPtr;
 
     public ExpertSlabPointers(
         int slabIndex,
@@ -43,7 +62,11 @@ internal readonly struct ExpertSlabPointers
         IntPtr downPtr,
         IntPtr gateBiasPtr,
         IntPtr upBiasPtr,
-        IntPtr downBiasPtr)
+        IntPtr downBiasPtr,
+        ExpertSlabQuantTag quantTag = ExpertSlabQuantTag.NativeGguf,
+        IntPtr gateScalesPtr = default,
+        IntPtr upScalesPtr = default,
+        IntPtr downScalesPtr = default)
     {
         SlabIndex = slabIndex;
         GatePtr = gatePtr;
@@ -52,6 +75,10 @@ internal readonly struct ExpertSlabPointers
         GateBiasPtr = gateBiasPtr;
         UpBiasPtr = upBiasPtr;
         DownBiasPtr = downBiasPtr;
+        QuantTag = quantTag;
+        GateScalesPtr = gateScalesPtr;
+        UpScalesPtr = upScalesPtr;
+        DownScalesPtr = downScalesPtr;
     }
 }
 
@@ -105,9 +132,13 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
     private readonly ulong[] _slabPinEpoch;
     private readonly ulong[] _slabInFlightToken;
     private readonly bool[] _slabIsFatePrefetched;
+    private readonly ExpertSlabQuantTag[] _slabQuantTag;
+    private readonly Strixe2Container?[] _strixe2Layers;
     private readonly int[] _lastFatePredicted;
     private readonly int[] _lastFateCount;
     private readonly int _topK;
+    private int _strixe2ColdLayersRegistered;
+    private long _strixe2Htq2SlabHits;
 
     private readonly ulong _staleAgeSteps;
     private ulong _currentPinEpoch;
@@ -204,6 +235,8 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
         _slabPinEpoch = new ulong[totalSlabs];
         _slabInFlightToken = new ulong[totalSlabs];
         _slabIsFatePrefetched = new bool[totalSlabs];
+        _slabQuantTag = new ExpertSlabQuantTag[totalSlabs];
+        _strixe2Layers = new Strixe2Container?[layerCount];
         _lastFatePredicted = new int[checked(layerCount * _topK)];
         _lastFateCount = new int[layerCount];
 
@@ -553,6 +586,10 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
             _fatePrefetchHits++;
             _slabIsFatePrefetched[slab] = false;
         }
+        if (_slabQuantTag[slab] == ExpertSlabQuantTag.Strixe2Htq2)
+        {
+            _strixe2Htq2SlabHits++;
+        }
 
         _hits++;
         _step++;
@@ -698,7 +735,85 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
 
     public ExpertSlabCacheStats GetStats() =>
         new(_totalSlabs, _usedSlabs, _hits, _misses, _promotions, _evictions,
-            _fatePrefetchesIssued, _fatePrefetchHits, _fateRouterEvals, _fateRouterHits);
+            _fatePrefetchesIssued, _fatePrefetchHits, _fateRouterEvals, _fateRouterHits,
+            _strixe2ColdLayersRegistered, _strixe2Htq2SlabHits);
+
+    /// <summary>
+    /// Registers a frozen <c>#304</c> <c>STRIXE2</c> cold-expert <c>HTQ2</c> (<c>2.25 bpw</c>) container for
+    /// <paramref name="localLayer"/>. Cold experts listed in <paramref name="container"/> upload directly into
+    /// VRAM slabs tagged <see cref="ExpertSlabQuantTag.Strixe2Htq2"/> and execute via <c>gemv_strixe2_htq2_kernel</c>.
+    /// </summary>
+    public bool RegisterStrixe2ColdLayer(int localLayer, Strixe2Container container)
+    {
+        ArgumentNullException.ThrowIfNull(container);
+        if ((uint)localLayer >= (uint)_layerCount)
+            throw new ArgumentOutOfRangeException(nameof(localLayer));
+
+        int gateHtq2Bytes = Strixe2Container.ComputeMatrixPayloadBytes((int)container.InterDim, (int)container.Dim);
+        int downHtq2Bytes = Strixe2Container.ComputeMatrixPayloadBytes((int)container.Dim, (int)container.InterDim);
+        if (gateHtq2Bytes > _gateSliceBytes[localLayer]
+            || gateHtq2Bytes > _upSliceBytes[localLayer]
+            || downHtq2Bytes > _downSliceBytes[localLayer])
+        {
+            return false;
+        }
+
+        if (_hasPendingAsyncUploads && _copyStream != IntPtr.Zero)
+        {
+            CuDriver.Check(CuDriver.StreamSynchronize(_copyStream), "StreamSynchronize(registerStrixe2)");
+            _hasPendingAsyncUploads = false;
+        }
+
+        if (_strixe2Layers[localLayer] == null)
+            _strixe2ColdLayersRegistered++;
+        _strixe2Layers[localLayer] = container;
+
+        // Invalidate any already-resident slabs for cold experts in this layer so the next promotion loads HTQ2 planes.
+        foreach (uint coldId in container.ColdExpertIds)
+        {
+            if (coldId < (uint)_expertCount)
+            {
+                int key = localLayer * _expertCount + (int)coldId;
+                int existingSlab = _keyToSlab[key];
+                if (existingSlab >= 0)
+                {
+                    _keyToSlab[key] = -1;
+                    _slabToKey[existingSlab] = -1;
+                    _slabQuantTag[existingSlab] = ExpertSlabQuantTag.NativeGguf;
+                    _slabInFlightToken[existingSlab] = 0;
+                    _slabIsFatePrefetched[existingSlab] = false;
+                    _slabLastUsed[existingSlab] = 0;
+                }
+            }
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Returns <c>true</c> if <paramref name="localLayer"/> has a registered <c>STRIXE2</c> cold container whose
+    /// weights have FlatQuant orthogonal Kronecker rotation absorbed (<c>flags &amp; 0x2</c>).
+    /// </summary>
+    public bool IsStrixe2LayerFlatQuantAbsorbed(int localLayer) =>
+        (uint)localLayer < (uint)_layerCount && _strixe2Layers[localLayer]?.IsFlatQuantAbsorbed == true;
+
+    /// <summary>
+    /// Checks whether <c>(localLayer, expertId)</c> is registered as a <c>STRIXE2</c> cold <c>HTQ2</c> expert.
+    /// </summary>
+    public bool TryGetStrixe2ColdExpert(int localLayer, int expertId, out Strixe2Container? container, out int coldSlot)
+    {
+        if ((uint)localLayer < (uint)_layerCount)
+        {
+            Strixe2Container? c = _strixe2Layers[localLayer];
+            if (c != null && c.TryFindColdSlot(expertId, out coldSlot))
+            {
+                container = c;
+                return true;
+            }
+        }
+        container = null;
+        coldSlot = -1;
+        return false;
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private uint GetEffectiveFrequency(int key)
@@ -766,6 +881,28 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
         int slot = _stagingSlotCursor++;
         byte* stagingBase = (byte*)_hStagingPool + (nint)((long)slot * _slabBytes);
 
+        if (TryGetStrixe2ColdExpert(localLayer, expertId, out Strixe2Container? strixe2, out int coldSlot) && strixe2 != null)
+        {
+            strixe2.GetColdMatrixPlanes(coldSlot, 0, out var gQ2, out var gSc, out _, out _);
+            strixe2.GetColdMatrixPlanes(coldSlot, 1, out var uQ2, out var uSc, out _, out _);
+            strixe2.GetColdMatrixPlanes(coldSlot, 2, out var dQ2, out var dSc, out _, out _);
+
+            CopySpanToPtr(gQ2, stagingBase + _offGate);
+            CopyUShortSpanToPtr(gSc, stagingBase + _offGate + gQ2.Length);
+            CopySpanToPtr(uQ2, stagingBase + _offUp);
+            CopyUShortSpanToPtr(uSc, stagingBase + _offUp + uQ2.Length);
+            CopySpanToPtr(dQ2, stagingBase + _offDown);
+            CopyUShortSpanToPtr(dSc, stagingBase + _offDown + dQ2.Length);
+
+            _slabQuantTag[slabIndex] = ExpertSlabQuantTag.Strixe2Htq2;
+            IntPtr dSlabBaseStrixe = _dPool + (nint)((long)slabIndex * _slabBytes);
+            nuint strixeCopyBytes = (nuint)(_offDown + dQ2.Length + dSc.Length * sizeof(ushort));
+            CuDriver.Check(CuDriver.MemcpyHtoDAsync(dSlabBaseStrixe, (IntPtr)stagingBase, strixeCopyBytes, stream), "MemcpyHtoDAsync(expertSlabStrixe2)");
+            return;
+        }
+
+        _slabQuantTag[slabIndex] = ExpertSlabQuantTag.NativeGguf;
+
         long gBytes = _gateSliceBytes[localLayer];
         long uBytes = _upSliceBytes[localLayer];
         long dBytes = _downSliceBytes[localLayer];
@@ -795,10 +932,44 @@ internal sealed unsafe class CudaExpertSlabCache : IDisposable
         CuDriver.Check(CuDriver.MemcpyHtoDAsync(dSlabBase, (IntPtr)stagingBase, copyBytes, stream), "MemcpyHtoDAsync(expertSlab)");
     }
 
+    private static void CopySpanToPtr(ReadOnlySpan<byte> src, byte* dst)
+    {
+        if (src.IsEmpty) return;
+        fixed (byte* pSrc = src)
+            Buffer.MemoryCopy(pSrc, dst, src.Length, src.Length);
+    }
+
+    private static void CopyUShortSpanToPtr(ReadOnlySpan<ushort> src, byte* dst)
+    {
+        if (src.IsEmpty) return;
+        long bytes = (long)src.Length * sizeof(ushort);
+        fixed (ushort* pSrc = src)
+            Buffer.MemoryCopy(pSrc, dst, bytes, bytes);
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private ExpertSlabPointers GetSlabPointers(int localLayer, int slabIndex)
     {
         IntPtr basePtr = _dPool + (nint)((long)slabIndex * _slabBytes);
+        ExpertSlabQuantTag tag = _slabQuantTag[slabIndex];
+        if (tag == ExpertSlabQuantTag.Strixe2Htq2 && _strixe2Layers[localLayer] is Strixe2Container c)
+        {
+            int gateQ2Bytes = checked((int)c.InterDim * ((int)c.Dim >> 2));
+            int downQ2Bytes = checked((int)c.Dim * ((int)c.InterDim >> 2));
+            return new ExpertSlabPointers(
+                slabIndex: slabIndex,
+                gatePtr: basePtr + (nint)_offGate,
+                upPtr: basePtr + (nint)_offUp,
+                downPtr: basePtr + (nint)_offDown,
+                gateBiasPtr: IntPtr.Zero,
+                upBiasPtr: IntPtr.Zero,
+                downBiasPtr: IntPtr.Zero,
+                quantTag: ExpertSlabQuantTag.Strixe2Htq2,
+                gateScalesPtr: basePtr + (nint)(_offGate + gateQ2Bytes),
+                upScalesPtr: basePtr + (nint)(_offUp + gateQ2Bytes),
+                downScalesPtr: basePtr + (nint)(_offDown + downQ2Bytes));
+        }
+
         return new ExpertSlabPointers(
             slabIndex: slabIndex,
             gatePtr: basePtr + (nint)_offGate,

@@ -20,6 +20,185 @@ public sealed unsafe partial class Qwen2GpuModel
     public int ExpertSlabCacheUsedSlabs => _expertSlabCache?.UsedSlabs ?? 0;
     public ExpertSlabCacheStats GetExpertSlabCacheStats() => _expertSlabCache?.GetStats() ?? default;
 
+    /// <summary>
+    /// Attaches FlatQuant orthogonal Kronecker matrices (<c>P_L [m, m]</c>, <c>P_R [n, n]</c>, <c>m * n == EmbeddingLength</c>)
+    /// onto GPU VRAM for live online activation rotation (<c>Y = P_L * X * P_R^T</c>) ahead of FlatQuant-absorbed
+    /// <c>STRIXE2</c> cold-expert GEMV dispatch.
+    /// </summary>
+    public void AttachFlatQuantKronecker(int m, int n, ReadOnlySpan<float> pL, ReadOnlySpan<float> pR)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (m <= 0 || n <= 0 || checked(m * n) != _dim || _dim > 8192)
+            throw new ArgumentException($"Invalid FlatQuant Kronecker dimensions ({m}x{n}) for model dim={_dim}.");
+        if (pL.Length != checked(m * m))
+            throw new ArgumentException($"pL must hold {m * m} elements.", nameof(pL));
+        if (pR.Length != checked(n * n))
+            throw new ArgumentException($"pR must hold {n * n} elements.", nameof(pR));
+
+        _gpu.MakeCurrent();
+        if (_dFlatQuantPl != IntPtr.Zero) { _gpu.FreeDevice(_dFlatQuantPl); _dFlatQuantPl = IntPtr.Zero; }
+        if (_dFlatQuantPr != IntPtr.Zero) { _gpu.FreeDevice(_dFlatQuantPr); _dFlatQuantPr = IntPtr.Zero; }
+        if (_dFlatQuantX == IntPtr.Zero)
+            _dFlatQuantX = _gpu.AllocateDevice((nuint)((long)_dim * sizeof(float)));
+
+        _dFlatQuantPl = _gpu.AllocateDevice((nuint)((long)m * m * sizeof(float)));
+        _dFlatQuantPr = _gpu.AllocateDevice((nuint)((long)n * n * sizeof(float)));
+        fixed (float* pL_ = pL) _gpu.CopyToDevice(_dFlatQuantPl, (IntPtr)pL_, (nuint)((long)m * m * sizeof(float)));
+        fixed (float* pR_ = pR) _gpu.CopyToDevice(_dFlatQuantPr, (IntPtr)pR_, (nuint)((long)n * n * sizeof(float)));
+        _hFlatQuantPl = pL.ToArray();
+        _hFlatQuantPr = pR.ToArray();
+        _flatQuantM = m;
+        _flatQuantN = n;
+    }
+
+    private void TryAutoLoadFlatQuantFromGguf()
+    {
+        try
+        {
+            _flatQuantConfig = FlatQuantConfig.TryLoad(_weights.Gguf);
+            if (_flatQuantConfig == null || _flatQuantConfig.HiddenSize != _dim || _dim > 8192)
+                return;
+
+            string? plName = null;
+            string? prName = null;
+            foreach (string cand in (ReadOnlySpan<string>)["flatquant.kronecker.p_l", "flatquant.pl.weight"])
+            {
+                if (_weights.Gguf.TryGetTensor(cand, out var tL) && tL != null && tL.Type == GgufType.F32) { plName = cand; break; }
+            }
+            foreach (string cand in (ReadOnlySpan<string>)["flatquant.kronecker.p_r", "flatquant.pr.weight"])
+            {
+                if (_weights.Gguf.TryGetTensor(cand, out var tR) && tR != null && tR.Type == GgufType.F32) { prName = cand; break; }
+            }
+
+            if (plName != null && prName != null)
+            {
+                float* pL = (float*)_weights.Gguf.GetTensorPointer(plName);
+                float* pR = (float*)_weights.Gguf.GetTensorPointer(prName);
+                if (pL != null && pR != null)
+                {
+                    AttachFlatQuantKronecker(
+                        _flatQuantConfig.KronM,
+                        _flatQuantConfig.KronN,
+                        new ReadOnlySpan<float>(pL, _flatQuantConfig.KronM * _flatQuantConfig.KronM),
+                        new ReadOnlySpan<float>(pR, _flatQuantConfig.KronN * _flatQuantConfig.KronN));
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            GlacierDiagnostics.LogWarning($"[Qwen2GpuModel] FlatQuant GGUF auto-load skipped: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Attaches a frozen <c>#304</c> <c>STRIXE2</c> cold-expert <c>HTQ2</c> (<c>2.25 bpw</c>) container to
+    /// <paramref name="modelLayer"/> inside the active <see cref="CudaExpertSlabCache"/>.
+    /// </summary>
+    public bool AttachStrixe2ColdLayer(int modelLayer, Strixe2Container container)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(container);
+        if (_expertSlabCache == null)
+            return false;
+
+        int localLayer = modelLayer - StartLayer;
+        if ((uint)localLayer >= (uint)LayerCount)
+            return false;
+        if ((int)container.Dim != _dim || (int)container.InterDim != _weights.ExpertFeedForwardLength)
+            return false;
+        if ((_dim & 63) != 0 || (_weights.ExpertFeedForwardLength & 63) != 0)
+            return false;
+
+        _gpu.MakeCurrent();
+        if (_dStrixeWhtDim == IntPtr.Zero)
+            _dStrixeWhtDim = _gpu.AllocateDevice((nuint)((long)_dim * sizeof(float)));
+        if (_dStrixeWhtFfn == IntPtr.Zero)
+            _dStrixeWhtFfn = _gpu.AllocateDevice((nuint)((long)_weights.ExpertFeedForwardLength * sizeof(float)));
+
+        return _expertSlabCache.RegisterStrixe2ColdLayer(localLayer, container);
+    }
+
+    /// <summary>
+    /// Auto-discovers and attaches <c>layer_{ll:D2}_cold.strixe</c> files from <paramref name="directoryPath"/>
+    /// (matching Phase C Colab <c>colab_flatquant_htq2_reencode.py</c> output layout).
+    /// Returns the number of layers attached.
+    /// </summary>
+    public int AttachStrixe2ColdDirectory(string directoryPath)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (string.IsNullOrWhiteSpace(directoryPath) || !System.IO.Directory.Exists(directoryPath) || _expertSlabCache == null)
+            return 0;
+
+        int attached = 0;
+        for (int l = 0; l < LayerCount; l++)
+        {
+            int modelLayer = StartLayer + l;
+            string candidate = System.IO.Path.Combine(directoryPath, $"layer_{modelLayer:D2}_cold.strixe");
+            if (!System.IO.File.Exists(candidate))
+                continue;
+            byte[] raw = System.IO.File.ReadAllBytes(candidate);
+            var container = Strixe2Container.Parse(raw);
+            if (AttachStrixe2ColdLayer(modelLayer, container))
+                attached++;
+        }
+        return attached;
+    }
+
+    private void ExecuteStrixe2ColdExpertCpu(Strixe2Container container, int coldSlot, float* normX, float* accumOut, float weight)
+    {
+        int expFfn = _weights.ExpertFeedForwardLength;
+        float[] xSrc = new float[_dim];
+        new ReadOnlySpan<float>(normX, _dim).CopyTo(xSrc);
+
+        float[] xRot = xSrc;
+        if (container.IsFlatQuantAbsorbed && IsFlatQuantEnabled && _hFlatQuantPl != null && _hFlatQuantPr != null)
+        {
+            xRot = new float[_dim];
+            FlatQuantConfig.ApplyKroneckerRotationCpu(xSrc, _hFlatQuantPl, _hFlatQuantPr, _flatQuantM, _flatQuantN, xRot);
+        }
+
+        float[] xWht = new float[_dim];
+        Strixe2Container.TransformWht64Cpu(xRot, xWht);
+
+        container.GetColdMatrixPlanes(coldSlot, 0, out var gQ2, out var gSc, out _, out _);
+        container.GetColdMatrixPlanes(coldSlot, 1, out var uQ2, out var uSc, out _, out _);
+        container.GetColdMatrixPlanes(coldSlot, 2, out var dQ2, out var dSc, out _, out _);
+
+        Span<float> gate = new Span<float>(_cpuMoeGate, expFfn);
+        Span<float> up = new Span<float>(_cpuMoeUp, expFfn);
+        Span<float> act = new Span<float>(_cpuMoeAct, expFfn);
+        Span<float> down = new Span<float>(_cpuMoeDown, _dim);
+
+        Strixe2Container.GemvHtq2Cpu(gQ2, gSc, xWht, gate, expFfn, _dim);
+        Strixe2Container.GemvHtq2Cpu(uQ2, uSc, xWht, up, expFfn, _dim);
+
+        if (_isGptOss)
+        {
+            for (int i = 0; i < expFfn; i++)
+            {
+                float g = Math.Min(gate[i], 7.0f);
+                float u = Math.Clamp(up[i], -7.0f, 7.0f);
+                float sig = 1.0f / (1.0f + MathF.Exp(-1.702f * g));
+                act[i] = g * sig * (u + 1.0f);
+            }
+        }
+        else
+        {
+            for (int i = 0; i < expFfn; i++)
+            {
+                float g = gate[i];
+                act[i] = (g / (1.0f + MathF.Exp(-g))) * up[i];
+            }
+        }
+
+        float[] actWht = new float[expFfn];
+        Strixe2Container.TransformWht64Cpu(act, actWht);
+        Strixe2Container.GemvHtq2Cpu(dQ2, dSc, actWht, down, _dim, expFfn);
+
+        for (int i = 0; i < _dim; i++)
+            accumOut[i] += weight * down[i];
+    }
+
     // GPU MoE scratch buffers
     private IntPtr _dRouterLogits;
     private IntPtr _dRouterLogitsBatch;
@@ -1317,26 +1496,63 @@ public sealed unsafe partial class Qwen2GpuModel
 
             var gpuSlabs = stackalloc ExpertSlabPointers[topK];
             float* gpuWeights = stackalloc float[topK];
+            var strixe2Slabs = stackalloc ExpertSlabPointers[topK];
+            float* strixe2Weights = stackalloc float[topK];
             int* cpuMissIndices = stackalloc int[topK];
             float* cpuMissWeights = stackalloc float[topK];
             int gpuCount = 0;
+            int strixe2Count = 0;
             int cpuMissCount = 0;
 
-            // Partition into GPU-resident slab hits vs CPU-SIMD misses (zero blocking H2D upload before GPU compute!)
+            // Partition into native GPU slab hits, STRIXE2 HTQ2 GPU slab hits, and CPU misses
             for (int k = 0; k < topK; k++)
             {
                 float w = selectedWeights[k] * resScale;
                 if (_expertSlabCache.TryGetHit(localLayer, selectedIndices[k], stream, out var slabPtrs))
                 {
-                    gpuSlabs[gpuCount] = slabPtrs;
-                    gpuWeights[gpuCount] = w;
-                    gpuCount++;
+                    if (slabPtrs.QuantTag == ExpertSlabQuantTag.Strixe2Htq2)
+                    {
+                        strixe2Slabs[strixe2Count] = slabPtrs;
+                        strixe2Weights[strixe2Count] = w;
+                        strixe2Count++;
+                    }
+                    else
+                    {
+                        gpuSlabs[gpuCount] = slabPtrs;
+                        gpuWeights[gpuCount] = w;
+                        gpuCount++;
+                    }
                 }
                 else
                 {
                     cpuMissIndices[cpuMissCount] = selectedIndices[k];
                     cpuMissWeights[cpuMissCount] = w;
                     cpuMissCount++;
+                }
+            }
+
+            // Step 1b: Execute STRIXE2 2.25 bpw HTQ2 cold-expert GPU slab hits (with FlatQuant rotation strictly when absorbed)
+            if (strixe2Count > 0)
+            {
+                IntPtr xSrcForWht = _dNormX;
+                if (_expertSlabCache.IsStrixe2LayerFlatQuantAbsorbed(localLayer) && IsFlatQuantEnabled && _dFlatQuantX != IntPtr.Zero)
+                {
+                    LaunchFlatQuantKroneckerRotate(_dNormX, _dFlatQuantX, batchSize: 1, hStream: stream);
+                    xSrcForWht = _dFlatQuantX;
+                }
+                LaunchWht64Transform(xSrcForWht, _dStrixeWhtDim, _dim, batchSize: 1, hStream: stream);
+
+                for (int i = 0; i < strixe2Count; i++)
+                {
+                    LaunchGemvStrixe2Htq2(strixe2Slabs[i].GatePtr, strixe2Slabs[i].GateScalesPtr, _dStrixeWhtDim, _dGate, expFfnDim, _dim, stream);
+                    LaunchGemvStrixe2Htq2(strixe2Slabs[i].UpPtr, strixe2Slabs[i].UpScalesPtr, _dStrixeWhtDim, _dUp, expFfnDim, _dim, stream);
+                    if (_isGptOss)
+                        LaunchSwigluOai(_dGate, _dUp, _dFfnAct, expFfnDim, hStream: stream);
+                    else
+                        LaunchSwiglu(_dGate, _dUp, _dFfnAct, expFfnDim, hStream: stream);
+                    LaunchWht64Transform(_dFfnAct, _dStrixeWhtFfn, expFfnDim, batchSize: 1, hStream: stream);
+                    LaunchGemvStrixe2Htq2(strixe2Slabs[i].DownPtr, strixe2Slabs[i].DownScalesPtr, _dStrixeWhtFfn, _dFfnOut, _dim, expFfnDim, stream);
+                    LaunchVecAddWeighted(_dX, _dFfnOut, strixe2Weights[i], _dim, stream);
                 }
             }
 
@@ -1489,13 +1705,46 @@ public sealed unsafe partial class Qwen2GpuModel
             // Step 2: Execute CPU-SIMD misses CONCURRENTLY while GPU computes the hit experts!
             if (cpuMissCount > 0)
             {
-                QuantKernels.ExecuteMoeExpertsCpuSingle(
-                    hostLayer.FfnGateExpsType, hostLayer.FfnGateExpsWeight, hostLayer.FfnGateExpsBias,
-                    hostLayer.FfnUpExpsType, hostLayer.FfnUpExpsWeight, hostLayer.FfnUpExpsBias,
-                    hostLayer.FfnDownExpsType, hostLayer.FfnDownExpsWeight, hostLayer.FfnDownExpsBias,
-                    (float*)_hMoeNormX, _cpuMoeNormXSums, (float*)_hMoeOut,
-                    cpuMissIndices, cpuMissWeights,
-                    cpuMissCount, _dim, expFfnDim, _isGptOss);
+                int* nativeMissIdx = stackalloc int[cpuMissCount];
+                float* nativeMissW = stackalloc float[cpuMissCount];
+                int nativeMissCount = 0;
+
+                float* hMoeOutPtr = (float*)_hMoeOut;
+                new Span<float>(hMoeOutPtr, _dim).Clear();
+
+                for (int m = 0; m < cpuMissCount; m++)
+                {
+                    if (_expertSlabCache.TryGetStrixe2ColdExpert(localLayer, cpuMissIndices[m], out var strixe2, out int coldSlot) && strixe2 != null)
+                    {
+                        ExecuteStrixe2ColdExpertCpu(strixe2, coldSlot, (float*)_hMoeNormX, hMoeOutPtr, cpuMissWeights[m]);
+                    }
+                    else
+                    {
+                        nativeMissIdx[nativeMissCount] = cpuMissIndices[m];
+                        nativeMissW[nativeMissCount] = cpuMissWeights[m];
+                        nativeMissCount++;
+                    }
+                }
+
+                if (nativeMissCount > 0)
+                {
+                    float[]? savedStrixeOut = nativeMissCount < cpuMissCount ? new float[_dim] : null;
+                    if (savedStrixeOut != null)
+                        new ReadOnlySpan<float>(hMoeOutPtr, _dim).CopyTo(savedStrixeOut);
+
+                    QuantKernels.ExecuteMoeExpertsCpuSingle(
+                        hostLayer.FfnGateExpsType, hostLayer.FfnGateExpsWeight, hostLayer.FfnGateExpsBias,
+                        hostLayer.FfnUpExpsType, hostLayer.FfnUpExpsWeight, hostLayer.FfnUpExpsBias,
+                        hostLayer.FfnDownExpsType, hostLayer.FfnDownExpsWeight, hostLayer.FfnDownExpsBias,
+                        (float*)_hMoeNormX, _cpuMoeNormXSums, hMoeOutPtr,
+                        nativeMissIdx, nativeMissW,
+                        nativeMissCount, _dim, expFfnDim, _isGptOss);
+
+                    if (savedStrixeOut != null)
+                    {
+                        for (int i = 0; i < _dim; i++) hMoeOutPtr[i] += savedStrixeOut[i];
+                    }
+                }
 
                 CuDriver.Check(CuDriver.MemcpyHtoDAsync(_dFfnOut, _hMoeOut, (nuint)(_dim * sizeof(float)), stream), "MemcpyHtoDAsync(slabMissOut)");
                 LaunchVecAdd(_dX, _dFfnOut, _dim, stream);

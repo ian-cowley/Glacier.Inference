@@ -1383,6 +1383,188 @@ public sealed unsafe partial class Qwen2GpuModel
     }
 
     /// <summary>
+    /// CLaSp (arXiv:2505.24178) CUDA PagedAttention trajectory capture: executes all layers against external
+    /// paged KV pools while copying <c>LayerCount + 1</c> residual states <c>[h_0 .. h_L]</c> into
+    /// <paramref name="flatTrajectoryOut"/>.
+    /// </summary>
+    public void ForwardCaptureLayerTrajectoryPaged(
+        int token,
+        int pos,
+        IntPtr dKPool,
+        IntPtr dVPool,
+        IntPtr dBlockTable,
+        int blockSize,
+        KvCachePrecision kvPrecision,
+        Span<float> flatTrajectoryOut,
+        Span<float> logits,
+        IntPtr dSwaKPool = default,
+        IntPtr dSwaVPool = default,
+        IntPtr dSwaBlockTable = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (dKPool == IntPtr.Zero || dVPool == IntPtr.Zero || dBlockTable == IntPtr.Zero)
+            throw new ArgumentException("PagedAttention device pointers must be non-zero.");
+        ValidateTokenId(token);
+        if ((uint)pos >= (uint)_maxSeqLen)
+            throw new ArgumentOutOfRangeException(nameof(pos), pos, $"Position must be in [0, {_maxSeqLen}).");
+        if (flatTrajectoryOut.Length < (LayerCount + 1) * _dim)
+            throw new ArgumentException($"Trajectory buffer too small ({flatTrajectoryOut.Length} < {(LayerCount + 1) * _dim}).", nameof(flatTrajectoryOut));
+        if (IsLastStage && !logits.IsEmpty && logits.Length < _weights.VocabSize)
+            throw new ArgumentException($"Logits buffer too small ({logits.Length} < {_weights.VocabSize}).", nameof(logits));
+
+        KvCachePrecision resolvedPrecision = ResolvePagedKvPrecision(kvPrecision);
+        _gpu.MakeCurrent();
+        _fusedArgmaxReady = false;
+        UploadSingleTokenEmbedding(token, IntPtr.Zero);
+
+        int qDim = _nHeads * _headDim;
+        int kvDim = _nHeadsKv * _headDim;
+        int numLayers = _weights.BlockCount;
+        bool useCompactSwa = dSwaKPool != IntPtr.Zero && dSwaVPool != IntPtr.Zero && dSwaBlockTable != IntPtr.Zero && SwaLayerCount > 0;
+        nuint stateBytes = (nuint)(_dim * sizeof(float));
+
+        fixed (float* pTraj = flatTrajectoryOut)
+        {
+            CuDriver.Check(CuDriver.MemcpyDtoHAsync((IntPtr)pTraj, _dX, stateBytes, IntPtr.Zero), "MemcpyDtoHAsync(claspPaged_h0)");
+            for (int l = 0; l < LayerCount; l++)
+            {
+                EnqueueSinglePagedLayer(l, pos, qDim, kvDim, numLayers, blockSize, resolvedPrecision, useCompactSwa, dKPool, dVPool, dBlockTable, dSwaKPool, dSwaVPool, dSwaBlockTable);
+                CuDriver.Check(CuDriver.MemcpyDtoHAsync((IntPtr)(pTraj + (l + 1) * _dim), _dX, stateBytes, IntPtr.Zero), "MemcpyDtoHAsync(claspPaged_hl)");
+            }
+
+            if (IsLastStage && !logits.IsEmpty)
+                LaunchLmHeadAndScale(_dX);
+
+            _gpu.Synchronize();
+        }
+
+        if (IsLastStage && !logits.IsEmpty)
+            CopyLogitsToHost(logits);
+    }
+
+    /// <summary>
+    /// CLaSp (arXiv:2505.24178) CUDA PagedAttention fast layer-skip draft pass: runs strictly the layers
+    /// where <paramref name="activeLayerMask"/>[l] is <c>true</c> against external paged KV pools.
+    /// </summary>
+    public void ForwardLayerSkipPaged(
+        int token,
+        int pos,
+        IntPtr dKPool,
+        IntPtr dVPool,
+        IntPtr dBlockTable,
+        int blockSize,
+        KvCachePrecision kvPrecision,
+        ReadOnlySpan<bool> activeLayerMask,
+        Span<float> logits,
+        IntPtr dSwaKPool = default,
+        IntPtr dSwaVPool = default,
+        IntPtr dSwaBlockTable = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (dKPool == IntPtr.Zero || dVPool == IntPtr.Zero || dBlockTable == IntPtr.Zero)
+            throw new ArgumentException("PagedAttention device pointers must be non-zero.");
+        ValidateTokenId(token);
+        if ((uint)pos >= (uint)_maxSeqLen)
+            throw new ArgumentOutOfRangeException(nameof(pos), pos, $"Position must be in [0, {_maxSeqLen}).");
+        if (activeLayerMask.Length < LayerCount)
+            throw new ArgumentException($"Active layer mask length {activeLayerMask.Length} < LayerCount {LayerCount}.", nameof(activeLayerMask));
+        if (IsLastStage && !logits.IsEmpty && logits.Length < _weights.VocabSize)
+            throw new ArgumentException($"Logits buffer too small ({logits.Length} < {_weights.VocabSize}).", nameof(logits));
+
+        KvCachePrecision resolvedPrecision = ResolvePagedKvPrecision(kvPrecision);
+        _gpu.MakeCurrent();
+        _fusedArgmaxReady = false;
+        if (_expertSlabCache != null && (_firstMoeLocalLayer < 0 || !activeLayerMask[_firstMoeLocalLayer]))
+        {
+            _expertSlabCache.BeginTokenEpoch(IntPtr.Zero);
+        }
+
+        UploadSingleTokenEmbedding(token, IntPtr.Zero);
+
+        int qDim = _nHeads * _headDim;
+        int kvDim = _nHeadsKv * _headDim;
+        int numLayers = _weights.BlockCount;
+        bool useCompactSwa = dSwaKPool != IntPtr.Zero && dSwaVPool != IntPtr.Zero && dSwaBlockTable != IntPtr.Zero && SwaLayerCount > 0;
+
+        for (int l = 0; l < LayerCount; l++)
+        {
+            if (!activeLayerMask[l]) continue;
+            EnqueueSinglePagedLayer(l, pos, qDim, kvDim, numLayers, blockSize, resolvedPrecision, useCompactSwa, dKPool, dVPool, dBlockTable, dSwaKPool, dSwaVPool, dSwaBlockTable);
+        }
+
+        if (IsLastStage && !logits.IsEmpty)
+        {
+            LaunchLmHeadAndScale(_dX);
+            CopyLogitsToHost(logits);
+        }
+        else
+        {
+            _gpu.Synchronize();
+        }
+    }
+
+    private void EnqueueSinglePagedLayer(
+        int l,
+        int pos,
+        int qDim,
+        int kvDim,
+        int numLayers,
+        int blockSize,
+        KvCachePrecision resolvedPrecision,
+        bool useCompactSwa,
+        IntPtr dKPool,
+        IntPtr dVPool,
+        IntPtr dBlockTable,
+        IntPtr dSwaKPool,
+        IntPtr dSwaVPool,
+        IntPtr dSwaBlockTable)
+    {
+        int modelLayer = StartLayer + l;
+        var lw = _layerWeights[l];
+
+        LaunchQkvSingle(lw, qDim, kvDim);
+
+        if (lw.AttnQNormWeight != IntPtr.Zero)
+            LaunchRmsNormHeads(_dQ, lw.AttnQNormWeight, _nHeads, _headDim, _weights.RmsNormEps);
+        if (lw.AttnKNormWeight != IntPtr.Zero)
+            LaunchRmsNormHeads(_dK, lw.AttnKNormWeight, _nHeadsKv, _headDim, _weights.RmsNormEps);
+
+        LaunchRope(_dQ, _dK, pos);
+        if (useCompactSwa)
+        {
+            if (lw.SlidingWindow > 0)
+            {
+                int swaLayerIdx = _pagedSwaLayerIndex[l];
+                LaunchPagedKvStore(dSwaKPool, dSwaVPool, dSwaBlockTable, pos, swaLayerIdx, SwaLayerCount, blockSize, resolvedPrecision);
+                LaunchPagedAttention(dSwaKPool, dSwaVPool, dSwaBlockTable, pos, swaLayerIdx, SwaLayerCount, blockSize, resolvedPrecision, lw.AttnSinksWeight, lw.SlidingWindow);
+            }
+            else
+            {
+                int fullLayerIdx = _pagedFullLayerIndex[l];
+                LaunchPagedKvStore(dKPool, dVPool, dBlockTable, pos, fullLayerIdx, FullAttentionLayerCount, blockSize, resolvedPrecision);
+                LaunchPagedAttention(dKPool, dVPool, dBlockTable, pos, fullLayerIdx, FullAttentionLayerCount, blockSize, resolvedPrecision, lw.AttnSinksWeight, 0);
+            }
+        }
+        else
+        {
+            LaunchPagedKvStore(dKPool, dVPool, dBlockTable, pos, modelLayer, numLayers, blockSize, resolvedPrecision);
+            LaunchPagedAttention(dKPool, dVPool, dBlockTable, pos, modelLayer, numLayers, blockSize, resolvedPrecision, lw.AttnSinksWeight, lw.SlidingWindow);
+        }
+
+        LaunchResidualProjSingle(lw.AttnOutType, _dAttnOut, lw.AttnOutWeight, _dAttnProj, qDim, dBias: lw.AttnOutBias);
+
+        if (lw.IsMoe)
+        {
+            LaunchMoeFfnSingle(modelLayer, lw);
+        }
+        else
+        {
+            LaunchFfnSingle(lw);
+            LaunchResidualProjSingle(lw.FfnDownType, _dFfnAct, lw.FfnDownWeight, _dFfnOut, _ffnDim);
+        }
+    }
+
+    /// <summary>
     /// Executes batched prefill (chunked internally by EffectiveBatchSize) against an external PagedAttention KV block pool using <see cref="KvPrecision"/>.
     /// </summary>
     public void ForwardPagedBatch(

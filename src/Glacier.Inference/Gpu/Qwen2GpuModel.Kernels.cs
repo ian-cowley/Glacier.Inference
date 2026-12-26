@@ -566,6 +566,12 @@ public sealed unsafe partial class Qwen2GpuModel
         pArgs[10] = &batchSize;
         pArgs[11] = &attnScale;
 
+        if (CanUseSage2Prefill(chunkStartPos, batchSize, lw.AttnSinksWeight, lw.SlidingWindow))
+        {
+            LaunchSageAttention2PrefillBatch(batchSize);
+            return;
+        }
+
         if (_useFlashAttnMma && KvPrecision == KvCachePrecision.Fp16 && _headDim == 128 && batchSize >= 32)
         {
             uint mmaGridX = (uint)_nHeads;
@@ -2252,6 +2258,12 @@ public sealed unsafe partial class Qwen2GpuModel
 
     private void LaunchPagedAttentionBatch(IntPtr dKPool, IntPtr dVPool, IntPtr dBlockTable, int startPos, int batchSize, int modelLayer, int numLayers, int kvBlockSize, KvCachePrecision kvPrecision, IntPtr dAttnSinks = default, int slidingWindow = 0)
     {
+        if (CanUseSage2Prefill(startPos, batchSize, dAttnSinks, slidingWindow))
+        {
+            LaunchSageAttention2PrefillBatch(batchSize);
+            return;
+        }
+
         KvCachePrecision resolved = ResolvePagedKvPrecision(kvPrecision);
 
         if (resolved == KvCachePrecision.TurboQuant3)
@@ -2591,6 +2603,194 @@ public sealed unsafe partial class Qwen2GpuModel
 
     private void LaunchPagedAttentionBatchQ8_0(IntPtr dKPool, IntPtr dVPool, IntPtr dBlockTable, int startPos, int batchSize, int modelLayer, int numLayers, int kvBlockSize)
         => LaunchPagedAttentionBatchQuantized(_fnPagedAttnGqaBatchQ8_0, "paged_attention_gqa_batch_q8_0_kernel", dKPool, dVPool, dBlockTable, startPos, batchSize, modelLayer, numLayers, kvBlockSize);
+
+    private bool CanUseSage2Prefill(int startPos, int batchSize, IntPtr dAttnSinks, int slidingWindow) =>
+        PrefillPrecision == PrefillAttentionPrecision.Sage2
+        && startPos == 0
+        && batchSize >= 8
+        && dAttnSinks == IntPtr.Zero
+        && slidingWindow == 0
+        && _headDim > 0
+        && _headDim <= 512
+        && (_headDim & 3) == 0
+        && _fnSageSmoothKvMeans != IntPtr.Zero
+        && _fnSagePrefillDp4a != IntPtr.Zero;
+
+    private void EnsureSageScratch(int batchSize)
+    {
+        if (batchSize <= _sageScratchBatchCap && _dSageQPacked != IntPtr.Zero)
+            return;
+
+        DisposeSageScratch();
+
+        int cap = Math.Max(batchSize, Math.Min(_effectiveBatchSize, 128));
+        int words = _headDim >> 2;
+        int kvHeadStride = _nHeadsKv * _headDim;
+        _dSageQPacked = _gpu.AllocateDevice((nuint)((long)cap * _nHeads * words * sizeof(int)));
+        _dSageQScales = _gpu.AllocateDevice((nuint)((long)cap * _nHeads * sizeof(float)));
+        _dSageKPacked = _gpu.AllocateDevice((nuint)((long)cap * _nHeadsKv * words * sizeof(int)));
+        _dSageKScales = _gpu.AllocateDevice((nuint)((long)cap * _nHeadsKv * sizeof(float)));
+        _dSageMuK = _gpu.AllocateDevice((nuint)((long)kvHeadStride * sizeof(float)));
+        _dSageMuV = _gpu.AllocateDevice((nuint)((long)kvHeadStride * sizeof(float)));
+        _dSageVCentered = _gpu.AllocateDevice((nuint)((long)cap * kvHeadStride * sizeof(float)));
+        _sageScratchBatchCap = cap;
+    }
+
+    private void DisposeSageScratch()
+    {
+        if (_gpu == null || _gpu.Handle == IntPtr.Zero) return;
+        if (_dSageQPacked != IntPtr.Zero) { _gpu.FreeDevice(_dSageQPacked); _dSageQPacked = IntPtr.Zero; }
+        if (_dSageQScales != IntPtr.Zero) { _gpu.FreeDevice(_dSageQScales); _dSageQScales = IntPtr.Zero; }
+        if (_dSageKPacked != IntPtr.Zero) { _gpu.FreeDevice(_dSageKPacked); _dSageKPacked = IntPtr.Zero; }
+        if (_dSageKScales != IntPtr.Zero) { _gpu.FreeDevice(_dSageKScales); _dSageKScales = IntPtr.Zero; }
+        if (_dSageMuK != IntPtr.Zero) { _gpu.FreeDevice(_dSageMuK); _dSageMuK = IntPtr.Zero; }
+        if (_dSageMuV != IntPtr.Zero) { _gpu.FreeDevice(_dSageMuV); _dSageMuV = IntPtr.Zero; }
+        if (_dSageVCentered != IntPtr.Zero) { _gpu.FreeDevice(_dSageVCentered); _dSageVCentered = IntPtr.Zero; }
+        _sageScratchBatchCap = 0;
+    }
+
+    private void DisposeSageAndFlatQuantResources()
+    {
+        DisposeSageScratch();
+        if (_gpu == null || _gpu.Handle == IntPtr.Zero) return;
+        if (_dFlatQuantPl != IntPtr.Zero) { _gpu.FreeDevice(_dFlatQuantPl); _dFlatQuantPl = IntPtr.Zero; }
+        if (_dFlatQuantPr != IntPtr.Zero) { _gpu.FreeDevice(_dFlatQuantPr); _dFlatQuantPr = IntPtr.Zero; }
+        if (_dFlatQuantX != IntPtr.Zero) { _gpu.FreeDevice(_dFlatQuantX); _dFlatQuantX = IntPtr.Zero; }
+        if (_dStrixeWhtDim != IntPtr.Zero) { _gpu.FreeDevice(_dStrixeWhtDim); _dStrixeWhtDim = IntPtr.Zero; }
+        if (_dStrixeWhtFfn != IntPtr.Zero) { _gpu.FreeDevice(_dStrixeWhtFfn); _dStrixeWhtFfn = IntPtr.Zero; }
+    }
+
+    /// <summary>
+    /// Executes zero-host-roundtrip GPU SageAttention2++ SmoothK INT8 <c>dp4a</c> + SmoothV causal prefill
+    /// directly over <c>_dQBatch</c>, <c>_dKBatch</c>, <c>_dVBatch</c> into <c>_dAttnOutBatch</c>.
+    /// </summary>
+    private void LaunchSageAttention2PrefillBatch(int batchSize)
+    {
+        EnsureSageScratch(batchSize);
+
+        IntPtr dQ = _dQBatch;
+        IntPtr dK = _dKBatch;
+        IntPtr dV = _dVBatch;
+        IntPtr dOut = _dAttnOutBatch;
+        IntPtr dQPacked = _dSageQPacked;
+        IntPtr dQScales = _dSageQScales;
+        IntPtr dKPacked = _dSageKPacked;
+        IntPtr dKScales = _dSageKScales;
+        IntPtr dMuK = _dSageMuK;
+        IntPtr dMuV = _dSageMuV;
+        IntPtr dVCentered = _dSageVCentered;
+        int nHeadsQ = _nHeads;
+        int nHeadsKv = _nHeadsKv;
+        int headDim = _headDim;
+        float attnScale = _attnScale;
+
+        uint meanThreads = (uint)Math.Clamp(headDim, 32, 256);
+        void** pMeanArgs = stackalloc void*[8];
+        pMeanArgs[0] = &dK;
+        pMeanArgs[1] = &dV;
+        pMeanArgs[2] = &dMuK;
+        pMeanArgs[3] = &dMuV;
+        pMeanArgs[4] = &dVCentered;
+        pMeanArgs[5] = &batchSize;
+        pMeanArgs[6] = &nHeadsKv;
+        pMeanArgs[7] = &headDim;
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnSageSmoothKvMeans, (uint)nHeadsKv, 1, 1, meanThreads, 1, 1, 0, IntPtr.Zero, (IntPtr)pMeanArgs, IntPtr.Zero),
+            "LaunchKernel(sage_attn2_smooth_kv_means_kernel)");
+
+        void** pQArgs = stackalloc void*[6];
+        pQArgs[0] = &dQ;
+        pQArgs[1] = &dQPacked;
+        pQArgs[2] = &dQScales;
+        pQArgs[3] = &batchSize;
+        pQArgs[4] = &nHeadsQ;
+        pQArgs[5] = &headDim;
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnSageQuantQ, (uint)batchSize, (uint)nHeadsQ, 1, 32u, 1, 1, 0, IntPtr.Zero, (IntPtr)pQArgs, IntPtr.Zero),
+            "LaunchKernel(sage_attn2_quant_q_int8_kernel)");
+
+        void** pKArgs = stackalloc void*[7];
+        pKArgs[0] = &dK;
+        pKArgs[1] = &dMuK;
+        pKArgs[2] = &dKPacked;
+        pKArgs[3] = &dKScales;
+        pKArgs[4] = &batchSize;
+        pKArgs[5] = &nHeadsKv;
+        pKArgs[6] = &headDim;
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnSageSmoothQuantK, (uint)batchSize, (uint)nHeadsKv, 1, 32u, 1, 1, 0, IntPtr.Zero, (IntPtr)pKArgs, IntPtr.Zero),
+            "LaunchKernel(sage_attn2_smooth_quant_k_int8_kernel)");
+
+        int causalInt = 1;
+        int queryOffset = 0;
+        void** pAttnArgs = stackalloc void*[15];
+        pAttnArgs[0] = &dQPacked;
+        pAttnArgs[1] = &dQScales;
+        pAttnArgs[2] = &dKPacked;
+        pAttnArgs[3] = &dKScales;
+        pAttnArgs[4] = &dVCentered;
+        pAttnArgs[5] = &dMuV;
+        pAttnArgs[6] = &dOut;
+        pAttnArgs[7] = &batchSize;
+        pAttnArgs[8] = &batchSize;
+        pAttnArgs[9] = &nHeadsQ;
+        pAttnArgs[10] = &nHeadsKv;
+        pAttnArgs[11] = &headDim;
+        pAttnArgs[12] = &causalInt;
+        pAttnArgs[13] = &queryOffset;
+        pAttnArgs[14] = &attnScale;
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnSagePrefillDp4a, (uint)batchSize, (uint)nHeadsQ, 1, 128u, 1, 1, 0, IntPtr.Zero, (IntPtr)pAttnArgs, IntPtr.Zero),
+            "LaunchKernel(sage_attn2_prefill_int8_dp4a_kernel)");
+    }
+
+    private void LaunchFlatQuantKroneckerRotate(IntPtr dXIn, IntPtr dYOut, int batchSize = 1, IntPtr hStream = default)
+    {
+        int m = _flatQuantM;
+        int n = _flatQuantN;
+        IntPtr dPl = _dFlatQuantPl;
+        IntPtr dPr = _dFlatQuantPr;
+        void** pArgs = stackalloc void*[7];
+        pArgs[0] = &dXIn;
+        pArgs[1] = &dPl;
+        pArgs[2] = &dPr;
+        pArgs[3] = &dYOut;
+        pArgs[4] = &m;
+        pArgs[5] = &n;
+        pArgs[6] = &batchSize;
+        uint sharedBytes = checked((uint)(m * n * sizeof(float)));
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnFlatQuantKroneckerRotate, (uint)batchSize, 1, 1, 256u, 1, 1, sharedBytes, hStream, (IntPtr)pArgs, IntPtr.Zero),
+            "LaunchKernel(flatquant_kronecker_rotate_kernel)");
+    }
+
+    private void LaunchWht64Transform(IntPtr dXIn, IntPtr dYOut, int kCols, int batchSize = 1, IntPtr hStream = default)
+    {
+        void** pArgs = stackalloc void*[4];
+        pArgs[0] = &dXIn;
+        pArgs[1] = &dYOut;
+        pArgs[2] = &kCols;
+        pArgs[3] = &batchSize;
+        uint gridX = (uint)(kCols >> 6);
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnWht64Transform, gridX, (uint)batchSize, 1, 32u, 1, 1, 0, hStream, (IntPtr)pArgs, IntPtr.Zero),
+            "LaunchKernel(wht64_transform_f32_kernel)");
+    }
+
+    private void LaunchGemvStrixe2Htq2(IntPtr dQ2Plane, IntPtr dScalesPlane, IntPtr dXWht, IntPtr dYOut, int rows, int kCols, IntPtr hStream = default)
+    {
+        void** pArgs = stackalloc void*[6];
+        pArgs[0] = &dQ2Plane;
+        pArgs[1] = &dScalesPlane;
+        pArgs[2] = &dXWht;
+        pArgs[3] = &dYOut;
+        pArgs[4] = &rows;
+        pArgs[5] = &kCols;
+        uint gridX = (uint)((rows + 3) / 4);
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnGemvStrixe2Htq2, gridX, 1, 1, 128u, 1, 1, 0, hStream, (IntPtr)pArgs, IntPtr.Zero),
+            "LaunchKernel(gemv_strixe2_htq2_kernel)");
+    }
 
     private void EnsureLeanAttnScratch()
     {

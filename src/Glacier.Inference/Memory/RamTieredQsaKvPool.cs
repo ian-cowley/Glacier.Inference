@@ -101,6 +101,50 @@ public sealed unsafe class RamTieredQsaKvPool : IDisposable
     public long LookaheadPrefetchHits => Interlocked.Read(ref _lookaheadPrefetchHits);
 
     /// <summary>
+    /// Returns a thread-safe snapshot of Quest page pruning and MFlashKV 2-layer lookahead telemetry.
+    /// </summary>
+    public QuestKvStats GetQuestStats() => new(
+        LayerCount: _layerCount,
+        PageSize: _pageSize,
+        ResidentVramTokens: _residentVramTokens,
+        AllocatedPages: AllocatedPageCount,
+        PinnedPages: PinnedPageCount,
+        AllocatedHostBytes: AllocatedHostBytes,
+        VramHits: VramHitCount,
+        HostGathers: HostGatherCount,
+        QuestPagesScored: QuestPagesScored,
+        LookaheadPrefetchesIssued: LookaheadPrefetchesIssued,
+        LookaheadPrefetchHits: LookaheadPrefetchHits);
+
+    /// <summary>
+    /// Creates a Quest + MFlashKV RAM-tiered KV pool sized for a given model geometry when requested
+    /// via <see cref="KvTierMode.RamQuest"/>. Maps unsupported precision requests cleanly to <see cref="KvCachePrecision.Q8_0"/>.
+    /// </summary>
+    public static RamTieredQsaKvPool? TryCreateForModel(
+        int layerCount,
+        int headsKv,
+        int headDim,
+        int maxSeqLen,
+        int residentVramTokens = 4096,
+        KvCachePrecision precision = KvCachePrecision.Q8_0,
+        int pageSize = DefaultPageSize)
+    {
+        if (layerCount <= 0 || headsKv <= 0 || headDim <= 0 || maxSeqLen <= 0)
+            return null;
+
+        KvCachePrecision effective = precision switch
+        {
+            KvCachePrecision.Fp32 => KvCachePrecision.Fp32,
+            KvCachePrecision.Fp16 => KvCachePrecision.Fp16,
+            KvCachePrecision.Q4_0 => KvCachePrecision.Q4_0,
+            _ => KvCachePrecision.Q8_0
+        };
+        int clampedResident = Math.Clamp(residentVramTokens, 0, maxSeqLen);
+        int effectivePageSize = Math.Clamp(pageSize, 16, Math.Max(16, maxSeqLen));
+        return new RamTieredQsaKvPool(layerCount, headsKv, headDim, maxSeqLen, clampedResident, effective, effectivePageSize);
+    }
+
+    /// <summary>
     /// Computes the exact 32-bit uint stride and byte size of a single <c>(head_kv, token_pos)</c> row
     /// matching D3D12 KV compute shaders.
     /// </summary>
@@ -1140,4 +1184,25 @@ public readonly record struct RamTieredKvFootprint(
     long FullVramEquivalentBytes)
 {
     public double VramSavingsRatio => TotalVramBytes > 0 ? (double)FullVramEquivalentBytes / TotalVramBytes : 0.0;
+}
+
+/// <summary>
+/// Telemetry snapshot for Quest page-level min/max key-bound pruning and MFlashKV 2-layer async lookahead prefetch.
+/// </summary>
+public readonly record struct QuestKvStats(
+    int LayerCount,
+    int PageSize,
+    int ResidentVramTokens,
+    long AllocatedPages,
+    long PinnedPages,
+    long AllocatedHostBytes,
+    long VramHits,
+    long HostGathers,
+    long QuestPagesScored,
+    long LookaheadPrefetchesIssued,
+    long LookaheadPrefetchHits)
+{
+    public double LookaheadHitRatePercent => LookaheadPrefetchesIssued > 0
+        ? (100.0 * LookaheadPrefetchHits) / LookaheadPrefetchesIssued
+        : 0.0;
 }

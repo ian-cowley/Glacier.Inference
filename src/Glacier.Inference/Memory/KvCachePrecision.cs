@@ -147,3 +147,121 @@ public static class KvCachePrecisionExtensions
         _ => precision.ToString()
     };
 }
+
+/// <summary>
+/// Attention kernel precision mode for prompt prefill (<c>--prefill-precision</c>).
+/// </summary>
+public enum PrefillAttentionPrecision
+{
+    /// <summary>Automatically selects the fastest precision supported by the active GPU (Tensor Core FlashAttention-2).</summary>
+    Auto = 0,
+
+    /// <summary>FP16 / FP32 FlashAttention-2 prefill (baseline).</summary>
+    Fp16 = 1,
+
+    /// <summary>
+    /// SageAttention2++ SmoothK INT8 <c>dp4a</c> + SmoothV prefill (<c>arXiv:2411.10958</c>) on CUDA SM75–SM90.
+    /// </summary>
+    Sage2 = 2
+}
+
+/// <summary>
+/// AOT-safe parsing and display helpers for <see cref="PrefillAttentionPrecision"/>.
+/// </summary>
+public static class PrefillAttentionPrecisionExtensions
+{
+    public static bool TryParse(string? text, out PrefillAttentionPrecision precision)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            precision = PrefillAttentionPrecision.Auto;
+            return false;
+        }
+
+        switch (text.Trim().ToLowerInvariant())
+        {
+            case "auto":
+                precision = PrefillAttentionPrecision.Auto;
+                return true;
+            case "fp16":
+            case "f16":
+            case "flash":
+            case "flash2":
+                precision = PrefillAttentionPrecision.Fp16;
+                return true;
+            case "sage2":
+            case "sage2++":
+            case "sageattention2":
+            case "int8":
+                precision = PrefillAttentionPrecision.Sage2;
+                return true;
+            default:
+                precision = PrefillAttentionPrecision.Auto;
+                return false;
+        }
+    }
+
+    public static string ToDisplayName(this PrefillAttentionPrecision precision) => precision switch
+    {
+        PrefillAttentionPrecision.Auto => "Auto",
+        PrefillAttentionPrecision.Fp16 => "Fp16",
+        PrefillAttentionPrecision.Sage2 => "Sage2",
+        _ => precision.ToString()
+    };
+}
+
+/// <summary>
+/// KV cache memory tiering strategy (<c>--kv-tier</c>).
+/// </summary>
+public enum KvTierMode
+{
+    /// <summary>Keep all KV cache blocks exclusively in VRAM / default backend pool.</summary>
+    VramOnly = 0,
+
+    /// <summary>
+    /// Enable RAM-tiered KV paging with Quest page-level min/max key-bound pruning and MFlashKV
+    /// 2-layer asynchronous lookahead prefetch (<see cref="RamTieredQsaKvPool"/>).
+    /// </summary>
+    RamQuest = 1
+}
+
+/// <summary>
+/// AOT-safe parsing and display helpers for <see cref="KvTierMode"/>.
+/// </summary>
+public static class KvTierModeExtensions
+{
+    public static bool TryParse(string? text, out KvTierMode mode)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            mode = KvTierMode.VramOnly;
+            return false;
+        }
+
+        switch (text.Trim().ToLowerInvariant())
+        {
+            case "vram":
+            case "vram-only":
+            case "default":
+            case "off":
+                mode = KvTierMode.VramOnly;
+                return true;
+            case "ram-quest":
+            case "ram_quest":
+            case "quest":
+            case "mflashkv":
+                mode = KvTierMode.RamQuest;
+                return true;
+            default:
+                mode = KvTierMode.VramOnly;
+                return false;
+        }
+    }
+
+    public static string ToDisplayName(this KvTierMode mode) => mode switch
+    {
+        KvTierMode.VramOnly => "vram",
+        KvTierMode.RamQuest => "ram-quest",
+        _ => mode.ToString()
+    };
+}
