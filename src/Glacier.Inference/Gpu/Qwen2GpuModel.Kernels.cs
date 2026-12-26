@@ -2655,6 +2655,31 @@ public sealed unsafe partial class Qwen2GpuModel
         if (_gpu == null || _gpu.Handle == IntPtr.Zero) return;
         if (_dFlatQuantPl != IntPtr.Zero) { _gpu.FreeDevice(_dFlatQuantPl); _dFlatQuantPl = IntPtr.Zero; }
         if (_dFlatQuantPr != IntPtr.Zero) { _gpu.FreeDevice(_dFlatQuantPr); _dFlatQuantPr = IntPtr.Zero; }
+        if (_dFlatQuantPlPerLayer != null)
+        {
+            for (int i = 0; i < _dFlatQuantPlPerLayer.Length; i++)
+            {
+                if (_dFlatQuantPlPerLayer[i] != IntPtr.Zero)
+                {
+                    _gpu.FreeDevice(_dFlatQuantPlPerLayer[i]);
+                    _dFlatQuantPlPerLayer[i] = IntPtr.Zero;
+                }
+            }
+            _dFlatQuantPlPerLayer = null;
+        }
+        if (_dFlatQuantPrPerLayer != null)
+        {
+            for (int i = 0; i < _dFlatQuantPrPerLayer.Length; i++)
+            {
+                if (_dFlatQuantPrPerLayer[i] != IntPtr.Zero)
+                {
+                    _gpu.FreeDevice(_dFlatQuantPrPerLayer[i]);
+                    _dFlatQuantPrPerLayer[i] = IntPtr.Zero;
+                }
+            }
+            _dFlatQuantPrPerLayer = null;
+        }
+        _flatQuantPerLayerCount = 0;
         if (_dFlatQuantX != IntPtr.Zero) { _gpu.FreeDevice(_dFlatQuantX); _dFlatQuantX = IntPtr.Zero; }
         if (_dStrixeWhtDim != IntPtr.Zero) { _gpu.FreeDevice(_dStrixeWhtDim); _dStrixeWhtDim = IntPtr.Zero; }
         if (_dStrixeWhtFfn != IntPtr.Zero) { _gpu.FreeDevice(_dStrixeWhtFfn); _dStrixeWhtFfn = IntPtr.Zero; }
@@ -2744,12 +2769,16 @@ public sealed unsafe partial class Qwen2GpuModel
             "LaunchKernel(sage_attn2_prefill_int8_dp4a_kernel)");
     }
 
-    private void LaunchFlatQuantKroneckerRotate(IntPtr dXIn, IntPtr dYOut, int batchSize = 1, IntPtr hStream = default)
+    private void LaunchFlatQuantKroneckerRotate(IntPtr dXIn, IntPtr dYOut, int localLayer = -1, int batchSize = 1, IntPtr hStream = default)
     {
         int m = _flatQuantM;
         int n = _flatQuantN;
-        IntPtr dPl = _dFlatQuantPl;
-        IntPtr dPr = _dFlatQuantPr;
+        IntPtr dPl = (_dFlatQuantPlPerLayer != null && (uint)localLayer < (uint)_dFlatQuantPlPerLayer.Length && _dFlatQuantPlPerLayer[localLayer] != IntPtr.Zero)
+            ? _dFlatQuantPlPerLayer[localLayer]
+            : _dFlatQuantPl;
+        IntPtr dPr = (_dFlatQuantPrPerLayer != null && (uint)localLayer < (uint)_dFlatQuantPrPerLayer.Length && _dFlatQuantPrPerLayer[localLayer] != IntPtr.Zero)
+            ? _dFlatQuantPrPerLayer[localLayer]
+            : _dFlatQuantPr;
         void** pArgs = stackalloc void*[7];
         pArgs[0] = &dXIn;
         pArgs[1] = &dPl;

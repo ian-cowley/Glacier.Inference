@@ -4,6 +4,7 @@ using System;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using Glacier.Inference.Diagnostics;
+using Glacier.Inference.Format;
 using Glacier.Inference.Gguf;
 using Glacier.Inference.Model;
 using Glacier.Inference.Quant;
@@ -49,6 +50,132 @@ public sealed unsafe partial class Qwen2GpuModel
         _hFlatQuantPr = pR.ToArray();
         _flatQuantM = m;
         _flatQuantN = n;
+    }
+
+    /// <summary>
+    /// Attaches per-layer FlatQuant orthogonal Kronecker matrices (<c>P_L [m, m]</c>, <c>P_R [n, n]</c>,
+    /// <c>m * n == EmbeddingLength</c>) for <paramref name="modelLayer"/>.
+    /// </summary>
+    public void AttachFlatQuantKroneckerForLayer(int modelLayer, int m, int n, ReadOnlySpan<float> pL, ReadOnlySpan<float> pR)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        int localLayer = modelLayer - StartLayer;
+        if ((uint)localLayer >= (uint)LayerCount)
+            throw new ArgumentOutOfRangeException(nameof(modelLayer), modelLayer, $"Layer {modelLayer} outside stage [{StartLayer}, {StartLayer + LayerCount}).");
+        if (m <= 0 || n <= 0 || checked(m * n) != _dim || _dim > 8192)
+            throw new ArgumentException($"Invalid FlatQuant Kronecker dimensions ({m}x{n}) for model dim={_dim}.");
+        if (pL.Length != checked(m * m))
+            throw new ArgumentException($"pL must hold {m * m} elements.", nameof(pL));
+        if (pR.Length != checked(n * n))
+            throw new ArgumentException($"pR must hold {n * n} elements.", nameof(pR));
+        if (_flatQuantM != 0 && (_flatQuantM != m || _flatQuantN != n))
+            throw new InvalidOperationException($"Inconsistent FlatQuant Kronecker dimensions on layer {modelLayer}: got ({m}x{n}), expected ({_flatQuantM}x{_flatQuantN}).");
+
+        _gpu.MakeCurrent();
+        _dFlatQuantPlPerLayer ??= new IntPtr[LayerCount];
+        _dFlatQuantPrPerLayer ??= new IntPtr[LayerCount];
+        _hFlatQuantPlPerLayer ??= new float[LayerCount][];
+        _hFlatQuantPrPerLayer ??= new float[LayerCount][];
+        if (_dFlatQuantX == IntPtr.Zero)
+            _dFlatQuantX = _gpu.AllocateDevice((nuint)((long)_dim * sizeof(float)));
+
+        bool hadLayer = _dFlatQuantPlPerLayer[localLayer] != IntPtr.Zero;
+        if (_dFlatQuantPlPerLayer[localLayer] != IntPtr.Zero) { _gpu.FreeDevice(_dFlatQuantPlPerLayer[localLayer]); _dFlatQuantPlPerLayer[localLayer] = IntPtr.Zero; }
+        if (_dFlatQuantPrPerLayer[localLayer] != IntPtr.Zero) { _gpu.FreeDevice(_dFlatQuantPrPerLayer[localLayer]); _dFlatQuantPrPerLayer[localLayer] = IntPtr.Zero; }
+
+        IntPtr dPl = _gpu.AllocateDevice((nuint)((long)m * m * sizeof(float)));
+        IntPtr dPr = _gpu.AllocateDevice((nuint)((long)n * n * sizeof(float)));
+        try
+        {
+            fixed (float* pL_ = pL) _gpu.CopyToDevice(dPl, (IntPtr)pL_, (nuint)((long)m * m * sizeof(float)));
+            fixed (float* pR_ = pR) _gpu.CopyToDevice(dPr, (IntPtr)pR_, (nuint)((long)n * n * sizeof(float)));
+        }
+        catch
+        {
+            _gpu.FreeDevice(dPl);
+            _gpu.FreeDevice(dPr);
+            throw;
+        }
+
+        _dFlatQuantPlPerLayer[localLayer] = dPl;
+        _dFlatQuantPrPerLayer[localLayer] = dPr;
+        _hFlatQuantPlPerLayer[localLayer] = pL.ToArray();
+        _hFlatQuantPrPerLayer[localLayer] = pR.ToArray();
+        _flatQuantM = m;
+        _flatQuantN = n;
+        if (!hadLayer)
+            _flatQuantPerLayerCount++;
+    }
+
+    /// <summary>
+    /// Loads per-layer FlatQuant Kronecker factors from a frozen <c>#304</c> <c>flatquant_factors.safetensors</c>
+    /// file (<c>blk.{L}.flatquant_ffn_pl.weight</c> and <c>blk.{L}.flatquant_ffn_pr.weight</c>).
+    /// Returns the number of layers attached.
+    /// </summary>
+    public int AttachFlatQuantFactorsSafetensors(string safetensorsPath)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (string.IsNullOrWhiteSpace(safetensorsPath) || !System.IO.File.Exists(safetensorsPath))
+            return 0;
+
+        using var st = SafetensorsFile.Open(safetensorsPath);
+        int loaded = 0;
+        for (int l = 0; l < LayerCount; l++)
+        {
+            int modelLayer = StartLayer + l;
+            string plName = $"blk.{modelLayer}.flatquant_ffn_pl.weight";
+            string prName = $"blk.{modelLayer}.flatquant_ffn_pr.weight";
+            if (!st.Tensors.TryGetValue(plName, out var plInfo) || !st.Tensors.TryGetValue(prName, out var prInfo))
+                continue;
+
+            if (plInfo.Shape.Length != 2 || plInfo.Shape[0] != plInfo.Shape[1] ||
+                prInfo.Shape.Length != 2 || prInfo.Shape[0] != prInfo.Shape[1])
+            {
+                throw new System.IO.InvalidDataException(
+                    $"Invalid FlatQuant Kronecker tensor shapes on layer {modelLayer}: pl=[{string.Join(",", plInfo.Shape)}], pr=[{string.Join(",", prInfo.Shape)}].");
+            }
+
+            int m = checked((int)plInfo.Shape[0]);
+            int n = checked((int)prInfo.Shape[0]);
+            float[] pl = ReadSafetensorsAsFloat32(st, plInfo);
+            float[] pr = ReadSafetensorsAsFloat32(st, prInfo);
+            AttachFlatQuantKroneckerForLayer(modelLayer, m, n, pl, pr);
+            loaded++;
+        }
+
+        if (loaded > 0)
+        {
+            GlacierDiagnostics.LogInformation(
+                $"[Qwen2GpuModel] Loaded per-layer FlatQuant Kronecker factors ({_flatQuantM}x{_flatQuantN}) for {loaded}/{LayerCount} layers from '{safetensorsPath}'.");
+        }
+        return loaded;
+    }
+
+    private static float[] ReadSafetensorsAsFloat32(SafetensorsFile st, SafetensorsTensorInfo info)
+    {
+        int count = checked((int)info.ElementCount);
+        byte* ptr = st.GetTensorPointer(info.Name);
+        float[] dst = new float[count];
+        switch (info.Dtype)
+        {
+            case "F32":
+                new ReadOnlySpan<float>(ptr, count).CopyTo(dst);
+                return dst;
+            case "F16":
+            {
+                var src = new ReadOnlySpan<Half>(ptr, count);
+                for (int i = 0; i < count; i++) dst[i] = (float)src[i];
+                return dst;
+            }
+            case "BF16":
+            {
+                var src = new ReadOnlySpan<ushort>(ptr, count);
+                for (int i = 0; i < count; i++) dst[i] = BitConverter.Int32BitsToSingle(src[i] << 16);
+                return dst;
+            }
+            default:
+                throw new NotSupportedException($"Unsupported FlatQuant safetensors dtype '{info.Dtype}' for tensor '{info.Name}'.");
+        }
     }
 
     private void TryAutoLoadFlatQuantFromGguf()
@@ -108,6 +235,13 @@ public sealed unsafe partial class Qwen2GpuModel
             return false;
         if ((_dim & 63) != 0 || (_weights.ExpertFeedForwardLength & 63) != 0)
             return false;
+        if (container.IsFlatQuantAbsorbed && !HasFlatQuantForLayer(localLayer))
+        {
+            throw new InvalidOperationException(
+                $"STRIXE2 cold layer {modelLayer} has FlagFlatQuantAbsorbed (flags=0x{container.Flags:X}) set, " +
+                $"but no FlatQuant Kronecker factors (blk.{modelLayer}.flatquant_ffn_{{pl,pr}}.weight) are loaded. " +
+                $"Ensure flatquant_factors.safetensors is present in --strixe2-dir or attach factors before STRIXE2 layers.");
+        }
 
         _gpu.MakeCurrent();
         if (_dStrixeWhtDim == IntPtr.Zero)
@@ -129,6 +263,14 @@ public sealed unsafe partial class Qwen2GpuModel
         if (string.IsNullOrWhiteSpace(directoryPath) || !System.IO.Directory.Exists(directoryPath) || _expertSlabCache == null)
             return 0;
 
+        // Auto-load per-layer FlatQuant Kronecker factors (flatquant_factors.safetensors) BEFORE attaching
+        // FlatQuant-absorbed STRIXE2 cold layers so online activation rotation matches weight absorption.
+        string factorsPath = System.IO.Path.Combine(directoryPath, "flatquant_factors.safetensors");
+        if (System.IO.File.Exists(factorsPath))
+        {
+            AttachFlatQuantFactorsSafetensors(factorsPath);
+        }
+
         int attached = 0;
         for (int l = 0; l < LayerCount; l++)
         {
@@ -144,17 +286,24 @@ public sealed unsafe partial class Qwen2GpuModel
         return attached;
     }
 
-    private void ExecuteStrixe2ColdExpertCpu(Strixe2Container container, int coldSlot, float* normX, float* accumOut, float weight)
+    private void ExecuteStrixe2ColdExpertCpu(int localLayer, Strixe2Container container, int coldSlot, float* normX, float* accumOut, float weight)
     {
         int expFfn = _weights.ExpertFeedForwardLength;
         float[] xSrc = new float[_dim];
         new ReadOnlySpan<float>(normX, _dim).CopyTo(xSrc);
 
+        float[]? pL = (_hFlatQuantPlPerLayer != null && (uint)localLayer < (uint)_hFlatQuantPlPerLayer.Length)
+            ? _hFlatQuantPlPerLayer[localLayer] ?? _hFlatQuantPl
+            : _hFlatQuantPl;
+        float[]? pR = (_hFlatQuantPrPerLayer != null && (uint)localLayer < (uint)_hFlatQuantPrPerLayer.Length)
+            ? _hFlatQuantPrPerLayer[localLayer] ?? _hFlatQuantPr
+            : _hFlatQuantPr;
+
         float[] xRot = xSrc;
-        if (container.IsFlatQuantAbsorbed && IsFlatQuantEnabled && _hFlatQuantPl != null && _hFlatQuantPr != null)
+        if (container.IsFlatQuantAbsorbed && pL != null && pR != null)
         {
             xRot = new float[_dim];
-            FlatQuantConfig.ApplyKroneckerRotationCpu(xSrc, _hFlatQuantPl, _hFlatQuantPr, _flatQuantM, _flatQuantN, xRot);
+            FlatQuantConfig.ApplyKroneckerRotationCpu(xSrc, pL, pR, _flatQuantM, _flatQuantN, xRot);
         }
 
         float[] xWht = new float[_dim];
@@ -1531,13 +1680,13 @@ public sealed unsafe partial class Qwen2GpuModel
                 }
             }
 
-            // Step 1b: Execute STRIXE2 2.25 bpw HTQ2 cold-expert GPU slab hits (with FlatQuant rotation strictly when absorbed)
+            // Step 1b: Execute STRIXE2 2.25 bpw HTQ2 cold-expert GPU slab hits (with per-layer FlatQuant rotation strictly when absorbed)
             if (strixe2Count > 0)
             {
                 IntPtr xSrcForWht = _dNormX;
-                if (_expertSlabCache.IsStrixe2LayerFlatQuantAbsorbed(localLayer) && IsFlatQuantEnabled && _dFlatQuantX != IntPtr.Zero)
+                if (_expertSlabCache.IsStrixe2LayerFlatQuantAbsorbed(localLayer) && HasFlatQuantForLayer(localLayer) && _dFlatQuantX != IntPtr.Zero)
                 {
-                    LaunchFlatQuantKroneckerRotate(_dNormX, _dFlatQuantX, batchSize: 1, hStream: stream);
+                    LaunchFlatQuantKroneckerRotate(_dNormX, _dFlatQuantX, localLayer, batchSize: 1, hStream: stream);
                     xSrcForWht = _dFlatQuantX;
                 }
                 LaunchWht64Transform(xSrcForWht, _dStrixeWhtDim, _dim, batchSize: 1, hStream: stream);
@@ -1712,11 +1861,20 @@ public sealed unsafe partial class Qwen2GpuModel
                 float* hMoeOutPtr = (float*)_hMoeOut;
                 new Span<float>(hMoeOutPtr, _dim).Clear();
 
+                bool hasHostNativeWeights = hostLayer.FfnGateExpsWeight != null
+                    && hostLayer.FfnUpExpsWeight != null
+                    && hostLayer.FfnDownExpsWeight != null;
+
                 for (int m = 0; m < cpuMissCount; m++)
                 {
-                    if (_expertSlabCache.TryGetStrixe2ColdExpert(localLayer, cpuMissIndices[m], out var strixe2, out int coldSlot) && strixe2 != null)
+                    // Prefer fast multi-threaded AVX2+FMA native host weights on one-time CPU misses when present
+                    // (async promotion below still populates VRAM with the compact STRIXE2 2.25 bpw HTQ2 slab!).
+                    // Fall back to CPU STRIXE2 HTQ2 execution only when cold experts were stripped from the host GGUF.
+                    if (!hasHostNativeWeights
+                        && _expertSlabCache.TryGetStrixe2ColdExpert(localLayer, cpuMissIndices[m], out var strixe2, out int coldSlot)
+                        && strixe2 != null)
                     {
-                        ExecuteStrixe2ColdExpertCpu(strixe2, coldSlot, (float*)_hMoeNormX, hMoeOutPtr, cpuMissWeights[m]);
+                        ExecuteStrixe2ColdExpertCpu(localLayer, strixe2, coldSlot, (float*)_hMoeNormX, hMoeOutPtr, cpuMissWeights[m]);
                     }
                     else
                     {
@@ -2017,7 +2175,40 @@ public sealed unsafe partial class Qwen2GpuModel
 
                 if (onGpu)
                 {
-                    if (groupCount == 1)
+                    if (slab.QuantTag == ExpertSlabQuantTag.Strixe2Htq2)
+                    {
+                        // STRIXE2 2.25 bpw HTQ2 slab: NEVER feed HTQ2 planes into native Q4_K/Q8_0 GEMM!
+                        // Execute exact per-token FlatQuant rotation (when absorbed) + WHT-64 + HTQ2 GEMV.
+                        bool applyFq = _expertSlabCache.IsStrixe2LayerFlatQuantAbsorbed(localLayer)
+                            && HasFlatQuantForLayer(localLayer)
+                            && _dFlatQuantX != IntPtr.Zero;
+                        for (int j = 0; j < groupCount; j++)
+                        {
+                            int slot = sortedSlots[gStart + j];
+                            int tok = slot / topK;
+                            float w = batchWeights[slot] * resScale;
+                            IntPtr dNormT = _dNormXBatch + (nint)((long)tok * _dim * sizeof(float));
+                            IntPtr dXT = _dXBatch + (nint)((long)tok * _dim * sizeof(float));
+
+                            IntPtr xSrcForWht = dNormT;
+                            if (applyFq)
+                            {
+                                LaunchFlatQuantKroneckerRotate(dNormT, _dFlatQuantX, localLayer, batchSize: 1);
+                                xSrcForWht = _dFlatQuantX;
+                            }
+                            LaunchWht64Transform(xSrcForWht, _dStrixeWhtDim, _dim, batchSize: 1);
+                            LaunchGemvStrixe2Htq2(slab.GatePtr, slab.GateScalesPtr, _dStrixeWhtDim, _dGate, expFfnDim, _dim);
+                            LaunchGemvStrixe2Htq2(slab.UpPtr, slab.UpScalesPtr, _dStrixeWhtDim, _dUp, expFfnDim, _dim);
+                            if (_isGptOss)
+                                LaunchSwigluOai(_dGate, _dUp, _dFfnAct, expFfnDim);
+                            else
+                                LaunchSwiglu(_dGate, _dUp, _dFfnAct, expFfnDim);
+                            LaunchWht64Transform(_dFfnAct, _dStrixeWhtFfn, expFfnDim, batchSize: 1);
+                            LaunchGemvStrixe2Htq2(slab.DownPtr, slab.DownScalesPtr, _dStrixeWhtFfn, _dFfnOut, _dim, expFfnDim);
+                            LaunchVecAddWeighted(dXT, _dFfnOut, w, _dim);
+                        }
+                    }
+                    else if (groupCount == 1)
                     {
                         int slot = sortedSlots[gStart];
                         int tok = slot / topK;

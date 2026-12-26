@@ -1565,6 +1565,22 @@ public sealed unsafe partial class Qwen2GpuModel
     }
 
     /// <summary>
+    /// Copies the final post-layers hidden state (<c>_dX</c>, length <c>EmbeddingLength</c>) from the most recent
+    /// single-token forward pass into <paramref name="destination"/> (for EAGLE-3 / P-EAGLE / MTP draft heads).
+    /// </summary>
+    public void CopyLastHiddenState(Span<float> destination)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (destination.Length < _dim)
+            throw new ArgumentException($"Destination span too small ({destination.Length} < {_dim}).", nameof(destination));
+        _gpu.MakeCurrent();
+        fixed (float* pDst = destination)
+        {
+            _gpu.CopyToHost((IntPtr)pDst, _dX, (nuint)((long)_dim * sizeof(float)));
+        }
+    }
+
+    /// <summary>
     /// Executes batched prefill (chunked internally by EffectiveBatchSize) against an external PagedAttention KV block pool using <see cref="KvPrecision"/>.
     /// </summary>
     public void ForwardPagedBatch(
@@ -1613,7 +1629,36 @@ public sealed unsafe partial class Qwen2GpuModel
         bool computeLogits,
         IntPtr dSwaKPool,
         IntPtr dSwaVPool,
-        IntPtr dSwaBlockTable)
+        IntPtr dSwaBlockTable) =>
+        ForwardPagedBatch(
+            tokens,
+            startPos,
+            dKPool,
+            dVPool,
+            dBlockTable,
+            blockSize,
+            kvPrecision,
+            logits,
+            computeLogits,
+            dSwaKPool,
+            dSwaVPool,
+            dSwaBlockTable,
+            hiddenStatesOut: Span<float>.Empty);
+
+    public void ForwardPagedBatch(
+        ReadOnlySpan<int> tokens,
+        int startPos,
+        IntPtr dKPool,
+        IntPtr dVPool,
+        IntPtr dBlockTable,
+        int blockSize,
+        KvCachePrecision kvPrecision,
+        Span<float> logits,
+        bool computeLogits,
+        IntPtr dSwaKPool,
+        IntPtr dSwaVPool,
+        IntPtr dSwaBlockTable,
+        Span<float> hiddenStatesOut)
     {
         if (tokens.IsEmpty) return;
         if (startPos < 0)
@@ -1622,6 +1667,8 @@ public sealed unsafe partial class Qwen2GpuModel
             throw new ArgumentOutOfRangeException(nameof(blockSize), blockSize, "Block size must be positive.");
         if (dKPool == IntPtr.Zero || dVPool == IntPtr.Zero || dBlockTable == IntPtr.Zero)
             throw new ArgumentException("PagedAttention device pointers must be non-zero.");
+        if (!hiddenStatesOut.IsEmpty && hiddenStatesOut.Length < checked(tokens.Length * _dim))
+            throw new ArgumentException($"hiddenStatesOut too small ({hiddenStatesOut.Length} < {tokens.Length * _dim}).", nameof(hiddenStatesOut));
         KvCachePrecision resolvedPrecision = ResolvePagedKvPrecision(kvPrecision);
         ValidateTokenIds(tokens, nameof(tokens));
 
@@ -1633,6 +1680,9 @@ public sealed unsafe partial class Qwen2GpuModel
         {
             int batchSize = Math.Min(totalTokens - offset, _effectiveBatchSize);
             bool isLastChunk = (offset + batchSize == totalTokens);
+            Span<float> chunkHidden = hiddenStatesOut.IsEmpty
+                ? Span<float>.Empty
+                : hiddenStatesOut.Slice(offset * _dim, batchSize * _dim);
             ForwardPagedBatchChunk(
                 tokens.Slice(offset, batchSize),
                 startPos + offset,
@@ -1645,7 +1695,8 @@ public sealed unsafe partial class Qwen2GpuModel
                 isLastChunk && computeLogits,
                 dSwaKPool,
                 dSwaVPool,
-                dSwaBlockTable);
+                dSwaBlockTable,
+                chunkHidden);
             offset += batchSize;
         }
     }
@@ -1662,7 +1713,8 @@ public sealed unsafe partial class Qwen2GpuModel
         bool computeLogits,
         IntPtr dSwaKPool,
         IntPtr dSwaVPool,
-        IntPtr dSwaBlockTable)
+        IntPtr dSwaBlockTable,
+        Span<float> chunkHiddenOut)
     {
         int batchSize = chunkTokens.Length;
         int qDim = _nHeads * _headDim;
@@ -1734,6 +1786,14 @@ public sealed unsafe partial class Qwen2GpuModel
                 LaunchFfnBatch(lw, batchSize, alreadyQuantizedQ8K: ffnQ8K, quantizeOutQ8K: ffnQ8K && ffnDownQ8K);
 
                 LaunchResidualProjBatch(lw.FfnDownType, _dFfnActBatch, lw.FfnDownWeight, _dFfnOutBatch, _ffnDim, batchSize, alreadyQuantizedQ8K: ffnQ8K && ffnDownQ8K);
+            }
+        }
+
+        if (!chunkHiddenOut.IsEmpty)
+        {
+            fixed (float* pHidden = chunkHiddenOut)
+            {
+                _gpu.CopyToHost((IntPtr)pHidden, _dXBatch, (nuint)((long)batchSize * _dim * sizeof(float)));
             }
         }
 

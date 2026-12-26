@@ -5,6 +5,16 @@ All notable changes to Glacier.Inference are recorded here. Versions follow the 
 
 > **Note:** `ian-cowley/Glacier.Strix` has been renamed in-place to `ian-cowley/Glacier.Engine` (historical entries below retain the name used at release time).
 
+## [1.18.2] - 2026-12-26
+
+### Fixed
+- **Per-Layer `FlatQuant` Kronecker Factors & `STRIXE2` Batched Prefill Dispatch (`Qwen2GpuModel`, `Qwen2GpuModel.Moe.cs`, `Qwen2GpuModel.Kernels.cs`):**
+  - Added per-layer FlatQuant Kronecker support (`AttachFlatQuantKroneckerForLayer`, `AttachFlatQuantFactorsSafetensors`, `HasFlatQuantForLayer`) and automatic `flatquant_factors.safetensors` loading inside `AttachStrixe2ColdDirectory`, plus a fail-fast `InvalidOperationException` guard when a `STRIXE2` cold layer sets `FlagFlatQuantAbsorbed` (`flags & 0x2`) without matching per-layer `(P_L, P_R)` factors.
+  - Fixed `LaunchMoeFfnBatch` to dispatch `ExpertSlabQuantTag.Strixe2Htq2` VRAM slabs through per-layer `FlatQuant` + `WHT-64` + `gemv_strixe2_htq2_kernel` instead of feeding `HTQ2` bitplanes into native `Q4_K`/`Q8_0` GEMM kernels (eliminating prompt prefill KV corruption / token collapse).
+- **GPU `P-EAGLE` / `EAGLE-3` Hidden-State Capture & Context Sharing (`Qwen2GpuModel.Forward.cs`, `Eagle3DraftProvider.cs`):**
+  - Added `Qwen2GpuModel.CopyLastHiddenState(Span<float>)`, `ForwardPagedBatch(..., Span<float> hiddenStatesOut)`, and `Qwen2GpuModel.Gpu` so CUDA paged runners capture trunk hidden states for `Eagle3DraftProvider` and share a single CUDA context (~`350 MiB` VRAM saved).
+  - Added `blk.0.nextn.lm_head.weight` recognition in `Eagle3DraftProvider.LoadFromSidecar`.
+
 ## [1.18.1] - 2026-12-26
 
 ### Added
