@@ -98,7 +98,7 @@ public sealed unsafe class KVCache : IDisposable
             KvCachePrecision.Fp16 => (long)dim * sizeof(ushort),
             KvCachePrecision.Fp8 => dim,
             KvCachePrecision.Q8_0 => (long)((dim + 31) / 32) * sizeof(BlockQ8_0),
-            KvCachePrecision.Q4_0 => (long)((dim + 31) / 32) * sizeof(BlockQ4_0),
+            KvCachePrecision.Q4_0 or KvCachePrecision.TurboQuant3 => (long)((dim + 31) / 32) * sizeof(BlockQ4_0),
             _ => throw new ArgumentOutOfRangeException(nameof(precision), precision, $"Unsupported KV cache precision: {precision}.")
         };
     }
@@ -127,7 +127,12 @@ public sealed unsafe class KVCache : IDisposable
         _maxSeqLen = maxSeqLen;
         _slidingWindow = slidingWindow;
         _isRingBuffer = isRingBuffer;
-        _precision = precision == KvCachePrecision.Auto ? KvCachePrecision.Fp32 : precision;
+        _precision = precision switch
+        {
+            KvCachePrecision.Auto => KvCachePrecision.Fp32,
+            KvCachePrecision.TurboQuant3 => KvCachePrecision.Q4_0,
+            _ => precision
+        };
 
         checked
         {

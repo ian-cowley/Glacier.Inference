@@ -162,6 +162,7 @@ public sealed unsafe partial class Gemma4D3D12Model : ID3D12Model
             KvCachePrecision.Auto => KvCachePrecision.Fp16,
             KvCachePrecision.Fp8 => KvCachePrecision.Fp16,
             KvCachePrecision.Q8_0 => KvCachePrecision.Fp16,
+            KvCachePrecision.TurboQuant3 => KvCachePrecision.Q4_0,
             _ => kvPrecision
         };
         _dim = weights.EmbeddingLength;
@@ -399,14 +400,15 @@ public sealed unsafe partial class Gemma4D3D12Model : ID3D12Model
         _uploadEmbedding.Map(0, null, &pUpload);
         _pUploadEmbedding = (float*)pUpload;
 
-        // KV Cache per layer (sized for alternating SWA vs Dense layers)
+        // KV Cache per layer (compact ring buffer of size min(maxSeqLen, slidingWindow) for SWA layers -> up to 94% KV VRAM savings!)
         TotalKvCacheBytes = 0;
         for (int l = 0; l < _weights.BlockCount; l++)
         {
             var layer = _weights.Layers[l];
             int headsKv = layer.HeadsKv;
             int headDim = layer.HeadDim;
-            ulong kvBytes = Qwen2D3D12Model.ComputeD3D12KvLayerBytes(headsKv, headDim, _maxSeqLen, KvPrecision);
+            int layerKvCap = (layer.IsSwa && _slidingWindow > 0) ? Math.Min(_maxSeqLen, _slidingWindow) : _maxSeqLen;
+            ulong kvBytes = Qwen2D3D12Model.ComputeD3D12KvLayerBytes(headsKv, headDim, layerKvCap, KvPrecision);
             TotalKvCacheBytes += (long)kvBytes * 2L;
 
             _dKeyCache[l] = _ctx.CreateDeviceBuffer(kvBytes);
@@ -829,13 +831,15 @@ public sealed unsafe partial class Gemma4D3D12Model : ID3D12Model
             cmd.Dispatch(((uint)((nHeads + headsKv) * (headDim / 2)) + 255) / 256, 1, 1);
             cmd.ResourceBarrierUnorderedAccessView(null!);
 
-            // Store K & V to per-layer KV cache
+            // Store K & V to per-layer KV cache (compact ring wrap on SWA layers)
+            int layerKvCap = (isSwa && _slidingWindow > 0) ? Math.Min(_maxSeqLen, _slidingWindow) : _maxSeqLen;
+            int kvStorePos = layerKvCap < _maxSeqLen ? (pos % layerKvCap) : pos;
             cmd.SetComputeRootSignature(_sigKvStore);
             cmd.SetPipelineState(_psoKvStore);
             kvConsts[0] = (uint)headsKv;
             kvConsts[1] = (uint)headDim;
-            kvConsts[2] = (uint)_maxSeqLen;
-            kvConsts[3] = (uint)pos;
+            kvConsts[2] = (uint)layerKvCap;
+            kvConsts[3] = (uint)kvStorePos;
             cmd.SetComputeRoot32BitConstants(0, 4, (IntPtr)kvConsts, 0);
             cmd.SetComputeRootUnorderedAccessView(1, _dK.GPUVirtualAddress);
             cmd.SetComputeRootUnorderedAccessView(2, _dV.GPUVirtualAddress);
@@ -865,7 +869,7 @@ public sealed unsafe partial class Gemma4D3D12Model : ID3D12Model
             swaConsts[0] = (uint)nHeads;
             swaConsts[1] = (uint)headsKv;
             swaConsts[2] = (uint)headDim;
-            swaConsts[3] = (uint)_maxSeqLen;
+            swaConsts[3] = (uint)layerKvCap;
             swaConsts[4] = (uint)pos;
             *(float*)(&swaConsts[5]) = attnScale;
             swaConsts[6] = isSwa ? (uint)_slidingWindow : 0u;

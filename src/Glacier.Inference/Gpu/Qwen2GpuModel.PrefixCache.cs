@@ -22,14 +22,14 @@ public sealed unsafe partial class Qwen2GpuModel : IGpuPrefixCacheCapable
         ? GpuPrefixSlotCount
         : 0;
 
-    private long GetKvHeadRowBytes() => KvPrecision == KvCachePrecision.Q4_0
-        ? ((_headDim + 31L) / 32L) * 18L
-        : (long)_headDim * KvPrecision switch
-        {
-            KvCachePrecision.Fp8 => 1L,
-            KvCachePrecision.Fp16 => 2L,
-            _ => 4L
-        };
+    private long GetKvHeadRowBytes() => KvPrecision switch
+    {
+        KvCachePrecision.TurboQuant3 => GetTurboQuant3SlotBytes(_headDim),
+        KvCachePrecision.Q4_0 => ((_headDim + 31L) / 32L) * 18L,
+        KvCachePrecision.Fp8 => _headDim,
+        KvCachePrecision.Fp16 => (long)_headDim * 2L,
+        _ => (long)_headDim * 4L
+    };
 
     public bool TrySaveGpuPrefixSlot(int slotId, int tokenCount)
     {
