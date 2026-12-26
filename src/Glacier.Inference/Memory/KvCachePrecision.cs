@@ -58,7 +58,20 @@ public enum KvCachePrecision
     /// Symmetric 8-bit block quantization (32-element blocks with FP16 scale, 34 bytes per 32 elements = 1.0625 bytes/element).
     /// Provides ~3.76x compression vs FP32 and ~1.88x vs FP16 while preserving near-lossless attention accuracy.
     /// </summary>
-    Q8_0 = 5
+    Q8_0 = 5,
+
+    /// <summary>
+    /// True 3-bit TurboQuant KV cache (arXiv:2504.19874 + QJL arXiv:2406.03482):
+    /// K uses orthonormal Rademacher+FWHT 2-bit Beta Lloyd-Max MSE + 1-bit QJL unbiased residual inner-product correction;
+    /// V uses 3-bit Beta Lloyd-Max bit-plane packing in the rotated domain with a single inverse FWHT after softmax.
+    /// Achieves 4.57x-5.22x VRAM compression vs FP16 (52 B @ d=128, 100 B @ d=256, 196 B @ d=512).
+    /// </summary>
+    TurboQuant3 = 6,
+
+    /// <summary>
+    /// Alias for <see cref="TurboQuant3"/> (3-bit Beta Lloyd-Max + 1-bit QJL TurboQuant KV-cache storage).
+    /// </summary>
+    Tq3 = TurboQuant3
 }
 
 /// <summary>
@@ -107,6 +120,12 @@ public static class KvCachePrecisionExtensions
             case "int4":
                 precision = KvCachePrecision.Q4_0;
                 return true;
+            case "tq3":
+            case "turboquant":
+            case "turboquant3":
+            case "turboquant_3bit":
+                precision = KvCachePrecision.TurboQuant3;
+                return true;
             default:
                 precision = KvCachePrecision.Auto;
                 return false;
@@ -124,6 +143,7 @@ public static class KvCachePrecisionExtensions
         KvCachePrecision.Fp8 => "Fp8",
         KvCachePrecision.Q4_0 => "Q4_0",
         KvCachePrecision.Q8_0 => "Q8_0",
+        KvCachePrecision.TurboQuant3 => "TurboQuant3",
         _ => precision.ToString()
     };
 }

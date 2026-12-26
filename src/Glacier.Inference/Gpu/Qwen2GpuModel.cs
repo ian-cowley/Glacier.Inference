@@ -214,8 +214,34 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     private IntPtr _fnPagedAttnGqaBatchQ8_0Ext;
     private IntPtr _fnPagedAttnGqaBatchQ8_0Flash;
     private IntPtr _fnPagedAttnGqaBatchQ8_0Mma;
+    private IntPtr _fnKvCacheStoreTq3;
+    private IntPtr _fnKvCacheStoreTq3Dpos;
+    private IntPtr _fnKvCacheStoreBatchTq3;
+    private IntPtr _fnAttentionGqaTq3;
+    private IntPtr _fnAttentionGqaTq3Dpos;
+    private IntPtr _fnAttentionGqaBatchTq3;
+    private IntPtr _fnPagedKvStoreTq3;
+    private IntPtr _fnPagedKvStoreBatchTq3;
+    private IntPtr _fnPagedAttnTq3StreamK;
+    private IntPtr _fnPagedAttnBatchTq3;
+    private IntPtr _fnPagedAttnLeanStreamKF16;
+    private IntPtr _fnPagedAttnLeanStreamKQ8_0;
+    private IntPtr _fnPagedAttnLeanMerge;
     private IntPtr _fnArgmax;
     private IntPtr _fnRepetitionPenalty;
+
+    private const int LeanMaxSplits = 16;
+    private readonly bool _useLeanAttnStreamK;
+    private readonly int _leanAttnMinSeq;
+    private IntPtr _dLeanPartialM;
+    private IntPtr _dLeanPartialL;
+    private IntPtr _dLeanPartialO;
+    private IntPtr _dLeanTaskCounts;
+    private long _leanAttnStreamKDispatches;
+
+    public bool LeanAttnStreamKEnabled => _useLeanAttnStreamK;
+    public int LeanAttnMinSeq => _leanAttnMinSeq;
+    public long LeanAttnStreamKDispatches => System.Threading.Interlocked.Read(ref _leanAttnStreamKDispatches);
 
     public KvCachePrecision KvPrecision { get; }
     private readonly bool _allocateContiguousKvCache;
@@ -327,6 +353,15 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
         }
     }
 
+    public static bool IsTurboQuant3HeadDimSupported(int headDim) => headDim is 64 or 128 or 256 or 512;
+
+    public static long GetTurboQuant3SlotBytes(int headDim)
+    {
+        if (!IsTurboQuant3HeadDimSupported(headDim))
+            throw new NotSupportedException($"TurboQuant3 requires head_dim in {{64, 128, 256, 512}} (got {headDim}).");
+        return (1L + 3L * (headDim >> 5)) * sizeof(uint);
+    }
+
     public static long GetPagedKvSlotBytes(int dim, KvCachePrecision precision)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(dim);
@@ -335,6 +370,7 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             KvCachePrecision.Auto or KvCachePrecision.Fp16 => (long)dim * sizeof(ushort),
             KvCachePrecision.Q8_0 => (long)((dim + 31) / 32) * sizeof(BlockQ8_0),
             KvCachePrecision.Q4_0 => (long)((dim + 31) / 32) * sizeof(BlockQ4_0),
+            KvCachePrecision.TurboQuant3 => GetTurboQuant3SlotBytes(dim),
             KvCachePrecision.Fp32 => (long)dim * sizeof(float),
             KvCachePrecision.Fp8 => dim,
             _ => throw new NotSupportedException($"Unsupported paged KV cache precision: {precision}.")
@@ -499,6 +535,10 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             && _useFlashAttnPrefill
             && !string.Equals(Environment.GetEnvironmentVariable("GLACIER_NO_CUDA_FLASH_ATTN_MMA"), "1", StringComparison.Ordinal);
         _useGemv2r = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_CUDA_GEMV_1R"), "1", StringComparison.Ordinal);
+        _useLeanAttnStreamK = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_CUDA_LEAN_ATTN"), "0", StringComparison.Ordinal);
+        _leanAttnMinSeq = int.TryParse(Environment.GetEnvironmentVariable("GLACIER_CUDA_LEAN_ATTN_MIN_SEQ"), out int parsedLeanMin) && parsedLeanMin > 0
+            ? parsedLeanMin
+            : 512;
         _maxSeqLen = maxSeqLen;
 
         if (kvPrecision == KvCachePrecision.Auto)
@@ -526,6 +566,11 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             {
                 long blocksPerHead = (_headDim + 31) / 32;
                 kvBytes = (nuint)((long)_nHeadsKv * _maxSeqLen * blocksPerHead * 18L);
+            }
+            else if (KvPrecision == KvCachePrecision.TurboQuant3)
+            {
+                long slotBytes = GetTurboQuant3SlotBytes(_headDim);
+                kvBytes = checked((nuint)((long)_nHeadsKv * _maxSeqLen * slotBytes));
             }
             else
             {
@@ -730,6 +775,19 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaBatchQ8_0Ext, _module, "paged_attention_gqa_batch_q8_0_ext_kernel"), "ModuleGetFunction(paged_attention_gqa_batch_q8_0_ext_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaBatchQ8_0Flash, _module, "paged_attention_gqa_batch_q8_0_flash_kernel"), "ModuleGetFunction(paged_attention_gqa_batch_q8_0_flash_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaBatchQ8_0Mma, _module, "paged_attention_gqa_batch_q8_0_mma_kernel"), "ModuleGetFunction(paged_attention_gqa_batch_q8_0_mma_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnKvCacheStoreTq3, _module, "kv_cache_store_tq3_kernel"), "ModuleGetFunction(kv_cache_store_tq3_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnKvCacheStoreTq3Dpos, _module, "kv_cache_store_tq3_dpos"), "ModuleGetFunction(kv_cache_store_tq3_dpos)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnKvCacheStoreBatchTq3, _module, "kv_cache_store_batch_tq3_kernel"), "ModuleGetFunction(kv_cache_store_batch_tq3_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnAttentionGqaTq3, _module, "attention_gqa_tq3_kernel"), "ModuleGetFunction(attention_gqa_tq3_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnAttentionGqaTq3Dpos, _module, "attention_gqa_tq3_dpos"), "ModuleGetFunction(attention_gqa_tq3_dpos)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnAttentionGqaBatchTq3, _module, "attention_gqa_batch_tq3_kernel"), "ModuleGetFunction(attention_gqa_batch_tq3_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedKvStoreTq3, _module, "paged_kv_cache_store_tq3_kernel"), "ModuleGetFunction(paged_kv_cache_store_tq3_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedKvStoreBatchTq3, _module, "paged_kv_cache_store_batch_tq3_kernel"), "ModuleGetFunction(paged_kv_cache_store_batch_tq3_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnTq3StreamK, _module, "paged_attention_tq3_streamk_kernel"), "ModuleGetFunction(paged_attention_tq3_streamk_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnBatchTq3, _module, "paged_attention_gqa_batch_tq3_kernel"), "ModuleGetFunction(paged_attention_gqa_batch_tq3_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnLeanStreamKF16, _module, "paged_attention_lean_streamk_f16_kernel"), "ModuleGetFunction(paged_attention_lean_streamk_f16_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnLeanStreamKQ8_0, _module, "paged_attention_lean_streamk_q8_0_kernel"), "ModuleGetFunction(paged_attention_lean_streamk_q8_0_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnLeanMerge, _module, "paged_attention_lean_merge_kernel"), "ModuleGetFunction(paged_attention_lean_merge_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnArgmax, _module, "argmax_kernel"), "ModuleGetFunction(argmax_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnRepetitionPenalty, _module, "apply_repetition_penalty_kernel"), "ModuleGetFunction(apply_repetition_penalty_kernel)");
 
@@ -1174,6 +1232,10 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
                 _gpu.FreeDevice(_dBatchQ8KBsum); _dBatchQ8KBsum = IntPtr.Zero;
                 _gpu.FreeDevice(_dTmpWF16); _dTmpWF16 = IntPtr.Zero; _tmpWF16Bytes = 0;
                 _gpu.FreeDevice(_dTmpXF16); _dTmpXF16 = IntPtr.Zero; _tmpXF16Bytes = 0;
+                if (_dLeanPartialM != IntPtr.Zero) { _gpu.FreeDevice(_dLeanPartialM); _dLeanPartialM = IntPtr.Zero; }
+                if (_dLeanPartialL != IntPtr.Zero) { _gpu.FreeDevice(_dLeanPartialL); _dLeanPartialL = IntPtr.Zero; }
+                if (_dLeanPartialO != IntPtr.Zero) { _gpu.FreeDevice(_dLeanPartialO); _dLeanPartialO = IntPtr.Zero; }
+                if (_dLeanTaskCounts != IntPtr.Zero) { _gpu.FreeDevice(_dLeanTaskCounts); _dLeanTaskCounts = IntPtr.Zero; }
 
                 if (_dEmbdCache != IntPtr.Zero)
                 {

@@ -136,7 +136,12 @@ public sealed unsafe partial class Qwen2GpuModel
     {
         uint blockSize = 256;
         uint gridSize;
-        if (KvPrecision == KvCachePrecision.Q4_0)
+        if (KvPrecision == KvCachePrecision.TurboQuant3)
+        {
+            blockSize = 128;
+            gridSize = (uint)_nHeadsKv;
+        }
+        else if (KvPrecision == KvCachePrecision.Q4_0)
         {
             int blocksPerHead = (_headDim + 31) / 32;
             int totalBlocks = _nHeadsKv * blocksPerHead;
@@ -171,6 +176,7 @@ public sealed unsafe partial class Qwen2GpuModel
             KvCachePrecision.Fp16 => _fnKvCacheStoreF16,
             KvCachePrecision.Fp8 => _fnKvCacheStoreFp8,
             KvCachePrecision.Q4_0 => _fnKvCacheStoreQ4_0,
+            KvCachePrecision.TurboQuant3 => _fnKvCacheStoreTq3,
             KvCachePrecision.Q8_0 => throw new NotSupportedException("Contiguous GPU KV cache does not support Q8_0."),
             _ => _fnKvCacheStore
         };
@@ -188,7 +194,12 @@ public sealed unsafe partial class Qwen2GpuModel
     {
         uint blockSize = 256;
         uint gridSize;
-        if (KvPrecision == KvCachePrecision.Q4_0)
+        if (KvPrecision == KvCachePrecision.TurboQuant3)
+        {
+            blockSize = 128;
+            gridSize = (uint)_nHeadsKv;
+        }
+        else if (KvPrecision == KvCachePrecision.Q4_0)
         {
             int blocksPerHead = (_headDim + 31) / 32;
             int totalBlocks = _nHeadsKv * blocksPerHead;
@@ -223,6 +234,7 @@ public sealed unsafe partial class Qwen2GpuModel
             KvCachePrecision.Fp16 => _fnKvCacheStoreF16Dpos,
             KvCachePrecision.Fp8 => _fnKvCacheStoreFp8Dpos,
             KvCachePrecision.Q4_0 => _fnKvCacheStoreQ4_0Dpos,
+            KvCachePrecision.TurboQuant3 => _fnKvCacheStoreTq3Dpos,
             KvCachePrecision.Q8_0 => throw new NotSupportedException("Contiguous GPU KV cache does not support Q8_0."),
             _ => _fnKvCacheStoreDpos
         };
@@ -263,6 +275,34 @@ public sealed unsafe partial class Qwen2GpuModel
         int headDim = _headDim;
         int maxSeq = _maxSeqLen;
         float attnScale = _attnScale;
+
+        if (KvPrecision == KvCachePrecision.TurboQuant3)
+        {
+            IntPtr dSinks = lw.AttnSinksWeight;
+            int slidingWindow = lw.SlidingWindow;
+            void** pTqArgs = stackalloc void*[12];
+            pTqArgs[0] = &dQ;
+            pTqArgs[1] = &dKCache;
+            pTqArgs[2] = &dVCache;
+            pTqArgs[3] = &dOut;
+            pTqArgs[4] = &dSinks;
+            pTqArgs[5] = &nHeadsQ;
+            pTqArgs[6] = &nHeadsKv;
+            pTqArgs[7] = &headDim;
+            pTqArgs[8] = &maxSeq;
+            pTqArgs[9] = &pos;
+            pTqArgs[10] = &slidingWindow;
+            pTqArgs[11] = &attnScale;
+
+            CuDriver.Check(CuDriver.LaunchKernel(
+                _fnAttentionGqaTq3,
+                gridSize, 1, 1,
+                128u, 1, 1,
+                0, hStream,
+                (IntPtr)pTqArgs,
+                IntPtr.Zero), "LaunchKernel(attention_gqa_tq3)");
+            return;
+        }
 
         if ((lw.AttnSinksWeight != IntPtr.Zero || lw.SlidingWindow > 0) && KvPrecision is KvCachePrecision.Fp32 or KvCachePrecision.Fp16)
         {
@@ -344,6 +384,34 @@ public sealed unsafe partial class Qwen2GpuModel
         int maxSeq = _maxSeqLen;
         float attnScale = _attnScale;
 
+        if (KvPrecision == KvCachePrecision.TurboQuant3)
+        {
+            IntPtr dSinks = lw.AttnSinksWeight;
+            int slidingWindow = lw.SlidingWindow;
+            void** pTqArgs = stackalloc void*[12];
+            pTqArgs[0] = &dQ;
+            pTqArgs[1] = &dKCache;
+            pTqArgs[2] = &dVCache;
+            pTqArgs[3] = &dOut;
+            pTqArgs[4] = &dSinks;
+            pTqArgs[5] = &nHeadsQ;
+            pTqArgs[6] = &nHeadsKv;
+            pTqArgs[7] = &headDim;
+            pTqArgs[8] = &maxSeq;
+            pTqArgs[9] = &dPos;
+            pTqArgs[10] = &slidingWindow;
+            pTqArgs[11] = &attnScale;
+
+            CuDriver.Check(CuDriver.LaunchKernel(
+                _fnAttentionGqaTq3Dpos,
+                gridSize, 1, 1,
+                128u, 1, 1,
+                0, hStream,
+                (IntPtr)pTqArgs,
+                IntPtr.Zero), "LaunchKernel(attention_gqa_tq3_dpos)");
+            return;
+        }
+
         if ((lw.AttnSinksWeight != IntPtr.Zero || lw.SlidingWindow > 0) && KvPrecision is KvCachePrecision.Fp32 or KvCachePrecision.Fp16)
         {
             IntPtr dSinks = lw.AttnSinksWeight;
@@ -418,6 +486,35 @@ public sealed unsafe partial class Qwen2GpuModel
         int headDim = _headDim;
         int maxSeq = _maxSeqLen;
         float attnScale = _attnScale;
+
+        if (KvPrecision == KvCachePrecision.TurboQuant3)
+        {
+            IntPtr dSinks = lw.AttnSinksWeight;
+            int slidingWindow = lw.SlidingWindow;
+            void** pTqArgs = stackalloc void*[13];
+            pTqArgs[0] = &dQ;
+            pTqArgs[1] = &dKCache;
+            pTqArgs[2] = &dVCache;
+            pTqArgs[3] = &dOut;
+            pTqArgs[4] = &dSinks;
+            pTqArgs[5] = &nHeadsQ;
+            pTqArgs[6] = &nHeadsKv;
+            pTqArgs[7] = &headDim;
+            pTqArgs[8] = &maxSeq;
+            pTqArgs[9] = &chunkStartPos;
+            pTqArgs[10] = &batchSize;
+            pTqArgs[11] = &slidingWindow;
+            pTqArgs[12] = &attnScale;
+
+            CuDriver.Check(CuDriver.LaunchKernel(
+                _fnAttentionGqaBatchTq3,
+                (uint)_nHeads, (uint)batchSize, 1,
+                128u, 1, 1,
+                0, IntPtr.Zero,
+                (IntPtr)pTqArgs,
+                IntPtr.Zero), "LaunchKernel(attention_gqa_batch_tq3)");
+            return;
+        }
 
         if ((lw.AttnSinksWeight != IntPtr.Zero || lw.SlidingWindow > 0) && KvPrecision is KvCachePrecision.Fp32 or KvCachePrecision.Fp16)
         {
@@ -1778,7 +1875,14 @@ public sealed unsafe partial class Qwen2GpuModel
     {
         uint blockSize = 256;
         uint gridSize;
-        if (KvPrecision == KvCachePrecision.Q4_0)
+        uint gridY = 1;
+        if (KvPrecision == KvCachePrecision.TurboQuant3)
+        {
+            blockSize = 128;
+            gridSize = (uint)_nHeadsKv;
+            gridY = (uint)batchSize;
+        }
+        else if (KvPrecision == KvCachePrecision.Q4_0)
         {
             int blocksPerHead = (_headDim + 31) / 32;
             int totalBlocks = batchSize * _nHeadsKv * blocksPerHead;
@@ -1814,13 +1918,14 @@ public sealed unsafe partial class Qwen2GpuModel
             KvCachePrecision.Fp16 => _fnKvCacheStoreBatchF16,
             KvCachePrecision.Fp8 => _fnKvCacheStoreBatchFp8,
             KvCachePrecision.Q4_0 => _fnKvCacheStoreBatchQ4_0,
+            KvCachePrecision.TurboQuant3 => _fnKvCacheStoreBatchTq3,
             KvCachePrecision.Q8_0 => throw new NotSupportedException("Contiguous GPU KV cache does not support Q8_0."),
             _ => _fnKvCacheStoreBatch
         };
 
         CuDriver.Check(CuDriver.LaunchKernel(
             fnKvBatch,
-            gridSize, 1, 1,
+            gridSize, gridY, 1,
             blockSize, 1, 1,
             0, IntPtr.Zero,
             (IntPtr)pArgs,
@@ -2024,8 +2129,8 @@ public sealed unsafe partial class Qwen2GpuModel
     private static KvCachePrecision ResolvePagedKvPrecision(KvCachePrecision requested) => requested switch
     {
         KvCachePrecision.Auto => KvCachePrecision.Fp16,
-        KvCachePrecision.Fp16 or KvCachePrecision.Q8_0 or KvCachePrecision.Q4_0 => requested,
-        _ => throw new NotSupportedException($"Unsupported CUDA paged KV cache precision: {requested}. Supported: Fp16, Q8_0, Q4_0.")
+        KvCachePrecision.Fp16 or KvCachePrecision.Q8_0 or KvCachePrecision.Q4_0 or KvCachePrecision.TurboQuant3 => requested,
+        _ => throw new NotSupportedException($"Unsupported CUDA paged KV cache precision: {requested}. Supported: Fp16, Q8_0, Q4_0, TurboQuant3.")
     };
 
     private void LaunchPagedKvStore(IntPtr dKPool, IntPtr dVPool, IntPtr dBlockTable, int pos, int modelLayer, int numLayers, int kvBlockSize, KvCachePrecision kvPrecision)
@@ -2040,6 +2145,9 @@ public sealed unsafe partial class Qwen2GpuModel
                 break;
             case KvCachePrecision.Q4_0:
                 LaunchPagedKvStoreQ4_0(dKPool, dVPool, dBlockTable, pos, modelLayer, numLayers, kvBlockSize);
+                break;
+            case KvCachePrecision.TurboQuant3:
+                LaunchPagedKvStoreTq3(dKPool, dVPool, dBlockTable, pos, modelLayer, numLayers, kvBlockSize);
                 break;
         }
     }
@@ -2057,12 +2165,25 @@ public sealed unsafe partial class Qwen2GpuModel
             case KvCachePrecision.Q4_0:
                 LaunchPagedKvStoreBatchQ4_0(dKPool, dVPool, dBlockTable, startPos, batchSize, modelLayer, numLayers, kvBlockSize);
                 break;
+            case KvCachePrecision.TurboQuant3:
+                LaunchPagedKvStoreBatchTq3(dKPool, dVPool, dBlockTable, startPos, batchSize, modelLayer, numLayers, kvBlockSize);
+                break;
         }
     }
 
     private void LaunchPagedAttention(IntPtr dKPool, IntPtr dVPool, IntPtr dBlockTable, int pos, int modelLayer, int numLayers, int kvBlockSize, KvCachePrecision kvPrecision, IntPtr dAttnSinks = default, int slidingWindow = 0)
     {
         KvCachePrecision resolved = ResolvePagedKvPrecision(kvPrecision);
+        int effectiveSpan = (slidingWindow > 0 && pos >= slidingWindow) ? slidingWindow : (pos + 1);
+
+        // Milestone I2: True 3-bit TurboQuant + LeanAttention Stream-K Split-Sequence Decode
+        if (resolved == KvCachePrecision.TurboQuant3
+            || (_useLeanAttnStreamK && resolved is KvCachePrecision.Fp16 or KvCachePrecision.Q8_0 && _headDim <= 512 && effectiveSpan >= _leanAttnMinSeq))
+        {
+            LaunchPagedAttentionLeanStreamK(resolved, dKPool, dVPool, dBlockTable, pos, modelLayer, numLayers, kvBlockSize, dAttnSinks, slidingWindow);
+            return;
+        }
+
         // Use the extended Split-KV / Sink / SWA kernels for Fp16/Q8_0 (faster at long context!) or whenever sinks/SWA are active
         if (dAttnSinks != IntPtr.Zero || slidingWindow > 0 || resolved is KvCachePrecision.Fp16 or KvCachePrecision.Q8_0)
         {
@@ -2132,6 +2253,12 @@ public sealed unsafe partial class Qwen2GpuModel
     private void LaunchPagedAttentionBatch(IntPtr dKPool, IntPtr dVPool, IntPtr dBlockTable, int startPos, int batchSize, int modelLayer, int numLayers, int kvBlockSize, KvCachePrecision kvPrecision, IntPtr dAttnSinks = default, int slidingWindow = 0)
     {
         KvCachePrecision resolved = ResolvePagedKvPrecision(kvPrecision);
+
+        if (resolved == KvCachePrecision.TurboQuant3)
+        {
+            LaunchPagedAttentionBatchTq3(dKPool, dVPool, dBlockTable, startPos, batchSize, modelLayer, numLayers, kvBlockSize, dAttnSinks, slidingWindow);
+            return;
+        }
 
         // SM80+ Tensor Core FlashAttention-2 Paged Prefill (64 Q tokens x 32 KV tokens via mma.sync.m16n8k16 -> 30-50x faster at 8K-36K!)
         if (_useFlashAttnMma && _headDim == 128 && kvBlockSize > 0
@@ -2464,4 +2591,234 @@ public sealed unsafe partial class Qwen2GpuModel
 
     private void LaunchPagedAttentionBatchQ8_0(IntPtr dKPool, IntPtr dVPool, IntPtr dBlockTable, int startPos, int batchSize, int modelLayer, int numLayers, int kvBlockSize)
         => LaunchPagedAttentionBatchQuantized(_fnPagedAttnGqaBatchQ8_0, "paged_attention_gqa_batch_q8_0_kernel", dKPool, dVPool, dBlockTable, startPos, batchSize, modelLayer, numLayers, kvBlockSize);
+
+    private void EnsureLeanAttnScratch()
+    {
+        if (_dLeanPartialM != IntPtr.Zero) return;
+        int slots = checked(_nHeads * LeanMaxSplits);
+        _dLeanPartialM = _gpu.AllocateDevice((nuint)((long)slots * sizeof(float)));
+        _dLeanPartialL = _gpu.AllocateDevice((nuint)((long)slots * sizeof(float)));
+        _dLeanPartialO = _gpu.AllocateDevice((nuint)((long)slots * _headDim * sizeof(float)));
+        _dLeanTaskCounts = _gpu.AllocateDevice((nuint)((long)_nHeads * sizeof(uint)));
+    }
+
+    private void LaunchPagedKvStoreTq3(IntPtr dKPool, IntPtr dVPool, IntPtr dBlockTable, int pos, int modelLayer, int numLayers, int kvBlockSize)
+    {
+        if (!IsTurboQuant3HeadDimSupported(_headDim))
+            throw new NotSupportedException($"TurboQuant3 requires head_dim in {{64, 128, 256, 512}} (got {_headDim}).");
+
+        IntPtr dK = _dK;
+        IntPtr dV = _dV;
+        int nHeadsKv = _nHeadsKv;
+        int headDim = _headDim;
+
+        void** pArgs = stackalloc void*[11];
+        pArgs[0] = &dK;
+        pArgs[1] = &dV;
+        pArgs[2] = &dKPool;
+        pArgs[3] = &dVPool;
+        pArgs[4] = &dBlockTable;
+        pArgs[5] = &pos;
+        pArgs[6] = &modelLayer;
+        pArgs[7] = &numLayers;
+        pArgs[8] = &nHeadsKv;
+        pArgs[9] = &headDim;
+        pArgs[10] = &kvBlockSize;
+
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnPagedKvStoreTq3,
+            (uint)_nHeadsKv, 1, 1,
+            128u, 1, 1,
+            0, IntPtr.Zero,
+            (IntPtr)pArgs,
+            IntPtr.Zero), "LaunchKernel(paged_kv_cache_store_tq3_kernel)");
+    }
+
+    private void LaunchPagedKvStoreBatchTq3(IntPtr dKPool, IntPtr dVPool, IntPtr dBlockTable, int startPos, int batchSize, int modelLayer, int numLayers, int kvBlockSize)
+    {
+        if (!IsTurboQuant3HeadDimSupported(_headDim))
+            throw new NotSupportedException($"TurboQuant3 requires head_dim in {{64, 128, 256, 512}} (got {_headDim}).");
+
+        IntPtr dK = _dKBatch;
+        IntPtr dV = _dVBatch;
+        int nHeadsKv = _nHeadsKv;
+        int headDim = _headDim;
+
+        void** pArgs = stackalloc void*[12];
+        pArgs[0] = &dK;
+        pArgs[1] = &dV;
+        pArgs[2] = &dKPool;
+        pArgs[3] = &dVPool;
+        pArgs[4] = &dBlockTable;
+        pArgs[5] = &startPos;
+        pArgs[6] = &batchSize;
+        pArgs[7] = &modelLayer;
+        pArgs[8] = &numLayers;
+        pArgs[9] = &nHeadsKv;
+        pArgs[10] = &headDim;
+        pArgs[11] = &kvBlockSize;
+
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnPagedKvStoreBatchTq3,
+            (uint)_nHeadsKv, (uint)batchSize, 1,
+            128u, 1, 1,
+            0, IntPtr.Zero,
+            (IntPtr)pArgs,
+            IntPtr.Zero), "LaunchKernel(paged_kv_cache_store_batch_tq3_kernel)");
+    }
+
+    private void LaunchPagedAttentionBatchTq3(IntPtr dKPool, IntPtr dVPool, IntPtr dBlockTable, int startPos, int batchSize, int modelLayer, int numLayers, int kvBlockSize, IntPtr dAttnSinks, int slidingWindow)
+    {
+        if (!IsTurboQuant3HeadDimSupported(_headDim))
+            throw new NotSupportedException($"TurboQuant3 requires head_dim in {{64, 128, 256, 512}} (got {_headDim}).");
+
+        IntPtr dQ = _dQBatch;
+        IntPtr dOut = _dAttnOutBatch;
+        int nHeadsQ = _nHeads;
+        int nHeadsKv = _nHeadsKv;
+        int headDim = _headDim;
+        float attnScale = _attnScale;
+
+        void** pArgs = stackalloc void*[16];
+        pArgs[0] = &dQ;
+        pArgs[1] = &dKPool;
+        pArgs[2] = &dVPool;
+        pArgs[3] = &dOut;
+        pArgs[4] = &dBlockTable;
+        pArgs[5] = &dAttnSinks;
+        pArgs[6] = &startPos;
+        pArgs[7] = &batchSize;
+        pArgs[8] = &slidingWindow;
+        pArgs[9] = &modelLayer;
+        pArgs[10] = &numLayers;
+        pArgs[11] = &nHeadsQ;
+        pArgs[12] = &nHeadsKv;
+        pArgs[13] = &headDim;
+        pArgs[14] = &kvBlockSize;
+        pArgs[15] = &attnScale;
+
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnPagedAttnBatchTq3,
+            (uint)_nHeads, (uint)batchSize, 1,
+            128u, 1, 1,
+            0, IntPtr.Zero,
+            (IntPtr)pArgs,
+            IntPtr.Zero), "LaunchKernel(paged_attention_gqa_batch_tq3_kernel)");
+    }
+
+    private void LaunchPagedAttentionLeanStreamK(
+        KvCachePrecision resolved,
+        IntPtr dKPool,
+        IntPtr dVPool,
+        IntPtr dBlockTable,
+        int pos,
+        int modelLayer,
+        int numLayers,
+        int kvBlockSize,
+        IntPtr dAttnSinks,
+        int slidingWindow)
+    {
+        if (resolved == KvCachePrecision.TurboQuant3 && !IsTurboQuant3HeadDimSupported(_headDim))
+            throw new NotSupportedException($"TurboQuant3 requires head_dim in {{64, 128, 256, 512}} (got {_headDim}).");
+
+        EnsureLeanAttnScratch();
+
+        int effectiveSpan = Math.Max(1, (slidingWindow > 0 && pos >= slidingWindow) ? slidingWindow : (pos + 1));
+        int kvTile = effectiveSpan >= 2048 ? 256 : (effectiveSpan >= 512 ? 128 : 64);
+        int tilesPerHead = (effectiveSpan + kvTile - 1) / kvTile;
+        int numCtas;
+        bool maySplit = false;
+        if (tilesPerHead <= 1 || (!_useLeanAttnStreamK && resolved == KvCachePrecision.TurboQuant3))
+        {
+            numCtas = _nHeads;
+        }
+        else
+        {
+            int splitsPerHead = Math.Min(LeanMaxSplits, Math.Min(tilesPerHead, Math.Max(2, (128 + _nHeads - 1) / _nHeads)));
+            numCtas = (int)Math.Min(256L, Math.Min((long)_nHeads * tilesPerHead, (long)_nHeads * splitsPerHead));
+            maySplit = numCtas > _nHeads;
+        }
+
+        if (maySplit)
+        {
+            CuDriver.Check(CuDriver.MemsetD8(_dLeanTaskCounts, 0, (nuint)((long)_nHeads * sizeof(uint))), "MemsetD8(dLeanTaskCounts)");
+        }
+
+        IntPtr dQ = _dQ;
+        IntPtr dOut = _dAttnOut;
+        IntPtr dPartM = _dLeanPartialM;
+        IntPtr dPartL = _dLeanPartialL;
+        IntPtr dPartO = _dLeanPartialO;
+        IntPtr dCounts = _dLeanTaskCounts;
+        int nHeadsQ = _nHeads;
+        int nHeadsKv = _nHeadsKv;
+        int headDim = _headDim;
+        int maxSplits = LeanMaxSplits;
+        float attnScale = _attnScale;
+
+        void** pArgs = stackalloc void*[22];
+        pArgs[0] = &dQ;
+        pArgs[1] = &dKPool;
+        pArgs[2] = &dVPool;
+        pArgs[3] = &dOut;
+        pArgs[4] = &dBlockTable;
+        pArgs[5] = &dAttnSinks;
+        pArgs[6] = &dPartM;
+        pArgs[7] = &dPartL;
+        pArgs[8] = &dPartO;
+        pArgs[9] = &dCounts;
+        pArgs[10] = &pos;
+        pArgs[11] = &slidingWindow;
+        pArgs[12] = &modelLayer;
+        pArgs[13] = &numLayers;
+        pArgs[14] = &nHeadsQ;
+        pArgs[15] = &nHeadsKv;
+        pArgs[16] = &headDim;
+        pArgs[17] = &kvBlockSize;
+        pArgs[18] = &numCtas;
+        pArgs[19] = &kvTile;
+        pArgs[20] = &maxSplits;
+        pArgs[21] = &attnScale;
+
+        IntPtr fnStreamK = resolved switch
+        {
+            KvCachePrecision.TurboQuant3 => _fnPagedAttnTq3StreamK,
+            KvCachePrecision.Q8_0 => _fnPagedAttnLeanStreamKQ8_0,
+            _ => _fnPagedAttnLeanStreamKF16
+        };
+
+        CuDriver.Check(CuDriver.LaunchKernel(
+            fnStreamK,
+            (uint)numCtas, 1, 1,
+            128u, 1, 1,
+            0, IntPtr.Zero,
+            (IntPtr)pArgs,
+            IntPtr.Zero), "LaunchKernel(paged_attention_lean_streamk)");
+
+        if (maySplit)
+        {
+            int applyTq3Inv = resolved == KvCachePrecision.TurboQuant3 ? 1 : 0;
+            void** pMergeArgs = stackalloc void*[10];
+            pMergeArgs[0] = &dOut;
+            pMergeArgs[1] = &dPartM;
+            pMergeArgs[2] = &dPartL;
+            pMergeArgs[3] = &dPartO;
+            pMergeArgs[4] = &dCounts;
+            pMergeArgs[5] = &dAttnSinks;
+            pMergeArgs[6] = &nHeadsQ;
+            pMergeArgs[7] = &headDim;
+            pMergeArgs[8] = &maxSplits;
+            pMergeArgs[9] = &applyTq3Inv;
+
+            CuDriver.Check(CuDriver.LaunchKernel(
+                _fnPagedAttnLeanMerge,
+                (uint)_nHeads, 1, 1,
+                128u, 1, 1,
+                0, IntPtr.Zero,
+                (IntPtr)pMergeArgs,
+                IntPtr.Zero), "LaunchKernel(paged_attention_lean_merge_kernel)");
+        }
+
+        System.Threading.Interlocked.Increment(ref _leanAttnStreamKDispatches);
+    }
 }

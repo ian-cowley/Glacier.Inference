@@ -138,7 +138,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
     for (uint t = window_start; t <= pos; t++)
     {
-        uint kv_offset0 = (h_kv * max_seq_len + t) * head_dim + tid;
+        uint kv_slot = (t < max_seq_len) ? t : (t % max_seq_len);
+        uint kv_offset0 = (h_kv * max_seq_len + kv_slot) * head_dim + tid;
         uint kv_offset1 = kv_offset0 + 256;
 
         float k0 = (tid < head_dim) ? k_cache[kv_offset0] : 0.0f;
@@ -240,7 +241,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
     for (uint t = window_start; t <= pos; t++)
     {
-        uint kv_base = (h_kv * max_seq_len + t) * half_dim;
+        uint kv_slot = (t < max_seq_len) ? t : (t % max_seq_len);
+        uint kv_base = (h_kv * max_seq_len + kv_slot) * half_dim;
 
         float k0 = 0.0f;
         float v0 = 0.0f;
@@ -352,7 +354,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
     for (uint t = window_start; t <= pos; t++)
     {
-        uint row_base = (h_kv * max_seq_len + t) * row_uints;
+        uint kv_slot = (t < max_seq_len) ? t : (t % max_seq_len);
+        uint row_base = (h_kv * max_seq_len + kv_slot) * row_uints;
 
         float k0 = 0.0f;
         float v0 = 0.0f;

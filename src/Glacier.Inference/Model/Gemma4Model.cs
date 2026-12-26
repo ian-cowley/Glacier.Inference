@@ -48,7 +48,12 @@ public sealed unsafe class Gemma4KvCache : IDisposable
     {
         _layers = layers;
         _maxSeqLen = maxSeqLen;
-        _precision = precision == KvCachePrecision.Auto ? KvCachePrecision.Fp32 : precision;
+        _precision = precision switch
+        {
+            KvCachePrecision.Auto => KvCachePrecision.Fp32,
+            KvCachePrecision.TurboQuant3 => KvCachePrecision.Q4_0,
+            _ => precision
+        };
 
         _layerHeadsKv = new int[layers];
         _layerHeadDims = new int[layers];
