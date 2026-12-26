@@ -199,6 +199,310 @@ public static unsafe partial class QuantKernels
         }
     }
 
+    private struct MoeCpuGateUpCtx
+    {
+        public GgufType GateType;
+        public GgufType UpType;
+        public byte* GateWeights;
+        public byte* UpWeights;
+        public float* GateBias;
+        public float* UpBias;
+        public long GateSliceBytes;
+        public long UpSliceBytes;
+        public int GateRowBytes;
+        public int UpRowBytes;
+        public float* X;
+        public float* XSums;
+        public BlockQ8Act64* Qx;
+        public float* Acts;
+        public int* SelectedIndices;
+        public int Dim;
+        public int ExpFfnDim;
+        public bool IsGptOss;
+        public bool UseQ8;
+    }
+
+    private struct MoeCpuDownCtx
+    {
+        public GgufType DownType;
+        public byte* DownWeights;
+        public float* DownBias;
+        public long DownSliceBytes;
+        public int DownRowBytes;
+        public float* Acts;
+        public float* ActSums;
+        public BlockQ8Act64* QxActs;
+        public float* Out;
+        public int* SelectedIndices;
+        public float* ScaledWeights;
+        public int TopK;
+        public int ExpFfnDim;
+        public int Dim;
+        public int Nb64Act;
+        public int ActSumsStride;
+        public bool UseQ8;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float EvalMoeAct(float g, float u, bool isGptOss)
+    {
+        if (isGptOss)
+        {
+            const float alpha = 1.702f;
+            const float limit = 7.0f;
+            if (g > limit) g = limit;
+            if (u > limit) u = limit;
+            else if (u < -limit) u = -limit;
+            float glu = g / (1.0f + MathF.Exp(-alpha * g));
+            return glu * (u + 1.0f);
+        }
+        return (g / (1.0f + MathF.Exp(-g))) * u;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void MoeCpuGateUpWorker(int startIdx, int endIdx, nint ctxPtr)
+    {
+        var c = *(MoeCpuGateUpCtx*)ctxPtr;
+        int expFfn = c.ExpFfnDim;
+        int idx = startIdx;
+
+        while (idx < endIdx)
+        {
+            int k = idx / expFfn;
+            int r = idx - k * expFfn;
+            int expEnd = Math.Min(endIdx, (k + 1) * expFfn);
+            int e = c.SelectedIndices[k];
+
+            byte* gateBase = c.GateWeights + e * c.GateSliceBytes;
+            byte* upBase = c.UpWeights + e * c.UpSliceBytes;
+            float* gateBias = c.GateBias != null ? c.GateBias + (long)e * expFfn : null;
+            float* upBias = c.UpBias != null ? c.UpBias + (long)e * expFfn : null;
+            float* dstAct = c.Acts + (long)k * expFfn;
+
+            if (c.UseQ8)
+            {
+                while (idx <= expEnd - 4)
+                {
+                    byte* gRow = gateBase + (long)r * c.GateRowBytes;
+                    byte* uRow = upBase + (long)r * c.UpRowBytes;
+                    ComputeDot4RowsQ8(c.GateType, gRow, gRow + c.GateRowBytes, gRow + (long)2 * c.GateRowBytes, gRow + (long)3 * c.GateRowBytes, c.Qx, c.Dim, out float g0, out float g1, out float g2, out float g3);
+                    ComputeDot4RowsQ8(c.UpType, uRow, uRow + c.UpRowBytes, uRow + (long)2 * c.UpRowBytes, uRow + (long)3 * c.UpRowBytes, c.Qx, c.Dim, out float u0, out float u1, out float u2, out float u3);
+                    if (gateBias != null) { g0 += gateBias[r]; g1 += gateBias[r + 1]; g2 += gateBias[r + 2]; g3 += gateBias[r + 3]; }
+                    if (upBias != null) { u0 += upBias[r]; u1 += upBias[r + 1]; u2 += upBias[r + 2]; u3 += upBias[r + 3]; }
+                    dstAct[r] = EvalMoeAct(g0, u0, c.IsGptOss);
+                    dstAct[r + 1] = EvalMoeAct(g1, u1, c.IsGptOss);
+                    dstAct[r + 2] = EvalMoeAct(g2, u2, c.IsGptOss);
+                    dstAct[r + 3] = EvalMoeAct(g3, u3, c.IsGptOss);
+                    r += 4;
+                    idx += 4;
+                }
+                while (idx < expEnd)
+                {
+                    float g = ComputeDotQ8(c.GateType, gateBase + (long)r * c.GateRowBytes, c.Qx, c.Dim);
+                    float u = ComputeDotQ8(c.UpType, upBase + (long)r * c.UpRowBytes, c.Qx, c.Dim);
+                    if (gateBias != null) g += gateBias[r];
+                    if (upBias != null) u += upBias[r];
+                    dstAct[r] = EvalMoeAct(g, u, c.IsGptOss);
+                    r++;
+                    idx++;
+                }
+            }
+            else
+            {
+                while (idx < expEnd)
+                {
+                    float g = ComputeDot(c.GateType, gateBase + (long)r * c.GateRowBytes, c.X, c.XSums, c.Dim);
+                    float u = ComputeDot(c.UpType, upBase + (long)r * c.UpRowBytes, c.X, c.XSums, c.Dim);
+                    if (gateBias != null) g += gateBias[r];
+                    if (upBias != null) u += upBias[r];
+                    dstAct[r] = EvalMoeAct(g, u, c.IsGptOss);
+                    r++;
+                    idx++;
+                }
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void MoeCpuDownWorker(int startRow, int endRow, nint ctxPtr)
+    {
+        var c = *(MoeCpuDownCtx*)ctxPtr;
+        int r = startRow;
+
+        if (c.UseQ8)
+        {
+            for (; r <= endRow - 4; r += 4)
+            {
+                float s0 = 0f, s1 = 0f, s2 = 0f, s3 = 0f;
+                for (int k = 0; k < c.TopK; k++)
+                {
+                    int e = c.SelectedIndices[k];
+                    float w = c.ScaledWeights[k];
+                    byte* dRow = c.DownWeights + e * c.DownSliceBytes + (long)r * c.DownRowBytes;
+                    BlockQ8Act64* qx = c.QxActs + (long)k * c.Nb64Act;
+                    ComputeDot4RowsQ8(c.DownType, dRow, dRow + c.DownRowBytes, dRow + (long)2 * c.DownRowBytes, dRow + (long)3 * c.DownRowBytes, qx, c.ExpFfnDim, out float y0, out float y1, out float y2, out float y3);
+                    if (c.DownBias != null)
+                    {
+                        float* db = c.DownBias + (long)e * c.Dim + r;
+                        y0 += db[0]; y1 += db[1]; y2 += db[2]; y3 += db[3];
+                    }
+                    s0 += w * y0; s1 += w * y1; s2 += w * y2; s3 += w * y3;
+                }
+                c.Out[r] = s0;
+                c.Out[r + 1] = s1;
+                c.Out[r + 2] = s2;
+                c.Out[r + 3] = s3;
+            }
+            for (; r < endRow; r++)
+            {
+                float s = 0f;
+                for (int k = 0; k < c.TopK; k++)
+                {
+                    int e = c.SelectedIndices[k];
+                    byte* dRow = c.DownWeights + e * c.DownSliceBytes + (long)r * c.DownRowBytes;
+                    float y = ComputeDotQ8(c.DownType, dRow, c.QxActs + (long)k * c.Nb64Act, c.ExpFfnDim);
+                    if (c.DownBias != null) y += c.DownBias[(long)e * c.Dim + r];
+                    s += c.ScaledWeights[k] * y;
+                }
+                c.Out[r] = s;
+            }
+        }
+        else
+        {
+            for (; r < endRow; r++)
+            {
+                float s = 0f;
+                for (int k = 0; k < c.TopK; k++)
+                {
+                    int e = c.SelectedIndices[k];
+                    byte* dRow = c.DownWeights + e * c.DownSliceBytes + (long)r * c.DownRowBytes;
+                    float* actK = c.Acts + (long)k * c.ExpFfnDim;
+                    float* actSumK = c.ActSums != null ? c.ActSums + (long)k * c.ActSumsStride : null;
+                    float y = ComputeDot(c.DownType, dRow, actK, actSumK, c.ExpFfnDim);
+                    if (c.DownBias != null) y += c.DownBias[(long)e * c.Dim + r];
+                    s += c.ScaledWeights[k] * y;
+                }
+                c.Out[r] = s;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Fused multi-expert single-token CPU MoE execution: quantizes normX once and runs all top-K
+    /// experts in 2 GlacierCpuPool dispatches (Gate+Up+SwiGLU across topK*expFfnDim, then Down+accumulate across dim).
+    /// </summary>
+    internal static void ExecuteMoeExpertsCpuSingle(
+        GgufType gateType, byte* gateWeights, float* gateBias,
+        GgufType upType, byte* upWeights, float* upBias,
+        GgufType downType, byte* downWeights, float* downBias,
+        float* hNormX, float* hNormXSums, float* hOut,
+        int* selectedIndices, float* scaledWeights,
+        int topK, int dim, int expFfnDim, bool isGptOss)
+    {
+        int gateRowBytes = (int)GgufTypes.GetRowBytes(gateType, dim);
+        int upRowBytes = (int)GgufTypes.GetRowBytes(upType, dim);
+        int downRowBytes = (int)GgufTypes.GetRowBytes(downType, expFfnDim);
+        long gateSliceBytes = (long)expFfnDim * gateRowBytes;
+        long upSliceBytes = (long)expFfnDim * upRowBytes;
+        long downSliceBytes = (long)dim * downRowBytes;
+
+        bool useQ8GateUp = CanUseQ8Vnni(gateType, dim) && CanUseQ8Vnni(upType, dim);
+        bool useQ8Down = CanUseQ8Vnni(downType, expFfnDim);
+
+        int nb64Norm = dim >> 6;
+        int nb64Act = expFfnDim >> 6;
+        int totalActs = topK * expFfnDim;
+        int actSumsStride = Math.Max(1, (expFfnDim + 31) / 32);
+
+        BlockQ8Act64* qxNorm = null;
+        BlockQ8Act64* qxActs = null;
+        float* acts = (float*)NativeMemory.AlignedAlloc((nuint)((long)totalActs * sizeof(float)), 64);
+        float* actSums = !useQ8Down && downType == GgufType.Q4_K
+            ? (float*)NativeMemory.AlignedAlloc((nuint)((long)topK * actSumsStride * sizeof(float)), 64)
+            : null;
+        try
+        {
+            if (useQ8GateUp)
+            {
+                qxNorm = (BlockQ8Act64*)NativeMemory.AlignedAlloc((nuint)((long)nb64Norm * sizeof(BlockQ8Act64)), 64);
+                QuantizeQ8Act64(hNormX, qxNorm, dim);
+            }
+            else if ((gateType == GgufType.Q4_K || upType == GgufType.Q4_K) && hNormXSums != null)
+            {
+                ComputeBlockSums32(hNormX, hNormXSums, dim);
+            }
+
+            var guCtx = new MoeCpuGateUpCtx
+            {
+                GateType = gateType,
+                UpType = upType,
+                GateWeights = gateWeights,
+                UpWeights = upWeights,
+                GateBias = gateBias,
+                UpBias = upBias,
+                GateSliceBytes = gateSliceBytes,
+                UpSliceBytes = upSliceBytes,
+                GateRowBytes = gateRowBytes,
+                UpRowBytes = upRowBytes,
+                X = hNormX,
+                XSums = hNormXSums,
+                Qx = qxNorm,
+                Acts = acts,
+                SelectedIndices = selectedIndices,
+                Dim = dim,
+                ExpFfnDim = expFfnDim,
+                IsGptOss = isGptOss,
+                UseQ8 = useQ8GateUp
+            };
+            GlacierCpuPool.ParallelFor(totalActs, &MoeCpuGateUpWorker, (nint)(&guCtx), minItemsPerWorker: 16);
+
+            if (useQ8Down)
+            {
+                qxActs = (BlockQ8Act64*)NativeMemory.AlignedAlloc((nuint)((long)topK * nb64Act * sizeof(BlockQ8Act64)), 64);
+                for (int k = 0; k < topK; k++)
+                {
+                    QuantizeQ8Act64(acts + (long)k * expFfnDim, qxActs + (long)k * nb64Act, expFfnDim);
+                }
+            }
+            else if (actSums != null)
+            {
+                for (int k = 0; k < topK; k++)
+                {
+                    ComputeBlockSums32(acts + (long)k * expFfnDim, actSums + (long)k * actSumsStride, expFfnDim);
+                }
+            }
+
+            var downCtx = new MoeCpuDownCtx
+            {
+                DownType = downType,
+                DownWeights = downWeights,
+                DownBias = downBias,
+                DownSliceBytes = downSliceBytes,
+                DownRowBytes = downRowBytes,
+                Acts = acts,
+                ActSums = actSums,
+                QxActs = qxActs,
+                Out = hOut,
+                SelectedIndices = selectedIndices,
+                ScaledWeights = scaledWeights,
+                TopK = topK,
+                ExpFfnDim = expFfnDim,
+                Dim = dim,
+                Nb64Act = nb64Act,
+                ActSumsStride = actSumsStride,
+                UseQ8 = useQ8Down
+            };
+            GlacierCpuPool.ParallelFor(dim, &MoeCpuDownWorker, (nint)(&downCtx), minItemsPerWorker: 16);
+        }
+        finally
+        {
+            if (qxNorm != null) NativeMemory.AlignedFree(qxNorm);
+            if (qxActs != null) NativeMemory.AlignedFree(qxActs);
+            if (actSums != null) NativeMemory.AlignedFree(actSums);
+            NativeMemory.AlignedFree(acts);
+        }
+    }
+
     /// <summary>
     /// Multiplies a quantized matrix W [nRows, nCols] by a batch of vectors xBatch [batchSize, nCols]
     /// producing yBatch [batchSize, nRows].

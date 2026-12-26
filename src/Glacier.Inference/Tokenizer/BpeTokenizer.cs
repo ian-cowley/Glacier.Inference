@@ -374,11 +374,24 @@ public sealed partial class BpeTokenizer
         RegisterSpecialToken("<|end_message|>");
         RegisterSpecialToken("<|content_model_end_sampling|>");
         RegisterSpecialToken("<|unused_200054|>");
+
+        // OpenAI Harmony (gpt-oss) special control tokens
+        RegisterSpecialToken("<|startoftext|>");
+        RegisterSpecialToken("<|return|>");
+        RegisterSpecialToken("<|constrain|>");
+        RegisterSpecialToken("<|channel|>");
+        RegisterSpecialToken("<|start|>");
+        RegisterSpecialToken("<|end|>");
+        RegisterSpecialToken("<|message|>");
+        RegisterSpecialToken("<|call|>");
+        RegisterSpecialToken("<|endofprompt|>");
     }
 
     private void RegisterKnownStopTokens()
     {
         RegisterStopToken("<|content_model_end_sampling|>");
+        RegisterStopToken("<|return|>");
+        RegisterStopToken("<|call|>");
         RegisterStopToken("<|im_end|>");
         RegisterStopToken("<|endoftext|>");
         RegisterStopToken("<|end_of_text|>");
@@ -443,6 +456,12 @@ public sealed partial class BpeTokenizer
             .Replace("<｜/polygon｜>", "< ｜/polygon｜ >")
             .Replace("<｜grounding｜>", "< ｜grounding｜ >")
             .Replace("<｜/grounding｜>", "< ｜/grounding｜ >")
+            .Replace("<|start|>", "< |start| >")
+            .Replace("<|end|>", "< |end| >")
+            .Replace("<|channel|>", "< |channel| >")
+            .Replace("<|message|>", "< |message| >")
+            .Replace("<|return|>", "< |return| >")
+            .Replace("<|call|>", "< |call| >")
             .Replace("<think>", "< think >")
             .Replace("</think>", "< /think >")
             .Replace("<|think|>", "< |think| >")
@@ -564,6 +583,64 @@ public sealed partial class BpeTokenizer
             {
                 sb.Append("<|message_model|><|content_text|>");
             }
+            return sb.ToString();
+        }
+
+        // 0b. OpenAI Harmony format (gpt-oss: <|start|>, <|message|>, <|channel|>, <|end|>, <|return|>)
+        if (_specialTokens.ContainsKey("<|start|>") && _specialTokens.ContainsKey("<|message|>") && _specialTokens.ContainsKey("<|channel|>"))
+        {
+            var sb = new StringBuilder();
+            string effort = thinkingMode ? "medium" : "low";
+            sb.Append("<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\nKnowledge cutoff: 2024-06\nReasoning: ")
+              .Append(effort)
+              .Append("\n# Valid channels: analysis, commentary, final. Channel must be included for every message.<|end|>");
+
+            var msgList = messages as IList<(string Role, string Content)> ?? new List<(string Role, string Content)>(messages);
+            int startIdx = 0;
+            if (msgList.Count > 0)
+            {
+                string firstRole = NormalizePublicRole(msgList[0].Role);
+                if (firstRole.Equals("system", StringComparison.OrdinalIgnoreCase) ||
+                    firstRole.Equals("developer", StringComparison.OrdinalIgnoreCase))
+                {
+                    string devContent = ShouldKeepRaw(msgList[0].Role) ? msgList[0].Content : SanitizePrompt(msgList[0].Content);
+                    if (!string.IsNullOrWhiteSpace(devContent))
+                    {
+                        sb.Append("<|start|>developer<|message|># Instructions\n\n")
+                          .Append(devContent)
+                          .Append("<|end|>");
+                    }
+                    startIdx = 1;
+                }
+            }
+
+            for (int i = startIdx; i < msgList.Count; i++)
+            {
+                string rawRole = msgList[i].Role;
+                string role = NormalizePublicRole(rawRole);
+                string safeContent = ShouldKeepRaw(rawRole) ? msgList[i].Content : SanitizePrompt(msgList[i].Content);
+                if (role.Equals("assistant", StringComparison.OrdinalIgnoreCase))
+                {
+                    sb.Append("<|start|>assistant<|channel|>final<|message|>")
+                      .Append(safeContent)
+                      .Append("<|end|>");
+                }
+                else if (role.Equals("system", StringComparison.OrdinalIgnoreCase) ||
+                         role.Equals("developer", StringComparison.OrdinalIgnoreCase))
+                {
+                    sb.Append("<|start|>developer<|message|>")
+                      .Append(safeContent)
+                      .Append("<|end|>");
+                }
+                else
+                {
+                    sb.Append("<|start|>user<|message|>")
+                      .Append(safeContent)
+                      .Append("<|end|>");
+                }
+            }
+
+            sb.Append("<|start|>assistant");
             return sb.ToString();
         }
 
@@ -765,6 +842,7 @@ public sealed partial class BpeTokenizer
 
         bool suppressDefaultSystem = _specialTokens.ContainsKey("<start_of_turn>") ||
                                      _specialTokens.ContainsKey("<|turn>") ||
+                                     (_specialTokens.ContainsKey("<|start|>") && _specialTokens.ContainsKey("<|channel|>")) ||
                                      _specialTokens.ContainsKey("[INST]") ||
                                      _architecture.Equals("deepseek2", StringComparison.OrdinalIgnoreCase) ||
                                      _chatTemplate.Contains("User: ") ||

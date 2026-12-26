@@ -27,8 +27,20 @@ public static partial class OpenAiToolCallHelper
         @"<think>([\s\S]*?)</think>",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
+    private static readonly Regex s_implicitLeadingThinkRegex = new(
+        @"^([\s\S]*?)</think>\s*",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
     private static readonly Regex s_gemmaThoughtBlockRegex = new(
         @"<\|channel>thought\r?\n?([\s\S]*?)<channel\|>",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private static readonly Regex s_harmonyAnalysisBlockRegex = new(
+        @"(?:<\|start\|>assistant)?<\|channel\|>analysis<\|message\|>([\s\S]*?)(?:<\|end\|>|$)",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    private static readonly Regex s_harmonyFinalPrefixRegex = new(
+        @"(?:<\|start\|>assistant)?<\|channel\|>final<\|message\|>",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     private static readonly Regex s_xmlFunctionBlockRegex = new(
@@ -414,6 +426,42 @@ public static partial class OpenAiToolCallHelper
             }
             return string.Empty;
         });
+
+        // DeepSeek-R1 / Qwen3 models whose prompt ends with "<think>\n" emit reasoning directly followed by "</think>"
+        if (!visible.Contains("<think>", StringComparison.Ordinal) && visible.Contains("</think>", StringComparison.Ordinal))
+        {
+            visible = s_implicitLeadingThinkRegex.Replace(visible, m =>
+            {
+                string inner = m.Groups[1].Value.Trim();
+                if (!string.IsNullOrEmpty(inner))
+                {
+                    if (reasoningSb.Length > 0) reasoningSb.Append('\n');
+                    reasoningSb.Append(inner);
+                }
+                return string.Empty;
+            });
+        }
+
+        // OpenAI Harmony (gpt-oss): <|channel|>analysis<|message|>...<|end|><|start|>assistant<|channel|>final<|message|>...
+        if (visible.Contains("<|channel|>", StringComparison.Ordinal))
+        {
+            visible = s_harmonyAnalysisBlockRegex.Replace(visible, m =>
+            {
+                string inner = m.Groups[1].Value.Trim();
+                if (!string.IsNullOrEmpty(inner))
+                {
+                    if (reasoningSb.Length > 0) reasoningSb.Append('\n');
+                    reasoningSb.Append(inner);
+                }
+                return string.Empty;
+            });
+
+            visible = s_harmonyFinalPrefixRegex.Replace(visible, string.Empty);
+            visible = visible
+                .Replace("<|start|>assistant", string.Empty, StringComparison.Ordinal)
+                .Replace("<|return|>", string.Empty, StringComparison.Ordinal)
+                .Replace("<|end|>", string.Empty, StringComparison.Ordinal);
+        }
 
         var calls = new List<ParsedToolCall>();
         string cleaned = visible;

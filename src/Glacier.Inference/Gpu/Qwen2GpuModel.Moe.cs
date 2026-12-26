@@ -11,6 +11,7 @@ using Glacier.Inference.Quant;
 public sealed unsafe partial class Qwen2GpuModel
 {
     private const ulong MoeAutoSafetyMarginBytes = 192UL * 1024 * 1024;
+    private const ulong MoeCallerReservedGuardBytes = 32UL * 1024 * 1024;
 
     public int GpuMoeLayerCount { get; private set; }
     public int CpuMoeLayerCount { get; private set; }
@@ -163,22 +164,24 @@ public sealed unsafe partial class Qwen2GpuModel
             ((ulong)dim * 4UL + (ulong)qDim + (ulong)kvDim * 2UL + (ulong)maxAttnOut + (ulong)scratchFfnDim * 3UL + (ulong)weights.VocabSize) * sizeof(float)
             + (ulong)maxQ8K + q8DsBytes + 4096UL;
 
-        ulong batchFloats = (ulong)MaxBatchSize * ((ulong)dim * 4UL + (ulong)qDim + (ulong)kvDim * 2UL + (ulong)maxAttnOut + (ulong)scratchFfnDim * 3UL);
+        int batchCap = GetEffectiveBatchSize(weights);
+        int embdCap = weights.IsMoe ? MoeEmbdCacheCapacity : EmbdCacheCapacity;
+        ulong batchFloats = (ulong)batchCap * ((ulong)dim * 4UL + (ulong)qDim + (ulong)kvDim * 2UL + (ulong)maxAttnOut + (ulong)scratchFfnDim * 3UL);
         ulong batchScratch =
             batchFloats * sizeof(float)
-            + (ulong)MaxBatchSize * ((ulong)maxQ8K + q8DsBytes + q8KBlocks * (sizeof(float) + 8UL * sizeof(short)));
+            + (ulong)batchCap * ((ulong)maxQ8K + q8DsBytes + q8KBlocks * (sizeof(float) + 8UL * sizeof(short)));
 
         ulong moeScratch = 0UL;
         if (weights.IsMoe)
         {
             moeScratch =
-                (ulong)weights.ExpertCount * sizeof(float) * (1UL + (ulong)MaxBatchSize)
+                (ulong)weights.ExpertCount * sizeof(float) * (1UL + (ulong)batchCap)
                 + (ulong)Math.Max(1, weights.ExpertUsedCount) * (ulong)expFfnDim * sizeof(float)
-                + (ulong)MaxBatchSize * (ulong)dim * 2UL * sizeof(float)
-                + (ulong)MaxBatchSize * 8UL;
+                + (ulong)batchCap * (ulong)dim * 2UL * sizeof(float)
+                + (ulong)batchCap * 8UL;
         }
 
-        ulong embdCacheBytes = startLayer == 0 ? (ulong)EmbdCacheCapacity * (ulong)dim * sizeof(float) : 0UL;
+        ulong embdCacheBytes = startLayer == 0 ? (ulong)embdCap * (ulong)dim * sizeof(float) : 0UL;
         return weightBytes + singleScratch + batchScratch + moeScratch + embdCacheBytes;
     }
 
@@ -197,20 +200,21 @@ public sealed unsafe partial class Qwen2GpuModel
         int topK = Math.Max(1, _weights.ExpertUsedCount);
         int expFfnDim = Math.Max(1, _weights.ExpertFeedForwardLength);
 
+        int batchCap = _effectiveBatchSize;
         _dRouterLogits = _gpu.AllocateDevice((nuint)(expertCount * sizeof(float)));
-        _dRouterLogitsBatch = _gpu.AllocateDevice((nuint)((long)MaxBatchSize * expertCount * sizeof(float)));
+        _dRouterLogitsBatch = _gpu.AllocateDevice((nuint)((long)batchCap * expertCount * sizeof(float)));
         _dMoeActs = _gpu.AllocateDevice((nuint)((long)topK * expFfnDim * sizeof(float)));
-        _dMoeGatherX = _gpu.AllocateDevice((nuint)((long)MaxBatchSize * _dim * sizeof(float)));
-        _dMoeGatherOut = _gpu.AllocateDevice((nuint)((long)MaxBatchSize * _dim * sizeof(float)));
-        _dMoeRowIndices = _gpu.AllocateDevice((nuint)(MaxBatchSize * sizeof(int)));
-        _dMoeRowWeights = _gpu.AllocateDevice((nuint)(MaxBatchSize * sizeof(float)));
+        _dMoeGatherX = _gpu.AllocateDevice((nuint)((long)batchCap * _dim * sizeof(float)));
+        _dMoeGatherOut = _gpu.AllocateDevice((nuint)((long)batchCap * _dim * sizeof(float)));
+        _dMoeRowIndices = _gpu.AllocateDevice((nuint)(batchCap * sizeof(int)));
+        _dMoeRowWeights = _gpu.AllocateDevice((nuint)(batchCap * sizeof(float)));
 
         CuDriver.Check(CuDriver.MemHostAlloc(out _hRouterLogits, (nuint)(expertCount * sizeof(float)), 0), "MemHostAlloc(routerLogits)");
-        CuDriver.Check(CuDriver.MemHostAlloc(out _hRouterLogitsBatch, (nuint)((long)MaxBatchSize * expertCount * sizeof(float)), 0), "MemHostAlloc(routerLogitsBatch)");
+        CuDriver.Check(CuDriver.MemHostAlloc(out _hRouterLogitsBatch, (nuint)((long)batchCap * expertCount * sizeof(float)), 0), "MemHostAlloc(routerLogitsBatch)");
         CuDriver.Check(CuDriver.MemHostAlloc(out _hMoeNormX, (nuint)(_dim * sizeof(float)), 0), "MemHostAlloc(moeNormX)");
         CuDriver.Check(CuDriver.MemHostAlloc(out _hMoeOut, (nuint)(_dim * sizeof(float)), 0), "MemHostAlloc(moeOut)");
-        CuDriver.Check(CuDriver.MemHostAlloc(out _hMoeNormXBatch, (nuint)((long)MaxBatchSize * _dim * sizeof(float)), 0), "MemHostAlloc(moeNormXBatch)");
-        CuDriver.Check(CuDriver.MemHostAlloc(out _hMoeOutBatch, (nuint)((long)MaxBatchSize * _dim * sizeof(float)), 0), "MemHostAlloc(moeOutBatch)");
+        CuDriver.Check(CuDriver.MemHostAlloc(out _hMoeNormXBatch, (nuint)((long)batchCap * _dim * sizeof(float)), 0), "MemHostAlloc(moeNormXBatch)");
+        CuDriver.Check(CuDriver.MemHostAlloc(out _hMoeOutBatch, (nuint)((long)batchCap * _dim * sizeof(float)), 0), "MemHostAlloc(moeOutBatch)");
 
         int normChunks = Math.Max(1, (_dim + 31) / 32);
         int expFfnChunks = Math.Max(1, (expFfnDim + 31) / 32);
@@ -221,20 +225,20 @@ public sealed unsafe partial class Qwen2GpuModel
         _cpuMoeActSums = (float*)NativeMemory.AllocZeroed((nuint)(expFfnChunks * sizeof(float)));
         _cpuMoeDown = (float*)NativeMemory.AllocZeroed((nuint)(_dim * sizeof(float)));
 
-        _cpuMoeBatchX = (float*)NativeMemory.AllocZeroed((nuint)((long)MaxBatchSize * _dim * sizeof(float)));
-        _cpuMoeBatchXSums = (float*)NativeMemory.AllocZeroed((nuint)((long)MaxBatchSize * normChunks * sizeof(float)));
-        _cpuMoeBatchGate = (float*)NativeMemory.AllocZeroed((nuint)((long)MaxBatchSize * expFfnDim * sizeof(float)));
-        _cpuMoeBatchUp = (float*)NativeMemory.AllocZeroed((nuint)((long)MaxBatchSize * expFfnDim * sizeof(float)));
-        _cpuMoeBatchAct = (float*)NativeMemory.AllocZeroed((nuint)((long)MaxBatchSize * expFfnDim * sizeof(float)));
-        _cpuMoeBatchActSums = (float*)NativeMemory.AllocZeroed((nuint)((long)MaxBatchSize * expFfnChunks * sizeof(float)));
-        _cpuMoeBatchOut = (float*)NativeMemory.AllocZeroed((nuint)((long)MaxBatchSize * _dim * sizeof(float)));
+        _cpuMoeBatchX = (float*)NativeMemory.AllocZeroed((nuint)((long)batchCap * _dim * sizeof(float)));
+        _cpuMoeBatchXSums = (float*)NativeMemory.AllocZeroed((nuint)((long)batchCap * normChunks * sizeof(float)));
+        _cpuMoeBatchGate = (float*)NativeMemory.AllocZeroed((nuint)((long)batchCap * expFfnDim * sizeof(float)));
+        _cpuMoeBatchUp = (float*)NativeMemory.AllocZeroed((nuint)((long)batchCap * expFfnDim * sizeof(float)));
+        _cpuMoeBatchAct = (float*)NativeMemory.AllocZeroed((nuint)((long)batchCap * expFfnDim * sizeof(float)));
+        _cpuMoeBatchActSums = (float*)NativeMemory.AllocZeroed((nuint)((long)batchCap * expFfnChunks * sizeof(float)));
+        _cpuMoeBatchOut = (float*)NativeMemory.AllocZeroed((nuint)((long)batchCap * _dim * sizeof(float)));
 
-        int totalSlots = MaxBatchSize * topK;
+        int totalSlots = batchCap * topK;
         _moeBatchIndices = new int[totalSlots];
         _moeBatchWeights = new float[totalSlots];
         _moeSortedSlots = new int[totalSlots];
-        _moeGroupTokenIds = new int[MaxBatchSize];
-        _moeGroupWeights = new float[MaxBatchSize];
+        _moeGroupTokenIds = new int[batchCap];
+        _moeGroupWeights = new float[batchCap];
     }
 
     private void DisposeMoeResources()
@@ -300,8 +304,9 @@ public sealed unsafe partial class Qwen2GpuModel
         }
 
         var (freeBytes, _) = _gpu.GetMemoryInfo();
-        ulong usableBudget = freeBytes > (reservedVramBytes + MoeAutoSafetyMarginBytes)
-            ? freeBytes - reservedVramBytes - MoeAutoSafetyMarginBytes
+        ulong safetyMargin = reservedVramBytes > 0UL ? MoeCallerReservedGuardBytes : MoeAutoSafetyMarginBytes;
+        ulong usableBudget = freeBytes > (reservedVramBytes + safetyMargin)
+            ? freeBytes - reservedVramBytes - safetyMargin
             : 0UL;
 
         int dim = _dim;
@@ -445,6 +450,76 @@ public sealed unsafe partial class Qwen2GpuModel
             $"[CUDA MoE] Placed {gpuCount}/{totalMoeLayers} MoE expert layers in VRAM ({usedExpertBytes / (1024 * 1024)} MB; {cpuCount} CPU-SIMD tiered layers, reserved={reservedVramBytes / (1024 * 1024)} MB).");
     }
 
+    private void LaunchGemvMxfp4SwigluOai(
+        IntPtr dDst,
+        IntPtr dX,
+        IntPtr dWGate,
+        IntPtr dWUp,
+        IntPtr dBiasGate,
+        IntPtr dBiasUp,
+        int kCols,
+        int mRows,
+        float alpha = 1.702f,
+        float limit = 7.0f,
+        IntPtr hStream = default)
+    {
+        uint blockSize = 128;
+        uint numWarps = 4;
+        uint gridSize = (uint)((mRows + (int)numWarps - 1) / (int)numWarps);
+
+        void** pArgs = stackalloc void*[10];
+        pArgs[0] = &dDst;
+        pArgs[1] = &dX;
+        pArgs[2] = &dWGate;
+        pArgs[3] = &dWUp;
+        pArgs[4] = &dBiasGate;
+        pArgs[5] = &dBiasUp;
+        pArgs[6] = &kCols;
+        pArgs[7] = &mRows;
+        pArgs[8] = &alpha;
+        pArgs[9] = &limit;
+
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnGemvMXFP4SwigluOai,
+            gridSize, 1, 1,
+            blockSize, 1, 1,
+            0, hStream,
+            (IntPtr)pArgs,
+            IntPtr.Zero), "LaunchKernel(gemv_mxfp4_swiglu_oai)");
+    }
+
+    private void LaunchGemvMxfp4WeightedAdd(
+        IntPtr dResidual,
+        IntPtr dX,
+        IntPtr dW,
+        IntPtr dBias,
+        int kCols,
+        int mRows,
+        float weight,
+        IntPtr hStream = default)
+    {
+        uint blockSize = 128;
+        uint numWarps = 4;
+        uint gridSize = (uint)((mRows + (int)numWarps - 1) / (int)numWarps);
+
+        void** pArgs = stackalloc void*[7];
+        pArgs[0] = &dResidual;
+        pArgs[1] = &dX;
+        pArgs[2] = &dW;
+        pArgs[3] = &dBias;
+        pArgs[4] = &kCols;
+        pArgs[5] = &mRows;
+        pArgs[6] = &weight;
+
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnGemvMXFP4WeightedAdd,
+            gridSize, 1, 1,
+            blockSize, 1, 1,
+            0, hStream,
+            (IntPtr)pArgs,
+            IntPtr.Zero), "LaunchKernel(gemv_mxfp4_weighted_add)");
+    }
+
     private void LaunchSwigluOai(IntPtr dGate, IntPtr dUp, IntPtr dDst, int size, float alpha = 1.702f, float limit = 7.0f, IntPtr hStream = default)
     {
         uint blockSize = 256;
@@ -566,6 +641,38 @@ public sealed unsafe partial class Qwen2GpuModel
                     LaunchVecAddWeighted(_dX, _dFfnOut, w, _dim, stream);
                 }
             }
+            else if (_isGptOss && lw.FfnGateType == GgufType.MXFP4 && lw.FfnUpType == GgufType.MXFP4)
+            {
+                bool fusedDownMxfp4 = lw.FfnDownType == GgufType.MXFP4;
+                for (int k = 0; k < topK; k++)
+                {
+                    int e = selectedIndices[k];
+                    float w = selectedWeights[k] * resScale;
+                    IntPtr dGateE = lw.FfnGateExpsWeight + (nint)(e * lw.GateExpertSliceBytes);
+                    IntPtr dUpE = lw.FfnUpExpsWeight + (nint)(e * lw.UpExpertSliceBytes);
+                    IntPtr dDownE = lw.FfnDownExpsWeight + (nint)(e * lw.DownExpertSliceBytes);
+                    IntPtr dGateBiasE = lw.FfnGateExpsBias != IntPtr.Zero
+                        ? lw.FfnGateExpsBias + (nint)((long)e * expFfnDim * sizeof(float))
+                        : IntPtr.Zero;
+                    IntPtr dUpBiasE = lw.FfnUpExpsBias != IntPtr.Zero
+                        ? lw.FfnUpExpsBias + (nint)((long)e * expFfnDim * sizeof(float))
+                        : IntPtr.Zero;
+                    IntPtr dDownBiasE = lw.FfnDownExpsBias != IntPtr.Zero
+                        ? lw.FfnDownExpsBias + (nint)((long)e * _dim * sizeof(float))
+                        : IntPtr.Zero;
+
+                    LaunchGemvMxfp4SwigluOai(_dFfnAct, _dNormX, dGateE, dUpE, dGateBiasE, dUpBiasE, _dim, expFfnDim, hStream: stream);
+                    if (fusedDownMxfp4)
+                    {
+                        LaunchGemvMxfp4WeightedAdd(_dX, _dFfnAct, dDownE, dDownBiasE, expFfnDim, _dim, w, stream);
+                    }
+                    else
+                    {
+                        LaunchLinearSingle(lw.FfnDownType, _dFfnOut, _dFfnAct, dDownE, expFfnDim, _dim, dDownBiasE, IntPtr.Zero, stream);
+                        LaunchVecAddWeighted(_dX, _dFfnOut, w, _dim, stream);
+                    }
+                }
+            }
             else
             {
                 for (int k = 0; k < topK; k++)
@@ -626,35 +733,17 @@ public sealed unsafe partial class Qwen2GpuModel
                 selectedWeights,
                 _weights.NormTopK);
 
-            QuantKernels.ComputeBlockSums32(hNormX, _cpuMoeNormXSums, _dim);
-            new Span<float>(hOut, _dim).Clear();
-
-            long gateSlice = (long)expFfnDim * GgufTypes.GetRowBytes(hostLayer.FfnGateExpsType, _dim);
-            long upSlice = (long)expFfnDim * GgufTypes.GetRowBytes(hostLayer.FfnUpExpsType, _dim);
-            long downSlice = (long)_dim * GgufTypes.GetRowBytes(hostLayer.FfnDownExpsType, expFfnDim);
-
+            float* scaledWeights = stackalloc float[topK];
             for (int k = 0; k < topK; k++)
-            {
-                int e = selectedIndices[k];
-                float w = selectedWeights[k] * resScale;
+                scaledWeights[k] = selectedWeights[k] * resScale;
 
-                QuantKernels.MatVecMul(hostLayer.FfnGateExpsType, hostLayer.FfnGateExpsWeight + e * gateSlice, hNormX, _cpuMoeGate, _dim, expFfnDim, _cpuMoeNormXSums);
-                if (hostLayer.FfnGateExpsBias != null) AddBiasHost(_cpuMoeGate, hostLayer.FfnGateExpsBias + (long)e * expFfnDim, expFfnDim);
-
-                QuantKernels.MatVecMul(hostLayer.FfnUpExpsType, hostLayer.FfnUpExpsWeight + e * upSlice, hNormX, _cpuMoeUp, _dim, expFfnDim, _cpuMoeNormXSums);
-                if (hostLayer.FfnUpExpsBias != null) AddBiasHost(_cpuMoeUp, hostLayer.FfnUpExpsBias + (long)e * expFfnDim, expFfnDim);
-
-                if (_isGptOss)
-                    QuantKernels.SwiGLUOai(_cpuMoeGate, _cpuMoeUp, _cpuMoeAct, expFfnDim);
-                else
-                    QuantKernels.SwiGLU(_cpuMoeGate, _cpuMoeUp, _cpuMoeAct, expFfnDim);
-
-                QuantKernels.ComputeBlockSums32(_cpuMoeAct, _cpuMoeActSums, expFfnDim);
-                QuantKernels.MatVecMul(hostLayer.FfnDownExpsType, hostLayer.FfnDownExpsWeight + e * downSlice, _cpuMoeAct, _cpuMoeDown, expFfnDim, _dim, _cpuMoeActSums);
-                if (hostLayer.FfnDownExpsBias != null) AddBiasHost(_cpuMoeDown, hostLayer.FfnDownExpsBias + (long)e * _dim, _dim);
-
-                QuantKernels.VecAddWeighted(_cpuMoeDown, hOut, w, _dim);
-            }
+            QuantKernels.ExecuteMoeExpertsCpuSingle(
+                hostLayer.FfnGateExpsType, hostLayer.FfnGateExpsWeight, hostLayer.FfnGateExpsBias,
+                hostLayer.FfnUpExpsType, hostLayer.FfnUpExpsWeight, hostLayer.FfnUpExpsBias,
+                hostLayer.FfnDownExpsType, hostLayer.FfnDownExpsWeight, hostLayer.FfnDownExpsBias,
+                hNormX, _cpuMoeNormXSums, hOut,
+                selectedIndices, scaledWeights,
+                topK, _dim, expFfnDim, _isGptOss);
 
             CuDriver.Check(CuDriver.MemcpyHtoDAsync(_dFfnOut, _hMoeOut, (nuint)(_dim * sizeof(float)), stream), "MemcpyHtoDAsync(moeOut)");
             LaunchVecAdd(_dX, _dFfnOut, _dim, stream);
