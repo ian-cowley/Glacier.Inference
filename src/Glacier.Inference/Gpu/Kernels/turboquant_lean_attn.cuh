@@ -140,6 +140,45 @@ __device__ __forceinline__ void tq3_fwht_normalized(float* s_buf, int hd, int ti
     __syncthreads();
 }
 
+// Zero-barrier warp-register normalized FWHT-64 (32-lane subwarp: lane holds d=lane and d=lane+32)
+__device__ __forceinline__ void tq3_fwht64_reg(float& v0, float& v1, int lane) {
+    #pragma unroll
+    for (int step = 1; step < 32; step <<= 1) {
+        float o0 = glacier_subwarp_shfl_xor(v0, step, WARP_SIZE);
+        float o1 = glacier_subwarp_shfl_xor(v1, step, WARP_SIZE);
+        bool hi = (lane & step) != 0;
+        v0 = hi ? (o0 - v0) : (v0 + o0);
+        v1 = hi ? (o1 - v1) : (v1 + o1);
+    }
+    float a = v0;
+    float b = v1;
+    v0 = (a + b) * 0.125f;
+    v1 = (a - b) * 0.125f;
+}
+
+// Zero-barrier warp-register normalized FWHT-128 (32-lane subwarp: lane holds d=lane+{0,32,64,96})
+__device__ __forceinline__ void tq3_fwht128_reg(float& v0, float& v1, float& v2, float& v3, int lane) {
+    #pragma unroll
+    for (int step = 1; step < 32; step <<= 1) {
+        float o0 = glacier_subwarp_shfl_xor(v0, step, WARP_SIZE);
+        float o1 = glacier_subwarp_shfl_xor(v1, step, WARP_SIZE);
+        float o2 = glacier_subwarp_shfl_xor(v2, step, WARP_SIZE);
+        float o3 = glacier_subwarp_shfl_xor(v3, step, WARP_SIZE);
+        bool hi = (lane & step) != 0;
+        v0 = hi ? (o0 - v0) : (v0 + o0);
+        v1 = hi ? (o1 - v1) : (v1 + o1);
+        v2 = hi ? (o2 - v2) : (v2 + o2);
+        v3 = hi ? (o3 - v3) : (v3 + o3);
+    }
+    float a0 = v0 + v1, b0 = v0 - v1;
+    float a1 = v2 + v3, b1 = v2 - v3;
+    const float inv_sqrt128 = 0.08838834764831845f;
+    v0 = (a0 + a1) * inv_sqrt128;
+    v1 = (b0 + b1) * inv_sqrt128;
+    v2 = (a0 - a1) * inv_sqrt128;
+    v3 = (b0 - b1) * inv_sqrt128;
+}
+
 // Encode one (K, V) head vector of length hd in {64,128,256,512} into packed TurboQuant3 words.
 // Requires blockDim.x == 128, s_buf[512], s_red[4].
 __device__ __forceinline__ void tq3_pack_kv_block(
@@ -347,7 +386,7 @@ __global__ void kv_cache_store_batch_tq3_kernel(
     tq3_pack_kv_block(k_batch + src_off, v_batch + src_off, k_cache + dst_off, v_cache + dst_off, head_dim, s_buf, s_red);
 }
 
-__global__ void paged_kv_cache_store_tq3_kernel(
+__device__ __forceinline__ void paged_kv_cache_store_tq3_impl(
     const float* __restrict__ k,
     const float* __restrict__ v,
     uint32_t* __restrict__ k_pool,
@@ -378,6 +417,38 @@ __global__ void paged_kv_cache_store_tq3_kernel(
     size_t src_off = (size_t)h * (size_t)head_dim;
 
     tq3_pack_kv_block(k + src_off, v + src_off, k_pool + dst_off, v_pool + dst_off, head_dim, s_buf, s_red);
+}
+
+__global__ void paged_kv_cache_store_tq3_kernel(
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    uint32_t* __restrict__ k_pool,
+    uint32_t* __restrict__ v_pool,
+    const int* __restrict__ block_table,
+    int pos,
+    int layer,
+    int num_layers,
+    int n_heads_kv,
+    int head_dim,
+    int block_size
+) {
+    paged_kv_cache_store_tq3_impl(k, v, k_pool, v_pool, block_table, pos, layer, num_layers, n_heads_kv, head_dim, block_size);
+}
+
+__global__ void paged_kv_cache_store_tq3_dpos(
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    uint32_t* __restrict__ k_pool,
+    uint32_t* __restrict__ v_pool,
+    const int* __restrict__ block_table,
+    const int* __restrict__ d_pos,
+    int layer,
+    int num_layers,
+    int n_heads_kv,
+    int head_dim,
+    int block_size
+) {
+    paged_kv_cache_store_tq3_impl(k, v, k_pool, v_pool, block_table, *d_pos, layer, num_layers, n_heads_kv, head_dim, block_size);
 }
 
 __global__ void paged_kv_cache_store_batch_tq3_kernel(
@@ -457,6 +528,65 @@ __device__ __forceinline__ void tq3_accum_slot(
         uint32_t w_qjl = kp[1 + kMseWords + b];
         float sgn = ((w_qjl >> lane) & 1u) ? 1.0f : -1.0f;
         dp_qjl = fmaf(s_qqjl[d], sgn, dp_qjl);
+    }
+
+    float tot_mse = tq3_subwarp_sum(dp_mse);
+    float tot_qjl = tq3_subwarp_sum(dp_qjl);
+    float score = k_norm * (tot_mse + qjl_scale * r_norm * tot_qjl);
+
+    float m_new = fmaxf(m_val, score);
+    float alpha = (l_val > 0.0f) ? expf(m_val - m_new) : 0.0f;
+    float w = expf(score - m_new);
+    l_val = l_val * alpha + w;
+    m_val = m_new;
+
+    float v_norm = tq3_unpack_half2(vp[0]).x;
+    float wv = w * v_norm;
+    #pragma unroll
+    for (int b = 0; b < BLOCKS32; ++b) {
+        uint32_t b0 = vp[1 + b * 3 + 0];
+        uint32_t b1 = vp[1 + b * 3 + 1];
+        uint32_t b2 = vp[1 + b * 3 + 2];
+        float v_val = tq3_decode3_branchless(b0, b1, b2, (uint32_t)lane, v0, v1, v2, v3);
+        acc[b] = fmaf(v_val, wv, acc[b] * alpha);
+    }
+}
+
+// Register-cached Q variant for BLOCKS32 in {2, 4} (hd in {64, 128}): zero shared-memory reads inside KV loop!
+template <int BLOCKS32>
+__device__ __forceinline__ void tq3_accum_slot_reg(
+    const uint32_t* __restrict__ kp,
+    const uint32_t* __restrict__ vp,
+    const float (&qrot_reg)[BLOCKS32],
+    const float (&qqjl_reg)[BLOCKS32],
+    int lane,
+    float c2_lo,
+    float c2_hi,
+    float v0, float v1, float v2, float v3,
+    float qjl_scale,
+    float& m_val,
+    float& l_val,
+    float (&acc)[BLOCKS32]
+) {
+    constexpr int kMseWords = BLOCKS32 * 2;
+    const int lane_mse_word = lane >> 4;
+    const int lane_mse_shift = (lane & 15) << 1;
+
+    float2 kn = tq3_unpack_half2(kp[0]);
+    float k_norm = kn.x;
+    float r_norm = kn.y;
+
+    float dp_mse = 0.0f;
+    float dp_qjl = 0.0f;
+    #pragma unroll
+    for (int b = 0; b < BLOCKS32; ++b) {
+        uint32_t w_mse = kp[1 + (b << 1) + lane_mse_word];
+        uint32_t q2 = (w_mse >> lane_mse_shift) & 3u;
+        dp_mse = fmaf(qrot_reg[b], tq3_decode2_branchless(q2, c2_lo, c2_hi), dp_mse);
+
+        uint32_t w_qjl = kp[1 + kMseWords + b];
+        float sgn = ((w_qjl >> lane) & 1u) ? 1.0f : -1.0f;
+        dp_qjl = fmaf(qqjl_reg[b], sgn, dp_qjl);
     }
 
     float tot_mse = tq3_subwarp_sum(dp_mse);
@@ -830,11 +960,300 @@ __global__ void paged_attention_gqa_batch_tq3_kernel(
 }
 
 // =========================================================================
+// 4b. Fast Single-CTA Paged TurboQuant 3-Bit Decode (Zero-Barrier Register FWHT for hd=64/128)
+//     Block = 128 threads (4 subwarps); Grid = (n_heads_q, 1, 1).
+//     Ideal for SWA layers and short/medium contexts (effective span <= 512): 1 __syncthreads() total!
+// =========================================================================
+__device__ __forceinline__ void paged_attention_tq3_single_impl(
+    const float* __restrict__ q,
+    const uint32_t* __restrict__ k_pool,
+    const uint32_t* __restrict__ v_pool,
+    float* __restrict__ attn_out,
+    const int* __restrict__ block_table,
+    const float* __restrict__ attn_sinks,
+    int pos,
+    int sliding_window,
+    int layer,
+    int num_layers,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int block_size,
+    float attn_scale
+) {
+    int h = (int)blockIdx.x;
+    if (h >= n_heads_q || pos < 0 || block_size <= 0) return;
+    if (head_dim != 64 && head_dim != 128 && head_dim != 256 && head_dim != 512) return;
+
+    const int tid = (int)threadIdx.x;
+    const int sg = tid >> 5;
+    const int lane = tid & 31;
+    const int h_kv = h / (n_heads_q / n_heads_kv);
+    const int blocks32 = head_dim >> 5;
+    const int slot_words = 1 + 3 * blocks32;
+    const int t_start = (sliding_window > 0 && pos >= sliding_window) ? (pos - sliding_window + 1) : 0;
+    const size_t q_off = (size_t)h * (size_t)head_dim;
+
+    const float inv_sqrt_d = rsqrtf((float)head_dim);
+    const float qjl_scale = sqrtf(1.5707963268f / (float)head_dim);
+    const float c2_lo = tq3_beta2_centroid(head_dim, 2u, inv_sqrt_d);
+    const float c2_hi = tq3_beta2_centroid(head_dim, 3u, inv_sqrt_d);
+    const float v0 = tq3_beta3_centroid(head_dim, 4u, inv_sqrt_d);
+    const float v1 = tq3_beta3_centroid(head_dim, 5u, inv_sqrt_d);
+    const float v2 = tq3_beta3_centroid(head_dim, 6u, inv_sqrt_d);
+    const float v3 = tq3_beta3_centroid(head_dim, 7u, inv_sqrt_d);
+
+    auto get_slot_off = [&](int t) -> size_t {
+        int phys_block = block_table[t / block_size];
+        if (phys_block < 0) return (size_t)-1;
+        size_t head_slot = (((size_t)phys_block * num_layers + layer) * n_heads_kv + h_kv) * block_size + (t % block_size);
+        return head_slot * (size_t)slot_words;
+    };
+
+    __shared__ float s_m[4];
+    __shared__ float s_l[4];
+
+    if (blocks32 == 2) {
+        // Zero-barrier warp-register path for head_dim == 64 (only 1 __syncthreads() in entire kernel!)
+        __shared__ float s_acc64[4 * 64];
+        float qrot[2];
+        qrot[0] = (q[q_off + lane] * attn_scale) * tq3_rademacher((uint32_t)lane, TQ3_SEED_PI);
+        qrot[1] = (q[q_off + lane + 32] * attn_scale) * tq3_rademacher((uint32_t)(lane + 32), TQ3_SEED_PI);
+        tq3_fwht64_reg(qrot[0], qrot[1], lane);
+
+        float qqjl[2];
+        qqjl[0] = qrot[0] * tq3_rademacher((uint32_t)lane, TQ3_SEED_QJL);
+        qqjl[1] = qrot[1] * tq3_rademacher((uint32_t)(lane + 32), TQ3_SEED_QJL);
+        tq3_fwht64_reg(qqjl[0], qqjl[1], lane);
+
+        float m_val = -1e30f;
+        float l_val = 0.0f;
+        float acc2[2] = { 0.0f, 0.0f };
+        for (int t = t_start + sg; t <= pos; t += 4) {
+            size_t off = get_slot_off(t);
+            if (off != (size_t)-1)
+                tq3_accum_slot_reg<2>(k_pool + off, v_pool + off, qrot, qqjl, lane, c2_lo, c2_hi, v0, v1, v2, v3, qjl_scale, m_val, l_val, acc2);
+        }
+        s_acc64[sg * 64 + lane] = acc2[0];
+        s_acc64[sg * 64 + 32 + lane] = acc2[1];
+        if (lane == 0) {
+            s_m[sg] = m_val;
+            s_l[sg] = l_val;
+        }
+        __syncthreads();
+
+        if (sg == 0) {
+            float g_max = (attn_sinks != nullptr) ? attn_sinks[h] : -1e30f;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                if (s_l[k] > 0.0f) g_max = fmaxf(g_max, s_m[k]);
+            }
+            float w0 = (s_l[0] > 0.0f) ? expf(s_m[0] - g_max) : 0.0f;
+            float w1 = (s_l[1] > 0.0f) ? expf(s_m[1] - g_max) : 0.0f;
+            float w2 = (s_l[2] > 0.0f) ? expf(s_m[2] - g_max) : 0.0f;
+            float w3 = (s_l[3] > 0.0f) ? expf(s_m[3] - g_max) : 0.0f;
+            float g_l = s_l[0] * w0 + s_l[1] * w1 + s_l[2] * w2 + s_l[3] * w3
+                      + ((attn_sinks != nullptr) ? expf(attn_sinks[h] - g_max) : 0.0f);
+            float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+
+            float o0 = (s_acc64[0 * 64 + lane] * w0 + s_acc64[1 * 64 + lane] * w1
+                      + s_acc64[2 * 64 + lane] * w2 + s_acc64[3 * 64 + lane] * w3) * inv_l;
+            float o1 = (s_acc64[0 * 64 + 32 + lane] * w0 + s_acc64[1 * 64 + 32 + lane] * w1
+                      + s_acc64[2 * 64 + 32 + lane] * w2 + s_acc64[3 * 64 + 32 + lane] * w3) * inv_l;
+            tq3_fwht64_reg(o0, o1, lane);
+            attn_out[q_off + lane] = o0 * tq3_rademacher((uint32_t)lane, TQ3_SEED_PI);
+            attn_out[q_off + 32 + lane] = o1 * tq3_rademacher((uint32_t)(lane + 32), TQ3_SEED_PI);
+        }
+        return;
+    }
+
+    if (blocks32 == 4) {
+        // Zero-barrier warp-register path for head_dim == 128 (only 1 __syncthreads() in entire kernel!)
+        __shared__ float s_acc128[4 * 128];
+        float qrot[4];
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            int d = (b << 5) + lane;
+            qrot[b] = (q[q_off + d] * attn_scale) * tq3_rademacher((uint32_t)d, TQ3_SEED_PI);
+        }
+        tq3_fwht128_reg(qrot[0], qrot[1], qrot[2], qrot[3], lane);
+
+        float qqjl[4];
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            int d = (b << 5) + lane;
+            qqjl[b] = qrot[b] * tq3_rademacher((uint32_t)d, TQ3_SEED_QJL);
+        }
+        tq3_fwht128_reg(qqjl[0], qqjl[1], qqjl[2], qqjl[3], lane);
+
+        float m_val = -1e30f;
+        float l_val = 0.0f;
+        float acc4[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        for (int t = t_start + sg; t <= pos; t += 4) {
+            size_t off = get_slot_off(t);
+            if (off != (size_t)-1)
+                tq3_accum_slot_reg<4>(k_pool + off, v_pool + off, qrot, qqjl, lane, c2_lo, c2_hi, v0, v1, v2, v3, qjl_scale, m_val, l_val, acc4);
+        }
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) s_acc128[sg * 128 + (b << 5) + lane] = acc4[b];
+        if (lane == 0) {
+            s_m[sg] = m_val;
+            s_l[sg] = l_val;
+        }
+        __syncthreads();
+
+        if (sg == 0) {
+            float g_max = (attn_sinks != nullptr) ? attn_sinks[h] : -1e30f;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                if (s_l[k] > 0.0f) g_max = fmaxf(g_max, s_m[k]);
+            }
+            float w0 = (s_l[0] > 0.0f) ? expf(s_m[0] - g_max) : 0.0f;
+            float w1 = (s_l[1] > 0.0f) ? expf(s_m[1] - g_max) : 0.0f;
+            float w2 = (s_l[2] > 0.0f) ? expf(s_m[2] - g_max) : 0.0f;
+            float w3 = (s_l[3] > 0.0f) ? expf(s_m[3] - g_max) : 0.0f;
+            float g_l = s_l[0] * w0 + s_l[1] * w1 + s_l[2] * w2 + s_l[3] * w3
+                      + ((attn_sinks != nullptr) ? expf(attn_sinks[h] - g_max) : 0.0f);
+            float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+
+            float o[4];
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                int d = (b << 5) + lane;
+                o[b] = (s_acc128[0 * 128 + d] * w0 + s_acc128[1 * 128 + d] * w1
+                      + s_acc128[2 * 128 + d] * w2 + s_acc128[3 * 128 + d] * w3) * inv_l;
+            }
+            tq3_fwht128_reg(o[0], o[1], o[2], o[3], lane);
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                int d = (b << 5) + lane;
+                attn_out[q_off + d] = o[b] * tq3_rademacher((uint32_t)d, TQ3_SEED_PI);
+            }
+        }
+        return;
+    }
+
+    // Shared-memory path for head_dim == 256 / 512
+    __shared__ float s_qrot[512];
+    __shared__ float s_qqjl[512];
+    __shared__ float s_acc[4 * 512];
+
+    for (int d = tid; d < head_dim; d += 128) {
+        s_qrot[d] = (q[q_off + d] * attn_scale) * tq3_rademacher((uint32_t)d, TQ3_SEED_PI);
+    }
+    __syncthreads();
+    tq3_fwht_normalized(s_qrot, head_dim, tid);
+
+    for (int d = tid; d < head_dim; d += 128) {
+        s_qqjl[d] = s_qrot[d] * tq3_rademacher((uint32_t)d, TQ3_SEED_QJL);
+    }
+    __syncthreads();
+    tq3_fwht_normalized(s_qqjl, head_dim, tid);
+
+    float m_val = -1e30f;
+    float l_val = 0.0f;
+
+    if (blocks32 == 16) {
+        float acc16[16];
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) acc16[i] = 0.0f;
+        for (int t = t_start + sg; t <= pos; t += 4) {
+            size_t off = get_slot_off(t);
+            if (off != (size_t)-1)
+                tq3_accum_slot<16>(k_pool + off, v_pool + off, s_qrot, s_qqjl, lane, c2_lo, c2_hi, v0, v1, v2, v3, qjl_scale, m_val, l_val, acc16);
+        }
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) s_acc[sg * 512 + (i << 5) + lane] = acc16[i];
+    } else {
+        float acc8[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc8[i] = 0.0f;
+        for (int t = t_start + sg; t <= pos; t += 4) {
+            size_t off = get_slot_off(t);
+            if (off != (size_t)-1)
+                tq3_accum_slot<8>(k_pool + off, v_pool + off, s_qrot, s_qqjl, lane, c2_lo, c2_hi, v0, v1, v2, v3, qjl_scale, m_val, l_val, acc8);
+        }
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) s_acc[sg * 512 + (i << 5) + lane] = acc8[i];
+    }
+
+    if (lane == 0) {
+        s_m[sg] = m_val;
+        s_l[sg] = l_val;
+    }
+    __syncthreads();
+
+    float g_max = (attn_sinks != nullptr) ? attn_sinks[h] : -1e30f;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        if (s_l[k] > 0.0f) g_max = fmaxf(g_max, s_m[k]);
+    }
+    float w0 = (s_l[0] > 0.0f) ? expf(s_m[0] - g_max) : 0.0f;
+    float w1 = (s_l[1] > 0.0f) ? expf(s_m[1] - g_max) : 0.0f;
+    float w2 = (s_l[2] > 0.0f) ? expf(s_m[2] - g_max) : 0.0f;
+    float w3 = (s_l[3] > 0.0f) ? expf(s_m[3] - g_max) : 0.0f;
+    float g_l = s_l[0] * w0 + s_l[1] * w1 + s_l[2] * w2 + s_l[3] * w3
+              + ((attn_sinks != nullptr) ? expf(attn_sinks[h] - g_max) : 0.0f);
+    float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+
+    for (int d = tid; d < head_dim; d += 128) {
+        float merged = s_acc[0 * 512 + d] * w0 + s_acc[1 * 512 + d] * w1
+                     + s_acc[2 * 512 + d] * w2 + s_acc[3 * 512 + d] * w3;
+        s_qrot[d] = merged * inv_l;
+    }
+    __syncthreads();
+    tq3_fwht_normalized(s_qrot, head_dim, tid);
+    for (int d = tid; d < head_dim; d += 128) {
+        attn_out[q_off + d] = s_qrot[d] * tq3_rademacher((uint32_t)d, TQ3_SEED_PI);
+    }
+}
+
+__global__ void paged_attention_tq3_single_kernel(
+    const float* __restrict__ q,
+    const uint32_t* __restrict__ k_pool,
+    const uint32_t* __restrict__ v_pool,
+    float* __restrict__ attn_out,
+    const int* __restrict__ block_table,
+    const float* __restrict__ attn_sinks,
+    int pos,
+    int sliding_window,
+    int layer,
+    int num_layers,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int block_size,
+    float attn_scale
+) {
+    paged_attention_tq3_single_impl(q, k_pool, v_pool, attn_out, block_table, attn_sinks, pos, sliding_window, layer, num_layers, n_heads_q, n_heads_kv, head_dim, block_size, attn_scale);
+}
+
+__global__ void paged_attention_tq3_single_dpos(
+    const float* __restrict__ q,
+    const uint32_t* __restrict__ k_pool,
+    const uint32_t* __restrict__ v_pool,
+    float* __restrict__ attn_out,
+    const int* __restrict__ block_table,
+    const float* __restrict__ attn_sinks,
+    const int* __restrict__ d_pos,
+    int sliding_window,
+    int layer,
+    int num_layers,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int block_size,
+    float attn_scale
+) {
+    paged_attention_tq3_single_impl(q, k_pool, v_pool, attn_out, block_table, attn_sinks, *d_pos, sliding_window, layer, num_layers, n_heads_q, n_heads_kv, head_dim, block_size, attn_scale);
+}
+
+// =========================================================================
 // 5. LeanAttention Stream-K Split-Sequence Paged Decode (TurboQuant3 KV)
 //    Persistent CTA Grid = (num_ctas, 1, 1), Block = 128 (4 subwarps)
 //    64-bit tile mapping prevents 32-bit overflow at long context / large GQA.
 // =========================================================================
-__global__ void paged_attention_tq3_streamk_kernel(
+__device__ __forceinline__ void paged_attention_tq3_streamk_impl(
     const float* __restrict__ q,
     const uint32_t* __restrict__ k_pool,
     const uint32_t* __restrict__ v_pool,
@@ -916,17 +1335,6 @@ __global__ void paged_attention_tq3_streamk_kernel(
             : min(pos + 1, t_start + (int)(local_hi * tile_sz));
 
         const size_t q_off = (size_t)h * (size_t)head_dim;
-        for (int d = tid; d < head_dim; d += 128) {
-            s_qrot[d] = (q[q_off + d] * attn_scale) * tq3_rademacher((uint32_t)d, TQ3_SEED_PI);
-        }
-        __syncthreads();
-        tq3_fwht_normalized(s_qrot, head_dim, tid);
-
-        for (int d = tid; d < head_dim; d += 128) {
-            s_qqjl[d] = s_qrot[d] * tq3_rademacher((uint32_t)d, TQ3_SEED_QJL);
-        }
-        __syncthreads();
-        tq3_fwht_normalized(s_qqjl, head_dim, tid);
 
         float m_val = -1e30f;
         float l_val = 0.0f;
@@ -938,48 +1346,84 @@ __global__ void paged_attention_tq3_streamk_kernel(
             return head_slot * (size_t)slot_words;
         };
 
-        if (blocks32 == 16) {
-            float acc16[16];
-            #pragma unroll
-            for (int i = 0; i < 16; ++i) acc16[i] = 0.0f;
-            for (int t = p_lo + sg; t < p_hi_excl; t += 4) {
-                size_t off = get_slot_off(t);
-                if (off != (size_t)-1)
-                    tq3_accum_slot<16>(k_pool + off, v_pool + off, s_qrot, s_qqjl, lane, c2_lo, c2_hi, v0, v1, v2, v3, qjl_scale, m_val, l_val, acc16);
-            }
-            #pragma unroll
-            for (int i = 0; i < 16; ++i) s_acc[sg * 512 + (i << 5) + lane] = acc16[i];
-        } else if (blocks32 == 8) {
-            float acc8[8];
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) acc8[i] = 0.0f;
-            for (int t = p_lo + sg; t < p_hi_excl; t += 4) {
-                size_t off = get_slot_off(t);
-                if (off != (size_t)-1)
-                    tq3_accum_slot<8>(k_pool + off, v_pool + off, s_qrot, s_qqjl, lane, c2_lo, c2_hi, v0, v1, v2, v3, qjl_scale, m_val, l_val, acc8);
-            }
-            #pragma unroll
-            for (int i = 0; i < 8; ++i) s_acc[sg * 512 + (i << 5) + lane] = acc8[i];
-        } else if (blocks32 == 4) {
-            float acc4[4];
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) acc4[i] = 0.0f;
-            for (int t = p_lo + sg; t < p_hi_excl; t += 4) {
-                size_t off = get_slot_off(t);
-                if (off != (size_t)-1)
-                    tq3_accum_slot<4>(k_pool + off, v_pool + off, s_qrot, s_qqjl, lane, c2_lo, c2_hi, v0, v1, v2, v3, qjl_scale, m_val, l_val, acc4);
-            }
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) s_acc[sg * 512 + (i << 5) + lane] = acc4[i];
-        } else {
+        if (blocks32 == 2) {
+            float qrot[2];
+            qrot[0] = (q[q_off + lane] * attn_scale) * tq3_rademacher((uint32_t)lane, TQ3_SEED_PI);
+            qrot[1] = (q[q_off + lane + 32] * attn_scale) * tq3_rademacher((uint32_t)(lane + 32), TQ3_SEED_PI);
+            tq3_fwht64_reg(qrot[0], qrot[1], lane);
+            float qqjl[2];
+            qqjl[0] = qrot[0] * tq3_rademacher((uint32_t)lane, TQ3_SEED_QJL);
+            qqjl[1] = qrot[1] * tq3_rademacher((uint32_t)(lane + 32), TQ3_SEED_QJL);
+            tq3_fwht64_reg(qqjl[0], qqjl[1], lane);
+
             float acc2[2] = { 0.0f, 0.0f };
             for (int t = p_lo + sg; t < p_hi_excl; t += 4) {
                 size_t off = get_slot_off(t);
                 if (off != (size_t)-1)
-                    tq3_accum_slot<2>(k_pool + off, v_pool + off, s_qrot, s_qqjl, lane, c2_lo, c2_hi, v0, v1, v2, v3, qjl_scale, m_val, l_val, acc2);
+                    tq3_accum_slot_reg<2>(k_pool + off, v_pool + off, qrot, qqjl, lane, c2_lo, c2_hi, v0, v1, v2, v3, qjl_scale, m_val, l_val, acc2);
             }
             s_acc[sg * 512 + lane] = acc2[0];
             s_acc[sg * 512 + 32 + lane] = acc2[1];
+        } else if (blocks32 == 4) {
+            float qrot[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                int d = (i << 5) + lane;
+                qrot[i] = (q[q_off + d] * attn_scale) * tq3_rademacher((uint32_t)d, TQ3_SEED_PI);
+            }
+            tq3_fwht128_reg(qrot[0], qrot[1], qrot[2], qrot[3], lane);
+            float qqjl[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                int d = (i << 5) + lane;
+                qqjl[i] = qrot[i] * tq3_rademacher((uint32_t)d, TQ3_SEED_QJL);
+            }
+            tq3_fwht128_reg(qqjl[0], qqjl[1], qqjl[2], qqjl[3], lane);
+
+            float acc4[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            for (int t = p_lo + sg; t < p_hi_excl; t += 4) {
+                size_t off = get_slot_off(t);
+                if (off != (size_t)-1)
+                    tq3_accum_slot_reg<4>(k_pool + off, v_pool + off, qrot, qqjl, lane, c2_lo, c2_hi, v0, v1, v2, v3, qjl_scale, m_val, l_val, acc4);
+            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) s_acc[sg * 512 + (i << 5) + lane] = acc4[i];
+        } else {
+            for (int d = tid; d < head_dim; d += 128) {
+                s_qrot[d] = (q[q_off + d] * attn_scale) * tq3_rademacher((uint32_t)d, TQ3_SEED_PI);
+            }
+            __syncthreads();
+            tq3_fwht_normalized(s_qrot, head_dim, tid);
+
+            for (int d = tid; d < head_dim; d += 128) {
+                s_qqjl[d] = s_qrot[d] * tq3_rademacher((uint32_t)d, TQ3_SEED_QJL);
+            }
+            __syncthreads();
+            tq3_fwht_normalized(s_qqjl, head_dim, tid);
+
+            if (blocks32 == 16) {
+                float acc16[16];
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) acc16[i] = 0.0f;
+                for (int t = p_lo + sg; t < p_hi_excl; t += 4) {
+                    size_t off = get_slot_off(t);
+                    if (off != (size_t)-1)
+                        tq3_accum_slot<16>(k_pool + off, v_pool + off, s_qrot, s_qqjl, lane, c2_lo, c2_hi, v0, v1, v2, v3, qjl_scale, m_val, l_val, acc16);
+                }
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) s_acc[sg * 512 + (i << 5) + lane] = acc16[i];
+            } else {
+                float acc8[8];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) acc8[i] = 0.0f;
+                for (int t = p_lo + sg; t < p_hi_excl; t += 4) {
+                    size_t off = get_slot_off(t);
+                    if (off != (size_t)-1)
+                        tq3_accum_slot<8>(k_pool + off, v_pool + off, s_qrot, s_qqjl, lane, c2_lo, c2_hi, v0, v1, v2, v3, qjl_scale, m_val, l_val, acc8);
+                }
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) s_acc[sg * 512 + (i << 5) + lane] = acc8[i];
+            }
         }
 
         if (lane == 0) {
@@ -1002,15 +1446,43 @@ __global__ void paged_attention_tq3_streamk_kernel(
         if (full_task) {
             if (attn_sinks != nullptr) g_l += expf(attn_sinks[h] - g_max);
             float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
-            for (int d = tid; d < head_dim; d += 128) {
-                float merged = s_acc[0 * 512 + d] * w0 + s_acc[1 * 512 + d] * w1
-                             + s_acc[2 * 512 + d] * w2 + s_acc[3 * 512 + d] * w3;
-                s_qrot[d] = merged * inv_l;
-            }
-            __syncthreads();
-            tq3_fwht_normalized(s_qrot, head_dim, tid);
-            for (int d = tid; d < head_dim; d += 128) {
-                attn_out[q_off + d] = s_qrot[d] * tq3_rademacher((uint32_t)d, TQ3_SEED_PI);
+            if (blocks32 == 2) {
+                if (sg == 0) {
+                    float o0 = (s_acc[0 * 512 + lane] * w0 + s_acc[1 * 512 + lane] * w1
+                              + s_acc[2 * 512 + lane] * w2 + s_acc[3 * 512 + lane] * w3) * inv_l;
+                    float o1 = (s_acc[0 * 512 + 32 + lane] * w0 + s_acc[1 * 512 + 32 + lane] * w1
+                              + s_acc[2 * 512 + 32 + lane] * w2 + s_acc[3 * 512 + 32 + lane] * w3) * inv_l;
+                    tq3_fwht64_reg(o0, o1, lane);
+                    attn_out[q_off + lane] = o0 * tq3_rademacher((uint32_t)lane, TQ3_SEED_PI);
+                    attn_out[q_off + 32 + lane] = o1 * tq3_rademacher((uint32_t)(lane + 32), TQ3_SEED_PI);
+                }
+            } else if (blocks32 == 4) {
+                if (sg == 0) {
+                    float o[4];
+                    #pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        int d = (b << 5) + lane;
+                        o[b] = (s_acc[0 * 512 + d] * w0 + s_acc[1 * 512 + d] * w1
+                              + s_acc[2 * 512 + d] * w2 + s_acc[3 * 512 + d] * w3) * inv_l;
+                    }
+                    tq3_fwht128_reg(o[0], o[1], o[2], o[3], lane);
+                    #pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        int d = (b << 5) + lane;
+                        attn_out[q_off + d] = o[b] * tq3_rademacher((uint32_t)d, TQ3_SEED_PI);
+                    }
+                }
+            } else {
+                for (int d = tid; d < head_dim; d += 128) {
+                    float merged = s_acc[0 * 512 + d] * w0 + s_acc[1 * 512 + d] * w1
+                                 + s_acc[2 * 512 + d] * w2 + s_acc[3 * 512 + d] * w3;
+                    s_qrot[d] = merged * inv_l;
+                }
+                __syncthreads();
+                tq3_fwht_normalized(s_qrot, head_dim, tid);
+                for (int d = tid; d < head_dim; d += 128) {
+                    attn_out[q_off + d] = s_qrot[d] * tq3_rademacher((uint32_t)d, TQ3_SEED_PI);
+                }
             }
         } else {
             if (tid == 0) {
@@ -1035,11 +1507,65 @@ __global__ void paged_attention_tq3_streamk_kernel(
     }
 }
 
+__global__ void paged_attention_tq3_streamk_kernel(
+    const float* __restrict__ q,
+    const uint32_t* __restrict__ k_pool,
+    const uint32_t* __restrict__ v_pool,
+    float* __restrict__ attn_out,
+    const int* __restrict__ block_table,
+    const float* __restrict__ attn_sinks,
+    float* __restrict__ partial_m,
+    float* __restrict__ partial_l,
+    float* __restrict__ partial_o,
+    unsigned int* __restrict__ task_counts,
+    int pos,
+    int sliding_window,
+    int layer,
+    int num_layers,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int block_size,
+    int num_ctas,
+    int kv_tile,
+    int max_splits,
+    float attn_scale
+) {
+    paged_attention_tq3_streamk_impl(q, k_pool, v_pool, attn_out, block_table, attn_sinks, partial_m, partial_l, partial_o, task_counts, pos, sliding_window, layer, num_layers, n_heads_q, n_heads_kv, head_dim, block_size, num_ctas, kv_tile, max_splits, attn_scale);
+}
+
+__global__ void paged_attention_tq3_streamk_dpos(
+    const float* __restrict__ q,
+    const uint32_t* __restrict__ k_pool,
+    const uint32_t* __restrict__ v_pool,
+    float* __restrict__ attn_out,
+    const int* __restrict__ block_table,
+    const float* __restrict__ attn_sinks,
+    float* __restrict__ partial_m,
+    float* __restrict__ partial_l,
+    float* __restrict__ partial_o,
+    unsigned int* __restrict__ task_counts,
+    const int* __restrict__ d_pos,
+    int sliding_window,
+    int layer,
+    int num_layers,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int block_size,
+    int num_ctas,
+    int kv_tile,
+    int max_splits,
+    float attn_scale
+) {
+    paged_attention_tq3_streamk_impl(q, k_pool, v_pool, attn_out, block_table, attn_sinks, partial_m, partial_l, partial_o, task_counts, *d_pos, sliding_window, layer, num_layers, n_heads_q, n_heads_kv, head_dim, block_size, num_ctas, kv_tile, max_splits, attn_scale);
+}
+
 // =========================================================================
 // 6. LeanAttention Stream-K Split-Sequence Paged Decode (FP16 KV)
 //    Supports head_dim <= 512 (64/128/256/512), attention sinks, SWA, GQA.
 // =========================================================================
-__global__ void paged_attention_lean_streamk_f16_kernel(
+__device__ __forceinline__ void paged_attention_lean_streamk_f16_impl(
     const float* __restrict__ q,
     const half* __restrict__ k_pool,
     const half* __restrict__ v_pool,
@@ -1232,10 +1758,64 @@ __global__ void paged_attention_lean_streamk_f16_kernel(
     }
 }
 
+__global__ void paged_attention_lean_streamk_f16_kernel(
+    const float* __restrict__ q,
+    const half* __restrict__ k_pool,
+    const half* __restrict__ v_pool,
+    float* __restrict__ attn_out,
+    const int* __restrict__ block_table,
+    const float* __restrict__ attn_sinks,
+    float* __restrict__ partial_m,
+    float* __restrict__ partial_l,
+    float* __restrict__ partial_o,
+    unsigned int* __restrict__ task_counts,
+    int pos,
+    int sliding_window,
+    int layer,
+    int num_layers,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int block_size,
+    int num_ctas,
+    int kv_tile,
+    int max_splits,
+    float attn_scale
+) {
+    paged_attention_lean_streamk_f16_impl(q, k_pool, v_pool, attn_out, block_table, attn_sinks, partial_m, partial_l, partial_o, task_counts, pos, sliding_window, layer, num_layers, n_heads_q, n_heads_kv, head_dim, block_size, num_ctas, kv_tile, max_splits, attn_scale);
+}
+
+__global__ void paged_attention_lean_streamk_f16_dpos(
+    const float* __restrict__ q,
+    const half* __restrict__ k_pool,
+    const half* __restrict__ v_pool,
+    float* __restrict__ attn_out,
+    const int* __restrict__ block_table,
+    const float* __restrict__ attn_sinks,
+    float* __restrict__ partial_m,
+    float* __restrict__ partial_l,
+    float* __restrict__ partial_o,
+    unsigned int* __restrict__ task_counts,
+    const int* __restrict__ d_pos,
+    int sliding_window,
+    int layer,
+    int num_layers,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int block_size,
+    int num_ctas,
+    int kv_tile,
+    int max_splits,
+    float attn_scale
+) {
+    paged_attention_lean_streamk_f16_impl(q, k_pool, v_pool, attn_out, block_table, attn_sinks, partial_m, partial_l, partial_o, task_counts, *d_pos, sliding_window, layer, num_layers, n_heads_q, n_heads_kv, head_dim, block_size, num_ctas, kv_tile, max_splits, attn_scale);
+}
+
 // =========================================================================
 // 7. LeanAttention Stream-K Split-Sequence Paged Decode (Q8_0 KV)
 // =========================================================================
-__global__ void paged_attention_lean_streamk_q8_0_kernel(
+__device__ __forceinline__ void paged_attention_lean_streamk_q8_0_impl(
     const float* __restrict__ q,
     const BlockQ8_0* __restrict__ k_pool,
     const BlockQ8_0* __restrict__ v_pool,
@@ -1397,6 +1977,60 @@ __global__ void paged_attention_lean_streamk_q8_0_kernel(
     }
 }
 
+__global__ void paged_attention_lean_streamk_q8_0_kernel(
+    const float* __restrict__ q,
+    const BlockQ8_0* __restrict__ k_pool,
+    const BlockQ8_0* __restrict__ v_pool,
+    float* __restrict__ attn_out,
+    const int* __restrict__ block_table,
+    const float* __restrict__ attn_sinks,
+    float* __restrict__ partial_m,
+    float* __restrict__ partial_l,
+    float* __restrict__ partial_o,
+    unsigned int* __restrict__ task_counts,
+    int pos,
+    int sliding_window,
+    int layer,
+    int num_layers,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int block_size,
+    int num_ctas,
+    int kv_tile,
+    int max_splits,
+    float attn_scale
+) {
+    paged_attention_lean_streamk_q8_0_impl(q, k_pool, v_pool, attn_out, block_table, attn_sinks, partial_m, partial_l, partial_o, task_counts, pos, sliding_window, layer, num_layers, n_heads_q, n_heads_kv, head_dim, block_size, num_ctas, kv_tile, max_splits, attn_scale);
+}
+
+__global__ void paged_attention_lean_streamk_q8_0_dpos(
+    const float* __restrict__ q,
+    const BlockQ8_0* __restrict__ k_pool,
+    const BlockQ8_0* __restrict__ v_pool,
+    float* __restrict__ attn_out,
+    const int* __restrict__ block_table,
+    const float* __restrict__ attn_sinks,
+    float* __restrict__ partial_m,
+    float* __restrict__ partial_l,
+    float* __restrict__ partial_o,
+    unsigned int* __restrict__ task_counts,
+    const int* __restrict__ d_pos,
+    int sliding_window,
+    int layer,
+    int num_layers,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int block_size,
+    int num_ctas,
+    int kv_tile,
+    int max_splits,
+    float attn_scale
+) {
+    paged_attention_lean_streamk_q8_0_impl(q, k_pool, v_pool, attn_out, block_table, attn_sinks, partial_m, partial_l, partial_o, task_counts, *d_pos, sliding_window, layer, num_layers, n_heads_q, n_heads_kv, head_dim, block_size, num_ctas, kv_tile, max_splits, attn_scale);
+}
+
 // =========================================================================
 // 8. LeanAttention Stream-K Associative Online-Softmax Merge Kernel
 //    Grid = (n_heads_q, 1, 1), Block = 128.
@@ -1439,6 +2073,53 @@ __global__ void paged_attention_lean_merge_kernel(
         }
     }
     const float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+
+    if (apply_tq3_inv != 0 && head_dim == 64) {
+        if (tid < 32) {
+            float o0 = 0.0f, o1 = 0.0f;
+            for (uint32_t s = 0u; s < count; ++s) {
+                float ls = partial_l[base_p + s];
+                if (ls > 0.0f) {
+                    float w = expf(partial_m[base_p + s] - g_max);
+                    size_t row_off = (base_p + s) * 64;
+                    o0 = fmaf(w, partial_o[row_off + tid], o0);
+                    o1 = fmaf(w, partial_o[row_off + 32 + tid], o1);
+                }
+            }
+            o0 *= inv_l;
+            o1 *= inv_l;
+            tq3_fwht64_reg(o0, o1, tid);
+            attn_out[(size_t)h * 64 + tid] = o0 * tq3_rademacher((uint32_t)tid, TQ3_SEED_PI);
+            attn_out[(size_t)h * 64 + 32 + tid] = o1 * tq3_rademacher((uint32_t)(tid + 32), TQ3_SEED_PI);
+        }
+        return;
+    }
+
+    if (apply_tq3_inv != 0 && head_dim == 128) {
+        if (tid < 32) {
+            float o[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            for (uint32_t s = 0u; s < count; ++s) {
+                float ls = partial_l[base_p + s];
+                if (ls > 0.0f) {
+                    float w = expf(partial_m[base_p + s] - g_max);
+                    size_t row_off = (base_p + s) * 128;
+                    #pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        o[b] = fmaf(w, partial_o[row_off + (b << 5) + tid], o[b]);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) o[b] *= inv_l;
+            tq3_fwht128_reg(o[0], o[1], o[2], o[3], tid);
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                int d = (b << 5) + tid;
+                attn_out[(size_t)h * 128 + d] = o[b] * tq3_rademacher((uint32_t)d, TQ3_SEED_PI);
+            }
+        }
+        return;
+    }
 
     __shared__ float s_buf[512];
     for (int d = tid; d < head_dim; d += 128) {

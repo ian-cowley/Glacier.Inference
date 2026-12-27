@@ -183,6 +183,169 @@ public static unsafe partial class QuantKernels
         }
     }
 
+    /// <summary>
+    /// Applies normalized within-Top-K MoDES Top-P expert skipping and renormalization (bit-for-bit matched to
+    /// <c>moe_router_topk_modes_kernel</c>). Always keeps <c>k = 0</c>, marks pruned tail slots with
+    /// <c>indices[k] = -1, weights[k] = 0f</c>, and renormalizes kept weights to preserve original Top-K mass.
+    /// Returns the number of kept active experts.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int ApplyMoDesTopP(int* indices, float* weights, int topK, float modesTopP)
+    {
+        if (topK <= 1 || !(modesTopP > 0f && modesTopP < 1f))
+            return topK;
+
+        float origMass = 0f;
+        for (int k = 0; k < topK; k++)
+            origMass += weights[k];
+
+        if (!(origMass > 0f) || !float.IsFinite(origMass))
+            return topK;
+
+        float invOrig = 1.0f / origMass;
+        float keptMass = weights[0];
+        float cumNorm = weights[0] * invOrig;
+        int keptCount = 1;
+
+        for (int k = 1; k < topK; k++)
+        {
+            if (cumNorm >= modesTopP)
+            {
+                indices[k] = -1;
+                weights[k] = 0f;
+            }
+            else
+            {
+                keptMass += weights[k];
+                cumNorm += weights[k] * invOrig;
+                keptCount++;
+            }
+        }
+
+        if (keptCount < topK && keptMass > 0f && float.IsFinite(keptMass))
+        {
+            float renorm = origMass / keptMass;
+            for (int k = 0; k < topK; k++)
+            {
+                if (indices[k] >= 0)
+                    weights[k] *= renorm;
+            }
+        }
+
+        return keptCount;
+    }
+
+    /// <summary>
+    /// Opt-in MoE-Spec verify-only budgeting: caps distinct active experts across a verification batch to the
+    /// top <paramref name="budget"/> experts by total routing weight (always preserving each token's top-1
+    /// expert <c>k = 0</c>), marks pruned slots with <c>-1 / 0f</c>, and renormalizes each token's kept weights
+    /// to preserve its original Top-K mass. Returns the total active slot count remaining.
+    /// </summary>
+    public static int ApplyMoeSpecBudget(
+        int[] batchIndices,
+        float[] batchWeights,
+        int batchSize,
+        int topK,
+        int expertCount,
+        int budget)
+    {
+        int totalSlots = batchSize * topK;
+        if (budget <= 0 || budget >= expertCount || batchSize <= 0 || topK <= 1 || expertCount <= 0)
+            return totalSlots;
+
+        float[]? rentedScores = null;
+        bool[]? rentedAllowed = null;
+        Span<float> expScores = expertCount <= 256
+            ? stackalloc float[expertCount]
+            : (rentedScores = System.Buffers.ArrayPool<float>.Shared.Rent(expertCount)).AsSpan(0, expertCount);
+        Span<bool> expAllowed = expertCount <= 256
+            ? stackalloc bool[expertCount]
+            : (rentedAllowed = System.Buffers.ArrayPool<bool>.Shared.Rent(expertCount)).AsSpan(0, expertCount);
+
+        try
+        {
+            expScores.Clear();
+            expAllowed.Clear();
+
+            for (int s = 0; s < totalSlots; s++)
+            {
+                int e = batchIndices[s];
+                float w = batchWeights[s];
+                if ((uint)e < (uint)expertCount && w > 0f && float.IsFinite(w))
+                {
+                    expScores[e] += w;
+                }
+            }
+
+            // Select top `budget` distinct experts by total batch routing mass (deterministic tie-break by ID)
+            for (int b = 0; b < budget; b++)
+            {
+                int bestE = -1;
+                float bestScore = 0f;
+                for (int e = 0; e < expertCount; e++)
+                {
+                    if (!expAllowed[e] && expScores[e] > bestScore)
+                    {
+                        bestScore = expScores[e];
+                        bestE = e;
+                    }
+                }
+                if (bestE < 0)
+                    break;
+                expAllowed[bestE] = true;
+            }
+
+            int activeSlots = 0;
+            for (int t = 0; t < batchSize; t++)
+            {
+                int baseSlot = t * topK;
+                float origMass = 0f;
+                for (int k = 0; k < topK; k++)
+                    origMass += batchWeights[baseSlot + k];
+
+                float keptMass = 0f;
+                int keptCount = 0;
+                for (int k = 0; k < topK; k++)
+                {
+                    int slot = baseSlot + k;
+                    int e = batchIndices[slot];
+                    // Always preserve k == 0 so every verified token keeps at least its top-1 expert
+                    bool keep = (k == 0 && e >= 0) || ((uint)e < (uint)expertCount && expAllowed[e]);
+                    if (keep)
+                    {
+                        keptMass += batchWeights[slot];
+                        keptCount++;
+                    }
+                    else
+                    {
+                        batchIndices[slot] = -1;
+                        batchWeights[slot] = 0f;
+                    }
+                }
+
+                if (keptCount < topK && keptMass > 0f && origMass > 0f && float.IsFinite(keptMass))
+                {
+                    float renorm = origMass / keptMass;
+                    for (int k = 0; k < topK; k++)
+                    {
+                        int slot = baseSlot + k;
+                        if (batchIndices[slot] >= 0)
+                            batchWeights[slot] *= renorm;
+                    }
+                }
+
+                activeSlots += keptCount;
+            }
+
+            return activeSlots;
+        }
+        finally
+        {
+            if (rentedScores != null) System.Buffers.ArrayPool<float>.Shared.Return(rentedScores);
+            if (rentedAllowed != null) System.Buffers.ArrayPool<bool>.Shared.Return(rentedAllowed);
+        }
+    }
+
 
     /// <summary>
     /// Root Mean Square Normalization: dst[i] = (x[i] / sqrt(mean(x^2) + eps)) * (weight != null ? weight[i] : 1.0)

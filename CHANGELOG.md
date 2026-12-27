@@ -5,6 +5,20 @@ All notable changes to Glacier.Inference are recorded here. Versions follow the 
 
 > **Note:** `ian-cowley/Glacier.Strix` has been renamed in-place to `ian-cowley/Glacier.Engine` (historical entries below retain the name used at release time).
 
+## [1.18.3] - 2026-12-27
+
+### Added
+- **Paged Single-Token Zero-Sync Decode CUDA Graphs (`Qwen2GpuModel.Forward.cs`, `Qwen2GpuModel.Kernels.cs`, `ops_kv_cache.cuh`, `attention_paged_train.cuh`, `turboquant_lean_attn.cuh`):**
+  - Added `_dpos` paged KV store (`paged_kv_cache_store_{f16,q4_0,q8_0,tq3}_dpos`) and paged attention (`paged_attention_gqa_{f16,q8_0,q4_0}_ext_dpos`, `paged_attention_tq3_single_dpos`, `paged_attention_{tq3,lean}_streamk_*_dpos`) CUDA/HIP kernels plus `CuDriver.MemsetD8Async`.
+  - Wired `EnsurePagedDecodeGraph` / `EnqueuePagedDecodeForward` into `Qwen2GpuModel.ForwardPagedToken` and enabled zero-sync full-GPU MoE graph capture (`CanCaptureDecodeGraph`, `CanCaptureZeroSyncMoeLayer`), eliminating ~280 per-token WDDM kernel launches on dense and full-GPU MoE models (`gpt-oss-20b-MXFP4`) with lossless parity and `PagedDecodeGraphLaunches` telemetry.
+- **Zero-Barrier Warp-Register `TQ3` Decode (`turboquant_lean_attn.cuh`):**
+  - Added zero-barrier warp-register `tq3_fwht64_reg` / `tq3_fwht128_reg` (`glacier_subwarp_shfl_xor(..., WARP_SIZE)`, Wave32/Wave64 HIP-clean), register-cached `tq3_accum_slot_reg<2/4>`, and fast single-CTA `paged_attention_tq3_single_{kernel,dpos}` (`1` `__syncthreads()` per head for `head_dim` 64/128, automatically used for SWA and `<= 512`-token contexts).
+- **Normalized Within-Top-K `MoDES` Top-P & Opt-In `MoE-Spec` Verify Budgeting (`ops.cuh`, `gemv_q8.cuh`, `gemv.cuh`, `QuantKernels.Ops.cs`, `Qwen2GpuModel.Moe.cs`):**
+  - Added `moe_router_topk_modes_kernel` + skipped-expert guards (`idx < 0` / `w == 0`) across MXFP4/`Q4_K`/`Q8_0` multi-expert kernels and `QuantKernels.ApplyMoDesTopP` for `CudaExpertSlabCache` / CPU MoE (`Qwen2GpuModel.ModesTopP`).
+  - Added opt-in verify-only `QuantKernels.ApplyMoeSpecBudget` + `Qwen2GpuModel.VerifyPagedBatch` (`Qwen2GpuModel.MoeSpecBudget`).
+- **Embedded `FR-Spec` Top-32K Draft Vocabulary (`DraftVocabularySubset.cs`):**
+  - Embedded `frspec.gemma4_top32k.bin` (`32,768` little-endian `uint32` token IDs) and added `DraftVocabularySubset.LoadFrSpecBinary`, `LoadEmbeddedGemma4FrSpec`, and `CreateForShortlist`.
+
 ## [1.18.2] - 2026-12-26
 
 ### Fixed

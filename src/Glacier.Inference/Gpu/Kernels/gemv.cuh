@@ -938,6 +938,7 @@ __global__ void __launch_bounds__(128) gemv_mxfp4_moe_gate_up_swiglu_oai(
     if (row >= m_rows) return;
 
     int e = d_selected_indices[k_slot];
+    if (e < 0) return;
     int nb = k_cols >> 5;
     size_t row_bytes = (size_t)nb * 17;
 
@@ -1006,6 +1007,7 @@ __global__ void __launch_bounds__(128) gemv_mxfp4_moe_down_reduce(
     for (int k = 0; k < top_k; k++) {
         int e = d_selected_indices[k];
         float w = d_selected_weights[k];
+        if (e < 0 || w == 0.0f) continue;
         const uint8_t* row_w = W_down_exps + (size_t)e * down_slice_bytes + (size_t)row * row_bytes;
         const float* xk = acts + (size_t)k * k_cols;
 

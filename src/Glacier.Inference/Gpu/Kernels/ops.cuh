@@ -858,12 +858,13 @@ __global__ void moe_scatter_add_rows_kernel(
 //     tie-breaking, optional norm_top_k, and fused res_scale multiplication).
 //     Launch: grid=(1,1,1), block=(32,1,1); supports expert_count <= 512.
 // =========================================================================
-__global__ void __launch_bounds__(32) moe_router_topk_softmax_kernel(
+__device__ __forceinline__ void moe_router_topk_softmax_impl(
     const float* __restrict__ logits,
     int expert_count,
     int top_k,
     int norm_top_k,
     float res_scale,
+    float modes_top_p,
     int* __restrict__ out_indices,
     float* __restrict__ out_weights
 ) {
@@ -959,8 +960,10 @@ __global__ void __launch_bounds__(32) moe_router_topk_softmax_kernel(
         __syncthreads();
     }
 
-    // 4. Optional top-K renormalization + fused res_scale
+    // 4. Optional top-K renormalization + MoDES Top-P skipping + fused res_scale
     if (lane == 0) {
+        float w_buf[32];
+        float orig_mass = 0.0f;
         if (norm_top_k != 0) {
             float sum_w = 0.0f;
             for (int k = 0; k < top_k; k++) {
@@ -969,20 +972,75 @@ __global__ void __launch_bounds__(32) moe_router_topk_softmax_kernel(
             if (sum_w > 0.0f && isfinite(sum_w)) {
                 float inv_w = 1.0f / sum_w;
                 for (int k = 0; k < top_k; k++) {
-                    out_weights[k] = s_top_w[k] * inv_w * res_scale;
+                    w_buf[k] = s_top_w[k] * inv_w;
                 }
+                orig_mass = 1.0f;
             } else {
-                float uni = (1.0f / (float)top_k) * res_scale;
+                float uni = 1.0f / (float)top_k;
                 for (int k = 0; k < top_k; k++) {
-                    out_weights[k] = uni;
+                    w_buf[k] = uni;
                 }
+                orig_mass = 1.0f;
             }
         } else {
             for (int k = 0; k < top_k; k++) {
-                out_weights[k] = s_top_w[k] * res_scale;
+                w_buf[k] = s_top_w[k];
+                orig_mass += s_top_w[k];
+            }
+        }
+
+        if (modes_top_p > 0.0f && modes_top_p < 1.0f && top_k > 1 && orig_mass > 0.0f && isfinite(orig_mass)) {
+            float inv_orig = 1.0f / orig_mass;
+            float kept_mass = w_buf[0];
+            float cum_norm = w_buf[0] * inv_orig;
+            int kept_count = 1;
+            for (int k = 1; k < top_k; k++) {
+                if (cum_norm >= modes_top_p) {
+                    out_indices[k] = -1;
+                    w_buf[k] = 0.0f;
+                } else {
+                    kept_mass += w_buf[k];
+                    cum_norm += w_buf[k] * inv_orig;
+                    kept_count++;
+                }
+            }
+            float renorm = (kept_count < top_k && kept_mass > 0.0f && isfinite(kept_mass))
+                ? (orig_mass / kept_mass)
+                : 1.0f;
+            for (int k = 0; k < top_k; k++) {
+                out_weights[k] = (out_indices[k] >= 0) ? (w_buf[k] * renorm * res_scale) : 0.0f;
+            }
+        } else {
+            for (int k = 0; k < top_k; k++) {
+                out_weights[k] = w_buf[k] * res_scale;
             }
         }
     }
+}
+
+__global__ void __launch_bounds__(32) moe_router_topk_softmax_kernel(
+    const float* __restrict__ logits,
+    int expert_count,
+    int top_k,
+    int norm_top_k,
+    float res_scale,
+    int* __restrict__ out_indices,
+    float* __restrict__ out_weights
+) {
+    moe_router_topk_softmax_impl(logits, expert_count, top_k, norm_top_k, res_scale, 0.0f, out_indices, out_weights);
+}
+
+__global__ void __launch_bounds__(32) moe_router_topk_modes_kernel(
+    const float* __restrict__ logits,
+    int expert_count,
+    int top_k,
+    int norm_top_k,
+    float res_scale,
+    float modes_top_p,
+    int* __restrict__ out_indices,
+    float* __restrict__ out_weights
+) {
+    moe_router_topk_softmax_impl(logits, expert_count, top_k, norm_top_k, res_scale, modes_top_p, out_indices, out_weights);
 }
 
 } // extern "C"
