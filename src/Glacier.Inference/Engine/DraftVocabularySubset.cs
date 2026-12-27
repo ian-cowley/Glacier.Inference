@@ -263,6 +263,128 @@ public sealed class DraftVocabularySubset
 
         return FromTokenIds(fullVocabSize, tokenIds);
     }
+
+    /// <summary>
+    /// Loads a frequency-ranked FR-Spec (<c>arXiv:2502.14856</c>) draft vocabulary shortlist from either a raw
+    /// packed little-endian <c>uint32[]</c> token-ID table (such as <c>gemma4_frspec_top32k.bin</c>) or a
+    /// headered <c>GDVB</c> file, optionally truncating to the top <paramref name="shortlistRows"/> entries.
+    /// </summary>
+    public static DraftVocabularySubset LoadFrSpecBinary(string path, int fullVocabSize, int shortlistRows = 0)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(fullVocabSize);
+
+        using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        return LoadFrSpecStream(fs, fullVocabSize, shortlistRows);
+    }
+
+    /// <summary>
+    /// Loads the embedded Gemma 4 FR-Spec frequency-ranked top-32K draft vocabulary shortlist
+    /// (<c>frspec.gemma4_top32k.bin</c>, 32,768 little-endian <c>uint32</c> token IDs) truncated to
+    /// <paramref name="shortlistRows"/> (default <c>16384</c>, 16x LM-head bandwidth reduction vs 262,144).
+    /// </summary>
+    public static DraftVocabularySubset LoadEmbeddedGemma4FrSpec(int fullVocabSize = 262_144, int shortlistRows = 16_384)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(fullVocabSize);
+        using Stream? stream = typeof(DraftVocabularySubset).Assembly.GetManifestResourceStream("frspec.gemma4_top32k.bin")
+            ?? throw new InvalidOperationException("Embedded FR-Spec resource 'frspec.gemma4_top32k.bin' was not found.");
+        return LoadFrSpecStream(stream, fullVocabSize, shortlistRows);
+    }
+
+    /// <summary>
+    /// Builds an FR-Spec / frequency-ranked draft vocabulary shortlist of at most <paramref name="shortlistRows"/>
+    /// rows for MTP / EAGLE-3 speculative drafting. Automatically uses the embedded Gemma 4 FR-Spec table for
+    /// 262,144-token Gemma vocabularies and falls back to leading/language-filtered frequency-ranked tokens otherwise.
+    /// </summary>
+    public static DraftVocabularySubset? CreateForShortlist(
+        int fullVocabSize,
+        int shortlistRows,
+        BpeTokenizer? tokenizer = null)
+    {
+        if (shortlistRows <= 0 || fullVocabSize <= 0 || shortlistRows >= fullVocabSize)
+            return null;
+
+        if (fullVocabSize == 262_144)
+        {
+            return LoadEmbeddedGemma4FrSpec(fullVocabSize, Math.Min(shortlistRows, 32_768));
+        }
+
+        var ids = new List<int>(shortlistRows);
+        var seen = new HashSet<int>(shortlistRows);
+
+        void TryAdd(int id)
+        {
+            if (ids.Count < shortlistRows && (uint)id < (uint)fullVocabSize && seen.Add(id))
+                ids.Add(id);
+        }
+
+        if (tokenizer != null)
+        {
+            TryAdd(tokenizer.BosTokenId);
+            TryAdd(tokenizer.EosTokenId);
+            TryAdd(tokenizer.PadTokenId);
+            for (int id = 0; id < fullVocabSize && ids.Count < shortlistRows; id++)
+            {
+                if (tokenizer.IsStopToken(id))
+                    TryAdd(id);
+            }
+        }
+
+        // BPE merge order assigns lower token IDs to higher-frequency pieces
+        for (int id = 0; id < fullVocabSize && ids.Count < shortlistRows; id++)
+        {
+            TryAdd(id);
+        }
+
+        return FromTokenIds(fullVocabSize, CollectionsMarshal.AsSpan(ids));
+    }
+
+    private static DraftVocabularySubset LoadFrSpecStream(Stream stream, int fullVocabSize, int shortlistRows)
+    {
+        Span<byte> peek = stackalloc byte[4];
+        int read = stream.Read(peek);
+        if (read < 4)
+            throw new InvalidDataException("FR-Spec binary stream is truncated (< 4 bytes).");
+
+        if (peek.SequenceEqual(Magic))
+        {
+            using var br = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true);
+            int version = br.ReadInt32();
+            if (version != BinaryVersion)
+                throw new InvalidDataException($"Unsupported DraftVocabularySubset binary version {version}.");
+            int storedFullVocab = br.ReadInt32();
+            int storedSubset = br.ReadInt32();
+            int take = shortlistRows > 0 ? Math.Min(shortlistRows, storedSubset) : storedSubset;
+            int[] ids = new int[take];
+            for (int i = 0; i < take; i++)
+                ids[i] = br.ReadInt32();
+            return FromTokenIds(Math.Min(fullVocabSize, storedFullVocab), ids);
+        }
+
+        using var ms = new MemoryStream();
+        ms.Write(peek);
+        stream.CopyTo(ms);
+        byte[] raw = ms.ToArray();
+        if ((raw.Length & 3) != 0)
+            throw new InvalidDataException($"Raw FR-Spec uint32 binary length ({raw.Length} bytes) is not a multiple of 4.");
+
+        int totalEntries = raw.Length / 4;
+        int limit = shortlistRows > 0 ? Math.Min(shortlistRows, totalEntries) : totalEntries;
+        var validIds = new List<int>(limit);
+        for (int i = 0; i < limit; i++)
+        {
+            uint tokenId = BinaryPrimitives.ReadUInt32LittleEndian(raw.AsSpan(i * 4, 4));
+            if (tokenId < (uint)fullVocabSize)
+            {
+                validIds.Add((int)tokenId);
+            }
+        }
+
+        if (validIds.Count == 0)
+            throw new InvalidDataException($"FR-Spec binary contained no valid token IDs within [0, {fullVocabSize}).");
+
+        return FromTokenIds(fullVocabSize, CollectionsMarshal.AsSpan(validIds));
+    }
 }
 
 /// <summary>

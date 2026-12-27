@@ -854,6 +854,39 @@ public sealed unsafe partial class Qwen2GpuModel
             $"[CUDA MoE] Placed {gpuCount}/{totalMoeLayers} MoE expert layers in VRAM ({usedExpertBytes / (1024 * 1024)} MB; {cpuCount} CPU-SIMD tiered layers, reserved={reservedVramBytes / (1024 * 1024)} MB).");
     }
 
+    private bool CanCaptureZeroSyncMoeLayer(GpuLayerWeights lw)
+    {
+        if (!lw.IsMoe) return true;
+        if (!lw.MoeOnGpu || lw.FfnGateInpShexpWeight != IntPtr.Zero) return false;
+        int expertCount = _weights.ExpertCount;
+        int topK = _weights.ExpertUsedCount;
+        int expFfnDim = _weights.ExpertFeedForwardLength;
+        bool zeroSyncAllowed = expertCount <= 512
+            && topK <= 32
+            && !string.Equals(Environment.GetEnvironmentVariable("GLACIER_NO_CUDA_ZEROSYNC_MOE"), "1", StringComparison.Ordinal);
+        if (!zeroSyncAllowed) return false;
+
+        bool canZeroSyncMxfp4 = _isGptOss
+            && lw.FfnGateType == GgufType.MXFP4
+            && lw.FfnUpType == GgufType.MXFP4
+            && lw.FfnDownType == GgufType.MXFP4;
+        bool canZeroSyncQ4K = !_isGptOss
+            && lw.FfnGateType == GgufType.Q4_K
+            && lw.FfnUpType == GgufType.Q4_K
+            && lw.FfnDownType == GgufType.Q4_K
+            && lw.FfnGateExpsBias == IntPtr.Zero
+            && lw.FfnUpExpsBias == IntPtr.Zero
+            && CanUseQ8Gemv(GgufType.Q4_K, _dim)
+            && CanUseQ8Gemv(GgufType.Q4_K, expFfnDim);
+        bool canZeroSyncQ8_0 = !_isGptOss
+            && lw.FfnGateType == GgufType.Q8_0
+            && lw.FfnUpType == GgufType.Q8_0
+            && lw.FfnDownType == GgufType.Q8_0
+            && CanUseQ8Gemv(GgufType.Q8_0, _dim)
+            && CanUseQ8Gemv(GgufType.Q8_0, expFfnDim);
+        return canZeroSyncMxfp4 || canZeroSyncQ4K || canZeroSyncQ8_0;
+    }
+
     private void LaunchMoeRouterTopkSoftmax(
         int expertCount,
         int topK,
@@ -865,6 +898,29 @@ public sealed unsafe partial class Qwen2GpuModel
         IntPtr dOutIdx = _dSelectedIndices;
         IntPtr dOutW = _dSelectedWeights;
         int normFlag = normTopK ? 1 : 0;
+        float modesTopP = _modesTopP;
+
+        if (modesTopP > 0f && modesTopP < 1f)
+        {
+            void** pModesArgs = stackalloc void*[8];
+            pModesArgs[0] = &dLogits;
+            pModesArgs[1] = &expertCount;
+            pModesArgs[2] = &topK;
+            pModesArgs[3] = &normFlag;
+            pModesArgs[4] = &resScale;
+            pModesArgs[5] = &modesTopP;
+            pModesArgs[6] = &dOutIdx;
+            pModesArgs[7] = &dOutW;
+
+            CuDriver.Check(CuDriver.LaunchKernel(
+                _fnMoeRouterTopkModes,
+                1, 1, 1,
+                32, 1, 1,
+                0, hStream,
+                (IntPtr)pModesArgs,
+                IntPtr.Zero), "LaunchKernel(moe_router_topk_modes_kernel)");
+            return;
+        }
 
         void** pArgs = stackalloc void*[7];
         pArgs[0] = &dLogits;
@@ -1494,6 +1550,10 @@ public sealed unsafe partial class Qwen2GpuModel
                 CuDriver.Check(CuDriver.StreamSynchronize(stream), "StreamSynchronize(routerLogits)");
 
                 QuantKernels.SoftmaxTopK((float*)_hRouterLogits, expertCount, topK, selectedIndices, selectedWeights, _weights.NormTopK);
+                if (_modesTopP > 0f && _modesTopP < 1f)
+                {
+                    QuantKernels.ApplyMoDesTopP(selectedIndices, selectedWeights, topK, _modesTopP);
+                }
 
                 if (canFusedQ4KSwiglu)
                 {
@@ -1501,6 +1561,7 @@ public sealed unsafe partial class Qwen2GpuModel
                     for (int k = 0; k < topK; k++)
                     {
                         int e = selectedIndices[k];
+                        if (e < 0 || selectedWeights[k] <= 0f) continue;
                         IntPtr dGateE = lw.FfnGateExpsWeight + (nint)(e * lw.GateExpertSliceBytes);
                         IntPtr dUpE = lw.FfnUpExpsWeight + (nint)(e * lw.UpExpertSliceBytes);
                         IntPtr dActK = _dMoeActs + (nint)((long)k * expFfnDim * sizeof(float));
@@ -1512,6 +1573,7 @@ public sealed unsafe partial class Qwen2GpuModel
                     for (int k = 0; k < topK; k++)
                     {
                         int e = selectedIndices[k];
+                        if (e < 0 || selectedWeights[k] <= 0f) continue;
                         float w = selectedWeights[k] * resScale;
                         IntPtr dActK = _dMoeActs + (nint)((long)k * expFfnDim * sizeof(float));
                         IntPtr dDownE = lw.FfnDownExpsWeight + (nint)(e * lw.DownExpertSliceBytes);
@@ -1536,6 +1598,7 @@ public sealed unsafe partial class Qwen2GpuModel
                     for (int k = 0; k < topK; k++)
                     {
                         int e = selectedIndices[k];
+                        if (e < 0 || selectedWeights[k] <= 0f) continue;
                         float w = selectedWeights[k] * resScale;
                         IntPtr dGateE = lw.FfnGateExpsWeight + (nint)(e * lw.GateExpertSliceBytes);
                         IntPtr dUpE = lw.FfnUpExpsWeight + (nint)(e * lw.UpExpertSliceBytes);
@@ -1567,6 +1630,7 @@ public sealed unsafe partial class Qwen2GpuModel
                     for (int k = 0; k < topK; k++)
                     {
                         int e = selectedIndices[k];
+                        if (e < 0 || selectedWeights[k] <= 0f) continue;
                         float w = selectedWeights[k] * resScale;
                         IntPtr dGateE = lw.FfnGateExpsWeight + (nint)(e * lw.GateExpertSliceBytes);
                         IntPtr dUpE = lw.FfnUpExpsWeight + (nint)(e * lw.UpExpertSliceBytes);
@@ -1639,6 +1703,10 @@ public sealed unsafe partial class Qwen2GpuModel
             CuDriver.Check(CuDriver.StreamSynchronize(stream), "StreamSynchronize(slabRouterLogits)");
 
             QuantKernels.SoftmaxTopK((float*)_hRouterLogits, expertCount, topK, selectedIndices, selectedWeights, _weights.NormTopK);
+            if (_modesTopP > 0f && _modesTopP < 1f)
+            {
+                QuantKernels.ApplyMoDesTopP(selectedIndices, selectedWeights, topK, _modesTopP);
+            }
             _expertSlabCache.RecordActualExpertsForFateRecall(localLayer, selectedIndices, topK);
 
             _expertSlabCache.BeginLayerPinEpoch();
@@ -1653,9 +1721,11 @@ public sealed unsafe partial class Qwen2GpuModel
             int strixe2Count = 0;
             int cpuMissCount = 0;
 
-            // Partition into native GPU slab hits, STRIXE2 HTQ2 GPU slab hits, and CPU misses
+            // Partition into native GPU slab hits, STRIXE2 HTQ2 GPU slab hits, and CPU misses (skipping MoDES-pruned slots)
             for (int k = 0; k < topK; k++)
             {
+                if (selectedIndices[k] < 0 || selectedWeights[k] <= 0f)
+                    continue;
                 float w = selectedWeights[k] * resScale;
                 if (_expertSlabCache.TryGetHit(localLayer, selectedIndices[k], stream, out var slabPtrs))
                 {
@@ -1966,17 +2036,29 @@ public sealed unsafe partial class Qwen2GpuModel
                 selectedWeights,
                 _weights.NormTopK);
 
+            if (_modesTopP > 0f && _modesTopP < 1f)
+            {
+                QuantKernels.ApplyMoDesTopP(selectedIndices, selectedWeights, topK, _modesTopP);
+            }
+
+            int* activeIndices = stackalloc int[topK];
             float* scaledWeights = stackalloc float[topK];
+            int activeCount = 0;
             for (int k = 0; k < topK; k++)
-                scaledWeights[k] = selectedWeights[k] * resScale;
+            {
+                if (selectedIndices[k] < 0 || selectedWeights[k] <= 0f) continue;
+                activeIndices[activeCount] = selectedIndices[k];
+                scaledWeights[activeCount] = selectedWeights[k] * resScale;
+                activeCount++;
+            }
 
             QuantKernels.ExecuteMoeExpertsCpuSingle(
                 hostLayer.FfnGateExpsType, hostLayer.FfnGateExpsWeight, hostLayer.FfnGateExpsBias,
                 hostLayer.FfnUpExpsType, hostLayer.FfnUpExpsWeight, hostLayer.FfnUpExpsBias,
                 hostLayer.FfnDownExpsType, hostLayer.FfnDownExpsWeight, hostLayer.FfnDownExpsBias,
                 hNormX, _cpuMoeNormXSums, hOut,
-                selectedIndices, scaledWeights,
-                topK, _dim, expFfnDim, _isGptOss);
+                activeIndices, scaledWeights,
+                activeCount, _dim, expFfnDim, _isGptOss);
 
             CuDriver.Check(CuDriver.MemcpyHtoDAsync(_dFfnOut, _hMoeOut, (nuint)(_dim * sizeof(float)), stream), "MemcpyHtoDAsync(moeOut)");
             LaunchVecAdd(_dX, _dFfnOut, _dim, stream);
@@ -2004,7 +2086,7 @@ public sealed unsafe partial class Qwen2GpuModel
         }
     }
 
-    private void LaunchMoeFfnBatch(int modelLayer, GpuLayerWeights lw, int batchSize)
+    private void LaunchMoeFfnBatch(int modelLayer, GpuLayerWeights lw, int batchSize, bool isSpecVerify = false)
     {
         int expertCount = _weights.ExpertCount;
         int topK = _weights.ExpertUsedCount;
@@ -2041,6 +2123,11 @@ public sealed unsafe partial class Qwen2GpuModel
                 }
             }
 
+            if (isSpecVerify && _moeSpecBudget > 0)
+            {
+                QuantKernels.ApplyMoeSpecBudget(batchIndices, batchWeights, batchSize, topK, expertCount, _moeSpecBudget);
+            }
+
             SortMoESlotsByExpert(batchIndices, sortedSlots, totalSlots);
 
             int[] groupTok = _moeGroupTokenIds!;
@@ -2053,6 +2140,11 @@ public sealed unsafe partial class Qwen2GpuModel
                 int gEnd = gStart + 1;
                 while (gEnd < totalSlots && batchIndices[sortedSlots[gEnd]] == e)
                     gEnd++;
+                if (e < 0)
+                {
+                    gStart = gEnd;
+                    continue;
+                }
 
                 int groupCount = gEnd - gStart;
                 IntPtr dGateE = lw.FfnGateExpsWeight + (nint)(e * lw.GateExpertSliceBytes);
@@ -2142,6 +2234,11 @@ public sealed unsafe partial class Qwen2GpuModel
                 }
             }
 
+            if (isSpecVerify && _moeSpecBudget > 0)
+            {
+                QuantKernels.ApplyMoeSpecBudget(batchIndices, batchWeights, batchSize, topK, expertCount, _moeSpecBudget);
+            }
+
             SortMoESlotsByExpert(batchIndices, sortedSlots, totalSlots);
 
             _expertSlabCache.BeginTokenEpoch(IntPtr.Zero);
@@ -2166,6 +2263,11 @@ public sealed unsafe partial class Qwen2GpuModel
                 int gEnd = gStart + 1;
                 while (gEnd < totalSlots && batchIndices[sortedSlots[gEnd]] == e)
                     gEnd++;
+                if (e < 0)
+                {
+                    gStart = gEnd;
+                    continue;
+                }
 
                 int groupCount = gEnd - gStart;
                 // Only promote multi-token hot experts (groupCount >= 2) into free slabs during prefill
@@ -2347,6 +2449,11 @@ public sealed unsafe partial class Qwen2GpuModel
                 }
             }
 
+            if (isSpecVerify && _moeSpecBudget > 0)
+            {
+                QuantKernels.ApplyMoeSpecBudget(batchIndices, batchWeights, batchSize, topK, expertCount, _moeSpecBudget);
+            }
+
             SortMoESlotsByExpert(batchIndices, sortedSlots, totalSlots);
 
             long gateSlice = (long)expFfnDim * GgufTypes.GetRowBytes(hostLayer.FfnGateExpsType, _dim);
@@ -2360,6 +2467,11 @@ public sealed unsafe partial class Qwen2GpuModel
                 int gEnd = gStart + 1;
                 while (gEnd < totalSlots && batchIndices[sortedSlots[gEnd]] == e)
                     gEnd++;
+                if (e < 0)
+                {
+                    gStart = gEnd;
+                    continue;
+                }
 
                 int groupCount = gEnd - gStart;
                 for (int j = 0; j < groupCount; j++)

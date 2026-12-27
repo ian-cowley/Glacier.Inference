@@ -395,7 +395,7 @@ __global__ void kv_cache_store_batch_q4_0(
 // 17d. PagedAttention FP16 KV Cache Store Kernel (Single-Token)
 // Pool layout: [num_blocks, num_layers, n_heads_kv, block_size, dim]
 // =========================================================================
-__global__ void paged_kv_cache_store_f16_kernel(
+__device__ __forceinline__ void paged_kv_cache_store_f16_impl(
     const float* __restrict__ k,
     const float* __restrict__ v,
     half* __restrict__ k_pool,
@@ -429,6 +429,40 @@ __global__ void paged_kv_cache_store_f16_kernel(
     if (d < v_head_dim) {
         v_pool[head_slot * v_head_dim + d] = __float2half(v[(size_t)h * v_head_dim + d]);
     }
+}
+
+__global__ void paged_kv_cache_store_f16_kernel(
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    half* __restrict__ k_pool,
+    half* __restrict__ v_pool,
+    const int* __restrict__ block_table,
+    int pos,
+    int layer,
+    int num_layers,
+    int n_heads_kv,
+    int head_dim,
+    int v_head_dim,
+    int block_size
+) {
+    paged_kv_cache_store_f16_impl(k, v, k_pool, v_pool, block_table, pos, layer, num_layers, n_heads_kv, head_dim, v_head_dim, block_size);
+}
+
+__global__ void paged_kv_cache_store_f16_dpos(
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    half* __restrict__ k_pool,
+    half* __restrict__ v_pool,
+    const int* __restrict__ block_table,
+    const int* __restrict__ d_pos,
+    int layer,
+    int num_layers,
+    int n_heads_kv,
+    int head_dim,
+    int v_head_dim,
+    int block_size
+) {
+    paged_kv_cache_store_f16_impl(k, v, k_pool, v_pool, block_table, *d_pos, layer, num_layers, n_heads_kv, head_dim, v_head_dim, block_size);
 }
 
 // =========================================================================
@@ -513,7 +547,7 @@ __device__ __forceinline__ void quantize_warp_q8_0(float val, int lane_id, Block
     }
 }
 
-__global__ void paged_kv_cache_store_q4_0_kernel(
+__device__ __forceinline__ void paged_kv_cache_store_q4_0_impl(
     const float* __restrict__ k,
     const float* __restrict__ v,
     BlockQ4_0* __restrict__ k_pool,
@@ -554,6 +588,40 @@ __global__ void paged_kv_cache_store_q4_0_kernel(
         float v_val = (d < v_head_dim) ? v[(size_t)h * v_head_dim + d] : 0.0f;
         quantize_warp_q4_0(v_val, lane_id, &v_pool[head_slot * v_blocks_per_head + b]);
     }
+}
+
+__global__ void paged_kv_cache_store_q4_0_kernel(
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    BlockQ4_0* __restrict__ k_pool,
+    BlockQ4_0* __restrict__ v_pool,
+    const int* __restrict__ block_table,
+    int pos,
+    int layer,
+    int num_layers,
+    int n_heads_kv,
+    int head_dim,
+    int v_head_dim,
+    int block_size
+) {
+    paged_kv_cache_store_q4_0_impl(k, v, k_pool, v_pool, block_table, pos, layer, num_layers, n_heads_kv, head_dim, v_head_dim, block_size);
+}
+
+__global__ void paged_kv_cache_store_q4_0_dpos(
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    BlockQ4_0* __restrict__ k_pool,
+    BlockQ4_0* __restrict__ v_pool,
+    const int* __restrict__ block_table,
+    const int* __restrict__ d_pos,
+    int layer,
+    int num_layers,
+    int n_heads_kv,
+    int head_dim,
+    int v_head_dim,
+    int block_size
+) {
+    paged_kv_cache_store_q4_0_impl(k, v, k_pool, v_pool, block_table, *d_pos, layer, num_layers, n_heads_kv, head_dim, v_head_dim, block_size);
 }
 
 __global__ void paged_kv_cache_store_batch_q4_0_kernel(
@@ -606,7 +674,7 @@ __global__ void paged_kv_cache_store_batch_q4_0_kernel(
     }
 }
 
-__global__ void paged_kv_cache_store_q8_0_kernel(
+__device__ __forceinline__ void paged_kv_cache_store_q8_0_impl(
     const float* __restrict__ k,
     const float* __restrict__ v,
     BlockQ8_0* __restrict__ k_pool,
@@ -647,6 +715,40 @@ __global__ void paged_kv_cache_store_q8_0_kernel(
         float v_val = (d < v_head_dim) ? v[(size_t)h * v_head_dim + d] : 0.0f;
         quantize_warp_q8_0(v_val, lane_id, &v_pool[head_slot * v_blocks_per_head + b]);
     }
+}
+
+__global__ void paged_kv_cache_store_q8_0_kernel(
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    BlockQ8_0* __restrict__ k_pool,
+    BlockQ8_0* __restrict__ v_pool,
+    const int* __restrict__ block_table,
+    int pos,
+    int layer,
+    int num_layers,
+    int n_heads_kv,
+    int head_dim,
+    int v_head_dim,
+    int block_size
+) {
+    paged_kv_cache_store_q8_0_impl(k, v, k_pool, v_pool, block_table, pos, layer, num_layers, n_heads_kv, head_dim, v_head_dim, block_size);
+}
+
+__global__ void paged_kv_cache_store_q8_0_dpos(
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    BlockQ8_0* __restrict__ k_pool,
+    BlockQ8_0* __restrict__ v_pool,
+    const int* __restrict__ block_table,
+    const int* __restrict__ d_pos,
+    int layer,
+    int num_layers,
+    int n_heads_kv,
+    int head_dim,
+    int v_head_dim,
+    int block_size
+) {
+    paged_kv_cache_store_q8_0_impl(k, v, k_pool, v_pool, block_table, *d_pos, layer, num_layers, n_heads_kv, head_dim, v_head_dim, block_size);
 }
 
 __global__ void paged_kv_cache_store_batch_q8_0_kernel(

@@ -738,10 +738,38 @@ public sealed unsafe partial class Qwen2GpuModel
     }
 
     private bool _graphCapturesArgmaxDtoH;
+    private bool _pagedStagingInFlight;
+
+    private bool CanCaptureDecodeGraph()
+    {
+        if (_graphDisabled) return false;
+        if (_weights.IsMoe)
+        {
+            if (_expertSlabCache != null || CpuMoeLayerCount > 0) return false;
+            for (int l = 0; l < LayerCount; l++)
+            {
+                if (!CanCaptureZeroSyncMoeLayer(_layerWeights[l]))
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    private void DisposePagedDecodeGraphs()
+    {
+        if (_pagedDecodeGraphs.Count == 0) return;
+        foreach (IntPtr exec in _pagedDecodeGraphs.Values)
+        {
+            if (exec != IntPtr.Zero)
+                CuDriver.GraphExecDestroy(exec);
+        }
+        _pagedDecodeGraphs.Clear();
+    }
 
     private IntPtr EnsureDecodeGraph(bool wantHead)
     {
-        if (_graphDisabled) return IntPtr.Zero;
+        // Note: contiguous decode graph caches ModesTopP=0 only; when ModesTopP is active on contiguous decode, use direct stream
+        if (!CanCaptureDecodeGraph() || (_weights.IsMoe && _modesTopP > 0f && _modesTopP < 1f)) return IntPtr.Zero;
         ref IntPtr exec = ref (wantHead ? ref _graphExecLogits : ref _graphExecNoLogits);
         if (exec != IntPtr.Zero) return exec;
 
@@ -1286,6 +1314,79 @@ public sealed unsafe partial class Qwen2GpuModel
 
         _gpu.MakeCurrent();
 
+        bool wantHead = IsLastStage && computeLogits;
+        bool useCompactSwa = dSwaKPool != IntPtr.Zero && dSwaVPool != IntPtr.Zero && dSwaBlockTable != IntPtr.Zero && SwaLayerCount > 0;
+
+        if (CanCaptureDecodeGraph())
+        {
+            if (_pagedStagingInFlight)
+            {
+                CuDriver.Check(CuDriver.StreamSynchronize(_streamMain), "StreamSynchronize(pagedStaging)");
+                _pagedStagingInFlight = false;
+            }
+            UploadSingleTokenEmbeddingWithCache(token, _streamMain);
+            UploadDecodePos(pos, _streamMain);
+            _pagedStagingInFlight = true;
+
+            int streamKThreshold = resolvedPrecision == KvCachePrecision.TurboQuant3 ? Math.Min(_leanAttnMinSeq, 256) : _leanAttnMinSeq;
+            bool useStreamKFull = _useLeanAttnStreamK
+                && resolvedPrecision is KvCachePrecision.TurboQuant3 or KvCachePrecision.Fp16 or KvCachePrecision.Q8_0
+                && _headDim <= 512
+                && (pos + 1) >= streamKThreshold;
+
+            int streamKTile = 0;
+            int streamKCtas = 0;
+            int streamKLayers = 0;
+            if (useStreamKFull)
+            {
+                int span = pos + 1;
+                streamKTile = span >= 2048 ? 256 : (span >= 512 ? 128 : 64);
+                int tilesPerHead = (span + streamKTile - 1) / streamKTile;
+                int splitsPerHead = Math.Min(LeanMaxSplits, Math.Min(Math.Max(2, tilesPerHead), Math.Max(2, (128 + _nHeads - 1) / _nHeads)));
+                streamKCtas = (int)Math.Min(256L, (long)_nHeads * splitsPerHead);
+                for (int l = 0; l < LayerCount; l++)
+                {
+                    int sw = _layerWeights[l].SlidingWindow;
+                    if (sw <= 0 || sw > streamKThreshold) streamKLayers++;
+                }
+            }
+
+            var graphKey = new PagedGraphKey(
+                dKPool,
+                dVPool,
+                dBlockTable,
+                useCompactSwa ? dSwaKPool : IntPtr.Zero,
+                useCompactSwa ? dSwaVPool : IntPtr.Zero,
+                useCompactSwa ? dSwaBlockTable : IntPtr.Zero,
+                blockSize,
+                resolvedPrecision,
+                wantHead,
+                useStreamKFull,
+                streamKTile,
+                streamKCtas,
+                BitConverter.SingleToInt32Bits(_modesTopP));
+
+            IntPtr pagedGraph = EnsurePagedDecodeGraph(graphKey);
+            if (pagedGraph != IntPtr.Zero)
+            {
+                _fusedArgmaxReady = false;
+                CuDriver.Check(CuDriver.GraphLaunch(pagedGraph, _streamMain), "cuGraphLaunch(paged_decode)");
+                System.Threading.Interlocked.Increment(ref _pagedDecodeGraphLaunches);
+                if (streamKLayers > 0)
+                {
+                    System.Threading.Interlocked.Add(ref _leanAttnStreamKDispatches, streamKLayers);
+                }
+                if (wantHead && !logits.IsEmpty)
+                {
+                    CopyLogitsToHost(logits);
+                    _pagedStagingInFlight = false;
+                }
+                return;
+            }
+            CuDriver.Check(CuDriver.StreamSynchronize(_streamMain), "StreamSynchronize(pagedFallback)");
+            _pagedStagingInFlight = false;
+        }
+
         if (_dEmbdCache != IntPtr.Zero && _embdTokenToSlot != null && _embdTokenToSlot.TryGetValue(token, out int cachedSlot))
         {
             IntPtr srcCache = _dEmbdCache + (nint)((long)cachedSlot * _dim * sizeof(float));
@@ -1295,8 +1396,14 @@ public sealed unsafe partial class Qwen2GpuModel
         {
             if (_hXPinned != IntPtr.Zero)
             {
+                if (_pagedStagingInFlight)
+                {
+                    CuDriver.Check(CuDriver.StreamSynchronize(IntPtr.Zero), "StreamSynchronize(pagedNonGraphStaging)");
+                    _pagedStagingInFlight = false;
+                }
                 ExtractScaledEmbedding(token, (float*)_hXPinned);
                 CuDriver.Check(CuDriver.MemcpyHtoDAsync(_dX, _hXPinned, (nuint)(_dim * sizeof(float)), IntPtr.Zero), "MemcpyHtoDAsync(embd)");
+                _pagedStagingInFlight = true;
             }
             else
             {
@@ -1323,7 +1430,6 @@ public sealed unsafe partial class Qwen2GpuModel
         int qDim = _nHeads * _headDim;
         int kvDim = _nHeadsKv * _headDim;
         int numLayers = _weights.BlockCount;
-        bool useCompactSwa = dSwaKPool != IntPtr.Zero && dSwaVPool != IntPtr.Zero && dSwaBlockTable != IntPtr.Zero && SwaLayerCount > 0;
 
         for (int l = 0; l < LayerCount; l++)
         {
@@ -1378,7 +1484,163 @@ public sealed unsafe partial class Qwen2GpuModel
             if (!logits.IsEmpty)
             {
                 CopyLogitsToHost(logits);
+                _pagedStagingInFlight = false;
             }
+        }
+    }
+
+    private void UploadSingleTokenEmbeddingWithCache(int token, IntPtr stream)
+    {
+        if (_dEmbdCache != IntPtr.Zero && _embdTokenToSlot != null && _embdTokenToSlot.TryGetValue(token, out int cachedSlot))
+        {
+            IntPtr srcCache = _dEmbdCache + (nint)((long)cachedSlot * _dim * sizeof(float));
+            CuDriver.Check(CuDriver.MemcpyDtoDAsync(_dX, srcCache, (nuint)(_dim * sizeof(float)), stream), "MemcpyDtoDAsync(pagedEmbdHit)");
+            return;
+        }
+
+        if (_hXPinned != IntPtr.Zero)
+        {
+            ExtractScaledEmbedding(token, (float*)_hXPinned);
+            CuDriver.Check(CuDriver.MemcpyHtoDAsync(_dX, _hXPinned, (nuint)(_dim * sizeof(float)), stream), "MemcpyHtoDAsync(pagedEmbd)");
+        }
+        else
+        {
+            fixed (float* pX = _hX)
+            {
+                ExtractScaledEmbedding(token, pX);
+                _gpu.CopyToDevice(_dX, (IntPtr)pX, (nuint)(_dim * sizeof(float)));
+            }
+        }
+
+        if (_dEmbdCache != IntPtr.Zero && _embdTokenToSlot != null && _embdCacheTokens != null)
+        {
+            int slot = _embdCacheHead;
+            _embdCacheHead = (_embdCacheHead + 1) % _embdCacheCapacity;
+            int evictedToken = _embdCacheTokens[slot];
+            if (evictedToken >= 0) _embdTokenToSlot.Remove(evictedToken);
+            _embdCacheTokens[slot] = token;
+            _embdTokenToSlot[token] = slot;
+            IntPtr dstCache = _dEmbdCache + (nint)((long)slot * _dim * sizeof(float));
+            CuDriver.Check(CuDriver.MemcpyDtoDAsync(dstCache, _dX, (nuint)(_dim * sizeof(float)), stream), "MemcpyDtoDAsync(pagedEmbdFill)");
+        }
+    }
+
+    private IntPtr EnsurePagedDecodeGraph(PagedGraphKey key)
+    {
+        if (_graphDisabled) return IntPtr.Zero;
+        if (_pagedDecodeGraphs.TryGetValue(key, out IntPtr cached))
+            return cached;
+
+        if (_pagedDecodeGraphs.Count >= MaxCachedPagedGraphs)
+        {
+            CuDriver.Check(CuDriver.StreamSynchronize(_streamMain), "pre-evict sync(paged_graph)");
+            DisposePagedDecodeGraphs();
+        }
+
+        bool capturing = false;
+        try
+        {
+            if (key.UseStreamKFull)
+            {
+                // Allocate LeanAttention scratch BEFORE entering stream capture (cuMemAlloc is forbidden inside capture)
+                EnsureLeanAttnScratch();
+            }
+
+            CuDriver.Check(CuDriver.StreamSynchronize(_streamMain), "pre-capture sync(paged_main)");
+            CuDriver.Check(CuDriver.StreamSynchronize(_streamK), "pre-capture sync(paged_K)");
+            CuDriver.Check(CuDriver.StreamSynchronize(_streamV), "pre-capture sync(paged_V)");
+            CuDriver.Check(CuDriver.StreamBeginCapture(_streamMain, 0), "cuStreamBeginCapture(paged_decode)");
+            capturing = true;
+
+            EnqueuePagedDecodeForward(key, _streamMain);
+
+            CuDriver.Check(CuDriver.StreamEndCapture(_streamMain, out IntPtr graph), "cuStreamEndCapture(paged_decode)");
+            capturing = false;
+
+            IntPtr exec;
+            try
+            {
+                CuDriver.Check(CuDriver.GraphInstantiateWithFlags(out exec, graph, 0), "cuGraphInstantiate(paged_decode)");
+            }
+            finally
+            {
+                CuDriver.GraphDestroy(graph);
+            }
+
+            _pagedDecodeGraphs[key] = exec;
+            return exec;
+        }
+        catch (Exception ex)
+        {
+            if (capturing)
+            {
+                if (CuDriver.StreamEndCapture(_streamMain, out IntPtr aborted) == 0 && aborted != IntPtr.Zero)
+                    CuDriver.GraphDestroy(aborted);
+            }
+            GlacierDiagnostics.LogWarning($"[CUDA GPU] Paged CUDA Graph capture unavailable ({ex.Message}); falling back to direct stream launch.");
+            _graphDisabled = true;
+            return IntPtr.Zero;
+        }
+    }
+
+    private void EnqueuePagedDecodeForward(PagedGraphKey key, IntPtr stream)
+    {
+        int qDim = _nHeads * _headDim;
+        int kvDim = _nHeadsKv * _headDim;
+        int numLayers = _weights.BlockCount;
+        bool useCompactSwa = key.DSwaKPool != IntPtr.Zero && key.DSwaVPool != IntPtr.Zero && key.DSwaBlockTable != IntPtr.Zero && SwaLayerCount > 0;
+
+        for (int l = 0; l < LayerCount; l++)
+        {
+            int modelLayer = StartLayer + l;
+            var lw = _layerWeights[l];
+
+            LaunchQkvSingle(lw, qDim, kvDim, stream);
+
+            if (lw.AttnQNormWeight != IntPtr.Zero)
+                LaunchRmsNormHeads(_dQ, lw.AttnQNormWeight, _nHeads, _headDim, _weights.RmsNormEps, hStream: stream);
+            if (lw.AttnKNormWeight != IntPtr.Zero)
+                LaunchRmsNormHeads(_dK, lw.AttnKNormWeight, _nHeadsKv, _headDim, _weights.RmsNormEps, hStream: stream);
+
+            LaunchRopeDpos(_dQ, _dK, _dPos, hStream: stream);
+
+            if (useCompactSwa)
+            {
+                if (lw.SlidingWindow > 0)
+                {
+                    int swaLayerIdx = _pagedSwaLayerIndex[l];
+                    LaunchPagedKvStoreDpos(key.DSwaKPool, key.DSwaVPool, key.DSwaBlockTable, _dPos, swaLayerIdx, SwaLayerCount, key.BlockSize, key.Precision, stream);
+                    LaunchPagedAttentionDpos(key.DSwaKPool, key.DSwaVPool, key.DSwaBlockTable, _dPos, swaLayerIdx, SwaLayerCount, key.BlockSize, key.Precision, lw.AttnSinksWeight, lw.SlidingWindow, key.UseStreamKFull, key.StreamKTile, key.StreamKCtas, stream);
+                }
+                else
+                {
+                    int fullLayerIdx = _pagedFullLayerIndex[l];
+                    LaunchPagedKvStoreDpos(key.DKPool, key.DVPool, key.DBlockTable, _dPos, fullLayerIdx, FullAttentionLayerCount, key.BlockSize, key.Precision, stream);
+                    LaunchPagedAttentionDpos(key.DKPool, key.DVPool, key.DBlockTable, _dPos, fullLayerIdx, FullAttentionLayerCount, key.BlockSize, key.Precision, lw.AttnSinksWeight, 0, key.UseStreamKFull, key.StreamKTile, key.StreamKCtas, stream);
+                }
+            }
+            else
+            {
+                LaunchPagedKvStoreDpos(key.DKPool, key.DVPool, key.DBlockTable, _dPos, modelLayer, numLayers, key.BlockSize, key.Precision, stream);
+                LaunchPagedAttentionDpos(key.DKPool, key.DVPool, key.DBlockTable, _dPos, modelLayer, numLayers, key.BlockSize, key.Precision, lw.AttnSinksWeight, lw.SlidingWindow, key.UseStreamKFull, key.StreamKTile, key.StreamKCtas, stream);
+            }
+
+            LaunchResidualProjSingle(lw.AttnOutType, _dAttnOut, lw.AttnOutWeight, _dAttnProj, qDim, stream, lw.AttnOutBias);
+
+            if (lw.IsMoe)
+            {
+                LaunchMoeFfnSingle(modelLayer, lw, stream);
+            }
+            else
+            {
+                LaunchFfnSingle(lw, stream);
+                LaunchResidualProjSingle(lw.FfnDownType, _dFfnAct, lw.FfnDownWeight, _dFfnOut, _ffnDim, stream);
+            }
+        }
+
+        if (key.ComputeLogits)
+        {
+            LaunchLmHeadAndScale(_dX, stream);
         }
     }
 
@@ -1701,6 +1963,79 @@ public sealed unsafe partial class Qwen2GpuModel
         }
     }
 
+    /// <summary>
+    /// Executes batched speculative verification against an external PagedAttention KV pool, emitting full
+    /// vocabulary logits for EVERY token in <paramref name="tokens"/> and honoring opt-in <see cref="MoeSpecBudget"/>.
+    /// </summary>
+    public void VerifyPagedBatch(
+        ReadOnlySpan<int> tokens,
+        int startPos,
+        IntPtr dKPool,
+        IntPtr dVPool,
+        IntPtr dBlockTable,
+        int blockSize,
+        KvCachePrecision kvPrecision,
+        Span<float> batchLogitsOut,
+        IntPtr dSwaKPool = default,
+        IntPtr dSwaVPool = default,
+        IntPtr dSwaBlockTable = default,
+        Span<float> hiddenStatesOut = default)
+    {
+        if (tokens.IsEmpty) return;
+        if (startPos < 0)
+            throw new ArgumentOutOfRangeException(nameof(startPos), startPos, "Start position must be non-negative.");
+        if (blockSize <= 0)
+            throw new ArgumentOutOfRangeException(nameof(blockSize), blockSize, "Block size must be positive.");
+        if (dKPool == IntPtr.Zero || dVPool == IntPtr.Zero || dBlockTable == IntPtr.Zero)
+            throw new ArgumentException("PagedAttention device pointers must be non-zero.");
+        int vocabSize = _weights.VocabSize;
+        if (batchLogitsOut.Length < checked(tokens.Length * vocabSize))
+            throw new ArgumentException($"batchLogitsOut too small ({batchLogitsOut.Length} < {tokens.Length * vocabSize}).", nameof(batchLogitsOut));
+        if (!hiddenStatesOut.IsEmpty && hiddenStatesOut.Length < checked(tokens.Length * _dim))
+            throw new ArgumentException($"hiddenStatesOut too small ({hiddenStatesOut.Length} < {tokens.Length * _dim}).", nameof(hiddenStatesOut));
+
+        KvCachePrecision resolvedPrecision = ResolvePagedKvPrecision(kvPrecision);
+        ValidateTokenIds(tokens, nameof(tokens));
+        _gpu.MakeCurrent();
+
+        int totalTokens = tokens.Length;
+        int offset = 0;
+        while (offset < totalTokens)
+        {
+            int batchSize = Math.Min(totalTokens - offset, _effectiveBatchSize);
+            Span<float> chunkHidden = hiddenStatesOut.IsEmpty
+                ? Span<float>.Empty
+                : hiddenStatesOut.Slice(offset * _dim, batchSize * _dim);
+
+            ForwardPagedBatchChunk(
+                tokens.Slice(offset, batchSize),
+                startPos + offset,
+                dKPool,
+                dVPool,
+                dBlockTable,
+                blockSize,
+                resolvedPrecision,
+                Span<float>.Empty,
+                computeLogits: false,
+                dSwaKPool,
+                dSwaVPool,
+                dSwaBlockTable,
+                chunkHidden,
+                isSpecVerify: true);
+
+            if (IsLastStage)
+            {
+                for (int t = 0; t < batchSize; t++)
+                {
+                    IntPtr dXt = _dXBatch + (nint)((long)t * _dim * sizeof(float));
+                    LaunchLmHeadAndScale(dXt);
+                    CopyLogitsToHost(batchLogitsOut.Slice((offset + t) * vocabSize, vocabSize));
+                }
+            }
+            offset += batchSize;
+        }
+    }
+
     private void ForwardPagedBatchChunk(
         ReadOnlySpan<int> chunkTokens,
         int chunkStartPos,
@@ -1714,7 +2049,8 @@ public sealed unsafe partial class Qwen2GpuModel
         IntPtr dSwaKPool,
         IntPtr dSwaVPool,
         IntPtr dSwaBlockTable,
-        Span<float> chunkHiddenOut)
+        Span<float> chunkHiddenOut,
+        bool isSpecVerify = false)
     {
         int batchSize = chunkTokens.Length;
         int qDim = _nHeads * _headDim;
@@ -1772,7 +2108,7 @@ public sealed unsafe partial class Qwen2GpuModel
 
             if (lw.IsMoe)
             {
-                LaunchMoeFfnBatch(modelLayer, lw, batchSize);
+                LaunchMoeFfnBatch(modelLayer, lw, batchSize, isSpecVerify: isSpecVerify);
             }
             else
             {

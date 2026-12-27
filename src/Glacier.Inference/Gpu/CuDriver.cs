@@ -162,6 +162,10 @@ public static partial class CuDriver
     public static partial int MemsetD8(IntPtr dstDevice, byte uc, nuint count);
 
     [SuppressGCTransition]
+    [LibraryImport(CudaLib, EntryPoint = "cuMemsetD8Async")]
+    public static partial int MemsetD8Async(IntPtr dstDevice, byte uc, nuint count, IntPtr hStream);
+
+    [SuppressGCTransition]
     [LibraryImport(CudaLib, EntryPoint = "cuLaunchKernel")]
     public static partial int LaunchKernel(
         IntPtr f,

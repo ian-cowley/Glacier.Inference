@@ -1260,6 +1260,7 @@ __global__ void __launch_bounds__(128) gemv_q4_k_q8_moe_swiglu(
     if (row >= m_rows) return;
 
     int idx = d_indices[k_slot];
+    if (idx < 0) return;
     int nb = k_cols / QK_K;
     const BlockQ4_K* g = (const BlockQ4_K*)(W_gate_base + (size_t)idx * gate_stride_bytes) + (size_t)row * nb;
     const BlockQ4_K* u = (const BlockQ4_K*)(W_up_base + (size_t)idx * up_stride_bytes) + (size_t)row * nb;
@@ -1329,6 +1330,7 @@ __global__ void __launch_bounds__(128) gemv_q4_k_q8_moe_down_reduce(
     for (int k = 0; k < num_experts; k++) {
         int idx = d_indices[k];
         float w = d_weights[k];
+        if (idx < 0 || w == 0.0f) continue;
         const BlockQ4_K* row_w = (const BlockQ4_K*)(W_down_base + (size_t)idx * down_stride_bytes) + (size_t)row * nb;
         const int8_t* xQ = xQ_batch + (size_t)k * k_cols;
         const float2* xDS = xDS_batch + (size_t)k * nb32;
@@ -1390,6 +1392,7 @@ __global__ void __launch_bounds__(128) gemv_q8_0_q8_moe_swiglu(
     if (row >= m_rows) return;
 
     int idx = d_indices[k_slot];
+    if (idx < 0) return;
     int nb = k_cols / QK8_0;
     const BlockQ8_0* g = (const BlockQ8_0*)(W_gate_base + (size_t)idx * gate_stride_bytes) + (size_t)row * nb;
     const BlockQ8_0* u = (const BlockQ8_0*)(W_up_base + (size_t)idx * up_stride_bytes) + (size_t)row * nb;
@@ -1450,6 +1453,7 @@ __global__ void __launch_bounds__(128) gemv_q8_0_q8_moe_down_reduce(
     for (int k = 0; k < num_experts; k++) {
         int idx = d_indices[k];
         float w = d_weights[k];
+        if (idx < 0 || w == 0.0f) continue;
         const BlockQ8_0* row_w = (const BlockQ8_0*)(W_down_base + (size_t)idx * down_stride_bytes) + (size_t)row * nb;
         const int8_t* xQ = xQ_batch + (size_t)k * k_cols;
         const float2* xDS = xDS_batch + (size_t)k * nb;
@@ -1591,15 +1595,17 @@ __global__ void __launch_bounds__(128) gemv_mxfp4_q8_moe_gate_up_swiglu_oai(
     float alpha,
     float limit
 ) {
+    int k_slot = (int)blockIdx.y;
+    int idx = d_indices[k_slot];
+    if (idx < 0) return;
+
     __shared__ uint16_t s_lut256[256];
     init_mxfp4_lut256(s_lut256);
 
-    int k_slot = (int)blockIdx.y;
     int row = (int)(blockIdx.x * blockDim.x + threadIdx.x) / WARP_SIZE;
     int lane_id = (int)threadIdx.x % WARP_SIZE;
     if (row >= m_rows) return;
 
-    int idx = d_indices[k_slot];
     int nb = k_cols >> 5;
     size_t row_bytes = (size_t)nb * 17;
 
@@ -1668,6 +1674,7 @@ __global__ void __launch_bounds__(128) gemv_mxfp4_q8_moe_down_reduce(
     for (int k = 0; k < num_experts; k++) {
         int idx = d_indices[k];
         float w = d_weights[k];
+        if (idx < 0 || w == 0.0f) continue;
         const uint8_t* row_w = W_down_base + (size_t)idx * down_stride_bytes + (size_t)row * row_bytes;
         const int8_t* xQ = xQ_batch + (size_t)k * k_cols;
         const float2* xDS = xDS_batch + (size_t)k * nb;

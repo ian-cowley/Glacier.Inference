@@ -90,6 +90,7 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     private IntPtr _fnGemvMXFP4MoeGateUpSwigluOai;
     private IntPtr _fnGemvMXFP4MoeDownReduce;
     private IntPtr _fnMoeRouterTopkSoftmax;
+    private IntPtr _fnMoeRouterTopkModes;
     private IntPtr _fnGemvF16;
     private IntPtr _fnGemvBf16;
     private IntPtr _fnGemvFp32;
@@ -193,24 +194,30 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     private IntPtr _fnAttentionGqaQ4_0;
     private IntPtr _fnAttentionGqaQ4_0Dpos;
     private IntPtr _fnPagedKvStoreF16;
+    private IntPtr _fnPagedKvStoreF16Dpos;
     private IntPtr _fnPagedKvStoreBatchF16;
     private IntPtr _fnPagedAttnGqaF16;
     private IntPtr _fnPagedAttnGqaBatchF16;
     private IntPtr _fnPagedAttnGqaF16Ext;
+    private IntPtr _fnPagedAttnGqaF16ExtDpos;
     private IntPtr _fnPagedAttnGqaBatchF16Ext;
     private IntPtr _fnPagedAttnGqaBatchF16Flash;
     private IntPtr _fnPagedAttnGqaBatchF16Mma;
     private IntPtr _fnPagedKvStoreQ4_0;
+    private IntPtr _fnPagedKvStoreQ4_0Dpos;
     private IntPtr _fnPagedKvStoreBatchQ4_0;
     private IntPtr _fnPagedAttnGqaQ4_0;
     private IntPtr _fnPagedAttnGqaBatchQ4_0;
     private IntPtr _fnPagedAttnGqaQ4_0Ext;
+    private IntPtr _fnPagedAttnGqaQ4_0ExtDpos;
     private IntPtr _fnPagedAttnGqaBatchQ4_0Ext;
     private IntPtr _fnPagedKvStoreQ8_0;
+    private IntPtr _fnPagedKvStoreQ8_0Dpos;
     private IntPtr _fnPagedKvStoreBatchQ8_0;
     private IntPtr _fnPagedAttnGqaQ8_0;
     private IntPtr _fnPagedAttnGqaBatchQ8_0;
     private IntPtr _fnPagedAttnGqaQ8_0Ext;
+    private IntPtr _fnPagedAttnGqaQ8_0ExtDpos;
     private IntPtr _fnPagedAttnGqaBatchQ8_0Ext;
     private IntPtr _fnPagedAttnGqaBatchQ8_0Flash;
     private IntPtr _fnPagedAttnGqaBatchQ8_0Mma;
@@ -221,11 +228,17 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     private IntPtr _fnAttentionGqaTq3Dpos;
     private IntPtr _fnAttentionGqaBatchTq3;
     private IntPtr _fnPagedKvStoreTq3;
+    private IntPtr _fnPagedKvStoreTq3Dpos;
     private IntPtr _fnPagedKvStoreBatchTq3;
+    private IntPtr _fnPagedAttnTq3Single;
+    private IntPtr _fnPagedAttnTq3SingleDpos;
     private IntPtr _fnPagedAttnTq3StreamK;
+    private IntPtr _fnPagedAttnTq3StreamKDpos;
     private IntPtr _fnPagedAttnBatchTq3;
     private IntPtr _fnPagedAttnLeanStreamKF16;
+    private IntPtr _fnPagedAttnLeanStreamKF16Dpos;
     private IntPtr _fnPagedAttnLeanStreamKQ8_0;
+    private IntPtr _fnPagedAttnLeanStreamKQ8_0Dpos;
     private IntPtr _fnPagedAttnLeanMerge;
     private IntPtr _fnSageSmoothKvMeans;
     private IntPtr _fnSageQuantQ;
@@ -306,6 +319,51 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     public bool LeanAttnStreamKEnabled => _useLeanAttnStreamK;
     public int LeanAttnMinSeq => _leanAttnMinSeq;
     public long LeanAttnStreamKDispatches => System.Threading.Interlocked.Read(ref _leanAttnStreamKDispatches);
+
+    private float _modesTopP;
+    private int _moeSpecBudget;
+    private long _pagedDecodeGraphLaunches;
+
+    /// <summary>
+    /// Optional normalized within-Top-K MoDES Top-P expert skipping threshold in <c>(0, 1)</c>
+    /// (0 = disabled, lossless full Top-K). Applies to both zero-sync GPU MoE and <see cref="CudaExpertSlabCache"/>.
+    /// </summary>
+    public float ModesTopP
+    {
+        get => _modesTopP;
+        set => _modesTopP = (float.IsFinite(value) && value > 0f && value < 1f) ? value : 0f;
+    }
+
+    /// <summary>
+    /// Optional opt-in MoE-Spec verify-only distinct expert budget per layer (0 = disabled).
+    /// Caps distinct active experts during batched speculative verification while always keeping each token's top-1 expert.
+    /// </summary>
+    public int MoeSpecBudget
+    {
+        get => _moeSpecBudget;
+        set => _moeSpecBudget = value > 0 ? value : 0;
+    }
+
+    /// <summary>Total single-token PagedAttention decode steps executed via captured CUDA Graphs.</summary>
+    public long PagedDecodeGraphLaunches => System.Threading.Interlocked.Read(ref _pagedDecodeGraphLaunches);
+
+    private readonly record struct PagedGraphKey(
+        IntPtr DKPool,
+        IntPtr DVPool,
+        IntPtr DBlockTable,
+        IntPtr DSwaKPool,
+        IntPtr DSwaVPool,
+        IntPtr DSwaBlockTable,
+        int BlockSize,
+        KvCachePrecision Precision,
+        bool ComputeLogits,
+        bool UseStreamKFull,
+        int StreamKTile,
+        int StreamKCtas,
+        int ModesTopPBits);
+
+    private const int MaxCachedPagedGraphs = 32;
+    private readonly System.Collections.Generic.Dictionary<PagedGraphKey, IntPtr> _pagedDecodeGraphs = new();
 
     public KvCachePrecision KvPrecision { get; }
     private readonly bool _allocateContiguousKvCache;
@@ -711,6 +769,7 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvMXFP4MoeGateUpSwigluOai, _module, "gemv_mxfp4_moe_gate_up_swiglu_oai"), "ModuleGetFunction(gemv_mxfp4_moe_gate_up_swiglu_oai)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvMXFP4MoeDownReduce, _module, "gemv_mxfp4_moe_down_reduce"), "ModuleGetFunction(gemv_mxfp4_moe_down_reduce)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnMoeRouterTopkSoftmax, _module, "moe_router_topk_softmax_kernel"), "ModuleGetFunction(moe_router_topk_softmax_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnMoeRouterTopkModes, _module, "moe_router_topk_modes_kernel"), "ModuleGetFunction(moe_router_topk_modes_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvF16, _module, "gemv_f16"), "ModuleGetFunction(gemv_f16)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvBf16, _module, "gemv_bf16"), "ModuleGetFunction(gemv_bf16)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvFp32, _module, "gemv_fp32"), "ModuleGetFunction(gemv_fp32)");
@@ -822,24 +881,30 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnAttentionGqaBatchExt, _module, "attention_gqa_batch_ext"), "ModuleGetFunction(attention_gqa_batch_ext)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnAttentionGqaBatchF16Ext, _module, "attention_gqa_batch_f16_ext"), "ModuleGetFunction(attention_gqa_batch_f16_ext)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedKvStoreF16, _module, "paged_kv_cache_store_f16_kernel"), "ModuleGetFunction(paged_kv_cache_store_f16_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedKvStoreF16Dpos, _module, "paged_kv_cache_store_f16_dpos"), "ModuleGetFunction(paged_kv_cache_store_f16_dpos)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedKvStoreBatchF16, _module, "paged_kv_cache_store_batch_f16_kernel"), "ModuleGetFunction(paged_kv_cache_store_batch_f16_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaF16, _module, "paged_attention_gqa_f16_kernel"), "ModuleGetFunction(paged_attention_gqa_f16_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaBatchF16, _module, "paged_attention_gqa_batch_f16_kernel"), "ModuleGetFunction(paged_attention_gqa_batch_f16_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaF16Ext, _module, "paged_attention_gqa_f16_ext_kernel"), "ModuleGetFunction(paged_attention_gqa_f16_ext_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaF16ExtDpos, _module, "paged_attention_gqa_f16_ext_dpos"), "ModuleGetFunction(paged_attention_gqa_f16_ext_dpos)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaBatchF16Ext, _module, "paged_attention_gqa_batch_f16_ext_kernel"), "ModuleGetFunction(paged_attention_gqa_batch_f16_ext_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaBatchF16Flash, _module, "paged_attention_gqa_batch_f16_flash_kernel"), "ModuleGetFunction(paged_attention_gqa_batch_f16_flash_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaBatchF16Mma, _module, "paged_attention_gqa_batch_f16_mma_kernel"), "ModuleGetFunction(paged_attention_gqa_batch_f16_mma_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedKvStoreQ4_0, _module, "paged_kv_cache_store_q4_0_kernel"), "ModuleGetFunction(paged_kv_cache_store_q4_0_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedKvStoreQ4_0Dpos, _module, "paged_kv_cache_store_q4_0_dpos"), "ModuleGetFunction(paged_kv_cache_store_q4_0_dpos)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedKvStoreBatchQ4_0, _module, "paged_kv_cache_store_batch_q4_0_kernel"), "ModuleGetFunction(paged_kv_cache_store_batch_q4_0_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaQ4_0, _module, "paged_attention_gqa_q4_0_kernel"), "ModuleGetFunction(paged_attention_gqa_q4_0_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaBatchQ4_0, _module, "paged_attention_gqa_batch_q4_0_kernel"), "ModuleGetFunction(paged_attention_gqa_batch_q4_0_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaQ4_0Ext, _module, "paged_attention_gqa_q4_0_ext_kernel"), "ModuleGetFunction(paged_attention_gqa_q4_0_ext_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaQ4_0ExtDpos, _module, "paged_attention_gqa_q4_0_ext_dpos"), "ModuleGetFunction(paged_attention_gqa_q4_0_ext_dpos)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaBatchQ4_0Ext, _module, "paged_attention_gqa_batch_q4_0_ext_kernel"), "ModuleGetFunction(paged_attention_gqa_batch_q4_0_ext_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedKvStoreQ8_0, _module, "paged_kv_cache_store_q8_0_kernel"), "ModuleGetFunction(paged_kv_cache_store_q8_0_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedKvStoreQ8_0Dpos, _module, "paged_kv_cache_store_q8_0_dpos"), "ModuleGetFunction(paged_kv_cache_store_q8_0_dpos)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedKvStoreBatchQ8_0, _module, "paged_kv_cache_store_batch_q8_0_kernel"), "ModuleGetFunction(paged_kv_cache_store_batch_q8_0_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaQ8_0, _module, "paged_attention_gqa_q8_0_kernel"), "ModuleGetFunction(paged_attention_gqa_q8_0_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaBatchQ8_0, _module, "paged_attention_gqa_batch_q8_0_kernel"), "ModuleGetFunction(paged_attention_gqa_batch_q8_0_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaQ8_0Ext, _module, "paged_attention_gqa_q8_0_ext_kernel"), "ModuleGetFunction(paged_attention_gqa_q8_0_ext_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaQ8_0ExtDpos, _module, "paged_attention_gqa_q8_0_ext_dpos"), "ModuleGetFunction(paged_attention_gqa_q8_0_ext_dpos)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaBatchQ8_0Ext, _module, "paged_attention_gqa_batch_q8_0_ext_kernel"), "ModuleGetFunction(paged_attention_gqa_batch_q8_0_ext_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaBatchQ8_0Flash, _module, "paged_attention_gqa_batch_q8_0_flash_kernel"), "ModuleGetFunction(paged_attention_gqa_batch_q8_0_flash_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnGqaBatchQ8_0Mma, _module, "paged_attention_gqa_batch_q8_0_mma_kernel"), "ModuleGetFunction(paged_attention_gqa_batch_q8_0_mma_kernel)");
@@ -850,11 +915,17 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnAttentionGqaTq3Dpos, _module, "attention_gqa_tq3_dpos"), "ModuleGetFunction(attention_gqa_tq3_dpos)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnAttentionGqaBatchTq3, _module, "attention_gqa_batch_tq3_kernel"), "ModuleGetFunction(attention_gqa_batch_tq3_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedKvStoreTq3, _module, "paged_kv_cache_store_tq3_kernel"), "ModuleGetFunction(paged_kv_cache_store_tq3_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedKvStoreTq3Dpos, _module, "paged_kv_cache_store_tq3_dpos"), "ModuleGetFunction(paged_kv_cache_store_tq3_dpos)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedKvStoreBatchTq3, _module, "paged_kv_cache_store_batch_tq3_kernel"), "ModuleGetFunction(paged_kv_cache_store_batch_tq3_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnTq3Single, _module, "paged_attention_tq3_single_kernel"), "ModuleGetFunction(paged_attention_tq3_single_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnTq3SingleDpos, _module, "paged_attention_tq3_single_dpos"), "ModuleGetFunction(paged_attention_tq3_single_dpos)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnTq3StreamK, _module, "paged_attention_tq3_streamk_kernel"), "ModuleGetFunction(paged_attention_tq3_streamk_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnTq3StreamKDpos, _module, "paged_attention_tq3_streamk_dpos"), "ModuleGetFunction(paged_attention_tq3_streamk_dpos)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnBatchTq3, _module, "paged_attention_gqa_batch_tq3_kernel"), "ModuleGetFunction(paged_attention_gqa_batch_tq3_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnLeanStreamKF16, _module, "paged_attention_lean_streamk_f16_kernel"), "ModuleGetFunction(paged_attention_lean_streamk_f16_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnLeanStreamKF16Dpos, _module, "paged_attention_lean_streamk_f16_dpos"), "ModuleGetFunction(paged_attention_lean_streamk_f16_dpos)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnLeanStreamKQ8_0, _module, "paged_attention_lean_streamk_q8_0_kernel"), "ModuleGetFunction(paged_attention_lean_streamk_q8_0_kernel)");
+            CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnLeanStreamKQ8_0Dpos, _module, "paged_attention_lean_streamk_q8_0_dpos"), "ModuleGetFunction(paged_attention_lean_streamk_q8_0_dpos)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnPagedAttnLeanMerge, _module, "paged_attention_lean_merge_kernel"), "ModuleGetFunction(paged_attention_lean_merge_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnSageSmoothKvMeans, _module, "sage_attn2_smooth_kv_means_kernel"), "ModuleGetFunction(sage_attn2_smooth_kv_means_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnSageQuantQ, _module, "sage_attn2_quant_q_int8_kernel"), "ModuleGetFunction(sage_attn2_quant_q_int8_kernel)");
@@ -875,7 +946,8 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             CuDriver.Check(CuDriver.EventCreate(out _eventNormDone, 2), "EventCreate(eventNormDone)");
             CuDriver.Check(CuDriver.EventCreate(out _eventKDone, 2), "EventCreate(eventKDone)");
             CuDriver.Check(CuDriver.EventCreate(out _eventVDone, 2), "EventCreate(eventVDone)");
-            _graphDisabled = Environment.GetEnvironmentVariable("GLACIER_CUDA_NO_GRAPH") == "1" || _weights.IsMoe;
+            _graphDisabled = Environment.GetEnvironmentVariable("GLACIER_CUDA_NO_GRAPH") == "1"
+                || Environment.GetEnvironmentVariable("GLACIER_NO_CUDA_GRAPH") == "1";
 
             // Optional YaRN or custom rope_freqs inv_freq table upload
             bool isYarn = weights.Gguf.RopeScalingType.Equals("yarn", StringComparison.OrdinalIgnoreCase) || weights.Gguf.RopeScalingFactor > 1.0f;
@@ -1260,6 +1332,7 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             if (_streamMain != IntPtr.Zero) { CuDriver.StreamSynchronize(_streamMain); }
             if (_graphExecLogits != IntPtr.Zero) { CuDriver.GraphExecDestroy(_graphExecLogits); _graphExecLogits = IntPtr.Zero; }
             if (_graphExecNoLogits != IntPtr.Zero) { CuDriver.GraphExecDestroy(_graphExecNoLogits); _graphExecNoLogits = IntPtr.Zero; }
+            DisposePagedDecodeGraphs();
             if (_eventNormDone != IntPtr.Zero) { CuDriver.EventDestroy(_eventNormDone); _eventNormDone = IntPtr.Zero; }
             if (_eventKDone != IntPtr.Zero) { CuDriver.EventDestroy(_eventKDone); _eventKDone = IntPtr.Zero; }
             if (_eventVDone != IntPtr.Zero) { CuDriver.EventDestroy(_eventVDone); _eventVDone = IntPtr.Zero; }

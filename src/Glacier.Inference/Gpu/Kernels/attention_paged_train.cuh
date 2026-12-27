@@ -514,7 +514,7 @@ __global__ void paged_attention_gqa_batch_q8_0_kernel(
 // =========================================================================
 // 9v. Extended PagedAttention Kernels (Attention Sinks + Sliding Window + Split-KV)
 // =========================================================================
-__global__ void paged_attention_gqa_f16_ext_kernel(
+__device__ __forceinline__ void paged_attention_gqa_f16_ext_impl(
     const float* __restrict__ q,
     const half* __restrict__ k_pool,
     const half* __restrict__ v_pool,
@@ -674,6 +674,48 @@ __global__ void paged_attention_gqa_f16_ext_kernel(
     }
 }
 
+__global__ void paged_attention_gqa_f16_ext_kernel(
+    const float* __restrict__ q,
+    const half* __restrict__ k_pool,
+    const half* __restrict__ v_pool,
+    float* __restrict__ attn_out,
+    const int* __restrict__ block_table,
+    const float* __restrict__ attn_sinks,
+    int pos,
+    int sliding_window,
+    int layer,
+    int num_layers,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int v_head_dim,
+    int block_size,
+    float attn_scale
+) {
+    paged_attention_gqa_f16_ext_impl(q, k_pool, v_pool, attn_out, block_table, attn_sinks, pos, sliding_window, layer, num_layers, n_heads_q, n_heads_kv, head_dim, v_head_dim, block_size, attn_scale);
+}
+
+__global__ void paged_attention_gqa_f16_ext_dpos(
+    const float* __restrict__ q,
+    const half* __restrict__ k_pool,
+    const half* __restrict__ v_pool,
+    float* __restrict__ attn_out,
+    const int* __restrict__ block_table,
+    const float* __restrict__ attn_sinks,
+    const int* __restrict__ d_pos,
+    int sliding_window,
+    int layer,
+    int num_layers,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int v_head_dim,
+    int block_size,
+    float attn_scale
+) {
+    paged_attention_gqa_f16_ext_impl(q, k_pool, v_pool, attn_out, block_table, attn_sinks, *d_pos, sliding_window, layer, num_layers, n_heads_q, n_heads_kv, head_dim, v_head_dim, block_size, attn_scale);
+}
+
 __global__ void paged_attention_gqa_batch_f16_ext_kernel(
     const float* __restrict__ q_batch,
     const half* __restrict__ k_pool,
@@ -753,7 +795,7 @@ __global__ void paged_attention_gqa_batch_f16_ext_kernel(
     }
 }
 
-__global__ void paged_attention_gqa_q8_0_ext_kernel(
+__device__ __forceinline__ void paged_attention_gqa_q8_0_ext_impl(
     const float* __restrict__ q,
     const BlockQ8_0* __restrict__ k_pool,
     const BlockQ8_0* __restrict__ v_pool,
@@ -923,6 +965,48 @@ __global__ void paged_attention_gqa_q8_0_ext_kernel(
     }
 }
 
+__global__ void paged_attention_gqa_q8_0_ext_kernel(
+    const float* __restrict__ q,
+    const BlockQ8_0* __restrict__ k_pool,
+    const BlockQ8_0* __restrict__ v_pool,
+    float* __restrict__ attn_out,
+    const int* __restrict__ block_table,
+    const float* __restrict__ attn_sinks,
+    int pos,
+    int sliding_window,
+    int layer,
+    int num_layers,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int v_head_dim,
+    int block_size,
+    float attn_scale
+) {
+    paged_attention_gqa_q8_0_ext_impl(q, k_pool, v_pool, attn_out, block_table, attn_sinks, pos, sliding_window, layer, num_layers, n_heads_q, n_heads_kv, head_dim, v_head_dim, block_size, attn_scale);
+}
+
+__global__ void paged_attention_gqa_q8_0_ext_dpos(
+    const float* __restrict__ q,
+    const BlockQ8_0* __restrict__ k_pool,
+    const BlockQ8_0* __restrict__ v_pool,
+    float* __restrict__ attn_out,
+    const int* __restrict__ block_table,
+    const float* __restrict__ attn_sinks,
+    const int* __restrict__ d_pos,
+    int sliding_window,
+    int layer,
+    int num_layers,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int v_head_dim,
+    int block_size,
+    float attn_scale
+) {
+    paged_attention_gqa_q8_0_ext_impl(q, k_pool, v_pool, attn_out, block_table, attn_sinks, *d_pos, sliding_window, layer, num_layers, n_heads_q, n_heads_kv, head_dim, v_head_dim, block_size, attn_scale);
+}
+
 __global__ void paged_attention_gqa_batch_q8_0_ext_kernel(
     const float* __restrict__ q_batch,
     const BlockQ8_0* __restrict__ k_pool,
@@ -1010,7 +1094,7 @@ __global__ void paged_attention_gqa_batch_q8_0_ext_kernel(
     }
 }
 
-__global__ void paged_attention_gqa_q4_0_ext_kernel(
+__device__ __forceinline__ void paged_attention_gqa_q4_0_ext_impl(
     const float* __restrict__ q,
     const BlockQ4_0* __restrict__ k_pool,
     const BlockQ4_0* __restrict__ v_pool,
@@ -1091,6 +1175,48 @@ __global__ void paged_attention_gqa_q4_0_ext_kernel(
     for (int d = tid, c = 0; d < v_head_dim && c < MAX_ATTN_CHUNKS; d += blockDim.x, c++) {
         attn_out[(size_t)h * v_head_dim + d] = acc[c] * inv_l;
     }
+}
+
+__global__ void paged_attention_gqa_q4_0_ext_kernel(
+    const float* __restrict__ q,
+    const BlockQ4_0* __restrict__ k_pool,
+    const BlockQ4_0* __restrict__ v_pool,
+    float* __restrict__ attn_out,
+    const int* __restrict__ block_table,
+    const float* __restrict__ attn_sinks,
+    int pos,
+    int sliding_window,
+    int layer,
+    int num_layers,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int v_head_dim,
+    int block_size,
+    float attn_scale
+) {
+    paged_attention_gqa_q4_0_ext_impl(q, k_pool, v_pool, attn_out, block_table, attn_sinks, pos, sliding_window, layer, num_layers, n_heads_q, n_heads_kv, head_dim, v_head_dim, block_size, attn_scale);
+}
+
+__global__ void paged_attention_gqa_q4_0_ext_dpos(
+    const float* __restrict__ q,
+    const BlockQ4_0* __restrict__ k_pool,
+    const BlockQ4_0* __restrict__ v_pool,
+    float* __restrict__ attn_out,
+    const int* __restrict__ block_table,
+    const float* __restrict__ attn_sinks,
+    const int* __restrict__ d_pos,
+    int sliding_window,
+    int layer,
+    int num_layers,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int v_head_dim,
+    int block_size,
+    float attn_scale
+) {
+    paged_attention_gqa_q4_0_ext_impl(q, k_pool, v_pool, attn_out, block_table, attn_sinks, *d_pos, sliding_window, layer, num_layers, n_heads_q, n_heads_kv, head_dim, v_head_dim, block_size, attn_scale);
 }
 
 __global__ void paged_attention_gqa_batch_q4_0_ext_kernel(
