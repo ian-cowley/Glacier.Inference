@@ -52,6 +52,7 @@ Glacier.Inference.md
 *.avi
 *.mp4
 *.bin
+!src/Glacier.Inference/Engine/Resources/*.bin
 *.gguf
 *.safetensors
 models/

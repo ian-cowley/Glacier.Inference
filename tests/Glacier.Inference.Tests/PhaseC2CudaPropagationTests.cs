@@ -114,6 +114,218 @@ public sealed class PhaseC2CudaPropagationTests
         Assert.InRange(MathF.Abs(sum1 - 1.0f), 0f, 1e-5f);
     }
 
+    [Fact]
+    public void PagedTq3Single_Matches_Fp16_OnCuda_Hd64_And_Hd128()
+    {
+        if (!GpuContext.IsSupported) return;
+
+        foreach (int headDim in new[] { 64, 128 })
+        {
+            int nHeads = 4;
+            int nHeadsKv = 2;
+            int dim = nHeads * headDim;
+            string path = WriteSyntheticDenseGguf(layers: 2, dim: dim, nHeads: nHeads, nHeadsKv: nHeadsKv, headDim: headDim, ffnDim: dim * 2, vocab: 64);
+            try
+            {
+                using var gguf = GgufFile.Open(path);
+                using var weights = new ModelWeights(gguf);
+                using var gpu = new GpuContext(0);
+
+                int blockSize = 16;
+                int totalBlocks = 16;
+                var (kBytesF16, vBytesF16) = Qwen2GpuModel.GetPagedPoolByteSizes(totalBlocks, weights.BlockCount, nHeadsKv, headDim, headDim, blockSize, KvCachePrecision.Fp16);
+                var (kBytesTq3, vBytesTq3) = Qwen2GpuModel.GetPagedPoolByteSizes(totalBlocks, weights.BlockCount, nHeadsKv, headDim, headDim, blockSize, KvCachePrecision.TurboQuant3);
+
+                IntPtr dKF16 = gpu.AllocateDevice(kBytesF16);
+                IntPtr dVF16 = gpu.AllocateDevice(vBytesF16);
+                IntPtr dKTq3 = gpu.AllocateDevice(kBytesTq3);
+                IntPtr dVTq3 = gpu.AllocateDevice(vBytesTq3);
+                IntPtr dBt = gpu.AllocateDevice((nuint)(totalBlocks * sizeof(int)));
+                try
+                {
+                    int[] bt = new int[totalBlocks];
+                    for (int i = 0; i < totalBlocks; i++) bt[i] = i;
+                    unsafe { fixed (int* pBt = bt) gpu.CopyToDevice(dBt, (IntPtr)pBt, (nuint)(totalBlocks * sizeof(int))); }
+
+                    int[] prompt = [1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61];
+                    int[] decodeTokens = [3, 11, 19, 27, 35, 43, 51, 59];
+
+                    float[] logitsF16 = new float[weights.VocabSize];
+                    float[] logitsContigTq3 = new float[weights.VocabSize];
+                    float[] logitsPagedTq3 = new float[weights.VocabSize];
+                    using (var mF16 = new Qwen2GpuModel(gpu, weights, maxSeqLen: 128, kvPrecision: KvCachePrecision.Fp16, allocateContiguousKvCache: false))
+                    {
+                        mF16.ForwardPagedBatch(prompt, 0, dKF16, dVF16, dBt, blockSize, KvCachePrecision.Fp16, Span<float>.Empty, computeLogits: false);
+                        for (int i = 0; i < decodeTokens.Length; i++)
+                            mF16.ForwardPagedToken(decodeTokens[i], prompt.Length + i, dKF16, dVF16, dBt, blockSize, KvCachePrecision.Fp16, logitsF16, computeLogits: true);
+                    }
+                    using (var mContigTq3 = new Qwen2GpuModel(gpu, weights, maxSeqLen: 128, kvPrecision: KvCachePrecision.TurboQuant3, allocateContiguousKvCache: true))
+                    {
+                        mContigTq3.ForwardBatch(prompt, 0, Span<float>.Empty, computeLogits: false);
+                        for (int i = 0; i < decodeTokens.Length; i++)
+                            mContigTq3.Forward(decodeTokens[i], prompt.Length + i, null, logitsContigTq3, computeLogits: true);
+                    }
+                    using (var mTq3 = new Qwen2GpuModel(gpu, weights, maxSeqLen: 128, kvPrecision: KvCachePrecision.TurboQuant3, allocateContiguousKvCache: false))
+                    {
+                        mTq3.ForwardPagedBatch(prompt, 0, dKTq3, dVTq3, dBt, blockSize, KvCachePrecision.TurboQuant3, Span<float>.Empty, computeLogits: false);
+                        for (int i = 0; i < decodeTokens.Length; i++)
+                            mTq3.ForwardPagedToken(decodeTokens[i], prompt.Length + i, dKTq3, dVTq3, dBt, blockSize, KvCachePrecision.TurboQuant3, logitsPagedTq3, computeLogits: true);
+                    }
+
+                    double cosContigVsF16 = CosineSimilarity(logitsF16, logitsContigTq3);
+                    double cosPagedVsF16 = CosineSimilarity(logitsF16, logitsPagedTq3);
+                    double cosPagedVsContig = CosineSimilarity(logitsContigTq3, logitsPagedTq3);
+                    float maxDiffPagedVsContig = MaxAbsDiff(logitsContigTq3, logitsPagedTq3);
+                    _output.WriteLine($"hd={headDim}: contigTq3_vs_fp16={cosContigVsF16:F6} | pagedTq3_vs_fp16={cosPagedVsF16:F6} | pagedTq3_vs_contigTq3={cosPagedVsContig:F8} (maxAbs={maxDiffPagedVsContig:E3})");
+                    Assert.True(cosPagedVsContig >= 0.99999, $"Expected Paged TQ3 == Contiguous TQ3 (hd={headDim}) cos >= 0.99999, got {cosPagedVsContig:F8} (maxAbs={maxDiffPagedVsContig:E3})");
+                }
+                finally
+                {
+                    gpu.FreeDevice(dKF16); gpu.FreeDevice(dVF16);
+                    gpu.FreeDevice(dKTq3); gpu.FreeDevice(dVTq3);
+                    gpu.FreeDevice(dBt);
+                }
+            }
+            finally
+            {
+                if (File.Exists(path)) File.Delete(path);
+            }
+        }
+    }
+
+    [Fact]
+    public void PagedTq3_GptOss_CompactSwa_And_AttnSinks_Matches_ContiguousTq3()
+    {
+        if (!GpuContext.IsSupported) return;
+
+        int layers = 4;
+        int nHeads = 16;
+        int nHeadsKv = 2;
+        int headDim = 64;
+        int dim = 128;
+        int ffnDim = 256;
+        int vocab = 64;
+        int slidingWindow = 128;
+        string path = Path.Combine(Path.GetTempPath(), $"glacier_c2_gptoss_{Guid.NewGuid():N}.gguf");
+        try
+        {
+            var rng = new Random(313);
+            int qDim = nHeads * headDim;
+            int kvDim = nHeadsKv * headDim;
+            var tensors = new System.Collections.Generic.List<(string Name, ulong[] Dims, GgufType Type, byte[] Data)>
+            {
+                ("token_embd.weight", [(ulong)dim, (ulong)vocab], GgufType.F32, FloatsToBytes(RandF32(rng, vocab * dim, 0.2f))),
+                ("output_norm.weight", [(ulong)dim], GgufType.F32, FloatsToBytes(OnesF32(dim))),
+                ("output.weight", [(ulong)dim, (ulong)vocab], GgufType.F32, FloatsToBytes(RandF32(rng, vocab * dim, 0.1f)))
+            };
+            for (int l = 0; l < layers; l++)
+            {
+                float[] sinks = new float[nHeads];
+                for (int h = 0; h < nHeads; h++) sinks[h] = 2.0f + (float)(rng.NextDouble() * 8.0);
+                tensors.Add(($"blk.{l}.attn_norm.weight", [(ulong)dim], GgufType.F32, FloatsToBytes(OnesF32(dim))));
+                tensors.Add(($"blk.{l}.attn_q.weight", [(ulong)dim, (ulong)qDim], GgufType.F32, FloatsToBytes(RandF32(rng, qDim * dim, 0.08f))));
+                tensors.Add(($"blk.{l}.attn_k.weight", [(ulong)dim, (ulong)kvDim], GgufType.F32, FloatsToBytes(RandF32(rng, kvDim * dim, 0.08f))));
+                tensors.Add(($"blk.{l}.attn_v.weight", [(ulong)dim, (ulong)kvDim], GgufType.F32, FloatsToBytes(RandF32(rng, kvDim * dim, 0.08f))));
+                tensors.Add(($"blk.{l}.attn_sinks.weight", [(ulong)nHeads], GgufType.F32, FloatsToBytes(sinks)));
+                tensors.Add(($"blk.{l}.attn_output.weight", [(ulong)qDim, (ulong)dim], GgufType.F32, FloatsToBytes(RandF32(rng, dim * qDim, 0.08f))));
+                tensors.Add(($"blk.{l}.ffn_norm.weight", [(ulong)dim], GgufType.F32, FloatsToBytes(OnesF32(dim))));
+                tensors.Add(($"blk.{l}.ffn_gate.weight", [(ulong)dim, (ulong)ffnDim], GgufType.F32, FloatsToBytes(RandF32(rng, ffnDim * dim, 0.08f))));
+                tensors.Add(($"blk.{l}.ffn_up.weight", [(ulong)dim, (ulong)ffnDim], GgufType.F32, FloatsToBytes(RandF32(rng, ffnDim * dim, 0.08f))));
+                tensors.Add(($"blk.{l}.ffn_down.weight", [(ulong)ffnDim, (ulong)dim], GgufType.F32, FloatsToBytes(RandF32(rng, dim * ffnDim, 0.08f))));
+            }
+            WriteGgufFileWithSwa(path, "gpt-oss", layers, dim, nHeads, nHeadsKv, headDim, ffnDim, vocab, slidingWindow, tensors);
+
+            using var gguf = GgufFile.Open(path);
+            using var weights = new ModelWeights(gguf);
+            using var gpu = new GpuContext(0);
+
+            int blockSize = 16;
+            int maxSeq = 256;
+            int totalBlocks = 32;
+            int fullLayers = Qwen2GpuModel.CountFullAttentionLayers(weights);
+            int swaLayers = Qwen2GpuModel.CountSwaLayers(weights);
+            int swaBlocksPerSeq = Math.Min(maxSeq / blockSize, Qwen2GpuModel.GetSwaRingBlocksPerSequence(weights, blockSize));
+            _output.WriteLine($"gpt-oss synthetic: fullLayers={fullLayers}, swaLayers={swaLayers}, swaBlocksPerSeq={swaBlocksPerSeq}");
+
+            var (kFullB, vFullB) = Qwen2GpuModel.GetPagedPoolByteSizes(totalBlocks, fullLayers, nHeadsKv, headDim, headDim, blockSize, KvCachePrecision.TurboQuant3);
+            var (kSwaB, vSwaB) = Qwen2GpuModel.GetPagedPoolByteSizes(swaBlocksPerSeq, swaLayers, nHeadsKv, headDim, headDim, blockSize, KvCachePrecision.TurboQuant3);
+            var (kAllB, vAllB) = Qwen2GpuModel.GetPagedPoolByteSizes(totalBlocks, layers, nHeadsKv, headDim, headDim, blockSize, KvCachePrecision.TurboQuant3);
+
+            IntPtr dKFull = gpu.AllocateDevice(kFullB);
+            IntPtr dVFull = gpu.AllocateDevice(vFullB);
+            IntPtr dKSwa = gpu.AllocateDevice(kSwaB);
+            IntPtr dVSwa = gpu.AllocateDevice(vSwaB);
+            IntPtr dKAll = gpu.AllocateDevice(kAllB);
+            IntPtr dVAll = gpu.AllocateDevice(vAllB);
+            IntPtr dBt = gpu.AllocateDevice((nuint)((maxSeq / blockSize) * sizeof(int)));
+            IntPtr dSwaBt = gpu.AllocateDevice((nuint)((maxSeq / blockSize) * sizeof(int)));
+            try
+            {
+                int maxBlocksPerSeq = maxSeq / blockSize;
+                int[] bt = new int[maxBlocksPerSeq];
+                int[] swaBt = new int[maxBlocksPerSeq];
+                for (int i = 0; i < maxBlocksPerSeq; i++)
+                {
+                    bt[i] = i + 3; // non-zero physical block offset
+                    swaBt[i] = i % swaBlocksPerSeq;
+                }
+                unsafe
+                {
+                    fixed (int* p = bt) gpu.CopyToDevice(dBt, (IntPtr)p, (nuint)(maxBlocksPerSeq * sizeof(int)));
+                    fixed (int* p = swaBt) gpu.CopyToDevice(dSwaBt, (IntPtr)p, (nuint)(maxBlocksPerSeq * sizeof(int)));
+                }
+
+                int[] prompt = new int[70];
+                for (int i = 0; i < prompt.Length; i++) prompt[i] = (i * 7 + 3) % vocab;
+                int[] decode = [5, 11, 17, 23, 29, 35];
+
+                float[] logitsContig = new float[vocab];
+                float[] logitsPagedNoSwa = new float[vocab];
+                float[] logitsPagedSwa = new float[vocab];
+                float[] logitsContigPrefill = new float[vocab];
+                float[] logitsPagedSwaPrefill = new float[vocab];
+
+                using (var m = new Qwen2GpuModel(gpu, weights, maxSeqLen: maxSeq, kvPrecision: KvCachePrecision.TurboQuant3, allocateContiguousKvCache: true))
+                {
+                    m.ForwardBatch(prompt, 0, logitsContigPrefill, computeLogits: true);
+                    for (int i = 0; i < decode.Length; i++)
+                        m.Forward(decode[i], prompt.Length + i, null, logitsContig, computeLogits: true);
+                }
+                using (var m = new Qwen2GpuModel(gpu, weights, maxSeqLen: maxSeq, kvPrecision: KvCachePrecision.TurboQuant3, allocateContiguousKvCache: false))
+                {
+                    m.ForwardPagedBatch(prompt, 0, dKAll, dVAll, dBt, blockSize, KvCachePrecision.TurboQuant3, Span<float>.Empty, computeLogits: false);
+                    for (int i = 0; i < decode.Length; i++)
+                        m.ForwardPagedToken(decode[i], prompt.Length + i, dKAll, dVAll, dBt, blockSize, KvCachePrecision.TurboQuant3, logitsPagedNoSwa, computeLogits: true);
+                }
+                using (var m = new Qwen2GpuModel(gpu, weights, maxSeqLen: maxSeq, kvPrecision: KvCachePrecision.TurboQuant3, allocateContiguousKvCache: false))
+                {
+                    m.ForwardPagedBatch(prompt, 0, dKFull, dVFull, dBt, blockSize, KvCachePrecision.TurboQuant3, logitsPagedSwaPrefill, computeLogits: true, dKSwa, dVSwa, dSwaBt);
+                    for (int i = 0; i < decode.Length; i++)
+                        m.ForwardPagedToken(decode[i], prompt.Length + i, dKFull, dVFull, dBt, blockSize, KvCachePrecision.TurboQuant3, logitsPagedSwa, computeLogits: true, dKSwa, dVSwa, dSwaBt);
+                }
+
+                double cosPrefill = CosineSimilarity(logitsContigPrefill, logitsPagedSwaPrefill);
+                double cosNoSwa = CosineSimilarity(logitsContig, logitsPagedNoSwa);
+                double cosSwa = CosineSimilarity(logitsContig, logitsPagedSwa);
+                _output.WriteLine($"gpt-oss TQ3: prefill_cos={cosPrefill:F8} (max={MaxAbsDiff(logitsContigPrefill, logitsPagedSwaPrefill):E3}) | pagedNoSwa_cos={cosNoSwa:F8} (max={MaxAbsDiff(logitsContig, logitsPagedNoSwa):E3}) | pagedCompactSwa_cos={cosSwa:F8} (max={MaxAbsDiff(logitsContig, logitsPagedSwa):E3})");
+                Assert.True(cosPrefill >= 0.99999, $"Prefill mismatch: {cosPrefill:F8}");
+                Assert.True(cosNoSwa >= 0.99999, $"PagedNoSwa mismatch: {cosNoSwa:F8}");
+                Assert.True(cosSwa >= 0.99999, $"PagedCompactSwa mismatch: {cosSwa:F8}");
+            }
+            finally
+            {
+                gpu.FreeDevice(dKFull); gpu.FreeDevice(dVFull);
+                gpu.FreeDevice(dKSwa); gpu.FreeDevice(dVSwa);
+                gpu.FreeDevice(dKAll); gpu.FreeDevice(dVAll);
+                gpu.FreeDevice(dBt); gpu.FreeDevice(dSwaBt);
+            }
+        }
+        finally
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+    }
+
     [Theory]
     [InlineData(64, KvCachePrecision.Fp16)]
     [InlineData(64, KvCachePrecision.Q8_0)]
@@ -390,6 +602,65 @@ public sealed class PhaseC2CudaPropagationTests
 
         WriteGgufFile(path, "qwen3moe", layers, dim, nHeads, nHeadsKv, headDim, expFfnDim, vocab, expertCount, topK, expFfnDim, tensors);
         return path;
+    }
+
+    private static void WriteGgufFileWithSwa(
+        string path,
+        string arch,
+        int layers,
+        int dim,
+        int nHeads,
+        int nHeadsKv,
+        int headDim,
+        int ffnDim,
+        int vocab,
+        int slidingWindow,
+        System.Collections.Generic.List<(string Name, ulong[] Dims, GgufType Type, byte[] Data)> tensors)
+    {
+        using var fs = File.Create(path);
+        using var bw = new BinaryWriter(fs, Encoding.UTF8);
+        bw.Write(0x46554747u);
+        bw.Write(3u);
+        bw.Write((ulong)tensors.Count);
+        bw.Write(12UL);
+
+        WriteKvString(bw, "general.architecture", arch);
+        WriteKvU32(bw, $"{arch}.block_count", (uint)layers);
+        WriteKvU32(bw, $"{arch}.embedding_length", (uint)dim);
+        WriteKvU32(bw, $"{arch}.feed_forward_length", (uint)ffnDim);
+        WriteKvU32(bw, $"{arch}.attention.head_count", (uint)nHeads);
+        WriteKvU32(bw, $"{arch}.attention.head_count_kv", (uint)nHeadsKv);
+        WriteKvU32(bw, $"{arch}.attention.key_length", (uint)headDim);
+        WriteKvU32(bw, $"{arch}.attention.value_length", (uint)headDim);
+        WriteKvU32(bw, $"{arch}.attention.sliding_window", (uint)slidingWindow);
+        WriteKvU32(bw, $"{arch}.context_length", 256u);
+        WriteKvF32(bw, $"{arch}.attention.layer_norm_rms_epsilon", 1e-6f);
+        WriteKvF32(bw, $"{arch}.rope.freq_base", 10000f);
+
+        ulong offset = 0;
+        foreach (var t in tensors)
+        {
+            WriteGgufString(bw, t.Name);
+            bw.Write((uint)t.Dims.Length);
+            foreach (ulong d in t.Dims) bw.Write(d);
+            bw.Write((uint)t.Type);
+            bw.Write(offset);
+            offset = (offset + (ulong)t.Data.Length + 31UL) & ~31UL;
+        }
+
+        long pos = fs.Position;
+        long pad = ((pos + 31L) & ~31L) - pos;
+        for (long i = 0; i < pad; i++) bw.Write((byte)0);
+
+        long dataStart = fs.Position;
+        ulong cur = 0;
+        foreach (var t in tensors)
+        {
+            long target = dataStart + (long)cur;
+            while (fs.Position < target) bw.Write((byte)0);
+            bw.Write(t.Data);
+            cur = (cur + (ulong)t.Data.Length + 31UL) & ~31UL;
+        }
     }
 
     private static void WriteGgufFile(

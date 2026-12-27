@@ -2182,8 +2182,8 @@ public sealed unsafe partial class Qwen2GpuModel
         KvCachePrecision resolved = ResolvePagedKvPrecision(kvPrecision);
         int effectiveSpan = (slidingWindow > 0 && pos >= slidingWindow) ? slidingWindow : (pos + 1);
 
-        // Zero-barrier warp-register single-CTA TQ3 fast path for SWA and short/medium contexts (<= 512 tokens)
-        if (resolved == KvCachePrecision.TurboQuant3 && (!_useLeanAttnStreamK || effectiveSpan <= 512))
+        // Zero-barrier warp-register single-CTA TQ3 fast path for SWA and short contexts (< 256 tokens)
+        if (resolved == KvCachePrecision.TurboQuant3 && (!_useLeanAttnStreamK || effectiveSpan < Math.Min(_leanAttnMinSeq, 256)))
         {
             LaunchPagedAttentionTq3Single(dKPool, dVPool, dBlockTable, pos, modelLayer, numLayers, kvBlockSize, dAttnSinks, slidingWindow);
             return;
@@ -3224,9 +3224,10 @@ public sealed unsafe partial class Qwen2GpuModel
         int vHeadDim = _headDim;
         float attnScale = _attnScale;
 
-        // SWA layers with bounded window <= 512 always use lean single-CTA _dpos kernels
+        // SWA layers with bounded window <= threshold always use lean single-CTA _dpos kernels
+        int streamKMinWindow = resolvedPrecision == KvCachePrecision.TurboQuant3 ? Math.Min(_leanAttnMinSeq, 256) : _leanAttnMinSeq;
         bool layerUsesStreamK = useStreamK
-            && (slidingWindow <= 0 || slidingWindow > (resolvedPrecision == KvCachePrecision.TurboQuant3 ? 512 : _leanAttnMinSeq))
+            && (slidingWindow <= 0 || slidingWindow > streamKMinWindow)
             && resolvedPrecision is KvCachePrecision.TurboQuant3 or KvCachePrecision.Fp16 or KvCachePrecision.Q8_0
             && _headDim <= 512;
 

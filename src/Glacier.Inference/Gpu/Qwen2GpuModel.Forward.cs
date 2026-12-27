@@ -1328,7 +1328,7 @@ public sealed unsafe partial class Qwen2GpuModel
             UploadDecodePos(pos, _streamMain);
             _pagedStagingInFlight = true;
 
-            int streamKThreshold = resolvedPrecision == KvCachePrecision.TurboQuant3 ? 512 : _leanAttnMinSeq;
+            int streamKThreshold = resolvedPrecision == KvCachePrecision.TurboQuant3 ? Math.Min(_leanAttnMinSeq, 256) : _leanAttnMinSeq;
             bool useStreamKFull = _useLeanAttnStreamK
                 && resolvedPrecision is KvCachePrecision.TurboQuant3 or KvCachePrecision.Fp16 or KvCachePrecision.Q8_0
                 && _headDim <= 512
@@ -1336,13 +1336,19 @@ public sealed unsafe partial class Qwen2GpuModel
 
             int streamKTile = 0;
             int streamKCtas = 0;
+            int streamKLayers = 0;
             if (useStreamKFull)
             {
                 int span = pos + 1;
-                streamKTile = span >= 2048 ? 256 : 128;
+                streamKTile = span >= 2048 ? 256 : (span >= 512 ? 128 : 64);
                 int tilesPerHead = (span + streamKTile - 1) / streamKTile;
                 int splitsPerHead = Math.Min(LeanMaxSplits, Math.Min(Math.Max(2, tilesPerHead), Math.Max(2, (128 + _nHeads - 1) / _nHeads)));
                 streamKCtas = (int)Math.Min(256L, (long)_nHeads * splitsPerHead);
+                for (int l = 0; l < LayerCount; l++)
+                {
+                    int sw = _layerWeights[l].SlidingWindow;
+                    if (sw <= 0 || sw > streamKThreshold) streamKLayers++;
+                }
             }
 
             var graphKey = new PagedGraphKey(
@@ -1366,6 +1372,10 @@ public sealed unsafe partial class Qwen2GpuModel
                 _fusedArgmaxReady = false;
                 CuDriver.Check(CuDriver.GraphLaunch(pagedGraph, _streamMain), "cuGraphLaunch(paged_decode)");
                 System.Threading.Interlocked.Increment(ref _pagedDecodeGraphLaunches);
+                if (streamKLayers > 0)
+                {
+                    System.Threading.Interlocked.Add(ref _leanAttnStreamKDispatches, streamKLayers);
+                }
                 if (wantHead && !logits.IsEmpty)
                 {
                     CopyLogitsToHost(logits);
