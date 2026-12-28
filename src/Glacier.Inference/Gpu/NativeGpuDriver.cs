@@ -84,6 +84,19 @@ public abstract class NativeGpuDriver : IDisposable
     public abstract int GraphExecDestroy(IntPtr hGraphExec);
     public abstract int GraphDestroy(IntPtr hGraph);
 
+    public virtual CudaL2CacheInfo GetL2CacheInfo() => new(0, 0, 0, false);
+
+    public virtual L2PersistingWindowSpec ConfigureL2PersistingWindow(
+        IntPtr hStream,
+        IntPtr basePtr,
+        long requestedBytes,
+        float requestedHitRatio = 1.0f,
+        L2ClampMode clampMode = L2ClampMode.ScaleHitRatio,
+        int missProp = CuDriver.CU_ACCESS_PROPERTY_STREAMING) =>
+        new(false, 0, 0, 0.0f, CuDriver.CU_ACCESS_PROPERTY_NORMAL, CuDriver.CU_ACCESS_PROPERTY_NORMAL, requestedBytes > 0);
+
+    public virtual void ResetL2PersistingWindow(IntPtr hStream, bool resetContextLimit = true) { }
+
     public abstract void Dispose();
 
     private sealed class CudaGpuDriver(GpuContext ctx, bool ownsContext) : NativeGpuDriver
@@ -153,6 +166,20 @@ public abstract class NativeGpuDriver : IDisposable
         public override int GraphLaunch(IntPtr hGraphExec, IntPtr hStream) => CuDriver.GraphLaunch(hGraphExec, hStream);
         public override int GraphExecDestroy(IntPtr hGraphExec) => CuDriver.GraphExecDestroy(hGraphExec);
         public override int GraphDestroy(IntPtr hGraph) => CuDriver.GraphDestroy(hGraph);
+
+        public override CudaL2CacheInfo GetL2CacheInfo() => _ctx.GetL2CacheInfo();
+
+        public override L2PersistingWindowSpec ConfigureL2PersistingWindow(
+            IntPtr hStream,
+            IntPtr basePtr,
+            long requestedBytes,
+            float requestedHitRatio = 1.0f,
+            L2ClampMode clampMode = L2ClampMode.ScaleHitRatio,
+            int missProp = CuDriver.CU_ACCESS_PROPERTY_STREAMING) =>
+            _ctx.ConfigureL2PersistingWindow(hStream, basePtr, requestedBytes, requestedHitRatio, clampMode, missProp);
+
+        public override void ResetL2PersistingWindow(IntPtr hStream, bool resetContextLimit = true) =>
+            _ctx.ResetL2PersistingWindow(hStream, resetContextLimit);
 
         public override void Dispose()
         {

@@ -248,7 +248,9 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     private IntPtr _fnSagePrefillDp4a;
     private IntPtr _fnFlatQuantKroneckerRotate;
     private IntPtr _fnWht64Transform;
+    private IntPtr _fnWht64ToQ8_64;
     private IntPtr _fnGemvStrixe2Htq2;
+    private IntPtr _fnGemvStrixe2Htq2Dp4a;
 
     // Lazy GPU scratch for SageAttention2++ prefill (zero host round-trip!)
     private IntPtr _dSageQPacked;
@@ -938,6 +940,10 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnFlatQuantKroneckerRotate, _module, "flatquant_kronecker_rotate_kernel"), "ModuleGetFunction(flatquant_kronecker_rotate_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnWht64Transform, _module, "wht64_transform_f32_kernel"), "ModuleGetFunction(wht64_transform_f32_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvStrixe2Htq2, _module, "gemv_strixe2_htq2_kernel"), "ModuleGetFunction(gemv_strixe2_htq2_kernel)");
+            if (CuDriver.ModuleGetFunction(out _fnWht64ToQ8_64, _module, "wht64_to_q8_64_kernel") != 0)
+                _fnWht64ToQ8_64 = IntPtr.Zero;
+            if (CuDriver.ModuleGetFunction(out _fnGemvStrixe2Htq2Dp4a, _module, "gemv_strixe2_htq2_dp4a_kernel") != 0)
+                _fnGemvStrixe2Htq2Dp4a = IntPtr.Zero;
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnArgmax, _module, "argmax_kernel"), "ModuleGetFunction(argmax_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnRepetitionPenalty, _module, "apply_repetition_penalty_kernel"), "ModuleGetFunction(apply_repetition_penalty_kernel)");
 

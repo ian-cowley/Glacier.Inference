@@ -76,9 +76,13 @@ public sealed unsafe partial class Qwen35CudaModel
         public IntPtr DraftGraphFromPrev;
         public bool DraftGraphDisabled;
         public bool LastStepFusedArgmax;
+        public L2PersistingWindowSpec L2WindowSpec;
     }
 
     private CudaMtpState? _mtpState;
+
+    /// <summary>Gets the active hardware-clamped L2 persisting window covering the CUDA MTP drafter weights (if enabled).</summary>
+    internal L2PersistingWindowSpec? MtpL2PersistingWindow => _mtpState?.L2WindowSpec;
 
     // ------------------------------------------------------------------ IHiddenStateSource
 
@@ -260,7 +264,25 @@ public sealed unsafe partial class Qwen35CudaModel
                     return dst;
                 }
             }
-            MatGpu UploadMtpMat(GgufTensorInfo t)
+            // Pre-size a single contiguous 256B-aligned arena for all raw (non-Trellis) MTP drafter matrices
+            // so hardware L2 persisting cache pinning (<= MaxPersistingL2Bytes, e.g. 22 MiB on RTX 4060)
+            // covers the entire small drafter weight slab in a single CUaccessPolicyWindow!
+            static long Align256(long v) => (v + 255L) & ~255L;
+            static long RawMatBytes(GgufTensorInfo? t)
+            {
+                if (t == null || GgufTypes.IsTrellis(t.Type)) return 0;
+                int k = t.Dimensions.Length >= 1 ? (int)t.Dimensions[0] : 0;
+                int n = t.Dimensions.Length >= 2 ? (int)t.Dimensions[1] : 1;
+                return Align256(GgufTypes.GetRowBytes(t.Type, k) * n);
+            }
+
+            long rawArenaTotal = RawMatBytes(ehProjT) + RawMatBytes(fcEmbT) + RawMatBytes(fcHidT)
+                + RawMatBytes(qT) + RawMatBytes(kT) + RawMatBytes(vT) + RawMatBytes(outT)
+                + RawMatBytes(ffnGateT) + RawMatBytes(ffnUpT) + RawMatBytes(ffnDownT);
+            IntPtr mtpWeightArena = rawArenaTotal > 0 ? AllocMtp(rawArenaTotal) : IntPtr.Zero;
+            long mtpArenaCursor = 0;
+
+            MatGpu UploadMtpMat(GgufTensorInfo t, bool pinInArena = true)
             {
                 if (GgufTypes.IsTrellis(t.Type))
                 {
@@ -275,7 +297,16 @@ public sealed unsafe partial class Qwen35CudaModel
                 int k = t.Dimensions.Length >= 1 ? (int)t.Dimensions[0] : 0;
                 int n = t.Dimensions.Length >= 2 ? (int)t.Dimensions[1] : 1;
                 long bytes = GgufTypes.GetRowBytes(t.Type, k) * n;
-                IntPtr dev = AllocMtp(bytes);
+                IntPtr dev;
+                if (pinInArena && mtpWeightArena != IntPtr.Zero && mtpArenaCursor + Align256(bytes) <= rawArenaTotal)
+                {
+                    dev = mtpWeightArena + (nint)mtpArenaCursor;
+                    mtpArenaCursor += Align256(bytes);
+                }
+                else
+                {
+                    dev = AllocMtp(bytes);
+                }
                 _ctx.Check(_ctx.MemcpyHtoD(dev, (IntPtr)gguf.GetTensorPointer(t), (nuint)bytes), $"HtoD(mtp_{t.Type})");
                 bool usePrism = ReferenceEquals(gguf, _w.Gguf) && (_w.PrismHadamard?.IsForwardRotated(t.Name) ?? false);
                 return new MatGpu
@@ -359,7 +390,7 @@ public sealed unsafe partial class Qwen35CudaModel
                 GBias = ffnGateBias,
                 UBias = ffnUpBias,
                 SharedHeadNorm = shNormT != null ? UploadMtpF32(shNormT, _dim) : _dOutNorm,
-                SharedHeadMat = reuseTrunkHead ? _outMat : UploadMtpMat(shHeadT!),
+                SharedHeadMat = reuseTrunkHead ? _outMat : UploadMtpMat(shHeadT!, pinInArena: false),
                 NumHeads = nH,
                 NumHeadsKv = nKv,
                 FfnDim = mtpFfnDim,
@@ -368,7 +399,10 @@ public sealed unsafe partial class Qwen35CudaModel
                 RmsNormEps = mtpEps,
                 AttnScale = 1.0f / MathF.Sqrt(HeadDim),
                 SidecarEmbdPtr = sideEmbdPtr,
-                SidecarEmbdType = sideEmbdType
+                SidecarEmbdType = sideEmbdType,
+                L2WindowSpec = (mtpWeightArena != IntPtr.Zero && rawArenaTotal > 0)
+                    ? _ctx.ConfigureL2PersistingWindow(_stream, mtpWeightArena, rawArenaTotal, requestedHitRatio: 1.0f, clampMode: L2ClampMode.TruncateWindow)
+                    : default
             };
             return true;
         }
@@ -864,6 +898,10 @@ public sealed unsafe partial class Qwen35CudaModel
         try
         {
             _ctx.MakeCurrent();
+            if (_mtpState.L2WindowSpec.Enabled)
+            {
+                _ctx.ResetL2PersistingWindow(_stream, resetContextLimit: true);
+            }
             if (_mtpState.DraftGraphFromHist != IntPtr.Zero) _ctx.GraphExecDestroy(_mtpState.DraftGraphFromHist);
             if (_mtpState.DraftGraphFromPrev != IntPtr.Zero) _ctx.GraphExecDestroy(_mtpState.DraftGraphFromPrev);
         }

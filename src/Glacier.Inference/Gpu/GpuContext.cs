@@ -120,6 +120,75 @@ public sealed class GpuContext : IDisposable
         CuDriver.Check(CuDriver.CtxSynchronize(), "cuCtxSynchronize");
     }
 
+    /// <summary>
+    /// Queries hardware L2 cache capacity, persisting L2 ceiling, access-policy window ceiling,
+    /// and cooperative-launch support for this CUDA device.
+    /// </summary>
+    public CudaL2CacheInfo GetL2CacheInfo()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        CuDriver.Check(CuDriver.DeviceGet(out int dev, DeviceOrdinal), "cuDeviceGet(L2Info)");
+        return CuDriver.GetL2CacheInfo(dev);
+    }
+
+    /// <summary>
+    /// Configures a hardware-clamped persisting L2 access-policy window on <paramref name="hStream"/>
+    /// covering <paramref name="basePtr"/> + <paramref name="requestedBytes"/>.
+    /// Gracefully returns <c>Enabled == false</c> on GPUs with <c>MaxPersistingL2Bytes == 0</c>.
+    /// </summary>
+    public L2PersistingWindowSpec ConfigureL2PersistingWindow(
+        IntPtr hStream,
+        IntPtr basePtr,
+        long requestedBytes,
+        float requestedHitRatio = 1.0f,
+        L2ClampMode clampMode = L2ClampMode.ScaleHitRatio,
+        int missProp = CuDriver.CU_ACCESS_PROPERTY_STREAMING)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        CuDriver.CtxSetCurrent(_ctx);
+        CuDriver.Check(CuDriver.DeviceGet(out int dev, DeviceOrdinal), "cuDeviceGet(L2Config)");
+        return CuDriver.ConfigureL2PersistingWindow(hStream, basePtr, requestedBytes, dev, requestedHitRatio, clampMode, missProp);
+    }
+
+    /// <summary>
+    /// Clears any persisting L2 access-policy window on <paramref name="hStream"/> and optionally
+    /// resets <c>CU_LIMIT_PERSISTING_L2_CACHE_SIZE</c> back to <c>0</c>.
+    /// </summary>
+    public void ResetL2PersistingWindow(IntPtr hStream, bool resetContextLimit = true)
+    {
+        if (_disposed) return;
+        CuDriver.CtxSetCurrent(_ctx);
+        CuDriver.ResetL2PersistingWindow(hStream, resetContextLimit);
+    }
+
+    /// <summary>
+    /// Queries cooperative occupancy and launches <paramref name="func"/> via <c>cuLaunchCooperativeKernel</c>
+    /// after validating grid residency against <c>MultiprocessorCount * maxBlocksPerSm</c>.
+    /// </summary>
+    public CooperativeGridSpec LaunchCooperativeKernel(
+        IntPtr func,
+        uint gridDimX, uint gridDimY, uint gridDimZ,
+        uint blockDimX, uint blockDimY, uint blockDimZ,
+        uint sharedMemBytes,
+        IntPtr hStream,
+        IntPtr kernelParams)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        CuDriver.CtxSetCurrent(_ctx);
+        int blockSize = checked((int)((long)blockDimX * blockDimY * blockDimZ));
+        CuDriver.Check(
+            CuDriver.OccupancyMaxActiveBlocksPerMultiprocessor(out int maxBlocksPerSm, func, blockSize, sharedMemBytes),
+            "cuOccupancyMaxActiveBlocksPerMultiprocessor");
+        CooperativeGridSpec spec = CuDriver.ValidateCooperativeGrid(
+            MultiprocessorCount, maxBlocksPerSm,
+            gridDimX, gridDimY, gridDimZ,
+            blockDimX, blockDimY, blockDimZ);
+        CuDriver.Check(
+            CuDriver.LaunchCooperativeKernel(func, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ, sharedMemBytes, hStream, kernelParams),
+            "cuLaunchCooperativeKernel");
+        return spec;
+    }
+
     public void Dispose()
     {
         if (!_disposed)
