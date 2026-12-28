@@ -309,7 +309,7 @@ public static unsafe partial class QuantKernels
 
     /// <summary>
     /// Packs FP32 weights (<c>[nRows, nCols]</c>, <c>nRows % 64 == 0</c>, <c>nCols % 96 == 0</c>)
-    /// into Strix's 2.00 bpw interleaved 64-row T-MAC layout for <see cref="TMacVbmiGemv2Bit"/>.
+    /// into Strix's 2.00 bpw interleaved 64-row T-MAC layout for <see cref="TMacVbmiGemv2Bit(byte*, float*, float*, float*, int, int)"/>.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void PackTMac2Bit(
@@ -392,14 +392,56 @@ public static unsafe partial class QuantKernels
         public fixed float Scale[8];
     }
 
+    [ThreadStatic]
+    private static byte* s_tmacActScratch;
+    [ThreadStatic]
+    private static nuint s_tmacActScratchBytes;
+
+    // Static 64-entry level tables for exact vectorized 3-weight LUT construction (levels {-3, -1, +1, +3}):
+    // index idx in [0..63]: q0 = idx & 3, q1 = (idx >> 2) & 3, q2 = (idx >> 4) & 3.
+    private static readonly float[] TMacLvl0 = CreateTMacLvlTable(0);
+    private static readonly float[] TMacLvl1 = CreateTMacLvlTable(2);
+    private static readonly float[] TMacLvl2 = CreateTMacLvlTable(4);
+
+    private static float[] CreateTMacLvlTable(int shift)
+    {
+        var arr = new float[64];
+        ReadOnlySpan<sbyte> lv = [-3, -1, 1, 3];
+        for (int i = 0; i < 64; i++)
+            arr[i] = lv[(i >> shift) & 3];
+        return arr;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void BuildLut3Int8(float a0, float a1, float a2, float invScale, sbyte* lut)
     {
         float s0 = a0 * invScale;
         float s1 = a1 * invScale;
         float s2 = a2 * invScale;
-        var levels = TMac2BitLevels;
 
+        if (Avx512F.IsSupported && Avx512BW.IsSupported)
+        {
+            var vs0 = Vector512.Create(s0);
+            var vs1 = Vector512.Create(s1);
+            var vs2 = Vector512.Create(s2);
+            var vMin = Vector512.Create(-31);
+            var vMax = Vector512.Create(31);
+
+            fixed (float* pL0 = TMacLvl0, pL1 = TMacLvl1, pL2 = TMacLvl2)
+            {
+                for (int k = 0; k < 64; k += 16)
+                {
+                    var v2 = Vector512.Load(pL2 + k) * vs2;
+                    var v12 = Avx512F.FusedMultiplyAdd(Vector512.Load(pL1 + k), vs1, v2);
+                    var v012 = Avx512F.FusedMultiplyAdd(Vector512.Load(pL0 + k), vs0, v12);
+                    var qi = Avx512F.Min(Avx512F.Max(Avx512F.ConvertToVector512Int32(Vector512.Round(v012)), vMin), vMax);
+                    Avx512F.ConvertToVector128SByteWithSaturation(qi).Store(lut + k);
+                }
+            }
+            return;
+        }
+
+        var levels = TMac2BitLevels;
         for (int q2 = 0; q2 < 4; q2++)
         {
             float base2 = levels[q2] * s2;
@@ -419,10 +461,57 @@ public static unsafe partial class QuantKernels
         }
     }
 
+    private readonly struct TMacLutBuildContext
+    {
+        public readonly float* XIn;
+        public readonly TMacActGroup96* ActGroups;
+
+        public TMacLutBuildContext(float* xIn, TMacActGroup96* actGroups)
+        {
+            XIn = xIn;
+            ActGroups = actGroups;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static void TMacBuildLutGroupRange(int startGroup, int endGroup, nint context)
+    {
+        TMacLutBuildContext* ctx = (TMacLutBuildContext*)context;
+        float* xIn = ctx->XIn;
+        TMacActGroup96* actGroups = ctx->ActGroups;
+
+        for (int g = startGroup; g < endGroup; g++)
+        {
+            float* xg = xIn + (long)g * 96;
+            TMacActGroup96* ag = actGroups + g;
+
+            for (int q = 0; q < 8; q++)
+            {
+                float* xq = xg + q * 12;
+                float maxTri = 0f;
+                for (int t = 0; t < 4; t++)
+                {
+                    float s = 3.0f * (MathF.Abs(xq[t * 3 + 0]) + MathF.Abs(xq[t * 3 + 1]) + MathF.Abs(xq[t * 3 + 2]));
+                    if (s > maxTri) maxTri = s;
+                }
+                float sc = maxTri / 31.0f;
+                float isc = sc > 0f ? 1.0f / sc : 0f;
+                ag->Scale[q] = sc;
+                for (int t = 0; t < 4; t++)
+                {
+                    BuildLut3Int8(xq[t * 3 + 0], xq[t * 3 + 1], xq[t * 3 + 2], isc, ag->Lut + (q * 4 + t) * 64);
+                }
+            }
+        }
+    }
+
     /// <summary>
     /// Executes Strix's 3-weight LUT 2-bit T-MAC GEMV (<c>tmac_vbmi_gemv_2bit</c>) using
     /// <see cref="Avx512Vbmi.PermuteVar64x8(Vector512{sbyte}, Vector512{sbyte})"/> on x86 Zen 4/5 hardware
     /// with portable fallback on other architectures.
+    /// <para>
+    /// Strictly for weights already quantized to 2-bit T-MAC layout; never silently degrades Q4 weights.
+    /// </para>
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void TMacVbmiGemv2Bit(
@@ -431,7 +520,24 @@ public static unsafe partial class QuantKernels
         float* xIn,
         float* yOut,
         int nRows,
-        int nCols)
+        int nCols) =>
+        TMacVbmiGemv2Bit(packedWeights, groupScales, xIn, yOut, nRows, nCols, useDualBusPool: false, dualBusMaxThreads: 0);
+
+    /// <summary>
+    /// Executes Strix's 3-weight LUT 2-bit T-MAC GEMV with optional dispatch onto <see cref="DualBusCpuMoePool"/>
+    /// (capped pinned physical cores for concurrent GPU+CPU MoE overlap on hybrid laptops).
+    /// Zero per-call OS heap allocations via a thread-local 64B-aligned activation LUT slab.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public static void TMacVbmiGemv2Bit(
+        byte* packedWeights,
+        float* groupScales,
+        float* xIn,
+        float* yOut,
+        int nRows,
+        int nCols,
+        bool useDualBusPool,
+        int dualBusMaxThreads = 0)
     {
         if (packedWeights == null || groupScales == null || xIn == null || yOut == null)
             return;
@@ -441,48 +547,40 @@ public static unsafe partial class QuantKernels
         int nGroups = nCols / 96;
         int nTiles = nRows / 64;
 
-        TMacActGroup96* actGroups = (TMacActGroup96*)NativeMemory.AlignedAlloc(
-            (nuint)((long)nGroups * sizeof(TMacActGroup96)), 64);
-
-        try
+        nuint needBytes = (nuint)((long)nGroups * sizeof(TMacActGroup96));
+        if (needBytes > s_tmacActScratchBytes)
         {
-            for (int g = 0; g < nGroups; g++)
-            {
-                float* xg = xIn + (long)g * 96;
-                TMacActGroup96* ag = actGroups + g;
-
-                for (int q = 0; q < 8; q++)
-                {
-                    float* xq = xg + q * 12;
-                    float maxTri = 0f;
-                    for (int t = 0; t < 4; t++)
-                    {
-                        float s = 3.0f * (MathF.Abs(xq[t * 3 + 0]) + MathF.Abs(xq[t * 3 + 1]) + MathF.Abs(xq[t * 3 + 2]));
-                        if (s > maxTri) maxTri = s;
-                    }
-                    float sc = maxTri / 31.0f;
-                    float isc = sc > 0f ? 1.0f / sc : 0f;
-                    ag->Scale[q] = sc;
-                    for (int t = 0; t < 4; t++)
-                    {
-                        BuildLut3Int8(xq[t * 3 + 0], xq[t * 3 + 1], xq[t * 3 + 2], isc, ag->Lut + (q * 4 + t) * 64);
-                    }
-                }
-            }
-
-            var ctx = new TMacGemvContext(packedWeights, groupScales, actGroups, yOut, nGroups);
-            if (nTiles >= 4)
-            {
-                GlacierCpuPool.ParallelFor(nTiles, &TMacGemvTileRange, (nint)(&ctx), minItemsPerWorker: 1);
-            }
-            else
-            {
-                TMacGemvTileRange(0, nTiles, (nint)(&ctx));
-            }
+            byte* newBuf = (byte*)NativeMemory.AlignedAlloc(needBytes, 64);
+            if (s_tmacActScratch != null) NativeMemory.AlignedFree(s_tmacActScratch);
+            s_tmacActScratch = newBuf;
+            s_tmacActScratchBytes = needBytes;
         }
-        finally
+        TMacActGroup96* actGroups = (TMacActGroup96*)s_tmacActScratch;
+
+        var lutCtx = new TMacLutBuildContext(xIn, actGroups);
+        if (nGroups >= 8)
         {
-            NativeMemory.AlignedFree(actGroups);
+            if (useDualBusPool)
+                DualBusCpuMoePool.ParallelFor(nGroups, &TMacBuildLutGroupRange, (nint)(&lutCtx), minItemsPerWorker: 2, maxWorkers: dualBusMaxThreads);
+            else
+                GlacierCpuPool.ParallelFor(nGroups, &TMacBuildLutGroupRange, (nint)(&lutCtx), minItemsPerWorker: 2);
+        }
+        else
+        {
+            TMacBuildLutGroupRange(0, nGroups, (nint)(&lutCtx));
+        }
+
+        var ctx = new TMacGemvContext(packedWeights, groupScales, actGroups, yOut, nGroups);
+        if (nTiles >= 4)
+        {
+            if (useDualBusPool)
+                DualBusCpuMoePool.ParallelFor(nTiles, &TMacGemvTileRange, (nint)(&ctx), minItemsPerWorker: 1, maxWorkers: dualBusMaxThreads);
+            else
+                GlacierCpuPool.ParallelFor(nTiles, &TMacGemvTileRange, (nint)(&ctx), minItemsPerWorker: 1);
+        }
+        else
+        {
+            TMacGemvTileRange(0, nTiles, (nint)(&ctx));
         }
     }
 

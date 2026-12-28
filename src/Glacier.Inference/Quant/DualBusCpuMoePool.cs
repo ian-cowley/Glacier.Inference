@@ -26,6 +26,7 @@ public static unsafe partial class DualBusCpuMoePool
         OperatingSystem.IsWindows() &&
         Environment.ProcessorCount >= 16 &&
         !string.Equals(Environment.GetEnvironmentVariable("GLACIER_DUALBUS_PIN"), "0", StringComparison.Ordinal);
+    private static readonly int[] _orderedPhysicalCoreLps = DiscoverOrderedPhysicalCoreLogicalProcessors();
 
     private static readonly Thread[]? _workers = InitializeWorkers();
     private static readonly object _sleepGate = new();
@@ -98,14 +99,118 @@ public static unsafe partial class DualBusCpuMoePool
         return workers;
     }
 
+    /// <summary>
+    /// Returns the discovered physical-core logical processor indices ordered P-cores first
+    /// (<c>EfficiencyClass &gt; 0</c>) followed by E-cores (<c>EfficiencyClass == 0</c>),
+    /// selecting at most one logical processor per distinct physical core (zero SMT collision).
+    /// </summary>
+    internal static int[] GetOrderedPhysicalCoreLogicalProcessors() => (int[])_orderedPhysicalCoreLps.Clone();
+
+    /// <summary>
+    /// Returns the logical processor index assigned to <paramref name="coreSlot"/> when physical-core pinning is active,
+    /// or <c>-1</c> if unavailable on this platform or slot.
+    /// </summary>
+    internal static int GetPinnedLogicalProcessorForSlot(int coreSlot)
+    {
+        if (coreSlot < 0 || _orderedPhysicalCoreLps.Length == 0)
+            return -1;
+        return _orderedPhysicalCoreLps[coreSlot % _orderedPhysicalCoreLps.Length];
+    }
+
+    private static int[] DiscoverOrderedPhysicalCoreLogicalProcessors()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            try
+            {
+                uint len = 0;
+                _ = GetLogicalProcessorInformationEx(RelationProcessorCore, null, ref len);
+                if (len > 0 && len <= 1024 * 1024)
+                {
+                    byte* buf = (byte*)NativeMemory.Alloc(len);
+                    try
+                    {
+                        if (GetLogicalProcessorInformationEx(RelationProcessorCore, buf, ref len))
+                        {
+                            var pCores = new System.Collections.Generic.List<(int Eff, int Lp)>();
+                            var eCores = new System.Collections.Generic.List<(int Eff, int Lp)>();
+                            uint off = 0;
+                            while (off + 8 <= len)
+                            {
+                                int rel = *(int*)(buf + off);
+                                uint size = *(uint*)(buf + off + 4);
+                                if (size < 8 || off + size > len)
+                                    break;
+
+                                if (rel == RelationProcessorCore && off + 32 <= len)
+                                {
+                                    // SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX (RelationProcessorCore):
+                                    // +0: Relationship (4B), +4: Size (4B),
+                                    // +8: Flags (1B), +9: EfficiencyClass (1B), +10..29: Reserved (20B),
+                                    // +30: GroupCount (2B), +32: GroupMask[0].Mask (nuint)
+                                    byte effClass = *(buf + off + 9);
+                                    ushort groupCount = *(ushort*)(buf + off + 30);
+                                    if (groupCount > 0 && off + 32 + (uint)sizeof(nuint) + 2 <= len)
+                                    {
+                                        ushort group = *(ushort*)(buf + off + 32 + sizeof(nuint));
+                                        nuint mask = *(nuint*)(buf + off + 32);
+                                        if (group == 0 && mask != 0)
+                                        {
+                                            int lp = System.Numerics.BitOperations.TrailingZeroCount(mask);
+                                            if (lp >= 0 && lp < (IntPtr.Size == 8 ? 64 : 32))
+                                            {
+                                                if (effClass > 0) pCores.Add((effClass, lp));
+                                                else eCores.Add((effClass, lp));
+                                            }
+                                        }
+                                    }
+                                }
+                                off += size;
+                            }
+
+                            if (pCores.Count + eCores.Count > 0)
+                            {
+                                pCores.Sort((a, b) => a.Eff != b.Eff ? b.Eff.CompareTo(a.Eff) : a.Lp.CompareTo(b.Lp));
+                                eCores.Sort((a, b) => a.Lp.CompareTo(b.Lp));
+                                var result = new int[pCores.Count + eCores.Count];
+                                int idx = 0;
+                                foreach (var c in pCores) result[idx++] = c.Lp;
+                                foreach (var c in eCores) result[idx++] = c.Lp;
+                                return result;
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        NativeMemory.Free(buf);
+                    }
+                }
+            }
+            catch
+            {
+                // Fall through to deterministic even-index fallback below.
+            }
+        }
+
+        // Portable fallback: assume alternating SMT pairs up to 64 logical bits.
+        int maxBits = IntPtr.Size == 8 ? 64 : 32;
+        int procCount = Math.Min(Environment.ProcessorCount, maxBits);
+        int estCores = procCount >= 8 ? procCount / 2 : Math.Max(1, procCount);
+        var fallback = new int[estCores];
+        int step = procCount >= 8 ? 2 : 1;
+        for (int i = 0; i < estCores; i++)
+            fallback[i] = Math.Min(i * step, procCount - 1);
+        return fallback;
+    }
+
     private static void TryPinCurrentThreadToPhysicalCore(int coreSlot)
     {
-        if (!_pinPhysicalCores || coreSlot < 0 || coreSlot >= 32)
+        if (!_pinPhysicalCores || coreSlot < 0 || _orderedPhysicalCoreLps.Length == 0)
             return;
 
-        int logicalIdx = coreSlot * 2;
+        int logicalIdx = _orderedPhysicalCoreLps[coreSlot % _orderedPhysicalCoreLps.Length];
         int maxBits = IntPtr.Size == 8 ? 64 : 32;
-        if (logicalIdx >= maxBits || logicalIdx >= Environment.ProcessorCount)
+        if (logicalIdx < 0 || logicalIdx >= maxBits || logicalIdx >= Environment.ProcessorCount)
             return;
 
         try
@@ -128,14 +233,15 @@ public static unsafe partial class DualBusCpuMoePool
         while (true)
         {
             int nextGen = seenGen;
-            // Short intra-layer spin to bridge GateUp -> Down dispatch (~5-15 us), then park cleanly
-            // on Monitor.Wait so idle workers consume 0% CPU and 0 W TDP while GPU runs dense/hit layers.
-            for (int s = 0; s < 32; s++)
+            // Intra-layer spin matching GlacierCpuPool (~20-35 us) to bridge BuildLut -> GEMV and
+            // GateUp -> QuantActs -> Down without OS Monitor.Wait wakeup jitter, then park cleanly
+            // at 0% CPU / 0 W TDP while the GPU runs dense/hit layers.
+            for (int s = 0; s < 256; s++)
             {
                 nextGen = Volatile.Read(ref _generation);
                 if (nextGen != seenGen)
                     break;
-                Thread.SpinWait(8);
+                Thread.SpinWait(16);
             }
 
             if (nextGen == seenGen)
@@ -310,9 +416,18 @@ public static unsafe partial class DualBusCpuMoePool
             ExceptionDispatchInfo.Capture(workerException).Throw();
     }
 
+    private const int RelationProcessorCore = 0;
+
     [LibraryImport("kernel32.dll")]
     private static partial IntPtr GetCurrentThread();
 
     [LibraryImport("kernel32.dll")]
     private static partial nuint SetThreadAffinityMask(IntPtr hThread, nuint dwThreadAffinityMask);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GetLogicalProcessorInformationEx(
+        int relationshipType,
+        byte* buffer,
+        ref uint returnedLength);
 }

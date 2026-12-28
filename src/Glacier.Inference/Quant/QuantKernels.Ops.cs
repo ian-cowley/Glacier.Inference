@@ -737,13 +737,83 @@ public static unsafe partial class QuantKernels
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector512<float> FastExp512(Vector512<float> x)
+    {
+        // Range-reduced exp(x) = exp(r) * 2^t with degree-5 minimax polynomial on [-ln2/2, ln2/2].
+        // Clamped to [-88, 88] to guarantee zero NaN/Inf.
+        x = Avx512F.Max(Vector512.Create(-88.0f), Avx512F.Min(Vector512.Create(88.0f), x));
+        var log2e = Vector512.Create(1.4426950408889634f);
+        var ln2Hi = Vector512.Create(0.693145751953125f);
+        var ln2Lo = Vector512.Create(1.428606765330187e-6f);
+        var t = Avx512F.RoundScale(x * log2e, 0x08); // _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC
+        var r = Avx512F.FusedMultiplyAddNegated(t, ln2Hi, x);
+        r = Avx512F.FusedMultiplyAddNegated(t, ln2Lo, r);
+        var p = Vector512.Create(0.0083333333f);
+        p = Avx512F.FusedMultiplyAdd(p, r, Vector512.Create(0.0416666667f));
+        p = Avx512F.FusedMultiplyAdd(p, r, Vector512.Create(0.1666666667f));
+        p = Avx512F.FusedMultiplyAdd(p, r, Vector512.Create(0.5f));
+        p = Avx512F.FusedMultiplyAdd(p, r, Vector512.Create(1.0f));
+        p = Avx512F.FusedMultiplyAdd(p, r, Vector512.Create(1.0f));
+        return Avx512F.Scale(p, t);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static Vector256<float> FastExp256(Vector256<float> x)
+    {
+        x = Avx.Max(Vector256.Create(-88.0f), Avx.Min(Vector256.Create(88.0f), x));
+        var log2e = Vector256.Create(1.4426950408889634f);
+        var ln2Hi = Vector256.Create(0.693145751953125f);
+        var ln2Lo = Vector256.Create(1.428606765330187e-6f);
+        var t = Avx.RoundToNearestInteger(x * log2e);
+        var r = Fma.IsSupported
+            ? Fma.MultiplyAddNegated(t, ln2Lo, Fma.MultiplyAddNegated(t, ln2Hi, x))
+            : (x - t * ln2Hi) - t * ln2Lo;
+        var p = Vector256.Create(0.0083333333f);
+        p = Fma.IsSupported ? Fma.MultiplyAdd(p, r, Vector256.Create(0.0416666667f)) : p * r + Vector256.Create(0.0416666667f);
+        p = Fma.IsSupported ? Fma.MultiplyAdd(p, r, Vector256.Create(0.1666666667f)) : p * r + Vector256.Create(0.1666666667f);
+        p = Fma.IsSupported ? Fma.MultiplyAdd(p, r, Vector256.Create(0.5f)) : p * r + Vector256.Create(0.5f);
+        p = Fma.IsSupported ? Fma.MultiplyAdd(p, r, Vector256.Create(1.0f)) : p * r + Vector256.Create(1.0f);
+        p = Fma.IsSupported ? Fma.MultiplyAdd(p, r, Vector256.Create(1.0f)) : p * r + Vector256.Create(1.0f);
+        // Scale by 2^t via IEEE-754 exponent bias (t in [-127, 127] after clamp [-88, 88])
+        var pow2t = Avx2.ShiftLeftLogical(Avx.ConvertToVector256Int32(t) + Vector256.Create(127), 23).AsSingle();
+        return p * pow2t;
+    }
+
     /// <summary>
     /// SwiGLU activation function: dst[i] = SiLU(gate[i]) * up[i] = (gate[i] / (1 + exp(-gate[i]))) * up[i]
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void SwiGLU(float* gate, float* up, float* dst, int size)
     {
-        for (int i = 0; i < size; i++)
+        int i = 0;
+        if (Avx512F.IsSupported && size >= 16)
+        {
+            var one = Vector512.Create(1.0f);
+            var zero = Vector512<float>.Zero;
+            int limit = size - 16;
+            for (; i <= limit; i += 16)
+            {
+                var g = Vector512.Load(gate + i);
+                var u = Vector512.Load(up + i);
+                var silu = g / (one + FastExp512(zero - g));
+                (silu * u).Store(dst + i);
+            }
+        }
+        if (Avx2.IsSupported && i <= size - 8)
+        {
+            var one = Vector256.Create(1.0f);
+            var zero = Vector256<float>.Zero;
+            int limit = size - 8;
+            for (; i <= limit; i += 8)
+            {
+                var g = Vector256.Load(gate + i);
+                var u = Vector256.Load(up + i);
+                var silu = g / (one + FastExp256(zero - g));
+                (silu * u).Store(dst + i);
+            }
+        }
+        for (; i < size; i++)
         {
             float g = gate[i];
             float silu = g / (1.0f + MathF.Exp(-g));
@@ -759,7 +829,38 @@ public static unsafe partial class QuantKernels
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public static void SwiGLUOai(float* gate, float* up, float* dst, int size, float alpha = 1.702f, float limit = 7.0f)
     {
-        for (int i = 0; i < size; i++)
+        int i = 0;
+        if (Avx512F.IsSupported && size >= 16)
+        {
+            var one = Vector512.Create(1.0f);
+            var vAlpha = Vector512.Create(-alpha);
+            var vLimit = Vector512.Create(limit);
+            var vNegLimit = Vector512.Create(-limit);
+            int vecLimit = size - 16;
+            for (; i <= vecLimit; i += 16)
+            {
+                var g = Avx512F.Min(Vector512.Load(gate + i), vLimit);
+                var u = Avx512F.Max(vNegLimit, Avx512F.Min(vLimit, Vector512.Load(up + i)));
+                var glu = g / (one + FastExp512(g * vAlpha));
+                (glu * (one + u)).Store(dst + i);
+            }
+        }
+        if (Avx2.IsSupported && i <= size - 8)
+        {
+            var one = Vector256.Create(1.0f);
+            var vAlpha = Vector256.Create(-alpha);
+            var vLimit = Vector256.Create(limit);
+            var vNegLimit = Vector256.Create(-limit);
+            int vecLimit = size - 8;
+            for (; i <= vecLimit; i += 8)
+            {
+                var g = Avx.Min(Vector256.Load(gate + i), vLimit);
+                var u = Avx.Max(vNegLimit, Avx.Min(vLimit, Vector256.Load(up + i)));
+                var glu = g / (one + FastExp256(g * vAlpha));
+                (glu * (one + u)).Store(dst + i);
+            }
+        }
+        for (; i < size; i++)
         {
             float g = MathF.Min(gate[i], limit);
             float u = Math.Clamp(up[i], -limit, limit);
