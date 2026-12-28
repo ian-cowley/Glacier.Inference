@@ -109,6 +109,13 @@ public sealed class TieredRunnerOptions
     /// <summary>Optional co-scheduler override (null creates a hardware-calibrated scheduler).</summary>
     public BandwidthCoScheduler? CoScheduler { get; set; } = null;
 
+    /// <summary>
+    /// Optional Dual-Bus CPU cold-expert thread count override (null uses hardware-calibrated
+    /// <see cref="DualBusCpuMoePool.ResolveOptimalThreadCount"/> capped at 8 pinned physical cores
+    /// on >= 12-core Zen 5 hosts to avoid the 12T -46% DDR5 bandwidth cliff).
+    /// </summary>
+    public int? DualBusCpuThreads { get; set; } = null;
+
     /// <summary>Optional callback invoked with <see cref="TieredStepTelemetry"/> on every executed step/batch.</summary>
     public Action<TieredStepTelemetry>? OnStepTelemetry { get; set; } = null;
 }
@@ -1038,11 +1045,14 @@ public sealed class TieredMoERunner : ISpeculativeTarget
             (split.VramHitUniqueCount > 0 || split.PcieTransferUniqueCount > 0);
 
         bool gpuInitializedOut = false;
+        int pcieCount = 0;
+        Stopwatch? pcieSw = null;
+        long gpuSwStart = 0;
 
         if (gpuSupportedForLayer)
         {
             var planned = _missSplitter.PlannedExperts;
-            var pcieSw = split.PcieTransferUniqueCount > 0 ? Stopwatch.StartNew() : null;
+            pcieSw = split.PcieTransferUniqueCount > 0 ? Stopwatch.StartNew() : null;
 
             int stagingCursor = 0;
             // Track Upload-heap VA per expert when _slotManager is null (pure GpuSharedMemory PCIe direct SRV)
@@ -1050,7 +1060,6 @@ public sealed class TieredMoERunner : ISpeculativeTarget
                 split.PcieTransferUniqueCount <= 64
                     ? stackalloc (int, int, ulong, ulong)[split.PcieTransferUniqueCount]
                     : new (int, int, ulong, ulong)[split.PcieTransferUniqueCount];
-            int pcieCount = 0;
 
             for (int u = 0; u < planned.Length; u++)
             {
@@ -1071,7 +1080,7 @@ public sealed class TieredMoERunner : ISpeculativeTarget
             }
             pcieSw?.Stop();
 
-            long gpuSwStart = Stopwatch.GetTimestamp();
+            gpuSwStart = Stopwatch.GetTimestamp();
             _d3dCtx.BeginCommands();
             var cmd = _d3dCtx.CommandList;
 
@@ -1217,65 +1226,118 @@ public sealed class TieredMoERunner : ISpeculativeTarget
             }
 
             _d3dCtx.EndCommandsAndExecute();
-            _d3dCtx.Synchronize();
-            double gpuMs = Math.Max(0.001, Stopwatch.GetElapsedTime(gpuSwStart).TotalMilliseconds);
+            bool overlapCpuWithGpu = gpuInitializedOut && split.CpuExecuteUniqueCount > 0;
+            if (!overlapCpuWithGpu)
+            {
+                _d3dCtx.Synchronize();
+                double gpuMs = Math.Max(0.001, Stopwatch.GetElapsedTime(gpuSwStart).TotalMilliseconds);
 
-            long singleSlotBytes = (long)_maxAlignedSlotBytes;
-            if (pcieCount > 0 && pcieSw != null)
-            {
-                _coScheduler.RecordPcieTransfer(pcieCount * singleSlotBytes, Math.Max(0.001, pcieSw.Elapsed.TotalMilliseconds));
-            }
-            if (gpuInitializedOut)
-            {
-                _coScheduler.RecordGpuExecution((split.VramHitUniqueCount + pcieCount) * singleSlotBytes, gpuMs);
+                long singleSlotBytes = (long)_maxAlignedSlotBytes;
+                if (pcieCount > 0 && pcieSw != null)
+                {
+                    _coScheduler.RecordPcieTransfer(pcieCount * singleSlotBytes, Math.Max(0.001, pcieSw.Elapsed.TotalMilliseconds));
+                }
+                if (gpuInitializedOut)
+                {
+                    _coScheduler.RecordGpuExecution((split.VramHitUniqueCount + pcieCount) * singleSlotBytes, gpuMs);
+                }
             }
         }
 
-        // Execute CPU-assigned experts (or all active experts if GPU couldn't execute this layer)
+        // Execute CPU-assigned experts (CONCURRENTLY with GPU hits when overlapCpuWithGpu is true!)
         bool needCpuPass = !gpuInitializedOut || split.CpuExecuteUniqueCount > 0;
+        bool pendingGpuSync = gpuInitializedOut && split.CpuExecuteUniqueCount > 0;
         if (needCpuPass)
         {
             long cpuSwStart = Stopwatch.GetTimestamp();
-            var ws = _cpuWorkspaces![0];
-            fixed (float* pNormXSums = _cpuNormXSums!, pGate = ws.Gate, pUp = ws.Up, pAct = ws.Act, pActSums = ws.ActSums, pDownOut = ws.DownOut)
+            bool canFusedDualBusSingle = chunkSize == 1
+                && lwHost.FfnGateExpsWeight != null
+                && lwHost.FfnUpExpsWeight != null
+                && lwHost.FfnDownExpsWeight != null;
+
+            if (canFusedDualBusSingle)
             {
-                for (int t = 0; t < chunkSize; t++)
+                int* cpuMissIdx = stackalloc int[topK];
+                float* cpuMissW = stackalloc float[topK];
+                int cpuMissCount = 0;
+                for (int k = 0; k < topK; k++)
                 {
-                    float* normX = batchNormXHostPtr + (long)t * dim;
-                    float* dstOut = cpuOutHostPtr + (long)t * dim;
-                    new Span<float>(dstOut, dim).Clear();
-                    QuantKernels.ComputeBlockSums32(normX, pNormXSums, dim);
-
-                    int baseOff = t * topK;
-                    for (int k = 0; k < topK; k++)
+                    int expIdx = batchTopKIndices[k];
+                    float w = batchTopKWeights[k];
+                    if (expIdx < 0 || w == 0f)
+                        continue;
+                    if (gpuInitializedOut &&
+                        _missSplitter.TryGetPlannedExpert(expIdx, out var planned) &&
+                        planned.Disposition != ExpertExecutionDisposition.CpuExecute)
                     {
-                        int expIdx = batchTopKIndices[baseOff + k];
-                        float w = batchTopKWeights[baseOff + k];
-                        if (expIdx < 0 || w == 0f)
-                            continue;
+                        continue;
+                    }
+                    cpuMissIdx[cpuMissCount] = expIdx;
+                    cpuMissW[cpuMissCount] = w;
+                    cpuMissCount++;
+                }
 
-                        if (gpuInitializedOut &&
-                            _missSplitter.TryGetPlannedExpert(expIdx, out var planned) &&
-                            planned.Disposition != ExpertExecutionDisposition.CpuExecute)
+                if (cpuMissCount > 0)
+                {
+                    new Span<float>(cpuOutHostPtr, dim).Clear();
+                    fixed (float* pNormXSums = _cpuNormXSums!)
+                    {
+                        QuantKernels.ExecuteMoeExpertsCpuSingle(
+                            lwHost.FfnGateExpsType, lwHost.FfnGateExpsWeight, lwHost.FfnGateExpsBias,
+                            lwHost.FfnUpExpsType, lwHost.FfnUpExpsWeight, lwHost.FfnUpExpsBias,
+                            lwHost.FfnDownExpsType, lwHost.FfnDownExpsWeight, lwHost.FfnDownExpsBias,
+                            batchNormXHostPtr, pNormXSums, cpuOutHostPtr,
+                            cpuMissIdx, cpuMissW,
+                            cpuMissCount, dim, expertFfnDim, isGptOss: false,
+                            useDualBusPool: true,
+                            dualBusMaxThreads: _options.DualBusCpuThreads ?? 0);
+                    }
+                    cpuOutHasContribution = true;
+                }
+            }
+            else
+            {
+                var ws = _cpuWorkspaces![0];
+                fixed (float* pNormXSums = _cpuNormXSums!, pGate = ws.Gate, pUp = ws.Up, pAct = ws.Act, pActSums = ws.ActSums, pDownOut = ws.DownOut)
+                {
+                    for (int t = 0; t < chunkSize; t++)
+                    {
+                        float* normX = batchNormXHostPtr + (long)t * dim;
+                        float* dstOut = cpuOutHostPtr + (long)t * dim;
+                        new Span<float>(dstOut, dim).Clear();
+                        QuantKernels.ComputeBlockSums32(normX, pNormXSums, dim);
+
+                        int baseOff = t * topK;
+                        for (int k = 0; k < topK; k++)
                         {
-                            continue;
-                        }
+                            int expIdx = batchTopKIndices[baseOff + k];
+                            float w = batchTopKWeights[baseOff + k];
+                            if (expIdx < 0 || w == 0f)
+                                continue;
 
-                        TieredMoEMissSplitter.ExecuteCpuSingleExpert(
-                            lwHost,
-                            expIdx,
-                            w,
-                            normX,
-                            pNormXSums,
-                            dstOut,
-                            dim,
-                            expertFfnDim,
-                            pGate,
-                            pUp,
-                            pAct,
-                            pActSums,
-                            pDownOut);
-                        cpuOutHasContribution = true;
+                            if (gpuInitializedOut &&
+                                _missSplitter.TryGetPlannedExpert(expIdx, out var planned) &&
+                                planned.Disposition != ExpertExecutionDisposition.CpuExecute)
+                            {
+                                continue;
+                            }
+
+                            TieredMoEMissSplitter.ExecuteCpuSingleExpert(
+                                lwHost,
+                                expIdx,
+                                w,
+                                normX,
+                                pNormXSums,
+                                dstOut,
+                                dim,
+                                expertFfnDim,
+                                pGate,
+                                pUp,
+                                pAct,
+                                pActSums,
+                                pDownOut);
+                            cpuOutHasContribution = true;
+                        }
                     }
                 }
             }
@@ -1286,6 +1348,18 @@ public sealed class TieredMoERunner : ISpeculativeTarget
                 int cpuExperts = gpuInitializedOut ? split.CpuExecuteUniqueCount : (split.VramHitUniqueCount + split.PcieTransferUniqueCount + split.CpuExecuteUniqueCount);
                 _coScheduler.RecordCpuExecution(Math.Max(1, cpuExperts) * (long)_maxAlignedSlotBytes, cpuMs);
             }
+        }
+
+        if (pendingGpuSync)
+        {
+            _d3dCtx.Synchronize();
+            double gpuMs = Math.Max(0.001, Stopwatch.GetElapsedTime(gpuSwStart).TotalMilliseconds);
+            long singleSlotBytes = (long)_maxAlignedSlotBytes;
+            if (pcieCount > 0 && pcieSw != null)
+            {
+                _coScheduler.RecordPcieTransfer(pcieCount * singleSlotBytes, Math.Max(0.001, pcieSw.Elapsed.TotalMilliseconds));
+            }
+            _coScheduler.RecordGpuExecution((split.VramHitUniqueCount + pcieCount) * singleSlotBytes, gpuMs);
         }
 
         _stepRoutedExpertMs += Stopwatch.GetElapsedTime(layerStart).TotalMilliseconds;

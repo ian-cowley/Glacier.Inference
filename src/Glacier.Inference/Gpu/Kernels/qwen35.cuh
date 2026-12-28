@@ -603,6 +603,221 @@ __global__ void q35_gdn_rec_batch_snap(
     }
 }
 
+// 14c. Single-Pass LDG.E.128/STG.E.128 V-Major GDN Recurrent Update (llm.asm-style, 0 SMEM, 0 BAR):
+//      State layout: St[h][v * 128 + k] (float4-contiguous across k=0..127).
+//      Grid = (nV * 32, 1, 1), Block = 128 (4 warps/block = 4 V-columns/block, 1 warp/V-column).
+__global__ void __launch_bounds__(128) q35_gdn_rec_vmajor(
+    const float* __restrict__ qkv,
+    const float* __restrict__ alpha,
+    const float* __restrict__ betaIn,
+    const float* __restrict__ dtBias,
+    const float* __restrict__ aW,
+    float* __restrict__ st,
+    float* __restrict__ y,
+    int nK,
+    int nV
+) {
+    int h = (int)blockIdx.x >> 5;
+    if (h >= nV) return;
+    int warp = (int)threadIdx.x >> 5;
+    int lane = (int)threadIdx.x & 31;
+    int v = (((int)blockIdx.x & 31) << 2) + warp;
+    int g = h % nK;
+
+    const float4* q4 = reinterpret_cast<const float4*>(qkv + (size_t)g * 128);
+    const float4* k4 = reinterpret_cast<const float4*>(qkv + (size_t)(nK + g) * 128);
+    float4* st4 = reinterpret_cast<float4*>(st + ((size_t)h * 128 + (size_t)v) * 128);
+
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+    float4 sv = st4[lane];
+    float4 qv = __ldg(&q4[lane]);
+    float4 kv = __ldg(&k4[lane]);
+    float a = __ldg(&alpha[h]) + __ldg(&dtBias[h]);
+    float dt = (a > 20.0f) ? a : log1pf(expf(a));
+    float decay = expf(__ldg(&aW[h]) * dt);
+    float beta = 1.0f / (1.0f + expf(-__ldg(&betaIn[h])));
+    float vVal = __ldg(&qkv[(size_t)(2 * nK + h) * 128 + v]);
+#else
+    float4 sv = st4[lane];
+    float4 qv = q4[lane];
+    float4 kv = k4[lane];
+    float a = alpha[h] + dtBias[h];
+    float dt = (a > 20.0f) ? a : log1pf(expf(a));
+    float decay = expf(aW[h] * dt);
+    float beta = 1.0f / (1.0f + expf(-betaIn[h]));
+    float vVal = qkv[(size_t)(2 * nK + h) * 128 + v];
+#endif
+
+    float kvDot = fmaf(sv.x, kv.x, fmaf(sv.y, kv.y, fmaf(sv.z, kv.z, sv.w * kv.w)));
+    kvDot = q35_warp_sum(kvDot) * decay;
+
+    float delta = (vVal - kvDot) * beta;
+    sv.x = fmaf(delta, kv.x, sv.x * decay);
+    sv.y = fmaf(delta, kv.y, sv.y * decay);
+    sv.z = fmaf(delta, kv.z, sv.z * decay);
+    sv.w = fmaf(delta, kv.w, sv.w * decay);
+    st4[lane] = sv;
+
+    float outDot = fmaf(sv.x, qv.x, fmaf(sv.y, qv.y, fmaf(sv.z, qv.z, sv.w * qv.w)));
+    outDot = q35_warp_sum(outDot);
+    if (lane == 0) {
+        y[(size_t)h * 128 + v] = outDot;
+    }
+}
+
+// 14d. Batched V-Major GDN Recurrent Update (Register-Resident float4, 0 SMEM, 0 BAR):
+//      State layout: St[h][v * 128 + k]. Grid = (nV, 32, 1), Block = 128 (4 V-columns/block).
+__global__ void __launch_bounds__(128) q35_gdn_rec_batch_vmajor(
+    const float* __restrict__ qkv,
+    const float* __restrict__ alpha,
+    const float* __restrict__ betaIn,
+    const float* __restrict__ dtBias,
+    const float* __restrict__ aW,
+    float* __restrict__ st,
+    float* __restrict__ y,
+    int nK,
+    int nV,
+    int qkvStride,
+    int yStride,
+    int rows
+) {
+    int h = (int)blockIdx.x;
+    int blkV = (int)blockIdx.y;
+    if (h >= nV || blkV >= 32) return;
+    int warp = (int)threadIdx.x >> 5;
+    int lane = (int)threadIdx.x & 31;
+    int v = (blkV << 2) + warp;
+    int g = h % nK;
+
+    float dtb = dtBias[h];
+    float awh = aW[h];
+    float4* st4 = reinterpret_cast<float4*>(st + ((size_t)h * 128 + (size_t)v) * 128);
+    float4 sv = st4[lane];
+
+    for (int t = 0; t < rows; t++) {
+        const float* qt = qkv + (size_t)t * qkvStride;
+        const float4* q4 = reinterpret_cast<const float4*>(qt + (size_t)g * 128);
+        const float4* k4 = reinterpret_cast<const float4*>(qt + (size_t)(nK + g) * 128);
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+        float4 qv = __ldg(&q4[lane]);
+        float4 kv = __ldg(&k4[lane]);
+        float a = __ldg(&alpha[(size_t)t * nV + h]) + dtb;
+        float dt = (a > 20.0f) ? a : log1pf(expf(a));
+        float decay = expf(awh * dt);
+        float beta = 1.0f / (1.0f + expf(-__ldg(&betaIn[(size_t)t * nV + h])));
+        float vVal = __ldg(&qt[(size_t)(2 * nK + h) * 128 + v]);
+#else
+        float4 qv = q4[lane];
+        float4 kv = k4[lane];
+        float a = alpha[(size_t)t * nV + h] + dtb;
+        float dt = (a > 20.0f) ? a : log1pf(expf(a));
+        float decay = expf(awh * dt);
+        float beta = 1.0f / (1.0f + expf(-betaIn[(size_t)t * nV + h]));
+        float vVal = qt[(size_t)(2 * nK + h) * 128 + v];
+#endif
+
+        float kvDot = fmaf(sv.x, kv.x, fmaf(sv.y, kv.y, fmaf(sv.z, kv.z, sv.w * kv.w)));
+        kvDot = q35_warp_sum(kvDot) * decay;
+
+        float delta = (vVal - kvDot) * beta;
+        sv.x = fmaf(delta, kv.x, sv.x * decay);
+        sv.y = fmaf(delta, kv.y, sv.y * decay);
+        sv.z = fmaf(delta, kv.z, sv.z * decay);
+        sv.w = fmaf(delta, kv.w, sv.w * decay);
+
+        float outDot = fmaf(sv.x, qv.x, fmaf(sv.y, qv.y, fmaf(sv.z, qv.z, sv.w * qv.w)));
+        outDot = q35_warp_sum(outDot);
+        if (lane == 0) {
+            y[(size_t)t * yStride + (size_t)h * 128 + v] = outDot;
+        }
+    }
+
+    st4[lane] = sv;
+}
+
+// 14e. Batched V-Major GDN Recurrent Update with Per-Step Snapshot Capture (0 SMEM, 0 BAR):
+//      State layout: St[h][v * 128 + k]. Grid = (nV, 32, 1), Block = 128.
+__global__ void __launch_bounds__(128) q35_gdn_rec_batch_snap_vmajor(
+    const float* __restrict__ qkv,
+    const float* __restrict__ alpha,
+    const float* __restrict__ betaIn,
+    const float* __restrict__ dtBias,
+    const float* __restrict__ aW,
+    float* __restrict__ st,
+    float* __restrict__ y,
+    int nK,
+    int nV,
+    int qkvStride,
+    int yStride,
+    int rows,
+    float* __restrict__ s0,
+    float* __restrict__ s1,
+    float* __restrict__ s2,
+    float* __restrict__ s3,
+    float* __restrict__ s4,
+    float* __restrict__ s5,
+    float* __restrict__ s6
+) {
+    int h = (int)blockIdx.x;
+    int blkV = (int)blockIdx.y;
+    if (h >= nV || blkV >= 32) return;
+    int warp = (int)threadIdx.x >> 5;
+    int lane = (int)threadIdx.x & 31;
+    int v = (blkV << 2) + warp;
+    int g = h % nK;
+
+    float dtb = dtBias[h];
+    float awh = aW[h];
+    size_t stOff = ((size_t)h * 128 + (size_t)v) * 128;
+    float4* st4 = reinterpret_cast<float4*>(st + stOff);
+    float4 sv = st4[lane];
+
+    for (int t = 0; t < rows; t++) {
+        const float* qt = qkv + (size_t)t * qkvStride;
+        const float4* q4 = reinterpret_cast<const float4*>(qt + (size_t)g * 128);
+        const float4* k4 = reinterpret_cast<const float4*>(qt + (size_t)(nK + g) * 128);
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+        float4 qv = __ldg(&q4[lane]);
+        float4 kv = __ldg(&k4[lane]);
+        float a = __ldg(&alpha[(size_t)t * nV + h]) + dtb;
+        float dt = (a > 20.0f) ? a : log1pf(expf(a));
+        float decay = expf(awh * dt);
+        float beta = 1.0f / (1.0f + expf(-__ldg(&betaIn[(size_t)t * nV + h])));
+        float vVal = __ldg(&qt[(size_t)(2 * nK + h) * 128 + v]);
+#else
+        float4 qv = q4[lane];
+        float4 kv = k4[lane];
+        float a = alpha[(size_t)t * nV + h] + dtb;
+        float dt = (a > 20.0f) ? a : log1pf(expf(a));
+        float decay = expf(awh * dt);
+        float beta = 1.0f / (1.0f + expf(-betaIn[(size_t)t * nV + h]));
+        float vVal = qt[(size_t)(2 * nK + h) * 128 + v];
+#endif
+
+        float kvDot = fmaf(sv.x, kv.x, fmaf(sv.y, kv.y, fmaf(sv.z, kv.z, sv.w * kv.w)));
+        kvDot = q35_warp_sum(kvDot) * decay;
+
+        float delta = (vVal - kvDot) * beta;
+        sv.x = fmaf(delta, kv.x, sv.x * decay);
+        sv.y = fmaf(delta, kv.y, sv.y * decay);
+        sv.z = fmaf(delta, kv.z, sv.z * decay);
+        sv.w = fmaf(delta, kv.w, sv.w * decay);
+
+        float outDot = fmaf(sv.x, qv.x, fmaf(sv.y, qv.y, fmaf(sv.z, qv.z, sv.w * qv.w)));
+        outDot = q35_warp_sum(outDot);
+        if (lane == 0) {
+            y[(size_t)t * yStride + (size_t)h * 128 + v] = outDot;
+        }
+
+        float* snapDst = (t == 0) ? s0 : (t == 1) ? s1 : (t == 2) ? s2 : (t == 3) ? s3 : (t == 4) ? s4 : (t == 5) ? s5 : (t == 6) ? s6 : nullptr;
+        if (snapDst != nullptr) {
+            reinterpret_cast<float4*>(snapDst + stOff)[lane] = sv;
+        }
+    }
+
+    st4[lane] = sv;
+}
+
 // 21. Copy slice: dst[i] = src[i]
 __global__ void q35_copy_slice(
     const float* __restrict__ src,

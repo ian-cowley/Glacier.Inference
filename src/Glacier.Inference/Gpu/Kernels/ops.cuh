@@ -1043,6 +1043,185 @@ __global__ void __launch_bounds__(32) moe_router_topk_modes_kernel(
     moe_router_topk_softmax_impl(logits, expert_count, top_k, norm_top_k, res_scale, modes_top_p, out_indices, out_weights);
 }
 
+// =========================================================================
+// 26. Multi-CTA Warp-Parallel VOTE+POPC MoE Top-K Router (llm.asm-style)
+//     Grid = ((expert_count + 7) / 8, 1, 1), Block = (256, 1, 1) -> 32 CTAs for 256 experts.
+//     1 warp per expert evaluates exact rank in O(expert_count / 32) VOTE.BALLOT + POPC ops
+//     with exact NaN/Inf guard and deterministic lower-ID tie-breaking.
+//     When apply_res_scale != 0 (no renorm/MoDES), writes final res_scale-scaled weights directly.
+// =========================================================================
+__global__ void __launch_bounds__(256) moe_router_topk_vote_kernel(
+    const float* __restrict__ logits,
+    int expert_count,
+    int top_k,
+    float res_scale,
+    int apply_res_scale,
+    int* __restrict__ out_indices,
+    float* __restrict__ out_weights
+) {
+    int warp_in_cta = (int)threadIdx.x >> 5;
+    int lane = (int)threadIdx.x & 31;
+    int e = (int)blockIdx.x * 8 + warp_in_cta;
+    if (e >= expert_count || expert_count <= 0 || expert_count > 512 || top_k <= 0) return;
+    if (top_k > expert_count) top_k = expert_count;
+
+    // 1. Warp-parallel finite max over all experts (logits fit in L1: <= 2 KiB)
+    float local_max = -3.402823466e38f;
+    int has_finite = 0;
+    for (int j = lane; j < expert_count; j += WARP_SIZE) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+        float v = __ldg(&logits[j]);
+#else
+        float v = logits[j];
+#endif
+        if (isfinite(v)) {
+            if (!has_finite || v > local_max) {
+                local_max = v;
+                has_finite = 1;
+            }
+        }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float other_max = glacier_subwarp_shfl_xor(local_max, off, WARP_SIZE);
+        int other_fin = glacier_subwarp_shfl_xor(has_finite, off, WARP_SIZE);
+        if (other_fin && (!has_finite || other_max > local_max)) {
+            local_max = other_max;
+            has_finite = 1;
+        }
+    }
+
+    // 2. Own expert's unnormalized softmax probability
+    float p_e = 0.0f;
+    if (has_finite) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+        float ve = __ldg(&logits[e]);
+#else
+        float ve = logits[e];
+#endif
+        if (!isnan(ve)) {
+            float ep = expf(ve - local_max);
+            if (isfinite(ep)) p_e = ep;
+        }
+    }
+
+    // 3. Single warp-parallel scan: accumulate sum_exp AND compute exact rank via VOTE+POPC
+    float local_sum = 0.0f;
+    int rank = 0;
+    for (int j_base = 0; j_base < expert_count; j_base += WARP_SIZE) {
+        int j = j_base + lane;
+        float p_j = 0.0f;
+        bool valid = (j < expert_count);
+        if (valid && has_finite) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+            float vj = __ldg(&logits[j]);
+#else
+            float vj = logits[j];
+#endif
+            if (!isnan(vj)) {
+                float ep = expf(vj - local_max);
+                if (isfinite(ep)) p_j = ep;
+            }
+            local_sum += p_j;
+        }
+        bool better = valid && ((p_j > p_e) || (p_j == p_e && j < e));
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+        unsigned mask = __ballot_sync(0xffffffffu, better);
+        rank += __popc(mask);
+#else
+        int b = better ? 1 : 0;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            b += glacier_subwarp_shfl_xor(b, off, WARP_SIZE);
+        }
+        rank += b;
+#endif
+    }
+
+    float sum_exp = local_sum;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum_exp += glacier_subwarp_shfl_xor(sum_exp, off, WARP_SIZE);
+    }
+
+    if (rank < top_k && lane == 0) {
+        float prob = (sum_exp > 0.0f && isfinite(sum_exp))
+            ? (p_e / sum_exp)
+            : (1.0f / (float)expert_count);
+        out_indices[rank] = e;
+        out_weights[rank] = (apply_res_scale != 0) ? (prob * res_scale) : prob;
+    }
+}
+
+// =========================================================================
+// 26b. 1-Warp Finalizer for Multi-CTA VOTE+POPC Router (Top-K renorm + MoDES + res_scale)
+//      Grid = (1, 1, 1), Block = (32, 1, 1). Only needed when norm_top_k != 0 or MoDES active.
+// =========================================================================
+__global__ void __launch_bounds__(32) moe_router_topk_finalize_kernel(
+    int top_k,
+    int norm_top_k,
+    float res_scale,
+    float modes_top_p,
+    int* __restrict__ out_indices,
+    float* __restrict__ out_weights
+) {
+    if (threadIdx.x != 0 || top_k <= 0 || top_k > 32) return;
+
+    float w_buf[32];
+    float orig_mass = 0.0f;
+    if (norm_top_k != 0) {
+        float sum_w = 0.0f;
+        for (int k = 0; k < top_k; k++) {
+            sum_w += out_weights[k];
+        }
+        if (sum_w > 0.0f && isfinite(sum_w)) {
+            float inv_w = 1.0f / sum_w;
+            for (int k = 0; k < top_k; k++) {
+                w_buf[k] = out_weights[k] * inv_w;
+            }
+            orig_mass = 1.0f;
+        } else {
+            float uni = 1.0f / (float)top_k;
+            for (int k = 0; k < top_k; k++) {
+                w_buf[k] = uni;
+            }
+            orig_mass = 1.0f;
+        }
+    } else {
+        for (int k = 0; k < top_k; k++) {
+            w_buf[k] = out_weights[k];
+            orig_mass += w_buf[k];
+        }
+    }
+
+    if (modes_top_p > 0.0f && modes_top_p < 1.0f && top_k > 1 && orig_mass > 0.0f && isfinite(orig_mass)) {
+        float inv_orig = 1.0f / orig_mass;
+        float kept_mass = w_buf[0];
+        float cum_norm = w_buf[0] * inv_orig;
+        int kept_count = 1;
+        for (int k = 1; k < top_k; k++) {
+            if (cum_norm >= modes_top_p) {
+                out_indices[k] = -1;
+                w_buf[k] = 0.0f;
+            } else {
+                kept_mass += w_buf[k];
+                cum_norm += w_buf[k] * inv_orig;
+                kept_count++;
+            }
+        }
+        float renorm = (kept_count < top_k && kept_mass > 0.0f && isfinite(kept_mass))
+            ? (orig_mass / kept_mass)
+            : 1.0f;
+        for (int k = 0; k < top_k; k++) {
+            out_weights[k] = (out_indices[k] >= 0) ? (w_buf[k] * renorm * res_scale) : 0.0f;
+        }
+    } else {
+        for (int k = 0; k < top_k; k++) {
+            out_weights[k] = w_buf[k] * res_scale;
+        }
+    }
+}
+
 } // extern "C"
 
 

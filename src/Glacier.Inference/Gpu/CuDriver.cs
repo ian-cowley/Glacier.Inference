@@ -177,6 +177,9 @@ public static partial class CuDriver
     [LibraryImport(CudaLib, EntryPoint = "cuStreamCreate")]
     public static partial int StreamCreate(out IntPtr phStream, uint flags);
 
+    [LibraryImport(CudaLib, EntryPoint = "cuStreamQuery")]
+    public static partial int StreamQuery(IntPtr hStream);
+
     [LibraryImport(CudaLib, EntryPoint = "cuStreamSynchronize")]
     public static partial int StreamSynchronize(IntPtr hStream);
 
