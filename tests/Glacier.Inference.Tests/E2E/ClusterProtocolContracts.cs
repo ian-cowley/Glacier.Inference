@@ -1,4 +1,4 @@
-namespace Glacier.Cluster.Protocol;
+namespace Glacier.Inference.Tests.E2E.ClusterProtocol;
 
 using System;
 using System.Runtime.CompilerServices;
@@ -7,7 +7,7 @@ using System.Runtime.InteropServices;
 /// <summary>
 /// Message types for cluster wire protocol testing.
 /// </summary>
-public enum ClusterMessageType : byte
+internal enum ClusterMessageType : byte
 {
     HeartbeatPing = 0x01,
     HeartbeatPong = 0x02,
@@ -25,7 +25,7 @@ public enum ClusterMessageType : byte
 /// Flags for cluster frame header.
 /// </summary>
 [Flags]
-public enum ClusterFrameFlags : byte
+internal enum ClusterFrameFlags : byte
 {
     None = 0,
     Compressed = 1 << 0,
@@ -38,7 +38,7 @@ public enum ClusterFrameFlags : byte
 /// Stored in strict Little-Endian format with 64-bit natural machine alignment.
 /// </summary>
 [StructLayout(LayoutKind.Sequential, Pack = 1, Size = 32)]
-public readonly struct ClusterFrameHeader : IEquatable<ClusterFrameHeader>
+internal readonly struct ClusterFrameHeader : IEquatable<ClusterFrameHeader>
 {
     public const uint MagicConstant = 0x47434C55; // "GCLU"
     public const ushort CurrentVersion = 1;

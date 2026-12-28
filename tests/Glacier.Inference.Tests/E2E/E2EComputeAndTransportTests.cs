@@ -9,7 +9,7 @@ using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
-using Glacier.Cluster.Protocol;
+using Glacier.Inference.Tests.E2E.ClusterProtocol;
 using Xunit;
 
 /// <summary>
