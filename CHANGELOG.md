@@ -5,6 +5,20 @@ All notable changes to Glacier.Inference are recorded here. Versions follow the 
 
 > **Note:** `ian-cowley/Glacier.Strix` has been renamed in-place to `ian-cowley/Glacier.Engine` (historical entries below retain the name used at release time).
 
+## [1.18.4] - 2026-12-28
+
+### Added
+- **Pure-CUDA `SVDQuant` (`Nunchaku`) Fused `W4A4` + FP16 Rank-32 (`svdquant.cuh`, `CudaSvdQuant.cs` — PR #109):**
+  - Zero-`cuBLAS` `IMMA.16864.S4` + `HMMA.16816.F16` in-register epilogue fusion (`g64`/`g128`, 2-stage `cp.async`, 8-wide L2 CTA swizzle, optional fused FP32 bias, `sm_75` fallback) + pure-C# `SvdQuantizer` and `CudaSvdQuantRunner` (`ForwardFp16` / `ForwardFp32`) for `FLUX.1` / `Wan 2.1` diffusion (`3.6x–3.75x` VRAM reduction, `1.78x–4.92x` vs `cuBLAS FP16 TC`).
+- **CUDA `STRIXE2` `HTQ2-LUT256-DP4A` (`i3_research_kernels.cuh`, `Qwen2GpuModel*.cs`, `FlatQuantAndStrixe2.cs` — PR #106):**
+  - Fused `wht64_to_q8_64_kernel` + 2-row/warp `gemv_strixe2_htq2_dp4a_kernel` (`1 KiB` SMEM LUT, `LDG.E.128`, `16x glacier_dp4a`, Zero-`I2F` `0x4B400000`, zero `STRIXE2` format change), delivering `3.14x–3.81x` speedup (`90.5%` RTX 4060 GDDR6 peak, `282.4 GB/s` phys / `564.9 GB/s` Q4eq on RTX 3060).
+- **Hardware-Clamped L2 Persistence & Cooperative Drafter Wiring (`CuDriver.L2AndCoop.cs`, `CudaDrafterL2Pinning.cs`, `Qwen35CudaModel.Mtp.cs`, `CudaEagle3DraftHead.cs` — PR #106):**
+  - Enforces `WindowBytes * HitRatio <= MaxPersistingL2Bytes` (`<= 22 MiB` on Ada RTX 4060, graceful no-op on zero-cap GPUs), packs raw CUDA MTP drafter weights into a single 256B-aligned L2-pinned arena, and adds validated `cuLaunchCooperativeKernel` multi-stage drafter execution (`coop_drafter_stages_kernel`).
+
+### Fixed
+- **D3D12 `Gemma4` `attnScale = 1.0f` & `TrellisVulkanRunner.MatMulBatch` (PR #104):** Fixed `Gemma4D3D12Model` attention scale, Q4_0 D3D12 parity test reference, and added single-command-buffer batched `NariQ` Vulkan prefill (`4.25x–5.62x`).
+- **Monorepo `CS0436` Test Contract Collision (`tests/Glacier.Inference.Tests/E2E/ClusterProtocolContracts.cs`):** Scoped test-only wire protocol contract types to `internal` under `Glacier.Inference.Tests.E2E.ClusterProtocol` so both standalone CI (`-p:UseLocalProjectReferences=false`) and local monorepo (`-p:UseLocalProjectReferences=true`) builds compile with `0` warnings against `Glacier.Cluster 1.6.0`.
+
 ## [1.18.3] - 2026-12-27
 
 ### Added

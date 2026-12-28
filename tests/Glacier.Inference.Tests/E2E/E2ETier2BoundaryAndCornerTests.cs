@@ -6,7 +6,7 @@ using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
-using Glacier.Cluster.Protocol;
+using Glacier.Inference.Tests.E2E.ClusterProtocol;
 using Xunit;
 
 /// <summary>
