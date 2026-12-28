@@ -20,6 +20,7 @@ public sealed unsafe class TrellisVulkanRunner : IDisposable
     private readonly VulkanCompute.Kernel? _kPreRht128;
     private readonly VulkanCompute.Kernel _kGemv;
     private readonly VulkanCompute.Kernel? _kGemvSplitK;
+    private readonly VulkanCompute.Kernel? _kGemm;
     private readonly VulkanCompute.Kernel _kPostRht;
     private readonly VulkanCompute.Kernel? _kPostRht128;
     private readonly VulkanCompute.Kernel _kGather;
@@ -60,6 +61,11 @@ public sealed unsafe class TrellisVulkanRunner : IDisposable
             : "trellis_gemv_splitk";
         if (HasEmbeddedShader(splitKName))
             _kGemvSplitK = _vk.LoadEmbedded(splitKName, 3, 12, 1u << 2);
+        string gemmName = _ctx.SupportsIntegerDotProduct && HasEmbeddedShader("trellis_gemm_dp4a")
+            ? "trellis_gemm_dp4a"
+            : "trellis_gemm";
+        if (HasEmbeddedShader(gemmName))
+            _kGemm = _vk.LoadEmbedded(gemmName, 3, 16, 1u << 2);
         _kPostRht = _vk.LoadEmbedded("trellis_post_rht", 3, 16, 1u << 2);
         if (_ctx.SupportsSubgroupShuffle && HasEmbeddedShader("trellis_post_rht_128"))
             _kPostRht128 = _vk.LoadEmbedded("trellis_post_rht_128", 3, 16, 1u << 2);
@@ -110,13 +116,8 @@ public sealed unsafe class TrellisVulkanRunner : IDisposable
         };
     }
 
-    /// <summary>
-    /// Executes <c>y = gather_pout(post * T_rows^T(W_rotated * T_cols(pre * gather_pin(x))))</c>
-    /// in a single submitted Vulkan command buffer and returns GPU execution time in milliseconds.
-    /// </summary>
-    public double MatVecMul(DeviceMatrix m, ReadOnlySpan<float> xHost, Span<float> yHost)
+    private static void ValidateMatrix(DeviceMatrix m)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(m);
         if (m.K <= 0 || m.N <= 0)
             throw new ArgumentOutOfRangeException(nameof(m), $"Matrix dimensions must be positive (K={m.K}, N={m.N}).");
@@ -126,6 +127,16 @@ public sealed unsafe class TrellisVulkanRunner : IDisposable
             throw new ArgumentException($"Invalid ColsBlock={m.ColsBlock} for K={m.K} (must be > 0 and divide K).", nameof(m));
         if (m.RowsKind == 1 && (m.RowsBlock <= 0 || m.N % m.RowsBlock != 0))
             throw new ArgumentException($"Invalid RowsBlock={m.RowsBlock} for N={m.N} (must be > 0 and divide N).", nameof(m));
+    }
+
+    /// <summary>
+    /// Executes <c>y = gather_pout(post * T_rows^T(W_rotated * T_cols(pre * gather_pin(x))))</c>
+    /// in a single submitted Vulkan command buffer and returns GPU execution time in milliseconds.
+    /// </summary>
+    public double MatVecMul(DeviceMatrix m, ReadOnlySpan<float> xHost, Span<float> yHost)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ValidateMatrix(m);
         if (xHost.Length < m.K)
             throw new ArgumentException($"Input span too short: need {m.K}, got {xHost.Length}.", nameof(xHost));
         if (yHost.Length < m.N)
@@ -172,6 +183,93 @@ public sealed unsafe class TrellisVulkanRunner : IDisposable
 
             double ms = _vk.SubmitAndWait();
             fixed (float* py = yHost)
+                gYFinal.DownloadTo(py, yBytes);
+
+            return ms;
+        }
+        finally
+        {
+            _vk.ResetDescriptorPools();
+            if (m.HasPout) _vk.Free(gYFinal);
+            _vk.Free(gYScaled);
+            _vk.Free(gYRot);
+            _vk.Free(gXRot);
+            _vk.Free(gX);
+        }
+    }
+
+    /// <summary>
+    /// Executes batched prefill <c>Y[b, :] = gather_pout(post * T_rows^T(W_rotated * T_cols(pre * gather_pin(X[b, :]))))</c>
+    /// across <paramref name="batchSize"/> tokens in a single submitted Vulkan command buffer using the
+    /// 16×16 tiled <c>trellis_gemm[_dp4a]</c> shader (falling back to <see cref="MatVecMul"/> when <paramref name="batchSize"/> == 1
+    /// or when the GEMM shader is unavailable). Returns GPU execution time in milliseconds.
+    /// </summary>
+    public double MatMulBatch(DeviceMatrix m, ReadOnlySpan<float> xBatchHost, Span<float> yBatchHost, int batchSize)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ValidateMatrix(m);
+        if (batchSize <= 0)
+            throw new ArgumentOutOfRangeException(nameof(batchSize), batchSize, "Batch size must be positive.");
+
+        long totalX = checked((long)batchSize * m.K);
+        long totalY = checked((long)batchSize * m.N);
+        if (xBatchHost.Length < totalX)
+            throw new ArgumentException($"Input span too short: need {totalX}, got {xBatchHost.Length}.", nameof(xBatchHost));
+        if (yBatchHost.Length < totalY)
+            throw new ArgumentException($"Output span too short: need {totalY}, got {yBatchHost.Length}.", nameof(yBatchHost));
+
+        if (batchSize == 1)
+            return MatVecMul(m, xBatchHost.Slice(0, m.K), yBatchHost.Slice(0, m.N));
+
+        if (_kGemm == null)
+        {
+            double totalMs = 0.0;
+            for (int b = 0; b < batchSize; b++)
+                totalMs += MatVecMul(m, xBatchHost.Slice(b * m.K, m.K), yBatchHost.Slice(b * m.N, m.N));
+            return totalMs;
+        }
+
+        long xBytes = checked(totalX * sizeof(float));
+        long yBytes = checked(totalY * sizeof(float));
+
+        var gX = _vk.Alloc(xBytes);
+        var gXRot = _vk.AllocDeviceOnly(xBytes);
+        var gYRot = _vk.AllocDeviceOnly(yBytes);
+        var gYScaled = m.HasPout ? _vk.AllocDeviceOnly(yBytes) : _vk.Alloc(yBytes);
+        var gYFinal = m.HasPout ? _vk.Alloc(yBytes) : gYScaled;
+
+        try
+        {
+            fixed (float* px = xBatchHost)
+                gX.UploadFrom(px, xBytes);
+
+            bool usePre128 = m.ColsKind == 1 && m.ColsBlock == 128 && _kPreRht128 != null;
+            var kPre = usePre128 ? _kPreRht128! : _kPreRht;
+            bool usePost128 = m.RowsKind == 1 && m.RowsBlock == 128 && _kPostRht128 != null;
+            var kPost = usePost128 ? _kPostRht128! : _kPostRht;
+
+            IntPtr setPre = _vk.MakeSet(kPre, gX, m.Pre, m.Pin ?? _dummyIdx, gXRot, m.S16);
+            IntPtr setGemm = _vk.MakeSet(_kGemm, m.CodeWords, gXRot, gYRot);
+            IntPtr setPost = _vk.MakeSet(kPost, gYRot, m.Post, gYScaled);
+            IntPtr setGather = m.HasPout ? _vk.MakeSet(_kGather, gYScaled, m.Pout!, gYFinal) : IntPtr.Zero;
+
+            uint preGridX = m.ColsKind == 1 ? (uint)(m.K / m.ColsBlock) : (uint)((m.K + 255) / 256);
+            uint gemmGridX = (uint)((m.N + 63) / 64);
+            uint gemmGridY = (uint)((batchSize + 15) / 16);
+            uint postGridX = m.RowsKind == 1 ? (uint)(m.N / m.RowsBlock) : (uint)((m.N + 255) / 256);
+            uint batchY = (uint)batchSize;
+
+            _vk.Begin();
+            _vk.Dispatch(kPre, setPre, [(uint)m.K, (uint)m.ColsKind, (uint)m.ColsBlock, m.HasPin ? 1u : 0u], preGridX, batchY);
+            _vk.Dispatch(_kGemm, setGemm, [(uint)m.K, (uint)m.N, (uint)m.Bits, batchY], gemmGridX, gemmGridY);
+            _vk.Dispatch(kPost, setPost, [(uint)m.N, (uint)m.RowsKind, (uint)m.RowsBlock, 0u], postGridX, batchY);
+            if (m.HasPout)
+            {
+                _vk.Dispatch(_kGather, setGather, [(uint)m.N], (uint)((m.N + 255) / 256), batchY);
+            }
+
+            double ms = _vk.SubmitAndWait();
+            fixed (float* py = yBatchHost)
                 gYFinal.DownloadTo(py, yBytes);
 
             return ms;

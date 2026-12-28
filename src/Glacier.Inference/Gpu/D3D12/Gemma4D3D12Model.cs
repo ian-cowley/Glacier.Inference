@@ -862,8 +862,8 @@ public sealed unsafe partial class Gemma4D3D12Model : ID3D12Model
             }
             cmd.ResourceBarrierUnorderedAccessView(null!);
 
-            // SWA Attention
-            float attnScale = headDim > 0 ? (1.0f / MathF.Sqrt(headDim)) : 1.0f;
+            // SWA Attention: Gemma 4 uses f_attention_scale = 1.0 (QK-norm already normalizes scale; matches Gemma4Model).
+            float attnScale = 1.0f;
             cmd.SetComputeRootSignature(_sigSwaAttention);
             cmd.SetPipelineState(_psoSwaAttention);
             swaConsts[0] = (uint)nHeads;
