@@ -1805,19 +1805,40 @@ public sealed unsafe partial class Qwen2GpuModel
                     LaunchFlatQuantKroneckerRotate(_dNormX, _dFlatQuantX, localLayer, batchSize: 1, hStream: stream);
                     xSrcForWht = _dFlatQuantX;
                 }
-                LaunchWht64Transform(xSrcForWht, _dStrixeWhtDim, _dim, batchSize: 1, hStream: stream);
 
-                for (int i = 0; i < strixe2Count; i++)
+                bool useDp4a = CanUseStrixe2Htq2Dp4a(_dim) && CanUseStrixe2Htq2Dp4a(expFfnDim);
+                if (useDp4a)
                 {
-                    LaunchGemvStrixe2Htq2(strixe2Slabs[i].GatePtr, strixe2Slabs[i].GateScalesPtr, _dStrixeWhtDim, _dGate, expFfnDim, _dim, stream);
-                    LaunchGemvStrixe2Htq2(strixe2Slabs[i].UpPtr, strixe2Slabs[i].UpScalesPtr, _dStrixeWhtDim, _dUp, expFfnDim, _dim, stream);
-                    if (_isGptOss)
-                        LaunchSwigluOai(_dGate, _dUp, _dFfnAct, expFfnDim, hStream: stream);
-                    else
-                        LaunchSwiglu(_dGate, _dUp, _dFfnAct, expFfnDim, hStream: stream);
-                    LaunchWht64Transform(_dFfnAct, _dStrixeWhtFfn, expFfnDim, batchSize: 1, hStream: stream);
-                    LaunchGemvStrixe2Htq2(strixe2Slabs[i].DownPtr, strixe2Slabs[i].DownScalesPtr, _dStrixeWhtFfn, _dFfnOut, _dim, expFfnDim, stream);
-                    LaunchVecAddWeighted(_dX, _dFfnOut, strixe2Weights[i], _dim, stream);
+                    // Single fused WHT-64 + Q8_64 launch reused across all strixe2Count Gate+Up launches!
+                    LaunchWht64ToQ8_64(xSrcForWht, _dStrixeWhtDim, _dim, batchSize: 1, hStream: stream);
+                    for (int i = 0; i < strixe2Count; i++)
+                    {
+                        LaunchGemvStrixe2Htq2Dp4a(strixe2Slabs[i].GatePtr, strixe2Slabs[i].GateScalesPtr, _dStrixeWhtDim, _dGate, expFfnDim, _dim, stream);
+                        LaunchGemvStrixe2Htq2Dp4a(strixe2Slabs[i].UpPtr, strixe2Slabs[i].UpScalesPtr, _dStrixeWhtDim, _dUp, expFfnDim, _dim, stream);
+                        if (_isGptOss)
+                            LaunchSwigluOai(_dGate, _dUp, _dFfnAct, expFfnDim, hStream: stream);
+                        else
+                            LaunchSwiglu(_dGate, _dUp, _dFfnAct, expFfnDim, hStream: stream);
+                        LaunchWht64ToQ8_64(_dFfnAct, _dStrixeWhtFfn, expFfnDim, batchSize: 1, hStream: stream);
+                        LaunchGemvStrixe2Htq2Dp4a(strixe2Slabs[i].DownPtr, strixe2Slabs[i].DownScalesPtr, _dStrixeWhtFfn, _dFfnOut, _dim, expFfnDim, stream);
+                        LaunchVecAddWeighted(_dX, _dFfnOut, strixe2Weights[i], _dim, stream);
+                    }
+                }
+                else
+                {
+                    LaunchWht64Transform(xSrcForWht, _dStrixeWhtDim, _dim, batchSize: 1, hStream: stream);
+                    for (int i = 0; i < strixe2Count; i++)
+                    {
+                        LaunchGemvStrixe2Htq2(strixe2Slabs[i].GatePtr, strixe2Slabs[i].GateScalesPtr, _dStrixeWhtDim, _dGate, expFfnDim, _dim, stream);
+                        LaunchGemvStrixe2Htq2(strixe2Slabs[i].UpPtr, strixe2Slabs[i].UpScalesPtr, _dStrixeWhtDim, _dUp, expFfnDim, _dim, stream);
+                        if (_isGptOss)
+                            LaunchSwigluOai(_dGate, _dUp, _dFfnAct, expFfnDim, hStream: stream);
+                        else
+                            LaunchSwiglu(_dGate, _dUp, _dFfnAct, expFfnDim, hStream: stream);
+                        LaunchWht64Transform(_dFfnAct, _dStrixeWhtFfn, expFfnDim, batchSize: 1, hStream: stream);
+                        LaunchGemvStrixe2Htq2(strixe2Slabs[i].DownPtr, strixe2Slabs[i].DownScalesPtr, _dStrixeWhtFfn, _dFfnOut, _dim, expFfnDim, stream);
+                        LaunchVecAddWeighted(_dX, _dFfnOut, strixe2Weights[i], _dim, stream);
+                    }
                 }
             }
 
@@ -2352,15 +2373,30 @@ public sealed unsafe partial class Qwen2GpuModel
                                 LaunchFlatQuantKroneckerRotate(dNormT, _dFlatQuantX, localLayer, batchSize: 1);
                                 xSrcForWht = _dFlatQuantX;
                             }
-                            LaunchWht64Transform(xSrcForWht, _dStrixeWhtDim, _dim, batchSize: 1);
-                            LaunchGemvStrixe2Htq2(slab.GatePtr, slab.GateScalesPtr, _dStrixeWhtDim, _dGate, expFfnDim, _dim);
-                            LaunchGemvStrixe2Htq2(slab.UpPtr, slab.UpScalesPtr, _dStrixeWhtDim, _dUp, expFfnDim, _dim);
-                            if (_isGptOss)
-                                LaunchSwigluOai(_dGate, _dUp, _dFfnAct, expFfnDim);
+                            if (CanUseStrixe2Htq2Dp4a(_dim) && CanUseStrixe2Htq2Dp4a(expFfnDim))
+                            {
+                                LaunchWht64ToQ8_64(xSrcForWht, _dStrixeWhtDim, _dim, batchSize: 1);
+                                LaunchGemvStrixe2Htq2Dp4a(slab.GatePtr, slab.GateScalesPtr, _dStrixeWhtDim, _dGate, expFfnDim, _dim);
+                                LaunchGemvStrixe2Htq2Dp4a(slab.UpPtr, slab.UpScalesPtr, _dStrixeWhtDim, _dUp, expFfnDim, _dim);
+                                if (_isGptOss)
+                                    LaunchSwigluOai(_dGate, _dUp, _dFfnAct, expFfnDim);
+                                else
+                                    LaunchSwiglu(_dGate, _dUp, _dFfnAct, expFfnDim);
+                                LaunchWht64ToQ8_64(_dFfnAct, _dStrixeWhtFfn, expFfnDim, batchSize: 1);
+                                LaunchGemvStrixe2Htq2Dp4a(slab.DownPtr, slab.DownScalesPtr, _dStrixeWhtFfn, _dFfnOut, _dim, expFfnDim);
+                            }
                             else
-                                LaunchSwiglu(_dGate, _dUp, _dFfnAct, expFfnDim);
-                            LaunchWht64Transform(_dFfnAct, _dStrixeWhtFfn, expFfnDim, batchSize: 1);
-                            LaunchGemvStrixe2Htq2(slab.DownPtr, slab.DownScalesPtr, _dStrixeWhtFfn, _dFfnOut, _dim, expFfnDim);
+                            {
+                                LaunchWht64Transform(xSrcForWht, _dStrixeWhtDim, _dim, batchSize: 1);
+                                LaunchGemvStrixe2Htq2(slab.GatePtr, slab.GateScalesPtr, _dStrixeWhtDim, _dGate, expFfnDim, _dim);
+                                LaunchGemvStrixe2Htq2(slab.UpPtr, slab.UpScalesPtr, _dStrixeWhtDim, _dUp, expFfnDim, _dim);
+                                if (_isGptOss)
+                                    LaunchSwigluOai(_dGate, _dUp, _dFfnAct, expFfnDim);
+                                else
+                                    LaunchSwiglu(_dGate, _dUp, _dFfnAct, expFfnDim);
+                                LaunchWht64Transform(_dFfnAct, _dStrixeWhtFfn, expFfnDim, batchSize: 1);
+                                LaunchGemvStrixe2Htq2(slab.DownPtr, slab.DownScalesPtr, _dStrixeWhtFfn, _dFfnOut, _dim, expFfnDim);
+                            }
                             LaunchVecAddWeighted(dXT, _dFfnOut, w, _dim);
                         }
                     }

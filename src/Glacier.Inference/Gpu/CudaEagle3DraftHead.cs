@@ -31,10 +31,14 @@ public sealed unsafe class CudaEagle3DraftHead : IDisposable
     private IntPtr _dFused;
     private IntPtr _dLogits;
     private int _scratchBatchCap;
+    private L2PersistingWindowSpec _activeL2Window;
     private bool _disposed;
 
     public int HiddenSize => _hidden;
     public int VocabSize => _vocab;
+
+    /// <summary>Hardware-clamped persisting L2 window active for this drafter's fusion weights (if supported by GPU).</summary>
+    public L2PersistingWindowSpec ActiveL2Window => _activeL2Window;
 
     public CudaEagle3DraftHead(
         GpuContext gpu,
@@ -44,7 +48,8 @@ public sealed unsafe class CudaEagle3DraftHead : IDisposable
         ReadOnlySpan<float> lmHead,
         ReadOnlySpan<float> fusionBias = default,
         float rmsEps = 1e-6f,
-        int initialBatchCapacity = 8)
+        int initialBatchCapacity = 8,
+        bool enableL2Persistence = true)
     {
         ArgumentNullException.ThrowIfNull(gpu);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(hiddenSize);
@@ -77,6 +82,16 @@ public sealed unsafe class CudaEagle3DraftHead : IDisposable
             _dFusionWeight = _gpu.AllocateDevice((nuint)(fusionCount * sizeof(float)));
             fixed (float* pW = fusionWeight)
                 _gpu.CopyToDevice(_dFusionWeight, (IntPtr)pW, (nuint)(fusionCount * sizeof(float)));
+
+            if (enableL2Persistence)
+            {
+                _activeL2Window = _gpu.ConfigureL2PersistingWindow(
+                    IntPtr.Zero,
+                    _dFusionWeight,
+                    fusionCount * sizeof(float),
+                    requestedHitRatio: 1.0f,
+                    clampMode: L2ClampMode.TruncateWindow);
+            }
 
             if (!fusionBias.IsEmpty)
             {
@@ -205,6 +220,11 @@ public sealed unsafe class CudaEagle3DraftHead : IDisposable
         if (_disposed) return;
         _disposed = true;
         _gpu.MakeCurrent();
+        if (_activeL2Window.Enabled)
+        {
+            _gpu.ResetL2PersistingWindow(IntPtr.Zero, resetContextLimit: true);
+            _activeL2Window = default;
+        }
         FreeScratch();
         if (_dFusionWeight != IntPtr.Zero) { _gpu.FreeDevice(_dFusionWeight); _dFusionWeight = IntPtr.Zero; }
         if (_dFusionBias != IntPtr.Zero) { _gpu.FreeDevice(_dFusionBias); _dFusionBias = IntPtr.Zero; }

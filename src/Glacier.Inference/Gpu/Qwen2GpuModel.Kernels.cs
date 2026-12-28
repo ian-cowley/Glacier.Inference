@@ -2813,6 +2813,30 @@ public sealed unsafe partial class Qwen2GpuModel
             "LaunchKernel(wht64_transform_f32_kernel)");
     }
 
+    private bool CanUseStrixe2Htq2Dp4a(int kCols) =>
+        _fnWht64ToQ8_64 != IntPtr.Zero && _fnGemvStrixe2Htq2Dp4a != IntPtr.Zero && kCols > 0 && (kCols & 63) == 0;
+
+    /// <summary>
+    /// Runs fused WHT-64 + Q8_64 quantization into the existing <paramref name="dQ8PackedBuf"/>
+    /// (offset 0: <c>int8[batchSize * kCols]</c>; offset <c>batchSize * kCols</c>: <c>float[batchSize * (kCols / 64)]</c>).
+    /// Fits cleanly inside the pre-allocated <c>float[kCols]</c> WHT scratch buffer (<c>1.0625 * K &lt; 4 * K</c>).
+    /// </summary>
+    private void LaunchWht64ToQ8_64(IntPtr dXIn, IntPtr dQ8PackedBuf, int kCols, int batchSize = 1, IntPtr hStream = default)
+    {
+        IntPtr dXQ8 = dQ8PackedBuf;
+        IntPtr dXSc = dQ8PackedBuf + (nint)((long)batchSize * kCols);
+        void** pArgs = stackalloc void*[5];
+        pArgs[0] = &dXIn;
+        pArgs[1] = &dXQ8;
+        pArgs[2] = &dXSc;
+        pArgs[3] = &kCols;
+        pArgs[4] = &batchSize;
+        uint gridX = (uint)(kCols >> 6);
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnWht64ToQ8_64, gridX, (uint)batchSize, 1, 32u, 1, 1, 0, hStream, (IntPtr)pArgs, IntPtr.Zero),
+            "LaunchKernel(wht64_to_q8_64_kernel)");
+    }
+
     private void LaunchGemvStrixe2Htq2(IntPtr dQ2Plane, IntPtr dScalesPlane, IntPtr dXWht, IntPtr dYOut, int rows, int kCols, IntPtr hStream = default)
     {
         void** pArgs = stackalloc void*[6];
@@ -2826,6 +2850,24 @@ public sealed unsafe partial class Qwen2GpuModel
         CuDriver.Check(CuDriver.LaunchKernel(
             _fnGemvStrixe2Htq2, gridX, 1, 1, 128u, 1, 1, 0, hStream, (IntPtr)pArgs, IntPtr.Zero),
             "LaunchKernel(gemv_strixe2_htq2_kernel)");
+    }
+
+    private void LaunchGemvStrixe2Htq2Dp4a(IntPtr dQ2Plane, IntPtr dScalesPlane, IntPtr dQ8PackedBuf, IntPtr dYOut, int rows, int kCols, IntPtr hStream = default)
+    {
+        IntPtr dXQ8 = dQ8PackedBuf;
+        IntPtr dXSc = dQ8PackedBuf + (nint)kCols;
+        void** pArgs = stackalloc void*[7];
+        pArgs[0] = &dQ2Plane;
+        pArgs[1] = &dScalesPlane;
+        pArgs[2] = &dXQ8;
+        pArgs[3] = &dXSc;
+        pArgs[4] = &dYOut;
+        pArgs[5] = &rows;
+        pArgs[6] = &kCols;
+        uint gridX = (uint)((rows + 7) / 8);
+        CuDriver.Check(CuDriver.LaunchKernel(
+            _fnGemvStrixe2Htq2Dp4a, gridX, 1, 1, 128u, 1, 1, 0, hStream, (IntPtr)pArgs, IntPtr.Zero),
+            "LaunchKernel(gemv_strixe2_htq2_dp4a_kernel)");
     }
 
     private void EnsureLeanAttnScratch()

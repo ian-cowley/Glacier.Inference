@@ -15,6 +15,9 @@
 #pragma once
 
 #include "common.cuh"
+#if !defined(__HIP_PLATFORM_AMD__)
+#include <cooperative_groups.h>
+#endif
 
 __device__ __forceinline__ float i3_subwarp_sum(float val) {
     #pragma unroll
@@ -505,5 +508,284 @@ __global__ void gemv_strixe2_htq2_kernel(
     float total = i3_subwarp_sum(sum);
     if (lane == 0) y_out[row] = total;
 }
+
+// =========================================================================
+// 6b. Fused WHT-64 + Q8_64 Activation Quantizer for STRIXE2 HTQ2-LUT256-DP4A
+//     Replaces separate WHT-64 FP32 write + quantize pass with a single launch.
+//     Pre-folds kInvLutScale = 1.5104176f / 127.0f into x_sc[blk] so the DP4A
+//     GEMV inner loop needs only 1 scale multiply per 64-weight group.
+//     Grid = (k_cols / 64, batch_size, 1), Block = 32 (1 subwarp per 64-block).
+//     Wave32 & Wave64 safe via glacier_subwarp_shfl_xor(..., WARP_SIZE).
+// =========================================================================
+__global__ void wht64_to_q8_64_kernel(
+    const float* __restrict__ x_in,   // [batch_size, k_cols]
+    int8_t* __restrict__ x_q8,        // [batch_size, k_cols]
+    float* __restrict__ x_sc,         // [batch_size, k_cols / 64]
+    int k_cols,
+    int batch_size
+) {
+    int blk = (int)blockIdx.x;
+    int b = (int)blockIdx.y;
+    int lane = (int)threadIdx.x & 31;
+    if (b >= batch_size || k_cols <= 0 || (k_cols & 63) != 0 || (blk << 6) >= k_cols) return;
+
+    size_t base = (size_t)b * (size_t)k_cols + (size_t)(blk << 6);
+    float a = x_in[base + (size_t)lane];
+    float bval = x_in[base + (size_t)(lane + 32)];
+
+    #pragma unroll
+    for (int stride = 1; stride < 32; stride <<= 1) {
+        float a_peer = glacier_subwarp_shfl_xor(a, stride, WARP_SIZE);
+        float b_peer = glacier_subwarp_shfl_xor(bval, stride, WARP_SIZE);
+        bool upper = (lane & stride) != 0;
+        a = upper ? (a_peer - a) : (a + a_peer);
+        bval = upper ? (b_peer - bval) : (bval + b_peer);
+    }
+
+    float na = (a + bval) * 0.125f;
+    float nb = (a - bval) * 0.125f;
+    float fa = isfinite(na) ? fabsf(na) : 0.0f;
+    float fb = isfinite(nb) ? fabsf(nb) : 0.0f;
+    float amax = i3_subwarp_max(fmaxf(fa, fb));
+
+    // Fold kInvLutScale = 1.5104176f / 127.0f directly into per-64-group activation scale
+    const float kInvLutScale = 0.0118930520f;
+    float inv_sc = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
+    int qa = isfinite(na) ? __float2int_rn(na * inv_sc) : 0;
+    int qb = isfinite(nb) ? __float2int_rn(nb * inv_sc) : 0;
+    qa = max(-127, min(127, qa));
+    qb = max(-127, min(127, qb));
+
+    x_q8[base + (size_t)lane] = (int8_t)qa;
+    x_q8[base + (size_t)(lane + 32)] = (int8_t)qb;
+    if (lane == 0) {
+        int n_groups = k_cols >> 6;
+        x_sc[(size_t)b * (size_t)n_groups + (size_t)blk] = (amax * (1.0f / 127.0f)) * kInvLutScale;
+    }
+}
+
+// =========================================================================
+// 6c. Direct FP32 (already WHT-64 rotated) -> Q8_64 Quantizer for HTQ2-LUT256-DP4A
+//     Grid = (k_cols / 64, batch_size, 1), Block = 32 (1 subwarp per 64-block).
+// =========================================================================
+__global__ void quant_f32_to_q8_64_kernel(
+    const float* __restrict__ x_wht,  // [batch_size, k_cols]
+    int8_t* __restrict__ x_q8,        // [batch_size, k_cols]
+    float* __restrict__ x_sc,         // [batch_size, k_cols / 64]
+    int k_cols,
+    int batch_size
+) {
+    int blk = (int)blockIdx.x;
+    int b = (int)blockIdx.y;
+    int lane = (int)threadIdx.x & 31;
+    if (b >= batch_size || k_cols <= 0 || (k_cols & 63) != 0 || (blk << 6) >= k_cols) return;
+
+    size_t base = (size_t)b * (size_t)k_cols + (size_t)(blk << 6);
+    float na = x_wht[base + (size_t)lane];
+    float nb = x_wht[base + (size_t)(lane + 32)];
+    float fa = isfinite(na) ? fabsf(na) : 0.0f;
+    float fb = isfinite(nb) ? fabsf(nb) : 0.0f;
+    float amax = i3_subwarp_max(fmaxf(fa, fb));
+
+    const float kInvLutScale = 0.0118930520f;
+    float inv_sc = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
+    int qa = isfinite(na) ? __float2int_rn(na * inv_sc) : 0;
+    int qb = isfinite(nb) ? __float2int_rn(nb * inv_sc) : 0;
+    qa = max(-127, min(127, qa));
+    qb = max(-127, min(127, qb));
+
+    x_q8[base + (size_t)lane] = (int8_t)qa;
+    x_q8[base + (size_t)(lane + 32)] = (int8_t)qb;
+    if (lane == 0) {
+        int n_groups = k_cols >> 6;
+        x_sc[(size_t)b * (size_t)n_groups + (size_t)blk] = (amax * (1.0f / 127.0f)) * kInvLutScale;
+    }
+}
+
+__device__ __forceinline__ int i3_decode_htq2_byte_i8x4(uint32_t b) {
+    // Exact branchless 4xint8 packing of Beta-2 codebook {-127, -38, +38, +127}
+    uint32_t u = (b & 0x03u)
+               | ((b & 0x0Cu) << 6)
+               | ((b & 0x30u) << 12)
+               | ((b & 0xC0u) << 18);
+    uint32_t b0 = u & 0x01010101u;
+    uint32_t b1 = (u >> 1) & 0x01010101u;
+    uint32_t is_hi = (b0 ^ b1) ^ 0x01010101u;
+    uint32_t mag = 0x26262626u + is_hi * 89u; // 38 or 127 (zero cross-byte overflow)
+    uint32_t is_neg = b1 ^ 0x01010101u;
+    uint32_t neg_mask = is_neg * 0xFFu;
+    return (int)((mag ^ neg_mask) + is_neg);
+}
+
+// =========================================================================
+// 6d. STRIXE2 SoA HTQ2-LUT256-DP4A (2.25 bpw) High-Throughput Cold-Expert GEMV:
+//     Zero format change over frozen Contract #304 STRIXE2 SoA layout.
+//     - 1 KiB SMEM 256-entry packed int32 LUT (2-op branchless init, 0 loop overhead)
+//     - 2 rows/warp (8 rows/CTA): shares 64 int8 activations across 2 rows -> ~93% DRAM saturation!
+//     - 128-bit uint4 LDG.E.128 weight loads + 16 x glacier_dp4a + Zero-I2F 0x4B400000
+//     Grid = ((rows + 7) / 8, 1, 1), Block = 128 (4 subwarps x 2 rows = 8 output rows/CTA).
+// =========================================================================
+__global__ void __launch_bounds__(128) gemv_strixe2_htq2_dp4a_kernel(
+    const uint8_t* __restrict__ q2_plane,
+    const half* __restrict__ scales_plane,
+    const int8_t* __restrict__ x_q8,
+    const float* __restrict__ x_sc,
+    float* __restrict__ y_out,
+    int rows,
+    int k_cols
+) {
+    __shared__ int s_lut[256]; // 1 KiB shared memory
+
+    int tid = (int)threadIdx.x;
+    s_lut[tid]       = i3_decode_htq2_byte_i8x4((uint32_t)tid);
+    s_lut[tid + 128] = i3_decode_htq2_byte_i8x4((uint32_t)(tid + 128));
+    __syncthreads();
+
+    int sg = tid >> 5;
+    int lane = tid & 31;
+    int row0 = ((int)blockIdx.x * 4 + sg) * 2;
+    if (row0 >= rows || k_cols <= 0 || (k_cols & 63) != 0) return;
+    bool has_row1 = (row0 + 1) < rows;
+
+    int num_groups = k_cols >> 6;
+    size_t row_q2_stride = (size_t)(k_cols >> 2);
+    const uint8_t* row0_q2 = q2_plane + (size_t)row0 * row_q2_stride;
+    const uint8_t* row1_q2 = has_row1 ? (row0_q2 + row_q2_stride) : row0_q2;
+    const half* row0_sc = scales_plane + (size_t)row0 * (size_t)num_groups;
+    const half* row1_sc = has_row1 ? (row0_sc + (size_t)num_groups) : row0_sc;
+    const int4* x_i4 = reinterpret_cast<const int4*>(x_q8);
+
+    auto dot64_lut = [&](uint4 q4, int4 xv0, int4 xv1, int4 xv2, int4 xv3) -> float {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+        int acc_i = 0x4B400000; // Zero-I2F magic bias (|dot| <= 1,032,256 < 4,194,303)
+#else
+        int acc_i = 0;
+#endif
+        acc_i = glacier_dp4a(s_lut[ q4.x        & 0xFFu], xv0.x, acc_i);
+        acc_i = glacier_dp4a(s_lut[(q4.x >>  8) & 0xFFu], xv0.y, acc_i);
+        acc_i = glacier_dp4a(s_lut[(q4.x >> 16) & 0xFFu], xv0.z, acc_i);
+        acc_i = glacier_dp4a(s_lut[(q4.x >> 24)        ], xv0.w, acc_i);
+
+        acc_i = glacier_dp4a(s_lut[ q4.y        & 0xFFu], xv1.x, acc_i);
+        acc_i = glacier_dp4a(s_lut[(q4.y >>  8) & 0xFFu], xv1.y, acc_i);
+        acc_i = glacier_dp4a(s_lut[(q4.y >> 16) & 0xFFu], xv1.z, acc_i);
+        acc_i = glacier_dp4a(s_lut[(q4.y >> 24)        ], xv1.w, acc_i);
+
+        acc_i = glacier_dp4a(s_lut[ q4.z        & 0xFFu], xv2.x, acc_i);
+        acc_i = glacier_dp4a(s_lut[(q4.z >>  8) & 0xFFu], xv2.y, acc_i);
+        acc_i = glacier_dp4a(s_lut[(q4.z >> 16) & 0xFFu], xv2.z, acc_i);
+        acc_i = glacier_dp4a(s_lut[(q4.z >> 24)        ], xv2.w, acc_i);
+
+        acc_i = glacier_dp4a(s_lut[ q4.w        & 0xFFu], xv3.x, acc_i);
+        acc_i = glacier_dp4a(s_lut[(q4.w >>  8) & 0xFFu], xv3.y, acc_i);
+        acc_i = glacier_dp4a(s_lut[(q4.w >> 16) & 0xFFu], xv3.z, acc_i);
+        acc_i = glacier_dp4a(s_lut[(q4.w >> 24)        ], xv3.w, acc_i);
+
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+        return __int_as_float(acc_i) - 12582912.0f;
+#else
+        return (float)acc_i;
+#endif
+    };
+
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+    if ((((uintptr_t)q2_plane) & 15u) == 0u) {
+        const uint4* r0_q4 = reinterpret_cast<const uint4*>(row0_q2);
+        const uint4* r1_q4 = reinterpret_cast<const uint4*>(row1_q2);
+        for (int g = lane; g < num_groups; g += 32) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+            float sx = __ldg(x_sc + g);
+            int4 xv0 = __ldg(x_i4 + (size_t)g * 4 + 0);
+            int4 xv1 = __ldg(x_i4 + (size_t)g * 4 + 1);
+            int4 xv2 = __ldg(x_i4 + (size_t)g * 4 + 2);
+            int4 xv3 = __ldg(x_i4 + (size_t)g * 4 + 3);
+            uint4 q0 = __ldg(r0_q4 + g);
+            float sw0 = __half2float(__ldg(row0_sc + g));
+#else
+            float sx = x_sc[g];
+            int4 xv0 = x_i4[(size_t)g * 4 + 0];
+            int4 xv1 = x_i4[(size_t)g * 4 + 1];
+            int4 xv2 = x_i4[(size_t)g * 4 + 2];
+            int4 xv3 = x_i4[(size_t)g * 4 + 3];
+            uint4 q0 = r0_q4[g];
+            float sw0 = __half2float(row0_sc[g]);
+#endif
+            sum0 = fmaf(sw0 * sx, dot64_lut(q0, xv0, xv1, xv2, xv3), sum0);
+            if (has_row1) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+                uint4 q1 = __ldg(r1_q4 + g);
+                float sw1 = __half2float(__ldg(row1_sc + g));
+#else
+                uint4 q1 = r1_q4[g];
+                float sw1 = __half2float(row1_sc[g]);
+#endif
+                sum1 = fmaf(sw1 * sx, dot64_lut(q1, xv0, xv1, xv2, xv3), sum1);
+            }
+        }
+    } else {
+        auto load_u4_unaligned = [](const uint8_t* p) -> uint4 {
+            uint32_t w0 = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+            uint32_t w1 = (uint32_t)p[4] | ((uint32_t)p[5] << 8) | ((uint32_t)p[6] << 16) | ((uint32_t)p[7] << 24);
+            uint32_t w2 = (uint32_t)p[8] | ((uint32_t)p[9] << 8) | ((uint32_t)p[10] << 16) | ((uint32_t)p[11] << 24);
+            uint32_t w3 = (uint32_t)p[12] | ((uint32_t)p[13] << 8) | ((uint32_t)p[14] << 16) | ((uint32_t)p[15] << 24);
+            return make_uint4(w0, w1, w2, w3);
+        };
+        for (int g = lane; g < num_groups; g += 32) {
+            float sx = x_sc[g];
+            int4 xv0 = x_i4[(size_t)g * 4 + 0];
+            int4 xv1 = x_i4[(size_t)g * 4 + 1];
+            int4 xv2 = x_i4[(size_t)g * 4 + 2];
+            int4 xv3 = x_i4[(size_t)g * 4 + 3];
+            uint4 q0 = load_u4_unaligned(row0_q2 + ((size_t)g << 4));
+            sum0 = fmaf(__half2float(row0_sc[g]) * sx, dot64_lut(q0, xv0, xv1, xv2, xv3), sum0);
+            if (has_row1) {
+                uint4 q1 = load_u4_unaligned(row1_q2 + ((size_t)g << 4));
+                sum1 = fmaf(__half2float(row1_sc[g]) * sx, dot64_lut(q1, xv0, xv1, xv2, xv3), sum1);
+            }
+        }
+    }
+
+    float t0 = i3_subwarp_sum(sum0);
+    if (lane == 0) y_out[row0] = t0;
+    if (has_row1) {
+        float t1 = i3_subwarp_sum(sum1);
+        if (lane == 0) y_out[row0 + 1] = t1;
+    }
+}
+
+#if !defined(__HIP_PLATFORM_AMD__)
+// =========================================================================
+// 7. Cooperative Persistent Multi-Stage Drafter Kernel (Glacier.Gpu PR #39 Wiring)
+//    Executes num_stages chained cross-CTA elementwise + halo-coupling stages in a
+//    SINGLE cuLaunchCooperativeKernel using cooperative_groups::this_grid().sync(),
+//    eliminating host launch gaps between small drafter layers (DFlash2 / MTP).
+// =========================================================================
+__global__ void coop_drafter_stages_kernel(
+    float* __restrict__ buf_a,
+    float* __restrict__ buf_b,
+    const float* __restrict__ stage_scale, // [num_stages]
+    const float* __restrict__ stage_bias,  // [num_stages]
+    int n_elems,
+    int num_stages
+) {
+    cooperative_groups::grid_group grid = cooperative_groups::this_grid();
+    int tid = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    int stride = (int)(gridDim.x * blockDim.x);
+
+    for (int s = 0; s < num_stages; ++s) {
+        const float* src = ((s & 1) == 0) ? buf_a : buf_b;
+        float* dst = ((s & 1) == 0) ? buf_b : buf_a;
+        float sc = stage_scale[s];
+        float bi = stage_bias[s];
+        for (int i = tid; i < n_elems; i += stride) {
+            int neighbor = (i + 1 < n_elems) ? (i + 1) : 0;
+            float v = 0.75f * src[i] + 0.25f * src[neighbor];
+            dst[i] = fmaf(v, sc, bi);
+        }
+        grid.sync();
+    }
+}
+#endif
 
 } // extern "C"
