@@ -899,8 +899,54 @@ public sealed unsafe partial class Qwen2GpuModel
         IntPtr dOutW = _dSelectedWeights;
         int normFlag = normTopK ? 1 : 0;
         float modesTopP = _modesTopP;
+        bool hasModes = modesTopP > 0f && modesTopP < 1f;
 
-        if (modesTopP > 0f && modesTopP < 1f)
+        // Multi-CTA warp-parallel VOTE+POPC Top-K router (llm.asm-style, 32 CTAs for 256 experts)
+        if (expertCount >= 64 && expertCount <= 512 && topK > 0 && topK <= 32 && topK <= expertCount
+            && _fnMoeRouterTopkVote != IntPtr.Zero
+            && ((!normTopK && !hasModes) || _fnMoeRouterTopkFinalize != IntPtr.Zero))
+        {
+            uint voteGridX = (uint)((expertCount + 7) / 8);
+            int applyResScale = (!normTopK && !hasModes) ? 1 : 0;
+            void** pVoteArgs = stackalloc void*[7];
+            pVoteArgs[0] = &dLogits;
+            pVoteArgs[1] = &expertCount;
+            pVoteArgs[2] = &topK;
+            pVoteArgs[3] = &resScale;
+            pVoteArgs[4] = &applyResScale;
+            pVoteArgs[5] = &dOutIdx;
+            pVoteArgs[6] = &dOutW;
+
+            CuDriver.Check(CuDriver.LaunchKernel(
+                _fnMoeRouterTopkVote,
+                voteGridX, 1, 1,
+                256, 1, 1,
+                0, hStream,
+                (IntPtr)pVoteArgs,
+                IntPtr.Zero), "LaunchKernel(moe_router_topk_vote_kernel)");
+
+            if (applyResScale == 0)
+            {
+                void** pFinArgs = stackalloc void*[6];
+                pFinArgs[0] = &topK;
+                pFinArgs[1] = &normFlag;
+                pFinArgs[2] = &resScale;
+                pFinArgs[3] = &modesTopP;
+                pFinArgs[4] = &dOutIdx;
+                pFinArgs[5] = &dOutW;
+
+                CuDriver.Check(CuDriver.LaunchKernel(
+                    _fnMoeRouterTopkFinalize,
+                    1, 1, 1,
+                    32, 1, 1,
+                    0, hStream,
+                    (IntPtr)pFinArgs,
+                    IntPtr.Zero), "LaunchKernel(moe_router_topk_finalize_kernel)");
+            }
+            return;
+        }
+
+        if (hasModes)
         {
             void** pModesArgs = stackalloc void*[8];
             pModesArgs[0] = &dLogits;
@@ -1924,6 +1970,13 @@ public sealed unsafe partial class Qwen2GpuModel
             // Step 2: Execute CPU-SIMD misses CONCURRENTLY while GPU computes the hit experts!
             if (cpuMissCount > 0)
             {
+                // Flush the WDDM user-mode command buffer immediately so GPU-hit experts begin
+                // executing on GDDR6 physically in parallel with 8T pinned CPU cold-expert misses!
+                if (gpuCount > 0 || strixe2Count > 0)
+                {
+                    _ = CuDriver.StreamQuery(stream);
+                }
+
                 int* nativeMissIdx = stackalloc int[cpuMissCount];
                 float* nativeMissW = stackalloc float[cpuMissCount];
                 int nativeMissCount = 0;
@@ -1966,7 +2019,8 @@ public sealed unsafe partial class Qwen2GpuModel
                         hostLayer.FfnDownExpsType, hostLayer.FfnDownExpsWeight, hostLayer.FfnDownExpsBias,
                         (float*)_hMoeNormX, _cpuMoeNormXSums, hMoeOutPtr,
                         nativeMissIdx, nativeMissW,
-                        nativeMissCount, _dim, expFfnDim, _isGptOss);
+                        nativeMissCount, _dim, expFfnDim, _isGptOss,
+                        useDualBusPool: true);
 
                     if (savedStrixeOut != null)
                     {

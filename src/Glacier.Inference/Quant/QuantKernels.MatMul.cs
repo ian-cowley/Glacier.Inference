@@ -403,7 +403,9 @@ public static unsafe partial class QuantKernels
         GgufType downType, byte* downWeights, float* downBias,
         float* hNormX, float* hNormXSums, float* hOut,
         int* selectedIndices, float* scaledWeights,
-        int topK, int dim, int expFfnDim, bool isGptOss)
+        int topK, int dim, int expFfnDim, bool isGptOss,
+        bool useDualBusPool = false,
+        int dualBusMaxThreads = 0)
     {
         int gateRowBytes = (int)GgufTypes.GetRowBytes(gateType, dim);
         int upRowBytes = (int)GgufTypes.GetRowBytes(upType, dim);
@@ -474,7 +476,10 @@ public static unsafe partial class QuantKernels
             IsGptOss = isGptOss,
             UseQ8 = useQ8GateUp
         };
-        GlacierCpuPool.ParallelFor(totalActs, &MoeCpuGateUpWorker, (nint)(&guCtx), minItemsPerWorker: 16);
+        if (useDualBusPool)
+            DualBusCpuMoePool.ParallelFor(totalActs, &MoeCpuGateUpWorker, (nint)(&guCtx), minItemsPerWorker: 16, maxWorkers: dualBusMaxThreads);
+        else
+            GlacierCpuPool.ParallelFor(totalActs, &MoeCpuGateUpWorker, (nint)(&guCtx), minItemsPerWorker: 16);
 
         if (useQ8Down)
         {
@@ -511,7 +516,10 @@ public static unsafe partial class QuantKernels
             ActSumsStride = actSumsStride,
             UseQ8 = useQ8Down
         };
-        GlacierCpuPool.ParallelFor(dim, &MoeCpuDownWorker, (nint)(&downCtx), minItemsPerWorker: 16);
+        if (useDualBusPool)
+            DualBusCpuMoePool.ParallelFor(dim, &MoeCpuDownWorker, (nint)(&downCtx), minItemsPerWorker: 16, maxWorkers: dualBusMaxThreads);
+        else
+            GlacierCpuPool.ParallelFor(dim, &MoeCpuDownWorker, (nint)(&downCtx), minItemsPerWorker: 16);
     }
 
     /// <summary>

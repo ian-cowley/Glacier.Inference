@@ -76,13 +76,16 @@ public sealed unsafe partial class Qwen35CudaModel
                 }
                 // Ensure Alpha & Beta are ready before gdn_rec (already completed during Qkv!)
                 _ctx.Check(_ctx.StreamWaitEvent(_stream, _evAlphaBeta, 0), "wait(ab)");
-                // gdn_rec
+                // gdn_rec (llm.asm single-pass LDG.E.128/STG.E.128 V-major when available)
                 {
                     IntPtr co = _dConvOut, al = _dAlpha, be = _dBeta, dt = L.DtBias, aw = L.AW, st = L.RecState, dy = _dY;
                     int nK = _nK, nV = _nV;
                     a[0] = (IntPtr)(&co); a[1] = (IntPtr)(&al); a[2] = (IntPtr)(&be); a[3] = (IntPtr)(&dt);
                     a[4] = (IntPtr)(&aw); a[5] = (IntPtr)(&st); a[6] = (IntPtr)(&dy); a[7] = (IntPtr)(&nK); a[8] = (IntPtr)(&nV);
-                    _ctx.Check(_ctx.LaunchKernel(_fnRec, (uint)nV, 1, 1, 128, 1, 1, 0, _stream, (IntPtr)a, IntPtr.Zero), "q35_gdn_rec");
+                    if (_useGdnVMajor)
+                        _ctx.Check(_ctx.LaunchKernel(_fnRecVMajor, (uint)(nV * 32), 1, 1, 128, 1, 1, 0, _stream, (IntPtr)a, IntPtr.Zero), "q35_gdn_rec_vmajor");
+                    else
+                        _ctx.Check(_ctx.LaunchKernel(_fnRec, (uint)nV, 1, 1, 128, 1, 1, 0, _stream, (IntPtr)a, IntPtr.Zero), "q35_gdn_rec");
                 }
 
                 LaunchRms(_dY, L.SsmNorm, _dY, StateDim, _nV);
@@ -668,7 +671,10 @@ public sealed unsafe partial class Qwen35CudaModel
                         a[8] = (IntPtr)(&nV); a[9] = (IntPtr)(&qStride); a[10] = (IntPtr)(&yStride); a[11] = (IntPtr)(&rows);
                         a[12] = (IntPtr)(&rs0); a[13] = (IntPtr)(&rs1); a[14] = (IntPtr)(&rs2);
                         a[15] = (IntPtr)(&rs3); a[16] = (IntPtr)(&rs4); a[17] = (IntPtr)(&rs5); a[18] = (IntPtr)(&rs6);
-                        _ctx.Check(_ctx.LaunchKernel(_fnRecBSnap, (uint)nV, 4, 1, 128, 1, 1, 0, _stream, (IntPtr)a, IntPtr.Zero), "q35_gdn_rec_batch_snap");
+                        if (_useGdnVMajor)
+                            _ctx.Check(_ctx.LaunchKernel(_fnRecBSnapVMajor, (uint)nV, 32, 1, 128, 1, 1, 0, _stream, (IntPtr)a, IntPtr.Zero), "q35_gdn_rec_batch_snap_vmajor");
+                        else
+                            _ctx.Check(_ctx.LaunchKernel(_fnRecBSnap, (uint)nV, 4, 1, 128, 1, 1, 0, _stream, (IntPtr)a, IntPtr.Zero), "q35_gdn_rec_batch_snap");
                     }
                 }
                 else if (captureAnySnap && b > 1)
@@ -708,7 +714,10 @@ public sealed unsafe partial class Qwen35CudaModel
                             int nK = _nK, nV = _nV;
                             a[0] = (IntPtr)(&convOutT); a[1] = (IntPtr)(&alphaT); a[2] = (IntPtr)(&betaT); a[3] = (IntPtr)(&dt);
                             a[4] = (IntPtr)(&aw); a[5] = (IntPtr)(&st); a[6] = (IntPtr)(&yT); a[7] = (IntPtr)(&nK); a[8] = (IntPtr)(&nV);
-                            _ctx.Check(_ctx.LaunchKernel(_fnRec, (uint)nV, 1, 1, 128, 1, 1, 0, _stream, (IntPtr)a, IntPtr.Zero), "q35_gdn_rec_step");
+                            if (_useGdnVMajor)
+                                _ctx.Check(_ctx.LaunchKernel(_fnRecVMajor, (uint)(nV * 32), 1, 1, 128, 1, 1, 0, _stream, (IntPtr)a, IntPtr.Zero), "q35_gdn_rec_step_vmajor");
+                            else
+                                _ctx.Check(_ctx.LaunchKernel(_fnRec, (uint)nV, 1, 1, 128, 1, 1, 0, _stream, (IntPtr)a, IntPtr.Zero), "q35_gdn_rec_step");
                         }
 
                         bool needSnapT = perStepSnapshots != null ? (t < perStepSnapshots.Length && perStepSnapshots[t] != null) : (t < b - 1);
@@ -757,7 +766,10 @@ public sealed unsafe partial class Qwen35CudaModel
                         a[0] = (IntPtr)(&co); a[1] = (IntPtr)(&al); a[2] = (IntPtr)(&be); a[3] = (IntPtr)(&dt);
                         a[4] = (IntPtr)(&aw); a[5] = (IntPtr)(&st); a[6] = (IntPtr)(&dy); a[7] = (IntPtr)(&nK);
                         a[8] = (IntPtr)(&nV); a[9] = (IntPtr)(&qStride); a[10] = (IntPtr)(&yStride); a[11] = (IntPtr)(&rows);
-                        _ctx.Check(_ctx.LaunchKernel(_fnRecB, (uint)nV, 4, 1, 128, 1, 1, 0, _stream, (IntPtr)a, IntPtr.Zero), "q35_gdn_rec_batch");
+                        if (_useGdnVMajor)
+                            _ctx.Check(_ctx.LaunchKernel(_fnRecBVMajor, (uint)nV, 32, 1, 128, 1, 1, 0, _stream, (IntPtr)a, IntPtr.Zero), "q35_gdn_rec_batch_vmajor");
+                        else
+                            _ctx.Check(_ctx.LaunchKernel(_fnRecB, (uint)nV, 4, 1, 128, 1, 1, 0, _stream, (IntPtr)a, IntPtr.Zero), "q35_gdn_rec_batch");
                     }
                 }
 

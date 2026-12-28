@@ -91,6 +91,8 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
     private IntPtr _fnGemvMXFP4MoeDownReduce;
     private IntPtr _fnMoeRouterTopkSoftmax;
     private IntPtr _fnMoeRouterTopkModes;
+    private IntPtr _fnMoeRouterTopkVote;
+    private IntPtr _fnMoeRouterTopkFinalize;
     private IntPtr _fnGemvF16;
     private IntPtr _fnGemvBf16;
     private IntPtr _fnGemvFp32;
@@ -770,6 +772,8 @@ public sealed unsafe partial class Qwen2GpuModel : IDisposable
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvMXFP4MoeDownReduce, _module, "gemv_mxfp4_moe_down_reduce"), "ModuleGetFunction(gemv_mxfp4_moe_down_reduce)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnMoeRouterTopkSoftmax, _module, "moe_router_topk_softmax_kernel"), "ModuleGetFunction(moe_router_topk_softmax_kernel)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnMoeRouterTopkModes, _module, "moe_router_topk_modes_kernel"), "ModuleGetFunction(moe_router_topk_modes_kernel)");
+            _ = CuDriver.ModuleGetFunction(out _fnMoeRouterTopkVote, _module, "moe_router_topk_vote_kernel");
+            _ = CuDriver.ModuleGetFunction(out _fnMoeRouterTopkFinalize, _module, "moe_router_topk_finalize_kernel");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvF16, _module, "gemv_f16"), "ModuleGetFunction(gemv_f16)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvBf16, _module, "gemv_bf16"), "ModuleGetFunction(gemv_bf16)");
             CuDriver.Check(CuDriver.ModuleGetFunction(out _fnGemvFp32, _module, "gemv_fp32"), "ModuleGetFunction(gemv_fp32)");

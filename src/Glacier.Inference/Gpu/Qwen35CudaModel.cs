@@ -74,8 +74,8 @@ public sealed unsafe partial class Qwen35CudaModel : ID3D12Model, IHiddenStateSo
 
     // Kernels from qwen35.cuh + trellis.cuh + gemv.cuh + gemm_batch.cuh
     private readonly IntPtr _fnRms, _fnAddRms, _fnSwiglu, _fnAdd, _fnF32Mv;
-    private readonly IntPtr _fnConv, _fnL2, _fnRec, _fnPrep, _fnDec, _fnPrepQ8, _fnDecQ8;
-    private readonly IntPtr _fnBiasBatch, _fnF32Mm, _fnConvB, _fnConvBSnap, _fnL2B, _fnRecB, _fnRecBSnap, _fnPrepB, _fnPrepBDpos, _fnDecB, _fnDecBDpos, _fnPrepBQ8, _fnPrepBQ8Dpos, _fnDecBQ8, _fnDecBQ8Dpos, _fnCopySlice;
+    private readonly IntPtr _fnConv, _fnL2, _fnRec, _fnRecVMajor, _fnPrep, _fnDec, _fnPrepQ8, _fnDecQ8;
+    private readonly IntPtr _fnBiasBatch, _fnF32Mm, _fnConvB, _fnConvBSnap, _fnL2B, _fnRecB, _fnRecBSnap, _fnRecBVMajor, _fnRecBSnapVMajor, _fnPrepB, _fnPrepBDpos, _fnDecB, _fnDecBDpos, _fnPrepBQ8, _fnPrepBQ8Dpos, _fnDecBQ8, _fnDecBQ8Dpos, _fnCopySlice;
     private readonly IntPtr _fnFlashB, _fnFlashBQ8;
     private readonly IntPtr _fnTrlGather;
     private readonly IntPtr _fnPrismHadamardFwd, _fnSwigluPrismHadamardFwd;
@@ -92,7 +92,11 @@ public sealed unsafe partial class Qwen35CudaModel : ID3D12Model, IHiddenStateSo
     private readonly bool _useQ2B5Smem = string.Equals(Environment.GetEnvironmentVariable("GLACIER_Q2_B5_SMEM"), "1", StringComparison.Ordinal);
     private readonly bool _useQ8Gemv = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_NO_CUDA_Q8_GEMV"), "1", StringComparison.Ordinal);
     private readonly bool _useMmaQ8 = !string.Equals(Environment.GetEnvironmentVariable("GLACIER_NO_CUDA_MMA_Q8"), "1", StringComparison.Ordinal);
+    private readonly bool _useGdnVMajor;
     private readonly Dictionary<int, IntPtr>? _dPrismSigns;
+
+    /// <summary>True when single-pass LDG.E.128/STG.E.128 V-major GDN recurrence kernels are active.</summary>
+    public bool UsesGdnVMajor => _useGdnVMajor;
 
     // Shared scratch buffers
     private const int BatchMaxHigh = 512, BatchMaxMed = 256, BatchMaxLow = 64;
@@ -299,6 +303,7 @@ public sealed unsafe partial class Qwen35CudaModel : ID3D12Model, IHiddenStateSo
         _ctx.Check(_ctx.ModuleGetFunction(out _fnConv, _module, "q35_gdn_conv"), "get(q35_gdn_conv)");
         _ctx.Check(_ctx.ModuleGetFunction(out _fnL2, _module, "q35_gdn_l2"), "get(q35_gdn_l2)");
         _ctx.Check(_ctx.ModuleGetFunction(out _fnRec, _module, "q35_gdn_rec"), "get(q35_gdn_rec)");
+        _ctx.ModuleGetFunction(out _fnRecVMajor, _module, "q35_gdn_rec_vmajor");
         _ctx.Check(_ctx.ModuleGetFunction(out _fnPrep, _module, "q35_attn_prep"), "get(q35_attn_prep)");
         _ctx.Check(_ctx.ModuleGetFunction(out _fnDec, _module, "q35_attn_decode"), "get(q35_attn_decode)");
         _ctx.Check(_ctx.ModuleGetFunction(out _fnPrepQ8, _module, "q35_attn_prep_q8"), "get(q35_attn_prep_q8)");
@@ -310,6 +315,12 @@ public sealed unsafe partial class Qwen35CudaModel : ID3D12Model, IHiddenStateSo
         _ctx.Check(_ctx.ModuleGetFunction(out _fnL2B, _module, "q35_gdn_l2_batch"), "get(q35_gdn_l2_batch)");
         _ctx.Check(_ctx.ModuleGetFunction(out _fnRecB, _module, "q35_gdn_rec_batch"), "get(q35_gdn_rec_batch)");
         _ctx.ModuleGetFunction(out _fnRecBSnap, _module, "q35_gdn_rec_batch_snap");
+        _ctx.ModuleGetFunction(out _fnRecBVMajor, _module, "q35_gdn_rec_batch_vmajor");
+        _ctx.ModuleGetFunction(out _fnRecBSnapVMajor, _module, "q35_gdn_rec_batch_snap_vmajor");
+        _useGdnVMajor = _fnRecVMajor != IntPtr.Zero
+            && _fnRecBVMajor != IntPtr.Zero
+            && _fnRecBSnapVMajor != IntPtr.Zero
+            && !string.Equals(Environment.GetEnvironmentVariable("GLACIER_GDN_VMAJOR"), "0", StringComparison.Ordinal);
         _ctx.Check(_ctx.ModuleGetFunction(out _fnPrepB, _module, "q35_attn_prep_batch"), "get(q35_attn_prep_batch)");
         _ctx.ModuleGetFunction(out _fnPrepBDpos, _module, "q35_attn_prep_batch_dpos");
         _ctx.Check(_ctx.ModuleGetFunction(out _fnDecB, _module, "q35_attn_decode_batch"), "get(q35_attn_decode_batch)");
@@ -812,11 +823,13 @@ public sealed unsafe partial class Qwen35CudaModel : ID3D12Model, IHiddenStateSo
                 ga[0] = (IntPtr)(&co); ga[1] = (IntPtr)(&al); ga[2] = (IntPtr)(&be); ga[3] = (IntPtr)(&dt);
                 ga[4] = (IntPtr)(&aw); ga[5] = (IntPtr)(&st); ga[6] = (IntPtr)(&dy); ga[7] = (IntPtr)(&nK);
                 ga[8] = (IntPtr)(&nV); ga[9] = (IntPtr)(&qStride); ga[10] = (IntPtr)(&yStride); ga[11] = (IntPtr)(&rows);
-                _ctx.Check(_ctx.LaunchKernel(_fnRecB, (uint)_nV, 4, 1, 128, 1, 1, 0, _stream, (IntPtr)ga, IntPtr.Zero), "prof(recB_w)");
+                IntPtr fnRecProf = _useGdnVMajor ? _fnRecBVMajor : _fnRecB;
+                uint recProfGridY = _useGdnVMajor ? 32u : 4u;
+                _ctx.Check(_ctx.LaunchKernel(fnRecProf, (uint)_nV, recProfGridY, 1, 128, 1, 1, 0, _stream, (IntPtr)ga, IntPtr.Zero), "prof(recB_w)");
                 _ctx.StreamSynchronize(_stream);
                 _ctx.EventRecord(ev0, _stream);
                 for (int r = 0; r < 10; r++)
-                    _ctx.Check(_ctx.LaunchKernel(_fnRecB, (uint)_nV, 4, 1, 128, 1, 1, 0, _stream, (IntPtr)ga, IntPtr.Zero), "prof(recB)");
+                    _ctx.Check(_ctx.LaunchKernel(fnRecProf, (uint)_nV, recProfGridY, 1, 128, 1, 1, 0, _stream, (IntPtr)ga, IntPtr.Zero), "prof(recB)");
                 _ctx.EventRecord(ev1, _stream);
                 _ctx.EventSynchronize(ev1);
                 _ctx.EventElapsedTime(out float recMs, ev0, ev1);

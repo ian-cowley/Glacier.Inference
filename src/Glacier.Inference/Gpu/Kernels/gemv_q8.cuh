@@ -204,6 +204,83 @@ __device__ __forceinline__ void q4_5_k_scales(
     m1  = (uint8_t)(hi ? hi_m1  : lo_m1);
 }
 
+// Zero-I2F Magic-Float conversions (llm.asm SM86/SM89 optimization):
+// Avoids quarter-rate XU/I2F stall pipe by encoding exact integers in FP32 exponent 2^23:
+//   - signed idot * sc in [-480060..+480060]: IMAD(idot, sc, 0x4b400000) -> FADD -12582912.0f
+//   - unsigned 6-bit m in [0..63]:           (m | 0x4b000000u)          -> FADD -8388608.0f
+__device__ __forceinline__ float glacier_u2f_magic_u6(uint32_t v) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+    return __uint_as_float(v | 0x4b000000u) - 8388608.0f;
+#else
+    return (float)v;
+#endif
+}
+
+__device__ __forceinline__ float glacier_i2f_magic_s21(int v) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+    uint32_t bits = (uint32_t)(v + 0x4b400000);
+    return __uint_as_float(bits) - 12582912.0f;
+#else
+    return (float)v;
+#endif
+}
+
+__device__ __forceinline__ float4 load_xds_pair(const float2* __restrict__ xDS, size_t b, int chunk) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+    return __ldg(reinterpret_cast<const float4*>(&xDS[b * 8 + 2 * chunk]));
+#else
+    float2 a = xDS[b * 8 + 2 * chunk];
+    float2 c = xDS[b * 8 + 2 * chunk + 1];
+    return make_float4(a.x, a.y, c.x, c.y);
+#endif
+}
+
+__device__ __forceinline__ void prefetch_q4k_block(
+    const BlockQ4_K* __restrict__ blk,
+    int lane_id,
+    uint4& out_hdr,
+    uint32_t& out_q
+) {
+    const uint32_t* w32 = (const uint32_t*)blk;
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+    out_hdr = __ldg((const uint4*)w32);
+    out_q = __ldg(&w32[4 + lane_id]);
+#else
+    out_hdr = make_uint4(w32[0], w32[1], w32[2], w32[3]);
+    out_q = w32[4 + lane_id];
+#endif
+}
+
+__device__ __forceinline__ float q4k_block_dp4a_preloaded(
+    uint4 hdr,
+    uint32_t q,
+    int chunk,
+    int x1,
+    int x2,
+    float4 ds12
+) {
+    __half2 dm_h;
+    memcpy(&dm_h, &hdr.x, sizeof(uint32_t));
+    float2 dm_f = __half22float2(dm_h);
+
+    uint8_t sc0, m0, sc1, m1;
+    q4_5_k_scales(chunk, hdr.y, hdr.z, hdr.w, sc0, m0, sc1, m1);
+
+    int idot1 = glacier_dp4a((int)(q & 0x0F0F0F0Fu), x1, 0);
+    int idot2 = glacier_dp4a((int)((q >> 4) & 0x0F0F0F0Fu), x2, 0);
+
+    // Fuse (idot * sc + 0x4b400000) into single IMAD on SM86/SM89: 0 I2F, 6 fewer ops/block!
+    float fdot1 = glacier_i2f_magic_s21(idot1 * (int)sc0);
+    float fdot2 = glacier_i2f_magic_s21(idot2 * (int)sc1);
+    float fm0   = glacier_u2f_magic_u6(m0);
+    float fm1   = glacier_u2f_magic_u6(m1);
+
+    // Branchless s_x8 min subtraction (8 lanes/chunk * 0.125f == 1.0f exact in IEEE-754)
+    float pos_term = fmaf(fdot2, ds12.z, fdot1 * ds12.x);
+    float neg_term = fmaf(fm1, ds12.w, fm0 * ds12.y);
+    return fmaf(dm_f.x, pos_term, (-0.125f * dm_f.y) * neg_term);
+}
+
 __device__ __forceinline__ float q4k_block_dp4a(
     const BlockQ4_K* blk,
     int chunk,
@@ -214,43 +291,17 @@ __device__ __forceinline__ float q4k_block_dp4a(
     float2 ds1,
     float2 ds2
 ) {
-    const uint32_t* w32 = (const uint32_t*)blk;
-#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
-    uint4 hdr = __ldg((const uint4*)w32);
-    uint32_t dm_u = hdr.x;
-    uint32_t s0 = hdr.y, s1 = hdr.z, s2 = hdr.w;
-    uint32_t q = __ldg(&w32[4 + lane_id]);
-#else
-    uint32_t dm_u = w32[0];
-    uint32_t s0 = w32[1], s1 = w32[2], s2 = w32[3];
-    uint32_t q = w32[4 + lane_id];
-#endif
-    __half2 dm_h;
-    memcpy(&dm_h, &dm_u, sizeof(uint32_t));
-    float2 dm_f = __half22float2(dm_h);
-
-    uint8_t sc0, m0, sc1, m1;
-    q4_5_k_scales(chunk, s0, s1, s2, sc0, m0, sc1, m1);
-
-    float d1 = dm_f.x * (float)sc0;
-    float d2 = dm_f.x * (float)sc1;
-
-    int idot1 = glacier_dp4a((int)(q & 0x0F0F0F0Fu), x1, 0);
-    int idot2 = glacier_dp4a((int)((q >> 4) & 0x0F0F0F0Fu), x2, 0);
-
-    float s = fmaf(d1 * ds1.x, (float)idot1, d2 * ds2.x * (float)idot2);
-    if (chunk_lane == 0) {
-        float min1 = dm_f.y * (float)m0;
-        float min2 = dm_f.y * (float)m1;
-        s -= (min1 * ds1.y + min2 * ds2.y);
-    }
-    return s;
+    (void)chunk_lane;
+    uint4 hdr;
+    uint32_t q;
+    prefetch_q4k_block(blk, lane_id, hdr, q);
+    return q4k_block_dp4a_preloaded(hdr, q, chunk, x1, x2, make_float4(ds1.x, ds1.y, ds2.x, ds2.y));
 }
 
 // =========================================================================
-// 2. GEMV Q4_K (Q8_1 dp4a, 1 row/warp, 4 rows/block)
+// 2. GEMV Q4_K (Q8_1 dp4a, Zero-I2F + 2-Stage Ping-Pong, 1 row/warp, 4 rows/block)
 // =========================================================================
-__global__ void __launch_bounds__(128) gemv_q4_k_q8(
+__global__ void __launch_bounds__(128, 4) gemv_q4_k_q8(
     float* __restrict__ y,
     const int8_t* __restrict__ xQ,
     const float2* __restrict__ xDS,
@@ -273,20 +324,37 @@ __global__ void __launch_bounds__(128) gemv_q4_k_q8(
     int x_offset1 = chunk * 64 + chunk_lane * 4;
     int x_offset2 = x_offset1 + 32;
 
-    #pragma unroll 4
-    for (int b = 0; b < nb; b++) {
+    if (nb > 0) {
+        uint4 hdr_cur;
+        uint32_t q_cur;
+        prefetch_q4k_block(&row_w[0], lane_id, hdr_cur, q_cur);
 #if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
-        int x1 = __ldg((const int*)(xQ + (size_t)b * QK_K + x_offset1));
-        int x2 = __ldg((const int*)(xQ + (size_t)b * QK_K + x_offset2));
-        float2 ds1 = __ldg(&xDS[(size_t)b * 8 + 2 * chunk]);
-        float2 ds2 = __ldg(&xDS[(size_t)b * 8 + 2 * chunk + 1]);
+        int x1_cur = __ldg((const int*)(xQ + x_offset1));
+        int x2_cur = __ldg((const int*)(xQ + x_offset2));
 #else
-        int x1 = *(const int*)(xQ + (size_t)b * QK_K + x_offset1);
-        int x2 = *(const int*)(xQ + (size_t)b * QK_K + x_offset2);
-        float2 ds1 = xDS[(size_t)b * 8 + 2 * chunk];
-        float2 ds2 = xDS[(size_t)b * 8 + 2 * chunk + 1];
+        int x1_cur = *(const int*)(xQ + x_offset1);
+        int x2_cur = *(const int*)(xQ + x_offset2);
 #endif
-        sum += q4k_block_dp4a(&row_w[b], chunk, chunk_lane, lane_id, x1, x2, ds1, ds2);
+        float4 ds_cur = load_xds_pair(xDS, 0, chunk);
+
+        for (int b = 0; b < nb - 1; b++) {
+            uint4 hdr_nxt;
+            uint32_t q_nxt;
+            prefetch_q4k_block(&row_w[b + 1], lane_id, hdr_nxt, q_nxt);
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+            int x1_nxt = __ldg((const int*)(xQ + (size_t)(b + 1) * QK_K + x_offset1));
+            int x2_nxt = __ldg((const int*)(xQ + (size_t)(b + 1) * QK_K + x_offset2));
+#else
+            int x1_nxt = *(const int*)(xQ + (size_t)(b + 1) * QK_K + x_offset1);
+            int x2_nxt = *(const int*)(xQ + (size_t)(b + 1) * QK_K + x_offset2);
+#endif
+            float4 ds_nxt = load_xds_pair(xDS, (size_t)(b + 1), chunk);
+
+            sum += q4k_block_dp4a_preloaded(hdr_cur, q_cur, chunk, x1_cur, x2_cur, ds_cur);
+            hdr_cur = hdr_nxt; q_cur = q_nxt;
+            x1_cur = x1_nxt; x2_cur = x2_nxt; ds_cur = ds_nxt;
+        }
+        sum += q4k_block_dp4a_preloaded(hdr_cur, q_cur, chunk, x1_cur, x2_cur, ds_cur);
     }
 
     sum = warp_reduce_sum(sum);
@@ -299,9 +367,9 @@ __global__ void __launch_bounds__(128) gemv_q4_k_q8(
 }
 
 // =========================================================================
-// 3. GEMV Q4_K Fused SwiGLU (Q8_1 dp4a, 1 row/warp, 4 rows/block)
+// 3. GEMV Q4_K Fused SwiGLU (Q8_1 dp4a, Zero-I2F + 2-Stage Ping-Pong, 1 row/warp)
 // =========================================================================
-__global__ void __launch_bounds__(128) gemv_q4_k_q8_swiglu(
+__global__ void __launch_bounds__(128, 4) gemv_q4_k_q8_swiglu(
     float* __restrict__ dst,
     const int8_t* __restrict__ xQ,
     const float2* __restrict__ xDS,
@@ -324,22 +392,42 @@ __global__ void __launch_bounds__(128) gemv_q4_k_q8_swiglu(
     int x_offset1 = chunk * 64 + chunk_lane * 4;
     int x_offset2 = x_offset1 + 32;
 
-    #pragma unroll 4
-    for (int b = 0; b < nb; b++) {
+    if (nb > 0) {
+        uint4 gh0, uh0;
+        uint32_t gq0, uq0;
+        prefetch_q4k_block(&g[0], lane_id, gh0, gq0);
+        prefetch_q4k_block(&u[0], lane_id, uh0, uq0);
 #if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
-        int x1 = __ldg((const int*)(xQ + (size_t)b * QK_K + x_offset1));
-        int x2 = __ldg((const int*)(xQ + (size_t)b * QK_K + x_offset2));
-        float2 ds1 = __ldg(&xDS[(size_t)b * 8 + 2 * chunk]);
-        float2 ds2 = __ldg(&xDS[(size_t)b * 8 + 2 * chunk + 1]);
+        int x1_0 = __ldg((const int*)(xQ + x_offset1));
+        int x2_0 = __ldg((const int*)(xQ + x_offset2));
 #else
-        int x1 = *(const int*)(xQ + (size_t)b * QK_K + x_offset1);
-        int x2 = *(const int*)(xQ + (size_t)b * QK_K + x_offset2);
-        float2 ds1 = xDS[(size_t)b * 8 + 2 * chunk];
-        float2 ds2 = xDS[(size_t)b * 8 + 2 * chunk + 1];
+        int x1_0 = *(const int*)(xQ + x_offset1);
+        int x2_0 = *(const int*)(xQ + x_offset2);
 #endif
+        float4 ds0 = load_xds_pair(xDS, 0, chunk);
 
-        sg += q4k_block_dp4a(&g[b], chunk, chunk_lane, lane_id, x1, x2, ds1, ds2);
-        su += q4k_block_dp4a(&u[b], chunk, chunk_lane, lane_id, x1, x2, ds1, ds2);
+        for (int b = 0; b < nb - 1; b++) {
+            sg += q4k_block_dp4a_preloaded(gh0, gq0, chunk, x1_0, x2_0, ds0);
+            uint4 gh1; uint32_t gq1;
+            prefetch_q4k_block(&g[b + 1], lane_id, gh1, gq1);
+
+            su += q4k_block_dp4a_preloaded(uh0, uq0, chunk, x1_0, x2_0, ds0);
+            uint4 uh1; uint32_t uq1;
+            prefetch_q4k_block(&u[b + 1], lane_id, uh1, uq1);
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+            int x1_1 = __ldg((const int*)(xQ + (size_t)(b + 1) * QK_K + x_offset1));
+            int x2_1 = __ldg((const int*)(xQ + (size_t)(b + 1) * QK_K + x_offset2));
+#else
+            int x1_1 = *(const int*)(xQ + (size_t)(b + 1) * QK_K + x_offset1);
+            int x2_1 = *(const int*)(xQ + (size_t)(b + 1) * QK_K + x_offset2);
+#endif
+            float4 ds1 = load_xds_pair(xDS, (size_t)(b + 1), chunk);
+
+            gh0 = gh1; gq0 = gq1; uh0 = uh1; uq0 = uq1;
+            x1_0 = x1_1; x2_0 = x2_1; ds0 = ds1;
+        }
+        sg += q4k_block_dp4a_preloaded(gh0, gq0, chunk, x1_0, x2_0, ds0);
+        su += q4k_block_dp4a_preloaded(uh0, uq0, chunk, x1_0, x2_0, ds0);
     }
 
     sg = warp_reduce_sum(sg);
@@ -846,7 +934,7 @@ __global__ void __launch_bounds__(128) gemv_qkv_q4k_q6k_q8(
 // =========================================================================
 // 9. 2-Row/Warp GEMV Q4_K (Q8_1 dp4a, 2 rows/warp, 8 rows/block)
 // =========================================================================
-__global__ void __launch_bounds__(128) gemv_q4_k_q8_2r(
+__global__ void __launch_bounds__(128, 4) gemv_q4_k_q8_2r(
     float* __restrict__ y,
     const int8_t* __restrict__ xQ,
     const float2* __restrict__ xDS,
@@ -875,38 +963,73 @@ __global__ void __launch_bounds__(128) gemv_q4_k_q8_2r(
     int x_offset2 = x_offset1 + 32;
 
     if (has_row1) {
-        #pragma unroll 4
-        for (int b = 0; b < nb; b++) {
+        if (nb > 0) {
+            uint4 h0, h1;
+            uint32_t q0, q1;
+            prefetch_q4k_block(&w0[0], lane_id, h0, q0);
+            prefetch_q4k_block(&w1[0], lane_id, h1, q1);
 #if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
-            int x1 = __ldg((const int*)(xQ + (size_t)b * QK_K + x_offset1));
-            int x2 = __ldg((const int*)(xQ + (size_t)b * QK_K + x_offset2));
-            float2 ds1 = __ldg(&xDS[(size_t)b * 8 + 2 * chunk]);
-            float2 ds2 = __ldg(&xDS[(size_t)b * 8 + 2 * chunk + 1]);
+            int x1_0 = __ldg((const int*)(xQ + x_offset1));
+            int x2_0 = __ldg((const int*)(xQ + x_offset2));
 #else
-            int x1 = *(const int*)(xQ + (size_t)b * QK_K + x_offset1);
-            int x2 = *(const int*)(xQ + (size_t)b * QK_K + x_offset2);
-            float2 ds1 = xDS[(size_t)b * 8 + 2 * chunk];
-            float2 ds2 = xDS[(size_t)b * 8 + 2 * chunk + 1];
+            int x1_0 = *(const int*)(xQ + x_offset1);
+            int x2_0 = *(const int*)(xQ + x_offset2);
 #endif
-            sum0 += q4k_block_dp4a(&w0[b], chunk, chunk_lane, lane_id, x1, x2, ds1, ds2);
-            sum1 += q4k_block_dp4a(&w1[b], chunk, chunk_lane, lane_id, x1, x2, ds1, ds2);
-        }
-    } else {
-        #pragma unroll 4
-        for (int b = 0; b < nb; b++) {
+            float4 ds0 = load_xds_pair(xDS, 0, chunk);
+
+            for (int b = 0; b < nb - 1; b++) {
+                sum0 += q4k_block_dp4a_preloaded(h0, q0, chunk, x1_0, x2_0, ds0);
+                uint4 h0_n; uint32_t q0_n;
+                prefetch_q4k_block(&w0[b + 1], lane_id, h0_n, q0_n);
+
+                sum1 += q4k_block_dp4a_preloaded(h1, q1, chunk, x1_0, x2_0, ds0);
+                uint4 h1_n; uint32_t q1_n;
+                prefetch_q4k_block(&w1[b + 1], lane_id, h1_n, q1_n);
 #if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
-            int x1 = __ldg((const int*)(xQ + (size_t)b * QK_K + x_offset1));
-            int x2 = __ldg((const int*)(xQ + (size_t)b * QK_K + x_offset2));
-            float2 ds1 = __ldg(&xDS[(size_t)b * 8 + 2 * chunk]);
-            float2 ds2 = __ldg(&xDS[(size_t)b * 8 + 2 * chunk + 1]);
+                int x1_1 = __ldg((const int*)(xQ + (size_t)(b + 1) * QK_K + x_offset1));
+                int x2_1 = __ldg((const int*)(xQ + (size_t)(b + 1) * QK_K + x_offset2));
 #else
-            int x1 = *(const int*)(xQ + (size_t)b * QK_K + x_offset1);
-            int x2 = *(const int*)(xQ + (size_t)b * QK_K + x_offset2);
-            float2 ds1 = xDS[(size_t)b * 8 + 2 * chunk];
-            float2 ds2 = xDS[(size_t)b * 8 + 2 * chunk + 1];
+                int x1_1 = *(const int*)(xQ + (size_t)(b + 1) * QK_K + x_offset1);
+                int x2_1 = *(const int*)(xQ + (size_t)(b + 1) * QK_K + x_offset2);
 #endif
-            sum0 += q4k_block_dp4a(&w0[b], chunk, chunk_lane, lane_id, x1, x2, ds1, ds2);
+                float4 ds1 = load_xds_pair(xDS, (size_t)(b + 1), chunk);
+
+                h0 = h0_n; q0 = q0_n; h1 = h1_n; q1 = q1_n;
+                x1_0 = x1_1; x2_0 = x2_1; ds0 = ds1;
+            }
+            sum0 += q4k_block_dp4a_preloaded(h0, q0, chunk, x1_0, x2_0, ds0);
+            sum1 += q4k_block_dp4a_preloaded(h1, q1, chunk, x1_0, x2_0, ds0);
         }
+    } else if (nb > 0) {
+        uint4 h0_cur;
+        uint32_t q0_cur;
+        prefetch_q4k_block(&w0[0], lane_id, h0_cur, q0_cur);
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+        int x1_cur = __ldg((const int*)(xQ + x_offset1));
+        int x2_cur = __ldg((const int*)(xQ + x_offset2));
+#else
+        int x1_cur = *(const int*)(xQ + x_offset1);
+        int x2_cur = *(const int*)(xQ + x_offset2);
+#endif
+        float4 ds_cur = load_xds_pair(xDS, 0, chunk);
+
+        for (int b = 0; b < nb - 1; b++) {
+            uint4 h0_nxt; uint32_t q0_nxt;
+            prefetch_q4k_block(&w0[b + 1], lane_id, h0_nxt, q0_nxt);
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+            int x1_nxt = __ldg((const int*)(xQ + (size_t)(b + 1) * QK_K + x_offset1));
+            int x2_nxt = __ldg((const int*)(xQ + (size_t)(b + 1) * QK_K + x_offset2));
+#else
+            int x1_nxt = *(const int*)(xQ + (size_t)(b + 1) * QK_K + x_offset1);
+            int x2_nxt = *(const int*)(xQ + (size_t)(b + 1) * QK_K + x_offset2);
+#endif
+            float4 ds_nxt = load_xds_pair(xDS, (size_t)(b + 1), chunk);
+
+            sum0 += q4k_block_dp4a_preloaded(h0_cur, q0_cur, chunk, x1_cur, x2_cur, ds_cur);
+            h0_cur = h0_nxt; q0_cur = q0_nxt;
+            x1_cur = x1_nxt; x2_cur = x2_nxt; ds_cur = ds_nxt;
+        }
+        sum0 += q4k_block_dp4a_preloaded(h0_cur, q0_cur, chunk, x1_cur, x2_cur, ds_cur);
     }
 
     sum0 = warp_reduce_sum(sum0);
@@ -1190,7 +1313,7 @@ __global__ void __launch_bounds__(128) gemv_qkv_q8_0_q8(
 //     residual[row] += weight * (W[row] * x + bias[row])
 //     Eliminates vec_add_weighted + intermediate write per MoE expert!
 // =========================================================================
-__global__ void __launch_bounds__(128) gemv_q4_k_q8_weighted_add(
+__global__ void __launch_bounds__(128, 4) gemv_q4_k_q8_weighted_add(
     float* __restrict__ residual,
     const int8_t* __restrict__ xQ,
     const float2* __restrict__ xDS,
@@ -1213,20 +1336,37 @@ __global__ void __launch_bounds__(128) gemv_q4_k_q8_weighted_add(
     int x_offset1 = chunk * 64 + chunk_lane * 4;
     int x_offset2 = x_offset1 + 32;
 
-    #pragma unroll 4
-    for (int b = 0; b < nb; b++) {
+    if (nb > 0) {
+        uint4 hdr_cur;
+        uint32_t q_cur;
+        prefetch_q4k_block(&row_w[0], lane_id, hdr_cur, q_cur);
 #if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
-        int x1 = __ldg((const int*)(xQ + (size_t)b * QK_K + x_offset1));
-        int x2 = __ldg((const int*)(xQ + (size_t)b * QK_K + x_offset2));
-        float2 ds1 = __ldg(&xDS[(size_t)b * 8 + 2 * chunk]);
-        float2 ds2 = __ldg(&xDS[(size_t)b * 8 + 2 * chunk + 1]);
+        int x1_cur = __ldg((const int*)(xQ + x_offset1));
+        int x2_cur = __ldg((const int*)(xQ + x_offset2));
 #else
-        int x1 = *(const int*)(xQ + (size_t)b * QK_K + x_offset1);
-        int x2 = *(const int*)(xQ + (size_t)b * QK_K + x_offset2);
-        float2 ds1 = xDS[(size_t)b * 8 + 2 * chunk];
-        float2 ds2 = xDS[(size_t)b * 8 + 2 * chunk + 1];
+        int x1_cur = *(const int*)(xQ + x_offset1);
+        int x2_cur = *(const int*)(xQ + x_offset2);
 #endif
-        sum += q4k_block_dp4a(&row_w[b], chunk, chunk_lane, lane_id, x1, x2, ds1, ds2);
+        float4 ds_cur = load_xds_pair(xDS, 0, chunk);
+
+        for (int b = 0; b < nb - 1; b++) {
+            uint4 hdr_nxt;
+            uint32_t q_nxt;
+            prefetch_q4k_block(&row_w[b + 1], lane_id, hdr_nxt, q_nxt);
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+            int x1_nxt = __ldg((const int*)(xQ + (size_t)(b + 1) * QK_K + x_offset1));
+            int x2_nxt = __ldg((const int*)(xQ + (size_t)(b + 1) * QK_K + x_offset2));
+#else
+            int x1_nxt = *(const int*)(xQ + (size_t)(b + 1) * QK_K + x_offset1);
+            int x2_nxt = *(const int*)(xQ + (size_t)(b + 1) * QK_K + x_offset2);
+#endif
+            float4 ds_nxt = load_xds_pair(xDS, (size_t)(b + 1), chunk);
+
+            sum += q4k_block_dp4a_preloaded(hdr_cur, q_cur, chunk, x1_cur, x2_cur, ds_cur);
+            hdr_cur = hdr_nxt; q_cur = q_nxt;
+            x1_cur = x1_nxt; x2_cur = x2_nxt; ds_cur = ds_nxt;
+        }
+        sum += q4k_block_dp4a_preloaded(hdr_cur, q_cur, chunk, x1_cur, x2_cur, ds_cur);
     }
 
     sum = warp_reduce_sum(sum);
@@ -1238,11 +1378,11 @@ __global__ void __launch_bounds__(128) gemv_q4_k_q8_weighted_add(
 }
 
 // =========================================================================
-// 14. Multi-Expert Q4_K Fused Gate+Up+SwiGLU (Q8_1 dp4a, grid.y = num_experts)
+// 14. Multi-Expert Q4_K Fused Gate+Up+SwiGLU (Q8_1 dp4a, Zero-I2F + Ping-Pong)
 //     Unified addressing: works for BOTH full-GPU zero-sync MoE (stride = slice_bytes)
 //     AND CudaExpertSlabCache slab pool (base = dPool + offGate/offUp, stride = slab_bytes)!
 // =========================================================================
-__global__ void __launch_bounds__(128) gemv_q4_k_q8_moe_swiglu(
+__global__ void __launch_bounds__(128, 4) gemv_q4_k_q8_moe_swiglu(
     float* __restrict__ dst_acts,
     const int8_t* __restrict__ xQ,
     const float2* __restrict__ xDS,
@@ -1271,21 +1411,42 @@ __global__ void __launch_bounds__(128) gemv_q4_k_q8_moe_swiglu(
     int x_offset1 = chunk * 64 + chunk_lane * 4;
     int x_offset2 = x_offset1 + 32;
 
-    #pragma unroll 4
-    for (int b = 0; b < nb; b++) {
+    if (nb > 0) {
+        uint4 gh0, uh0;
+        uint32_t gq0, uq0;
+        prefetch_q4k_block(&g[0], lane_id, gh0, gq0);
+        prefetch_q4k_block(&u[0], lane_id, uh0, uq0);
 #if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
-        int x1 = __ldg((const int*)(xQ + (size_t)b * QK_K + x_offset1));
-        int x2 = __ldg((const int*)(xQ + (size_t)b * QK_K + x_offset2));
-        float2 ds1 = __ldg(&xDS[(size_t)b * 8 + 2 * chunk]);
-        float2 ds2 = __ldg(&xDS[(size_t)b * 8 + 2 * chunk + 1]);
+        int x1_0 = __ldg((const int*)(xQ + x_offset1));
+        int x2_0 = __ldg((const int*)(xQ + x_offset2));
 #else
-        int x1 = *(const int*)(xQ + (size_t)b * QK_K + x_offset1);
-        int x2 = *(const int*)(xQ + (size_t)b * QK_K + x_offset2);
-        float2 ds1 = xDS[(size_t)b * 8 + 2 * chunk];
-        float2 ds2 = xDS[(size_t)b * 8 + 2 * chunk + 1];
+        int x1_0 = *(const int*)(xQ + x_offset1);
+        int x2_0 = *(const int*)(xQ + x_offset2);
 #endif
-        sg += q4k_block_dp4a(&g[b], chunk, chunk_lane, lane_id, x1, x2, ds1, ds2);
-        su += q4k_block_dp4a(&u[b], chunk, chunk_lane, lane_id, x1, x2, ds1, ds2);
+        float4 ds0 = load_xds_pair(xDS, 0, chunk);
+
+        for (int b = 0; b < nb - 1; b++) {
+            sg += q4k_block_dp4a_preloaded(gh0, gq0, chunk, x1_0, x2_0, ds0);
+            uint4 gh1; uint32_t gq1;
+            prefetch_q4k_block(&g[b + 1], lane_id, gh1, gq1);
+
+            su += q4k_block_dp4a_preloaded(uh0, uq0, chunk, x1_0, x2_0, ds0);
+            uint4 uh1; uint32_t uq1;
+            prefetch_q4k_block(&u[b + 1], lane_id, uh1, uq1);
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+            int x1_1 = __ldg((const int*)(xQ + (size_t)(b + 1) * QK_K + x_offset1));
+            int x2_1 = __ldg((const int*)(xQ + (size_t)(b + 1) * QK_K + x_offset2));
+#else
+            int x1_1 = *(const int*)(xQ + (size_t)(b + 1) * QK_K + x_offset1);
+            int x2_1 = *(const int*)(xQ + (size_t)(b + 1) * QK_K + x_offset2);
+#endif
+            float4 ds1 = load_xds_pair(xDS, (size_t)(b + 1), chunk);
+
+            gh0 = gh1; gq0 = gq1; uh0 = uh1; uq0 = uq1;
+            x1_0 = x1_1; x2_0 = x2_1; ds0 = ds1;
+        }
+        sg += q4k_block_dp4a_preloaded(gh0, gq0, chunk, x1_0, x2_0, ds0);
+        su += q4k_block_dp4a_preloaded(uh0, uq0, chunk, x1_0, x2_0, ds0);
     }
 
     sg = warp_reduce_sum(sg);
@@ -1297,11 +1458,11 @@ __global__ void __launch_bounds__(128) gemv_q4_k_q8_moe_swiglu(
 }
 
 // =========================================================================
-// 15. Multi-Expert Q4_K Down-Projection + Weighted Residual Reduce (Q8_1 dp4a)
+// 15. Multi-Expert Q4_K Down-Projection + Weighted Residual Reduce (Zero-I2F + Ping-Pong)
 //     Single launch across all active GPU experts (zero atomics, zero intermediate write).
 //     Unified addressing: works for BOTH full-GPU zero-sync MoE AND CudaExpertSlabCache!
 // =========================================================================
-__global__ void __launch_bounds__(128) gemv_q4_k_q8_moe_down_reduce(
+__global__ void __launch_bounds__(128, 4) gemv_q4_k_q8_moe_down_reduce(
     float* __restrict__ residual,
     const int8_t* __restrict__ xQ_batch,
     const float2* __restrict__ xDS_batch,
@@ -1336,20 +1497,36 @@ __global__ void __launch_bounds__(128) gemv_q4_k_q8_moe_down_reduce(
         const float2* xDS = xDS_batch + (size_t)k * nb32;
 
         float ksum = 0.0f;
-        #pragma unroll 4
-        for (int b = 0; b < nb; b++) {
+        if (nb > 0) {
+            uint4 hdr_cur;
+            uint32_t q_cur;
+            prefetch_q4k_block(&row_w[0], lane_id, hdr_cur, q_cur);
 #if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
-            int x1 = __ldg((const int*)(xQ + (size_t)b * QK_K + x_offset1));
-            int x2 = __ldg((const int*)(xQ + (size_t)b * QK_K + x_offset2));
-            float2 ds1 = __ldg(&xDS[(size_t)b * 8 + 2 * chunk]);
-            float2 ds2 = __ldg(&xDS[(size_t)b * 8 + 2 * chunk + 1]);
+            int x1_cur = __ldg((const int*)(xQ + x_offset1));
+            int x2_cur = __ldg((const int*)(xQ + x_offset2));
 #else
-            int x1 = *(const int*)(xQ + (size_t)b * QK_K + x_offset1);
-            int x2 = *(const int*)(xQ + (size_t)b * QK_K + x_offset2);
-            float2 ds1 = xDS[(size_t)b * 8 + 2 * chunk];
-            float2 ds2 = xDS[(size_t)b * 8 + 2 * chunk + 1];
+            int x1_cur = *(const int*)(xQ + x_offset1);
+            int x2_cur = *(const int*)(xQ + x_offset2);
 #endif
-            ksum += q4k_block_dp4a(&row_w[b], chunk, chunk_lane, lane_id, x1, x2, ds1, ds2);
+            float4 ds_cur = load_xds_pair(xDS, 0, chunk);
+
+            for (int b = 0; b < nb - 1; b++) {
+                uint4 hdr_nxt; uint32_t q_nxt;
+                prefetch_q4k_block(&row_w[b + 1], lane_id, hdr_nxt, q_nxt);
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__)
+                int x1_nxt = __ldg((const int*)(xQ + (size_t)(b + 1) * QK_K + x_offset1));
+                int x2_nxt = __ldg((const int*)(xQ + (size_t)(b + 1) * QK_K + x_offset2));
+#else
+                int x1_nxt = *(const int*)(xQ + (size_t)(b + 1) * QK_K + x_offset1);
+                int x2_nxt = *(const int*)(xQ + (size_t)(b + 1) * QK_K + x_offset2);
+#endif
+                float4 ds_nxt = load_xds_pair(xDS, (size_t)(b + 1), chunk);
+
+                ksum += q4k_block_dp4a_preloaded(hdr_cur, q_cur, chunk, x1_cur, x2_cur, ds_cur);
+                hdr_cur = hdr_nxt; q_cur = q_nxt;
+                x1_cur = x1_nxt; x2_cur = x2_nxt; ds_cur = ds_nxt;
+            }
+            ksum += q4k_block_dp4a_preloaded(hdr_cur, q_cur, chunk, x1_cur, x2_cur, ds_cur);
         }
 
         ksum = warp_reduce_sum(ksum);
