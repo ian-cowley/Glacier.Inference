@@ -27,6 +27,7 @@
 #include "gemm_mma_q8k.cuh"
 #include "gemm_f16_mma_async.cuh"
 #include "trellis.cuh"
+#include "svdquant.cuh"
 #include "qwen35.cuh"
 #include "qwen35_attention.cuh"
 #include "audio_decoder.cuh"
