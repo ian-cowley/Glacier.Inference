@@ -259,6 +259,40 @@ public static unsafe partial class QuantKernels
         return (g / (1.0f + MathF.Exp(-g))) * u;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void EvalMoeAct4(
+        float g0, float g1, float g2, float g3,
+        float u0, float u1, float u2, float u3,
+        bool isGptOss, float* dst)
+    {
+        if (Avx2.IsSupported)
+        {
+            var vg = Vector256.Create(g0, g1, g2, g3, 0f, 0f, 0f, 0f);
+            var vu = Vector256.Create(u0, u1, u2, u3, 0f, 0f, 0f, 0f);
+            var one = Vector256.Create(1.0f);
+            Vector256<float> res;
+            if (isGptOss)
+            {
+                var lim = Vector256.Create(7.0f);
+                var nlim = Vector256.Create(-7.0f);
+                vg = Avx.Min(vg, lim);
+                vu = Avx.Max(nlim, Avx.Min(lim, vu));
+                var glu = vg / (one + FastExp256(vg * Vector256.Create(-1.702f)));
+                res = glu * (vu + one);
+            }
+            else
+            {
+                res = (vg / (one + FastExp256(Vector256<float>.Zero - vg))) * vu;
+            }
+            res.GetLower().Store(dst);
+            return;
+        }
+        dst[0] = EvalMoeAct(g0, u0, isGptOss);
+        dst[1] = EvalMoeAct(g1, u1, isGptOss);
+        dst[2] = EvalMoeAct(g2, u2, isGptOss);
+        dst[3] = EvalMoeAct(g3, u3, isGptOss);
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static void MoeCpuGateUpWorker(int startIdx, int endIdx, nint ctxPtr)
     {
@@ -289,10 +323,7 @@ public static unsafe partial class QuantKernels
                     ComputeDot4RowsQ8(c.UpType, uRow, uRow + c.UpRowBytes, uRow + (long)2 * c.UpRowBytes, uRow + (long)3 * c.UpRowBytes, c.Qx, c.Dim, out float u0, out float u1, out float u2, out float u3);
                     if (gateBias != null) { g0 += gateBias[r]; g1 += gateBias[r + 1]; g2 += gateBias[r + 2]; g3 += gateBias[r + 3]; }
                     if (upBias != null) { u0 += upBias[r]; u1 += upBias[r + 1]; u2 += upBias[r + 2]; u3 += upBias[r + 3]; }
-                    dstAct[r] = EvalMoeAct(g0, u0, c.IsGptOss);
-                    dstAct[r + 1] = EvalMoeAct(g1, u1, c.IsGptOss);
-                    dstAct[r + 2] = EvalMoeAct(g2, u2, c.IsGptOss);
-                    dstAct[r + 3] = EvalMoeAct(g3, u3, c.IsGptOss);
+                    EvalMoeAct4(g0, g1, g2, g3, u0, u1, u2, u3, c.IsGptOss, dstAct + r);
                     r += 4;
                     idx += 4;
                 }

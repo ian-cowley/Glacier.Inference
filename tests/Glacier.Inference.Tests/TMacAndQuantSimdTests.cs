@@ -147,6 +147,114 @@ public sealed unsafe class TMacAndQuantSimdTests
     }
 
     [Fact]
+    public void TMacVbmiGemv2Bit_DualBusPool_MatchesDefaultAndZeroAlloc()
+    {
+        const int nRows = 256; // 4 tiles of 64 (triggers parallel GEMV)
+        const int nCols = 960; // 10 groups of 96 (triggers parallel LUT build)
+        int nTiles = nRows / 64;
+        int nGroups = nCols / 96;
+
+        var rng = new Random(9012);
+        var weights = new float[nRows * nCols];
+        var x = new float[nCols];
+        for (int i = 0; i < weights.Length; i++) weights[i] = (float)(rng.NextDouble() * 0.2 - 0.1);
+        for (int i = 0; i < x.Length; i++) x[i] = (float)(rng.NextDouble() * 2.0 - 1.0);
+
+        byte* packed = (byte*)NativeMemory.AlignedAlloc((nuint)(nTiles * nGroups * 8 * 192), 64);
+        float* scales = (float*)NativeMemory.AlignedAlloc((nuint)(nTiles * nGroups * 64 * sizeof(float)), 64);
+        var yDefault = new float[nRows];
+        var yDualBus = new float[nRows];
+
+        try
+        {
+            fixed (float* pw = weights, px = x, pyDef = yDefault, pyDb = yDualBus)
+            {
+                QuantKernels.PackTMac2Bit(pw, nRows, nCols, packed, scales);
+                QuantKernels.TMacVbmiGemv2Bit(packed, scales, px, pyDef, nRows, nCols, useDualBusPool: false);
+                QuantKernels.TMacVbmiGemv2Bit(packed, scales, px, pyDb, nRows, nCols, useDualBusPool: true, dualBusMaxThreads: 8);
+
+                // Steady-state call must allocate zero managed bytes (reusable [ThreadStatic] LUT slab).
+                long allocBefore = GC.GetAllocatedBytesForCurrentThread();
+                QuantKernels.TMacVbmiGemv2Bit(packed, scales, px, pyDb, nRows, nCols, useDualBusPool: true);
+                long allocBytes = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
+                Assert.Equal(0L, allocBytes);
+            }
+
+            double dot = 0, na = 0, nb = 0;
+            for (int r = 0; r < nRows; r++)
+            {
+                Assert.True(float.IsFinite(yDefault[r]) && float.IsFinite(yDualBus[r]));
+                Assert.Equal(yDefault[r], yDualBus[r], precision: 4);
+                dot += (double)yDefault[r] * yDualBus[r];
+                na += (double)yDefault[r] * yDefault[r];
+                nb += (double)yDualBus[r] * yDualBus[r];
+            }
+            double cos = dot / Math.Sqrt(na * nb);
+            Assert.True(cos >= 0.999999, $"TMacVbmi DualBus vs default cosSim={cos}");
+        }
+        finally
+        {
+            NativeMemory.AlignedFree(packed);
+            NativeMemory.AlignedFree(scales);
+        }
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(7)]
+    [InlineData(8)]
+    [InlineData(15)]
+    [InlineData(16)]
+    [InlineData(17)]
+    [InlineData(1024)]
+    [InlineData(4099)]
+    public void SwiGLU_And_SwiGLUOai_FastExp_MatchScalarReference(int size)
+    {
+        var rng = new Random(31415 + size);
+        var gate = new float[size];
+        var up = new float[size];
+        var dstSwi = new float[size];
+        var dstOai = new float[size];
+
+        for (int i = 0; i < size; i++)
+        {
+            gate[i] = (float)(rng.NextDouble() * 40.0 - 20.0);
+            up[i] = (float)(rng.NextDouble() * 12.0 - 6.0);
+        }
+        if (size >= 4)
+        {
+            gate[0] = -100f; gate[1] = 100f; gate[2] = 0f; gate[3] = -0.001f;
+            up[0] = 2f; up[1] = -9f; up[2] = 9f; up[3] = 1.5f;
+        }
+
+        fixed (float* pg = gate, pu = up, pSwi = dstSwi, pOai = dstOai)
+        {
+            QuantKernels.SwiGLU(pg, pu, pSwi, size);
+            QuantKernels.SwiGLUOai(pg, pu, pOai, size);
+        }
+
+        double dSwi = 0, nSwiA = 0, nSwiB = 0;
+        double dOai = 0, nOaiA = 0, nOaiB = 0;
+        for (int i = 0; i < size; i++)
+        {
+            float g = gate[i], u = up[i];
+            float refSwi = (g / (1.0f + MathF.Exp(-g))) * u;
+            float gc = MathF.Min(g, 7.0f), uc = Math.Clamp(u, -7.0f, 7.0f);
+            float refOai = (gc / (1.0f + MathF.Exp(-1.702f * gc))) * (1.0f + uc);
+
+            Assert.True(float.IsFinite(dstSwi[i]), $"SwiGLU non-finite at {i}");
+            Assert.True(float.IsFinite(dstOai[i]), $"SwiGLUOai non-finite at {i}");
+            Assert.True(MathF.Abs(dstSwi[i] - refSwi) <= 1e-4f + 1e-5f * MathF.Abs(refSwi), $"SwiGLU mismatch at {i}: ref={refSwi} got={dstSwi[i]}");
+            Assert.True(MathF.Abs(dstOai[i] - refOai) <= 1e-4f + 1e-5f * MathF.Abs(refOai), $"SwiGLUOai mismatch at {i}: ref={refOai} got={dstOai[i]}");
+
+            dSwi += (double)refSwi * dstSwi[i]; nSwiA += (double)refSwi * refSwi; nSwiB += (double)dstSwi[i] * dstSwi[i];
+            dOai += (double)refOai * dstOai[i]; nOaiA += (double)refOai * refOai; nOaiB += (double)dstOai[i] * dstOai[i];
+        }
+        if (nSwiA > 0 && nSwiB > 0) Assert.True(dSwi / Math.Sqrt(nSwiA * nSwiB) >= 0.999999);
+        if (nOaiA > 0 && nOaiB > 0) Assert.True(dOai / Math.Sqrt(nOaiA * nOaiB) >= 0.999999);
+    }
+
+    [Fact]
     public void MmapWeightBank_BatchedPrefetchAndLookahead_SucceedCleanly()
     {
         string path = Path.Combine(Path.GetTempPath(), $"glacier_mmap_pf_{Guid.NewGuid():N}.gmoe");

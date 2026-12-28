@@ -489,10 +489,17 @@ public static unsafe partial class QuantKernels
                     Sse.Prefetch0(r2 + i + 2);
                     Sse.Prefetch0(r3 + i + 2);
                 }
-                float d0 = (float)r0[i].Delta, dn0 = (float)r0[i].DeltaMin;
-                float d1 = (float)r1[i].Delta, dn1 = (float)r1[i].DeltaMin;
-                float d2 = (float)r2[i].Delta, dn2 = (float)r2[i].DeltaMin;
-                float d3 = (float)r3[i].Delta, dn3 = (float)r3[i].DeltaMin;
+                // Convert all 8 FP16 block scales (d0..d3, dn0..dn3) at once via branchless exact SIMD.
+                var vH = Vector128.Create(
+                    *(ushort*)&r0[i].Delta, *(ushort*)&r0[i].DeltaMin,
+                    *(ushort*)&r1[i].Delta, *(ushort*)&r1[i].DeltaMin,
+                    *(ushort*)&r2[i].Delta, *(ushort*)&r2[i].DeltaMin,
+                    *(ushort*)&r3[i].Delta, *(ushort*)&r3[i].DeltaMin);
+                var vD = ConvertF16ToF32_256(vH);
+                float d0 = vD.GetElement(0), dn0 = vD.GetElement(1);
+                float d1 = vD.GetElement(2), dn1 = vD.GetElement(3);
+                float d2 = vD.GetElement(4), dn2 = vD.GetElement(5);
+                float d3 = vD.GetElement(6), dn3 = vD.GetElement(7);
                 BlockQ8Act64* qBlk = qx + (i << 2);
 
                 for (int g = 0; g < 4; g++)
@@ -1190,28 +1197,44 @@ public static unsafe partial class QuantKernels
         for (int i = 0; i < nb64; i++)
         {
             int idx = i << 1;
+            if (Sse.IsSupported && i + 2 < nb64)
+            {
+                Sse.Prefetch0(r0 + idx + 4);
+                Sse.Prefetch0(r1 + idx + 4);
+                Sse.Prefetch0(r2 + idx + 4);
+                Sse.Prefetch0(r3 + idx + 4);
+            }
             BlockQ8Act64* qb = qx + i;
             var vQx = Vector512.Load(qb->Qs);
             float scLo = qb->ScaleLo, scHi = qb->ScaleHi;
             int sumLo = qb->SumQLo32, sumHi = qb->SumQHi32;
 
             BlockQ4_0* p0L = r0 + idx, p0H = p0L + 1;
-            float s0L = (float)p0L->Delta * scLo, s0H = (float)p0H->Delta * scHi;
+            BlockQ4_0* p1L = r1 + idx, p1H = p1L + 1;
+            BlockQ4_0* p2L = r2 + idx, p2H = p2L + 1;
+            BlockQ4_0* p3L = r3 + idx, p3H = p3L + 1;
+
+            // Convert all 8 FP16 block scales at once via branchless exact SIMD (avoids 8 scalar Half casts per iter).
+            var vH = Vector128.Create(
+                *(ushort*)&p0L->Delta, *(ushort*)&p0H->Delta,
+                *(ushort*)&p1L->Delta, *(ushort*)&p1H->Delta,
+                *(ushort*)&p2L->Delta, *(ushort*)&p2H->Delta,
+                *(ushort*)&p3L->Delta, *(ushort*)&p3H->Delta);
+            var vD = ConvertF16ToF32_256(vH) * Vector256.Create(scLo, scHi, scLo, scHi, scLo, scHi, scLo, scHi);
+
+            float s0L = vD.GetElement(0), s0H = vD.GetElement(1);
             a0 = Avx512F.FusedMultiplyAdd(Vector512.ConvertToSingle(DotU8S8_64(UnpackQ4_0Pair64(p0L->Qs, p0H->Qs, mask0F), vQx, ones16)), MakeScale2x32(s0L, s0H), a0);
             b0 += s0L * sumLo + s0H * sumHi;
 
-            BlockQ4_0* p1L = r1 + idx, p1H = p1L + 1;
-            float s1L = (float)p1L->Delta * scLo, s1H = (float)p1H->Delta * scHi;
+            float s1L = vD.GetElement(2), s1H = vD.GetElement(3);
             a1 = Avx512F.FusedMultiplyAdd(Vector512.ConvertToSingle(DotU8S8_64(UnpackQ4_0Pair64(p1L->Qs, p1H->Qs, mask0F), vQx, ones16)), MakeScale2x32(s1L, s1H), a1);
             b1 += s1L * sumLo + s1H * sumHi;
 
-            BlockQ4_0* p2L = r2 + idx, p2H = p2L + 1;
-            float s2L = (float)p2L->Delta * scLo, s2H = (float)p2H->Delta * scHi;
+            float s2L = vD.GetElement(4), s2H = vD.GetElement(5);
             a2 = Avx512F.FusedMultiplyAdd(Vector512.ConvertToSingle(DotU8S8_64(UnpackQ4_0Pair64(p2L->Qs, p2H->Qs, mask0F), vQx, ones16)), MakeScale2x32(s2L, s2H), a2);
             b2 += s2L * sumLo + s2H * sumHi;
 
-            BlockQ4_0* p3L = r3 + idx, p3H = p3L + 1;
-            float s3L = (float)p3L->Delta * scLo, s3H = (float)p3H->Delta * scHi;
+            float s3L = vD.GetElement(6), s3H = vD.GetElement(7);
             a3 = Avx512F.FusedMultiplyAdd(Vector512.ConvertToSingle(DotU8S8_64(UnpackQ4_0Pair64(p3L->Qs, p3H->Qs, mask0F), vQx, ones16)), MakeScale2x32(s3L, s3H), a3);
             b3 += s3L * sumLo + s3H * sumHi;
         }

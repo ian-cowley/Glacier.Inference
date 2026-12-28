@@ -106,16 +106,18 @@ public sealed unsafe class Sm86LlmAsmAndDualBusTests
     }
 
     [Theory]
-    [InlineData(GgufType.Q4_K)]
-    [InlineData(GgufType.Q4_0)]
-    public void DualBusCpuMoePool_ExecuteMoeExpertsCpuSingle_MatchesBaselinePool(GgufType qType)
+    [InlineData(GgufType.Q4_K, false)]
+    [InlineData(GgufType.Q4_0, false)]
+    [InlineData(GgufType.Q4_K, true)]
+    [InlineData(GgufType.Q4_0, true)]
+    public void DualBusCpuMoePool_ExecuteMoeExpertsCpuSingle_MatchesBaselinePool(GgufType qType, bool isGptOss)
     {
         const int dim = 256;
         const int expFfn = 256;
         const int numExperts = 8;
         const int topK = 3;
 
-        var rng = new Random(4242 + (int)qType);
+        var rng = new Random(4242 + (int)qType + (isGptOss ? 100 : 0));
         int blkBytes = qType == GgufType.Q4_K ? 144 : 18;
         int blkElems = qType == GgufType.Q4_K ? 256 : 32;
         int[] halfOffs = qType == GgufType.Q4_K ? [0, 2] : [0];
@@ -137,16 +139,62 @@ public sealed unsafe class Sm86LlmAsmAndDualBusTests
         {
             QuantKernels.ExecuteMoeExpertsCpuSingle(
                 qType, pG, null, qType, pU, null, qType, pD, null,
-                pX, pXS, pOB, pIdx, pW, topK, dim, expFfn, isGptOss: false,
+                pX, pXS, pOB, pIdx, pW, topK, dim, expFfn, isGptOss: isGptOss,
                 useDualBusPool: false);
 
             QuantKernels.ExecuteMoeExpertsCpuSingle(
                 qType, pG, null, qType, pU, null, qType, pD, null,
-                pX, pXS, pOD, pIdx, pW, topK, dim, expFfn, isGptOss: false,
+                pX, pXS, pOD, pIdx, pW, topK, dim, expFfn, isGptOss: isGptOss,
                 useDualBusPool: true);
         }
 
-        AssertParity($"DualBus CPU MoE ({qType})", outBase, outDual, minCosSim: 0.999999, maxAbsTol: 1e-5);
+        AssertParity($"DualBus CPU MoE ({qType}, gptOss={isGptOss})", outBase, outDual, minCosSim: 0.999999, maxAbsTol: 1e-5);
+    }
+
+    [Fact]
+    public void DualBusCpuMoePool_PhysicalCoreDiscovery_ReturnsUniqueValidCores()
+    {
+        int[] lps = DualBusCpuMoePool.GetOrderedPhysicalCoreLogicalProcessors();
+        Assert.NotEmpty(lps);
+        var seen = new System.Collections.Generic.HashSet<int>();
+        foreach (int lp in lps)
+        {
+            Assert.InRange(lp, 0, Math.Min(63, Environment.ProcessorCount - 1));
+            Assert.True(seen.Add(lp), $"Duplicate physical-core LP {lp} returned (SMT collision).");
+        }
+        Assert.Equal(lps[0], DualBusCpuMoePool.GetPinnedLogicalProcessorForSlot(0));
+        _output.WriteLine($"Discovered physical cores ({lps.Length}): [{string.Join(",", lps)}], WorkerCount={DualBusCpuMoePool.WorkerCount}");
+    }
+
+    [Fact]
+    public void VecDot4RowsQ4_0_Q8_MatchesScalarReferenceWithSimdF16Scales()
+    {
+        const int dim = 512;
+        var rng = new Random(7788);
+        int nBlk = dim / 32;
+        byte[] w = MakeQuantBlocks(rng, 4 * nBlk, 18, 0.02, [0]);
+        float[] x = MakeFloats(rng, dim, 0.7f);
+        var qx = new BlockQ8Act64[dim / 64];
+        float[] y4 = new float[4];
+        float[] yRef = new float[4];
+
+        fixed (byte* pW = w)
+        fixed (float* pX = x)
+        fixed (BlockQ8Act64* pQx = qx)
+        {
+            QuantKernels.QuantizeQ8Act64(pX, pQx, dim);
+            var r0 = (BlockQ4_0*)(pW + 0L * nBlk * 18);
+            var r1 = (BlockQ4_0*)(pW + 1L * nBlk * 18);
+            var r2 = (BlockQ4_0*)(pW + 2L * nBlk * 18);
+            var r3 = (BlockQ4_0*)(pW + 3L * nBlk * 18);
+            QuantKernels.VecDot4RowsQ4_0_Q8(r0, r1, r2, r3, pQx, dim, out y4[0], out y4[1], out y4[2], out y4[3]);
+            yRef[0] = QuantKernels.VecDotQ4_0_Q8(r0, pQx, dim);
+            yRef[1] = QuantKernels.VecDotQ4_0_Q8(r1, pQx, dim);
+            yRef[2] = QuantKernels.VecDotQ4_0_Q8(r2, pQx, dim);
+            yRef[3] = QuantKernels.VecDotQ4_0_Q8(r3, pQx, dim);
+        }
+
+        AssertParity("VecDot4RowsQ4_0_Q8 vs VecDotQ4_0_Q8", yRef, y4, minCosSim: 0.9999999, maxAbsTol: 1e-5);
     }
 
     [Fact]
