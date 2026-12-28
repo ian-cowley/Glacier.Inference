@@ -264,10 +264,23 @@ public sealed unsafe class D3D12HostedMoeAndNewQuantsTests : IDisposable
         for (int i = 0; i < kCols; i++) x[i] = MathF.Sin((i + 1) * 0.13f) * 0.7f;
 
         float[] cpuY = new float[mRows];
+        float[] cpuQ8Y = new float[mRows];
         fixed (byte* pW = rawWeights)
-        fixed (float* pX = x, pY = cpuY)
+        fixed (float* pX = x, pY = cpuY, pQ8Y = cpuQ8Y)
         {
-            QuantKernels.MatVecMul(type, pW, pX, pY, kCols, mRows);
+            if (type == GgufType.Q4_0)
+            {
+                // D3D12Shaders.GemvQ4_0 reads unquantized FP32 activations; compare against exact FP32 VecDotQ4_0
+                // and separately verify Q8-activated MatVecMul(Q4_0) cosine parity below.
+                int rowBytes = (int)GgufTypes.GetRowBytes(type, kCols);
+                for (int r = 0; r < mRows; r++)
+                    pY[r] = QuantKernels.VecDotQ4_0((BlockQ4_0*)(pW + (long)r * rowBytes), pX, kCols);
+                QuantKernels.MatVecMul(type, pW, pX, pQ8Y, kCols, mRows);
+            }
+            else
+            {
+                QuantKernels.MatVecMul(type, pW, pX, pY, kCols, mRows);
+            }
         }
 
         string gemvHlsl = type switch
@@ -331,6 +344,18 @@ public sealed unsafe class D3D12HostedMoeAndNewQuantsTests : IDisposable
                 Assert.True(MathF.Abs(cpuY[r] - gpuY[r]) < 1e-2f,
                     $"{type} GEMV mismatch at row {r}: cpu={cpuY[r]}, gpu={gpuY[r]}");
             }
+            if (type == GgufType.Q4_0)
+            {
+                double dot = 0, na = 0, nb = 0;
+                for (int r = 0; r < mRows; r++)
+                {
+                    dot += (double)cpuQ8Y[r] * gpuY[r];
+                    na += (double)cpuQ8Y[r] * cpuQ8Y[r];
+                    nb += (double)gpuY[r] * gpuY[r];
+                }
+                double cos = dot / Math.Sqrt(na * nb);
+                Assert.True(cos >= 0.9999, $"Q4_0 Q8-act MatVecMul vs D3D12 FP32 cosSim={cos:F6} < 0.9999");
+            }
 
             // 2. Test Batched GEMM at batchSize=5 and batchSize=37 (crossing 32-token tile boundary)
             string? batchHlsl = type switch
@@ -365,11 +390,29 @@ public sealed unsafe class D3D12HostedMoeAndNewQuantsTests : IDisposable
                             xBatch[t * kCols + i] = MathF.Cos((t * 17 + i) * 0.09f) * 0.6f;
 
                     float[] cpuBatch = new float[batchSize * mRows];
+                    float[] cpuBatchQ8 = new float[batchSize * mRows];
                     fixed (byte* pW = rawWeights)
-                    fixed (float* pXb = xBatch, pYb = cpuBatch)
+                    fixed (float* pXb = xBatch, pYb = cpuBatch, pYbQ8 = cpuBatchQ8)
                     {
-                        for (int t = 0; t < batchSize; t++)
-                            QuantKernels.MatVecMul(type, pW, pXb + t * kCols, pYb + t * mRows, kCols, mRows);
+                        if (type == GgufType.Q4_0)
+                        {
+                            // D3D12Shaders.GemmQ4_0Batch reads unquantized FP32 activations; compare against exact FP32 VecDotQ4_0
+                            // and separately verify Q8-activated MatVecMul(Q4_0) cosine parity below.
+                            int rowBytes = (int)GgufTypes.GetRowBytes(type, kCols);
+                            for (int t = 0; t < batchSize; t++)
+                            {
+                                float* xt = pXb + t * kCols;
+                                float* yt = pYb + t * mRows;
+                                for (int r = 0; r < mRows; r++)
+                                    yt[r] = QuantKernels.VecDotQ4_0((BlockQ4_0*)(pW + (long)r * rowBytes), xt, kCols);
+                                QuantKernels.MatVecMul(type, pW, xt, pYbQ8 + t * mRows, kCols, mRows);
+                            }
+                        }
+                        else
+                        {
+                            for (int t = 0; t < batchSize; t++)
+                                QuantKernels.MatVecMul(type, pW, pXb + t * kCols, pYb + t * mRows, kCols, mRows);
+                        }
                     }
 
                     using var dXb = ctx.CreateDeviceBuffer((ulong)(batchSize * kCols * sizeof(float)));
@@ -401,6 +444,18 @@ public sealed unsafe class D3D12HostedMoeAndNewQuantsTests : IDisposable
                     {
                         Assert.True(MathF.Abs(cpuBatch[i] - gpuBatch[i]) < 2e-2f,
                             $"{type} Batch={batchSize} GEMM mismatch at idx {i}: cpu={cpuBatch[i]}, gpu={gpuBatch[i]}");
+                    }
+                    if (type == GgufType.Q4_0)
+                    {
+                        double dot = 0, na = 0, nb = 0;
+                        for (int i = 0; i < gpuBatch.Length; i++)
+                        {
+                            dot += (double)cpuBatchQ8[i] * gpuBatch[i];
+                            na += (double)cpuBatchQ8[i] * cpuBatchQ8[i];
+                            nb += (double)gpuBatch[i] * gpuBatch[i];
+                        }
+                        double cos = dot / Math.Sqrt(na * nb);
+                        Assert.True(cos >= 0.9999, $"Q4_0 Batch={batchSize} Q8-act vs D3D12 FP32 cosSim={cos:F6} < 0.9999");
                     }
                 }
             }
