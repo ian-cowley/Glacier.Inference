@@ -1,0 +1,14 @@
+#version 450
+// Applies packed uint32[(vocab + 31) / 32] grammar bitmask in-place to device logits before top-k / top-p / argmax.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer Logits { float logits[]; };
+layout(std430, binding = 1) readonly buffer MaskWords { uint mask_words[]; };
+layout(push_constant) uniform PC { uint vocab_size; uint base_offset; } pc;
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= pc.vocab_size) return;
+    if ((mask_words[id >> 5u] & (1u << (id & 31u))) == 0u) {
+        logits[pc.base_offset + id] = uintBitsToFloat(0xFF800000u); // -INFINITY
+    }
+}

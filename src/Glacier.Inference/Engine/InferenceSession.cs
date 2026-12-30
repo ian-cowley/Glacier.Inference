@@ -14,6 +14,7 @@ using Glacier.Inference.Gguf;
 using Glacier.Inference.Gpu;
 using Glacier.Inference.Gpu.D3D12;
 using Glacier.Inference.Gpu.Strix;
+using Glacier.Inference.Grammar;
 using Glacier.Inference.Hardware;
 using Glacier.Inference.Memory;
 using Glacier.Inference.Model;
@@ -1326,6 +1327,23 @@ public sealed class InferenceSession : IDisposable, IClaspSelfSpeculationTarget
             return devModel.SampleDeviceToken(options, recentTokens, _sampler);
 
         return _sampler.Sample(_logits.AsSpan(), options, recentTokens);
+    }
+
+    /// <summary>
+    /// Samples the next token after applying a packed <c>uint32[(vocab+31)/32]</c> grammar bitmask
+    /// BEFORE greedy argmax / Top-K / Top-P renormalization.
+    /// </summary>
+    public int SampleNextTokenWithBitmask(
+        SamplingOptions options,
+        ReadOnlySpan<uint> grammarBitmask,
+        ReadOnlySpan<int> recentTokens = default,
+        Sampler? sampler = null)
+    {
+        if (grammarBitmask.IsEmpty)
+            return SampleNextToken(options, recentTokens);
+
+        CopyCurrentLogits(_logits.AsSpan());
+        return (sampler ?? _sampler).Sample(_logits.AsSpan(), options, recentTokens, grammarBitmask);
     }
 
     /// <summary>

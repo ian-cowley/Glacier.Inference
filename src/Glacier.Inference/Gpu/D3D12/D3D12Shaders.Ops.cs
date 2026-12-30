@@ -780,6 +780,28 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 ";
 
+    public const string ApplyGrammarBitmask = @"
+cbuffer Params : register(b0)
+{
+    uint vocab_size;
+    uint base_offset;
+};
+
+RWStructuredBuffer<float> logits : register(u0);
+StructuredBuffer<uint> mask_words : register(t0);
+
+[numthreads(256, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    uint tid = id.x;
+    if (tid >= vocab_size) return;
+    if ((mask_words[tid >> 5] & (1u << (tid & 31))) == 0u)
+    {
+        logits[base_offset + tid] = asfloat(0xFF800000u);
+    }
+}
+";
+
     public const string Argmax = @"
 cbuffer Params : register(b0)
 {

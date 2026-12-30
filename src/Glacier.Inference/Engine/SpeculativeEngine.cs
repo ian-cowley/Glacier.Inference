@@ -7,6 +7,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Glacier.Inference.Grammar;
 using Glacier.Inference.Sampling;
 using Glacier.Inference.Tokenizer;
 
@@ -95,8 +96,34 @@ public sealed class SpeculativeEngine : IDisposable
         promptStopwatch.Stop();
         int cachedPromptTokens = (_targetSession as InferenceSession)?.LastPrefillCachedTokens ?? 0;
 
+        IGrammarConstraint? grammar = options.Grammar;
+        GrammarStateHandle activeGrammarState = grammar != null ? grammar.InitialState : GrammarStateHandle.Invalid;
+        uint[]? grammarMaskBuf = grammar != null ? System.Buffers.ArrayPool<uint>.Shared.Rent(grammar.MaskWordCount) : null;
+        int grammarMaskWords = grammar?.MaskWordCount ?? 0;
+
+        ReadOnlySpan<uint> GetGrammarMask(GrammarStateHandle state)
+        {
+            if (grammar == null || grammarMaskBuf == null)
+                return ReadOnlySpan<uint>.Empty;
+            grammar.FillNextTokenMask(state, grammarMaskBuf.AsSpan(0, grammarMaskWords));
+            return grammarMaskBuf.AsSpan(0, grammarMaskWords);
+        }
+
         // 3. Generate first token from prompt prefill
-        int firstToken = _targetSession.SampleNextToken(sampling);
+        int firstToken;
+        if (grammar != null)
+        {
+            ReadOnlySpan<uint> firstMask = GetGrammarMask(activeGrammarState);
+            firstToken = _targetSession.SampleNextTokenWithBitmask(sampling, firstMask, ReadOnlySpan<int>.Empty, _sampler);
+            if (grammar.TryAdvance(activeGrammarState, firstToken, out GrammarStateHandle afterFirst))
+            {
+                activeGrammarState = afterFirst;
+            }
+        }
+        else
+        {
+            firstToken = _targetSession.SampleNextToken(sampling);
+        }
 
         var genStopwatch = Stopwatch.StartNew();
         var allTokens = new List<int>(promptTokens.Length + options.MaxTokens + 16);
@@ -109,6 +136,7 @@ public sealed class SpeculativeEngine : IDisposable
         // Check if first token is EOS
         if (IsEos(firstToken))
         {
+            if (grammarMaskBuf != null) System.Buffers.ArrayPool<uint>.Shared.Return(grammarMaskBuf);
             totalStopwatch.Stop();
             genStopwatch.Stop();
             return new SpeculativeGenerationResult
@@ -177,7 +205,8 @@ public sealed class SpeculativeEngine : IDisposable
 
         bool isGreedy = sampling.Temperature <= Sampler.GreedyTemperatureThreshold || sampling.TopK == 1;
         bool useLeviathanRejection = !isGreedy && _targetSession.SupportsLogitVerification;
-        int vocabSize = useLeviathanRejection ? _targetSession.VocabSize : 0;
+        bool useGrammarLogitVerify = grammar != null && _targetSession.SupportsLogitVerification;
+        int vocabSize = (useLeviathanRejection || useGrammarLogitVerify) ? _targetSession.VocabSize : 0;
 
         int maxDraftCfg = Math.Max(0, options.MaxDraftTokens);
         int draftBufLen = Math.Max(1, maxDraftCfg);
@@ -186,11 +215,12 @@ public sealed class SpeculativeEngine : IDisposable
         int targetLogitsLen = verifyLen * vocabSize;
 
         int[] draftBuf = System.Buffers.ArrayPool<int>.Shared.Rent(draftBufLen);
+        GrammarStateHandle[]? draftGrammarStates = grammar != null ? System.Buffers.ArrayPool<GrammarStateHandle>.Shared.Rent(draftBufLen) : null;
         int[] verifyBatch = System.Buffers.ArrayPool<int>.Shared.Rent(verifyLen);
         int[] predictions = System.Buffers.ArrayPool<int>.Shared.Rent(verifyLen);
 
         float[]? draftProbs = useLeviathanRejection && maxDraftCfg > 0 ? System.Buffers.ArrayPool<float>.Shared.Rent(draftProbsLen) : null;
-        float[]? targetBatchLogits = useLeviathanRejection ? System.Buffers.ArrayPool<float>.Shared.Rent(targetLogitsLen) : null;
+        float[]? targetBatchLogits = (useLeviathanRejection || useGrammarLogitVerify) ? System.Buffers.ArrayPool<float>.Shared.Rent(targetLogitsLen) : null;
         float[]? targetProbs = useLeviathanRejection ? System.Buffers.ArrayPool<float>.Shared.Rent(vocabSize) : null;
         float[]? residualProbs = useLeviathanRejection ? System.Buffers.ArrayPool<float>.Shared.Rent(vocabSize) : null;
 
@@ -222,6 +252,10 @@ public sealed class SpeculativeEngine : IDisposable
                 int closeTok = closeTokens[c];
                 allTokens.Add(closeTok);
                 generatedTokens.Add(closeTok);
+                if (grammar != null && grammar.TryAdvance(activeGrammarState, closeTok, out GrammarStateHandle afterClose))
+                {
+                    activeGrammarState = afterClose;
+                }
                 EmitTokenUtf8(_targetSession.Tokenizer, utf8Decoder, ref charBuf, closeTok, responseSb, onToken);
                 if (c < closeTokens.Length - 1)
                 {
@@ -271,22 +305,53 @@ public sealed class SpeculativeEngine : IDisposable
 
                 if (useLeviathanRejection)
                 {
-                    draftedCount = _draftProvider.DraftWithProbabilities(
-                        CollectionsMarshal.AsSpan(allTokens),
-                        CollectionsMarshal.AsSpan(generatedTokens),
-                        maxDraftThisStep,
-                        sampling,
-                        _sampler,
-                        vocabSize,
-                        draftBuf.AsSpan(0, maxDraftThisStep),
-                        draftProbs.AsSpan(0, draftProbsLen));
+                    if (grammar != null && draftGrammarStates != null)
+                    {
+                        draftedCount = _draftProvider.DraftWithProbabilitiesAndGrammar(
+                            CollectionsMarshal.AsSpan(allTokens),
+                            CollectionsMarshal.AsSpan(generatedTokens),
+                            maxDraftThisStep,
+                            sampling,
+                            _sampler,
+                            vocabSize,
+                            grammar,
+                            activeGrammarState,
+                            draftBuf.AsSpan(0, maxDraftThisStep),
+                            draftGrammarStates.AsSpan(0, maxDraftThisStep),
+                            draftProbs.AsSpan(0, draftProbsLen));
+                    }
+                    else
+                    {
+                        draftedCount = _draftProvider.DraftWithProbabilities(
+                            CollectionsMarshal.AsSpan(allTokens),
+                            CollectionsMarshal.AsSpan(generatedTokens),
+                            maxDraftThisStep,
+                            sampling,
+                            _sampler,
+                            vocabSize,
+                            draftBuf.AsSpan(0, maxDraftThisStep),
+                            draftProbs.AsSpan(0, draftProbsLen));
+                    }
                 }
                 else
                 {
-                    draftedCount = _draftProvider.Draft(
-                        CollectionsMarshal.AsSpan(allTokens),
-                        maxDraftThisStep,
-                        draftBuf.AsSpan(0, maxDraftThisStep));
+                    if (grammar != null && draftGrammarStates != null)
+                    {
+                        draftedCount = _draftProvider.DraftWithGrammar(
+                            CollectionsMarshal.AsSpan(allTokens),
+                            maxDraftThisStep,
+                            grammar,
+                            activeGrammarState,
+                            draftBuf.AsSpan(0, maxDraftThisStep),
+                            draftGrammarStates.AsSpan(0, maxDraftThisStep));
+                    }
+                    else
+                    {
+                        draftedCount = _draftProvider.Draft(
+                            CollectionsMarshal.AsSpan(allTokens),
+                            maxDraftThisStep,
+                            draftBuf.AsSpan(0, maxDraftThisStep));
+                    }
                 }
             }
 
@@ -297,7 +362,24 @@ public sealed class SpeculativeEngine : IDisposable
                 _targetSession.ForwardToken(pendingToken, currentPos, computeLogits: true);
                 currentPos++;
 
-                int nextToken = _targetSession.SampleNextToken(sampling, CollectionsMarshal.AsSpan(generatedTokens));
+                int nextToken;
+                if (grammar != null)
+                {
+                    ReadOnlySpan<uint> stepMask = GetGrammarMask(activeGrammarState);
+                    nextToken = _targetSession.SampleNextTokenWithBitmask(
+                        sampling,
+                        stepMask,
+                        CollectionsMarshal.AsSpan(generatedTokens),
+                        _sampler);
+                    if (grammar.TryAdvance(activeGrammarState, nextToken, out GrammarStateHandle nextGState))
+                    {
+                        activeGrammarState = nextGState;
+                    }
+                }
+                else
+                {
+                    nextToken = _targetSession.SampleNextToken(sampling, CollectionsMarshal.AsSpan(generatedTokens));
+                }
                 allTokens.Add(nextToken);
                 generatedTokens.Add(nextToken);
                 pendingToken = nextToken;
@@ -348,11 +430,16 @@ public sealed class SpeculativeEngine : IDisposable
                     {
                         int candidate = draftBuf[i];
                         ReadOnlySpan<float> rawTargetLogits = targetBatchLogits.AsSpan(i * vocabSize, vocabSize);
+                        GrammarStateHandle stateBeforeI = (grammar != null && i > 0 && draftGrammarStates != null)
+                            ? draftGrammarStates[i - 1]
+                            : activeGrammarState;
+                        ReadOnlySpan<uint> maskI = grammar != null ? GetGrammarMask(stateBeforeI) : default;
                         Sampler.ComputeFilteredDistribution(
                             rawTargetLogits,
                             sampling,
                             CollectionsMarshal.AsSpan(generatedTokens),
-                            targetProbs.AsSpan(0, vocabSize));
+                            targetProbs.AsSpan(0, vocabSize),
+                            maskI);
 
                         ReadOnlySpan<float> qRow = draftProbs.AsSpan(i * vocabSize, vocabSize);
                         float pCandidate = (uint)candidate < (uint)vocabSize ? targetProbs![candidate] : 0f;
@@ -377,6 +464,11 @@ public sealed class SpeculativeEngine : IDisposable
                             acceptedInStep++;
                             allTokens.Add(candidate);
                             generatedTokens.Add(candidate);
+                            // O(1) CoW commit to branch handle draftGrammarStates[i]
+                            if (grammar != null && draftGrammarStates != null)
+                            {
+                                activeGrammarState = draftGrammarStates[i];
+                            }
 
                             if (IsEos(candidate))
                             {
@@ -404,6 +496,11 @@ public sealed class SpeculativeEngine : IDisposable
                             int correctionToken = SampleResidualDistribution(targetProbs.AsSpan(0, vocabSize), qRow, residualProbs.AsSpan(0, vocabSize), _sampler.Rng);
                             allTokens.Add(correctionToken);
                             generatedTokens.Add(correctionToken);
+                            // O(1) CoW rollback to stateBeforeI + advance with correctionToken
+                            if (grammar != null && grammar.TryAdvance(stateBeforeI, correctionToken, out GrammarStateHandle afterCorr))
+                            {
+                                activeGrammarState = afterCorr;
+                            }
 
                             if (useDeviceSnapshots)
                             {
@@ -445,15 +542,21 @@ public sealed class SpeculativeEngine : IDisposable
                     if (!stopped && acceptedInStep == draftedCount)
                     {
                         ReadOnlySpan<float> bonusLogits = targetBatchLogits.AsSpan(draftedCount * vocabSize, vocabSize);
+                        ReadOnlySpan<uint> bonusMask = grammar != null ? GetGrammarMask(activeGrammarState) : default;
                         Sampler.ComputeFilteredDistribution(
                             bonusLogits,
                             sampling,
                             CollectionsMarshal.AsSpan(generatedTokens),
-                            targetProbs.AsSpan(0, vocabSize));
+                            targetProbs.AsSpan(0, vocabSize),
+                            bonusMask);
                         int bonusToken = Sampler.SampleFromDistribution(targetProbs.AsSpan(0, vocabSize), _sampler.Rng);
 
                         allTokens.Add(bonusToken);
                         generatedTokens.Add(bonusToken);
+                        if (grammar != null && grammar.TryAdvance(activeGrammarState, bonusToken, out GrammarStateHandle afterBonus))
+                        {
+                            activeGrammarState = afterBonus;
+                        }
                         pendingToken = bonusToken;
                         currentPos += (draftedCount + 1);
 
@@ -474,22 +577,53 @@ public sealed class SpeculativeEngine : IDisposable
                 }
                 else
                 {
-                    _targetSession.VerifyBatch(
-                        verifyBatch.AsSpan(0, batchLen),
-                        currentPos,
-                        predictions.AsSpan(0, batchLen),
-                        stepSnapshots);
+                    if (useGrammarLogitVerify && targetBatchLogits != null && grammar != null && draftGrammarStates != null)
+                    {
+                        _targetSession.VerifyBatchLogits(
+                            verifyBatch.AsSpan(0, batchLen),
+                            currentPos,
+                            targetBatchLogits.AsSpan(0, batchLen * vocabSize),
+                            stepSnapshots);
+
+                        for (int i = 0; i < batchLen; i++)
+                        {
+                            GrammarStateHandle stateForPos = i == 0 ? activeGrammarState : draftGrammarStates[i - 1];
+                            ReadOnlySpan<uint> maskPos = GetGrammarMask(stateForPos);
+                            Span<float> posLogits = targetBatchLogits.AsSpan(i * vocabSize, vocabSize);
+                            predictions[i] = _sampler.Sample(
+                                posLogits,
+                                sampling,
+                                CollectionsMarshal.AsSpan(generatedTokens),
+                                maskPos);
+                        }
+                    }
+                    else
+                    {
+                        _targetSession.VerifyBatch(
+                            verifyBatch.AsSpan(0, batchLen),
+                            currentPos,
+                            predictions.AsSpan(0, batchLen),
+                            stepSnapshots);
+                    }
 
                     for (int i = 0; i < draftedCount; i++)
                     {
                         int candidate = draftBuf[i];
                         int targetPrediction = predictions[i];
+                        GrammarStateHandle stateBeforeI = (grammar != null && i > 0 && draftGrammarStates != null)
+                            ? draftGrammarStates[i - 1]
+                            : activeGrammarState;
 
                         if (candidate == targetPrediction)
                         {
                             acceptedInStep++;
                             allTokens.Add(candidate);
                             generatedTokens.Add(candidate);
+                            // O(1) CoW commit to accepted branch handle
+                            if (grammar != null && draftGrammarStates != null)
+                            {
+                                activeGrammarState = draftGrammarStates[i];
+                            }
 
                             if (IsEos(candidate))
                             {
@@ -516,6 +650,11 @@ public sealed class SpeculativeEngine : IDisposable
                         {
                             allTokens.Add(targetPrediction);
                             generatedTokens.Add(targetPrediction);
+                            // O(1) CoW rollback to stateBeforeI + advance with targetPrediction
+                            if (grammar != null && grammar.TryAdvance(stateBeforeI, targetPrediction, out GrammarStateHandle afterPred))
+                            {
+                                activeGrammarState = afterPred;
+                            }
 
                             if (useDeviceSnapshots)
                             {
@@ -559,6 +698,10 @@ public sealed class SpeculativeEngine : IDisposable
                         int bonusToken = predictions[draftedCount];
                         allTokens.Add(bonusToken);
                         generatedTokens.Add(bonusToken);
+                        if (grammar != null && grammar.TryAdvance(activeGrammarState, bonusToken, out GrammarStateHandle afterBonus))
+                        {
+                            activeGrammarState = afterBonus;
+                        }
                         pendingToken = bonusToken;
                         currentPos += (draftedCount + 1);
 
@@ -596,6 +739,8 @@ public sealed class SpeculativeEngine : IDisposable
         finally
         {
             System.Buffers.ArrayPool<int>.Shared.Return(draftBuf);
+            if (draftGrammarStates != null) System.Buffers.ArrayPool<GrammarStateHandle>.Shared.Return(draftGrammarStates);
+            if (grammarMaskBuf != null) System.Buffers.ArrayPool<uint>.Shared.Return(grammarMaskBuf);
             System.Buffers.ArrayPool<int>.Shared.Return(verifyBatch);
             System.Buffers.ArrayPool<int>.Shared.Return(predictions);
             if (draftProbs != null) System.Buffers.ArrayPool<float>.Shared.Return(draftProbs);

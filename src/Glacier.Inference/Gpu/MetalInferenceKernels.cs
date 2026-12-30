@@ -59,6 +59,7 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
             float scale;
         };
         struct VecScaleParams { uint count; float scale; };
+        struct GrammarBitmaskParams { uint vocabSize; uint baseOffset; };
         struct Tq3StoreParams { uint nHeadsKv; uint pos; uint maxSeq; uint seed; };
         struct Tq3StreamKParams { uint nHeadsQ; uint nHeadsKv; uint seqLen; uint maxSeq; uint numSplits; uint seed; float scale; };
         struct LeanMergeParams { uint nHeadsQ; uint nHeadsKv; uint numSplits; uint seed; uint applyInverseFwht; };
@@ -2069,6 +2070,19 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
 
             outBuf[ulong(hq) * 64ul + tid] = s_out[tid];
         }
+
+        // Pillar 25: Fused GPU grammar bitmask application before top-k / top-p / argmax.
+        kernel void apply_grammar_bitmask_f32(
+            device float* logits [[buffer(0)]],
+            device const uint* maskWords [[buffer(1)]],
+            constant GrammarBitmaskParams& p [[buffer(2)]],
+            uint id [[thread_position_in_grid]])
+        {
+            if (id >= p.vocabSize) return;
+            if ((maskWords[id >> 5u] & (1u << (id & 31u))) == 0u) {
+                logits[p.baseOffset + id] = -INFINITY;
+            }
+        }
         """;
 
     private static readonly Lazy<string> s_rmsNormMsl = new(() => LoadEmbeddedMsl("metal.rmsnorm_f32.metal"));
@@ -2126,6 +2140,7 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
     private readonly IntPtr _psoGqaBatchAttnF16;
     private readonly IntPtr _psoVecScale;
     private readonly IntPtr _psoArgmax;
+    private readonly IntPtr _psoApplyGrammarBitmask;
     private readonly IntPtr _psoKvStoreTq3;
     private readonly IntPtr _psoGqaDecodeTq3StreamK;
     private readonly IntPtr _psoLeanAttnMerge;
@@ -2182,6 +2197,7 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
             _psoGqaBatchAttnF16 = _ctx.CreatePipeline(_library, "gqa_batch_attention_f16", out _, out _);
             _psoVecScale = _ctx.CreatePipeline(_library, "vec_scale_f32", out _, out _);
             _psoArgmax = _ctx.CreatePipeline(_library, "argmax_f32", out _, out _);
+            _psoApplyGrammarBitmask = _ctx.CreatePipeline(_library, "apply_grammar_bitmask_f32", out _, out _);
             _psoKvStoreTq3 = _ctx.CreatePipeline(_library, "kv_cache_store_tq3_f32", out _, out _);
             _psoGqaDecodeTq3StreamK = _ctx.CreatePipeline(_library, "gqa_decode_tq3_lean_streamk", out _, out _);
             _psoLeanAttnMerge = _ctx.CreatePipeline(_library, "lean_attn_streamk_merge_f32", out _, out _);
@@ -2451,6 +2467,16 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
         _ctx.DispatchCompute(_psoArgmax, MetalSize.Create1D(1), MetalSize.Create1D(256), b, AsBytes(ref count), 2);
     }
 
+    public void ApplyGrammarBitmask(MetalBufferSlice logits, MetalBufferSlice maskWords, uint vocabSize, uint baseOffset = 0u)
+    {
+        if (vocabSize == 0u) return;
+        var p = new GrammarBitmaskParams(vocabSize, baseOffset);
+        uint tg = 256u;
+        uint groups = (vocabSize + tg - 1u) / tg;
+        Span<(IntPtr, nuint, nuint)> b = [logits.Bind(0), maskWords.Bind(1)];
+        _ctx.DispatchCompute(_psoApplyGrammarBitmask, MetalSize.Create1D(Math.Max(1u, groups)), MetalSize.Create1D(tg), b, AsBytes(ref p), 2);
+    }
+
     private IntPtr GetLinearMatvecPso(GgufType type, out uint rowsPerSimd)
     {
         switch (type)
@@ -2548,6 +2574,7 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
         MetalDriver.ReleaseObject(_psoGqaBatchAttnF16);
         MetalDriver.ReleaseObject(_psoVecScale);
         MetalDriver.ReleaseObject(_psoArgmax);
+        MetalDriver.ReleaseObject(_psoApplyGrammarBitmask);
         MetalDriver.ReleaseObject(_psoKvStoreTq3);
         MetalDriver.ReleaseObject(_psoGqaDecodeTq3StreamK);
         MetalDriver.ReleaseObject(_psoLeanAttnMerge);
@@ -2593,6 +2620,7 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
     }
 
     [StructLayout(LayoutKind.Sequential)] private readonly record struct VecScaleParams(uint Count, float Scale);
+    [StructLayout(LayoutKind.Sequential)] private readonly record struct GrammarBitmaskParams(uint VocabSize, uint BaseOffset);
     [StructLayout(LayoutKind.Sequential)] private readonly record struct Tq3StoreParams(uint NHeadsKv, uint Pos, uint MaxSeq, uint Seed);
     [StructLayout(LayoutKind.Sequential)] private readonly record struct Tq3StreamKParams(uint NHeadsQ, uint NHeadsKv, uint SeqLen, uint MaxSeq, uint NumSplits, uint Seed, float Scale);
     [StructLayout(LayoutKind.Sequential)] private readonly record struct LeanMergeParams(uint NHeadsQ, uint NHeadsKv, uint NumSplits, uint Seed, uint ApplyInverseFwht);

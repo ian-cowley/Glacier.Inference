@@ -1,5 +1,6 @@
 namespace Glacier.Inference.Engine;
 
+using Glacier.Inference.Grammar;
 using Glacier.Inference.Sampling;
 
 /// <summary>
@@ -36,4 +37,10 @@ public sealed record SpeculativeOptions
     /// Number of iterative parallel mask-refinement steps for DFlash block-diffusion drafting (default: 3).
     /// </summary>
     public int DFlashDiffusionSteps { get; init; } = 3;
+
+    /// <summary>
+    /// Optional compiled grammar constraint enforced identically across speculative draft proposal
+    /// and target verification with CoW state branching and O(1) rollback.
+    /// </summary>
+    public IGrammarConstraint? Grammar { get; init; }
 }

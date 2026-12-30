@@ -507,6 +507,19 @@ __device__ __forceinline__ float sanitize_logit_f32(float v) {
     return v;
 }
 
+__global__ void apply_grammar_bitmask_f32_kernel(
+    float* __restrict__ logits,
+    const unsigned int* __restrict__ mask_words,
+    int vocab_size,
+    int base_offset
+) {
+    int id = blockIdx.x * blockDim.x + threadIdx.x;
+    if (id >= vocab_size) return;
+    if ((mask_words[id >> 5] & (1u << (id & 31))) == 0u) {
+        logits[(size_t)base_offset + id] = -__int_as_float(0x7F800000);
+    }
+}
+
 __global__ void apply_repetition_penalty_sanitized_kernel(
     float* __restrict__ logits,
     const int* __restrict__ recent_tokens,
@@ -598,7 +611,9 @@ __global__ void sample_shortlist_kernel(
     float cutoff = d_max_logit[0] - margin;
     int stride = gridDim.x * blockDim.x;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < vocab_size; i += stride) {
-        float v = sanitize_logit_f32(logits[i]);
+        float raw = logits[i];
+        if (__float_as_uint(raw) == 0xFF800000u) continue; // Preserve grammar-masked -INFINITY exclusion
+        float v = sanitize_logit_f32(raw);
         if (v >= cutoff) {
             unsigned int slot = atomicAdd(&hdr[0], 1u);
             if (slot < (unsigned int)max_cand) {
