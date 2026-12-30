@@ -269,6 +269,59 @@ public sealed unsafe class MetalContext : IDisposable
     }
 
     /// <summary>
+    /// Ends encoding on the active batch encoder and commits the <c>MTLCommandBuffer</c> asynchronously
+    /// without waiting for GPU completion. Returns the retained command-buffer handle (or <see cref="IntPtr.Zero"/>
+    /// if no dispatches were encoded) which must be passed to <see cref="WaitAndReleaseBatch"/>.
+    /// </summary>
+    public IntPtr EndBatchAsync()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        IntPtr enc = _activeEncoder;
+        IntPtr cb = _activeCommandBuffer;
+        if (enc == IntPtr.Zero || cb == IntPtr.Zero)
+            throw new InvalidOperationException("No active Metal command batch to commit.");
+
+        _activeEncoder = IntPtr.Zero;
+        _activeCommandBuffer = IntPtr.Zero;
+        try
+        {
+            if (_batchDispatchCount > 0)
+            {
+                MetalDriver.CommitCommandBufferAsync(cb, enc);
+                MetalDriver.ReleaseObject(enc);
+                return cb;
+            }
+            MetalDriver.EndEncoding(enc);
+            MetalDriver.ReleaseObject(enc);
+            MetalDriver.ReleaseObject(cb);
+            return IntPtr.Zero;
+        }
+        catch
+        {
+            MetalDriver.ReleaseObject(enc);
+            MetalDriver.ReleaseObject(cb);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Waits for a previously committed async batch handle returned by <see cref="EndBatchAsync"/>,
+    /// checks for GPU execution faults, and releases the handle.
+    /// </summary>
+    public void WaitAndReleaseBatch(IntPtr commandBuffer)
+    {
+        if (commandBuffer == IntPtr.Zero) return;
+        try
+        {
+            MetalDriver.WaitAndCheckCommandBuffer(commandBuffer);
+        }
+        finally
+        {
+            MetalDriver.ReleaseObject(commandBuffer);
+        }
+    }
+
+    /// <summary>
     /// Cancels and releases an active Metal command batch without committing it to the GPU
     /// (used for exception unwind and context disposal).
     /// </summary>

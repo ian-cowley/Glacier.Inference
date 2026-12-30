@@ -1036,6 +1036,168 @@ public unsafe class MetalInferenceBackendTests(ITestOutputHelper output)
         return new DeviceLease(ctx, p);
     }
 
+    [Fact]
+    public void MetalHardware_AsyncBatchAndFp16TensorCoreGemm_ParityAndSpeedup()
+    {
+        if (!MetalContext.IsSupported)
+        {
+            output.WriteLine("[SKIP] Apple Metal runtime not available on this host.");
+            return;
+        }
+
+        const uint batchM = 128, rows = 256, cols = 256;
+        var rng = new Random(2026);
+        float[] xBatch = RandomFloats(rng, (int)(batchM * cols), 0.5f);
+        float[] bias = RandomFloats(rng, (int)rows, 0.1f);
+        float[] wF32 = RandomFloats(rng, (int)(rows * cols), 0.25f);
+        ushort[] wBf16 = new ushort[wF32.Length];
+        float[] wBf16Deq = new float[wF32.Length];
+        for (int i = 0; i < wF32.Length; i++)
+        {
+            uint bits = BitConverter.SingleToUInt32Bits(wF32[i]);
+            ushort bf = (ushort)(bits >> 16);
+            wBf16[i] = bf;
+            wBf16Deq[i] = BitConverter.UInt32BitsToSingle((uint)bf << 16);
+        }
+        byte[] wQ8 = CreateRandomQ8_0(rng, (int)rows, (int)(cols / 32), out float[] wQ8Deq);
+        byte[] wQ4K = CreateRandomQ4K(rng, (int)rows, (int)(cols / 256), out float[] wQ4KDeq);
+
+        using var ctx = new MetalContext(0);
+        using var kernels = new MetalInferenceKernels(ctx);
+
+        var sXB = AllocSliceAndCopy(ctx, MemoryMarshal.AsBytes(xBatch.AsSpan()));
+        var sBias = AllocSliceAndCopy(ctx, MemoryMarshal.AsBytes(bias.AsSpan()));
+        var sWF32 = AllocSliceAndCopy(ctx, MemoryMarshal.AsBytes(wF32.AsSpan()));
+        var sWBf16 = AllocSliceAndCopy(ctx, MemoryMarshal.AsBytes(wBf16.AsSpan()));
+        var sWQ8 = AllocSliceAndCopy(ctx, wQ8);
+        var sWQ4K = AllocSliceAndCopy(ctx, wQ4K);
+        var sYFp32 = ctx.AllocateSlice(batchM * rows * sizeof(float));
+        var sYTc = ctx.AllocateSlice(batchM * rows * sizeof(float));
+        try
+        {
+            (string Name, GgufType Type, MetalBufferSlice W, float[] WDeq)[] cases =
+            [
+                ("f32", GgufType.F32, sWF32, wF32),
+                ("bf16", GgufType.BF16, sWBf16, wBf16Deq),
+                ("q8_0", GgufType.Q8_0, sWQ8, wQ8Deq),
+                ("q4_k", GgufType.Q4_K, sWQ4K, wQ4KDeq)
+            ];
+
+            float[] yTc = new float[batchM * rows];
+            foreach (var c in cases)
+            {
+                ctx.BeginBatch();
+                kernels.LinearGemm(c.Type, c.W, sXB, sBias, sYTc, batchM, rows, cols, hasBias: true, useFp16TensorCore: true);
+                IntPtr cb = ctx.EndBatchAsync();
+                ctx.WaitAndReleaseBatch(cb);
+
+                CopyBack(ctx, sYTc.ContentsPtr, yTc);
+                float[] expected = CpuGemmNt(c.WDeq, xBatch, bias, null, (int)batchM, (int)rows, (int)cols, scale: 1.0f);
+                AssertParity($"f16tc_gemm_{c.Name}", expected, yTc, maxAbsTol: 5e-2f, minCosSim: 0.9995);
+            }
+
+            // Measure throughput: 64x64x32 FP16 Tensor Core vs 32x32 FP32 on Q4_K (512x512? use 256x256x128 repeated 16x)
+            var swFp32 = System.Diagnostics.Stopwatch.StartNew();
+            ctx.BeginBatch();
+            for (int i = 0; i < 16; i++)
+                kernels.LinearGemm(GgufType.Q4_K, sWQ4K, sXB, sBias, sYFp32, batchM, rows, cols, hasBias: true, useFp16TensorCore: false);
+            ctx.EndBatchAndWait();
+            swFp32.Stop();
+
+            var swTc = System.Diagnostics.Stopwatch.StartNew();
+            ctx.BeginBatch();
+            for (int i = 0; i < 16; i++)
+                kernels.LinearGemm(GgufType.Q4_K, sWQ4K, sXB, sBias, sYTc, batchM, rows, cols, hasBias: true, useFp16TensorCore: true);
+            IntPtr cbBench = ctx.EndBatchAsync();
+            ctx.WaitAndReleaseBatch(cbBench);
+            swTc.Stop();
+
+            output.WriteLine($"[BENCH] Q4_K GEMM 128x256x256 x16: fp32_32x32={swFp32.Elapsed.TotalMilliseconds:F2} ms, f16tc_64x64={swTc.Elapsed.TotalMilliseconds:F2} ms ({swFp32.Elapsed.TotalMilliseconds / Math.Max(0.01, swTc.Elapsed.TotalMilliseconds):F2}x)");
+        }
+        finally
+        {
+            ctx.FreeDevice(sXB.ContentsPtr);
+            ctx.FreeDevice(sBias.ContentsPtr);
+            ctx.FreeDevice(sWF32.ContentsPtr);
+            ctx.FreeDevice(sWBf16.ContentsPtr);
+            ctx.FreeDevice(sWQ8.ContentsPtr);
+            ctx.FreeDevice(sWQ4K.ContentsPtr);
+            ctx.FreeDevice(sYFp32.ContentsPtr);
+            ctx.FreeDevice(sYTc.ContentsPtr);
+        }
+    }
+
+    private static byte[] CreateRandomQ8_0(Random rng, int rows, int nb32, out float[] dequant)
+    {
+        int cols = nb32 * 32;
+        byte[] data = new byte[rows * nb32 * 34];
+        dequant = new float[rows * cols];
+        for (int r = 0; r < rows; r++)
+        {
+            for (int b = 0; b < nb32; b++)
+            {
+                int off = (r * nb32 + b) * 34;
+                Half dHalf = (Half)(0.01f + (float)rng.NextDouble() * 0.03f);
+                float d = (float)dHalf;
+                ushort db = BitConverter.HalfToUInt16Bits(dHalf);
+                data[off] = (byte)(db & 0xFF);
+                data[off + 1] = (byte)(db >> 8);
+                for (int i = 0; i < 32; i++)
+                {
+                    sbyte qv = (sbyte)rng.Next(-127, 128);
+                    data[off + 2 + i] = unchecked((byte)qv);
+                    dequant[r * cols + b * 32 + i] = d * qv;
+                }
+            }
+        }
+        return data;
+    }
+
+    private static byte[] CreateRandomQ4K(Random rng, int rows, int nbK, out float[] dequant)
+    {
+        int cols = nbK * 256;
+        byte[] data = new byte[rows * nbK * 144];
+        dequant = new float[rows * cols];
+        for (int r = 0; r < rows; r++)
+        {
+            for (int b = 0; b < nbK; b++)
+            {
+                int off = (r * nbK + b) * 144;
+                Half dHalf = (Half)(0.005f + (float)rng.NextDouble() * 0.01f);
+                Half mHalf = (Half)(0.002f + (float)rng.NextDouble() * 0.008f);
+                ushort db = BitConverter.HalfToUInt16Bits(dHalf);
+                ushort mb = BitConverter.HalfToUInt16Bits(mHalf);
+                data[off] = (byte)(db & 0xFF); data[off + 1] = (byte)(db >> 8);
+                data[off + 2] = (byte)(mb & 0xFF); data[off + 3] = (byte)(mb >> 8);
+                for (int i = 0; i < 12; i++) data[off + 4 + i] = (byte)rng.Next(0, 64);
+                for (int i = 0; i < 128; i++) data[off + 16 + i] = (byte)rng.Next(0, 256);
+
+                float d = (float)dHalf, dmin = (float)mHalf;
+                fixed (byte* pBlk = &data[off])
+                {
+                    byte* sc = pBlk + 4;
+                    byte* qs = pBlk + 16;
+                    int isIdx = 0;
+                    for (int j = 0; j < 256; j += 64)
+                    {
+                        GetScaleMinK4(isIdx, sc, out byte sc0, out byte m0);
+                        GetScaleMinK4(isIdx + 1, sc, out byte sc1, out byte m1);
+                        float d1 = d * sc0, min1 = dmin * m0;
+                        float d2 = d * sc1, min2 = dmin * m1;
+                        for (int l = 0; l < 32; l++)
+                        {
+                            byte qb = qs[(j >> 1) + l];
+                            dequant[r * cols + b * 256 + j + l] = d1 * (qb & 0x0F) - min1;
+                            dequant[r * cols + b * 256 + j + 32 + l] = d2 * (qb >> 4) - min2;
+                        }
+                        isIdx += 2;
+                    }
+                }
+            }
+        }
+        return data;
+    }
+
     private static void CopyBack(MetalContext ctx, IntPtr devPtr, Span<float> dst)
     {
         var bytes = MemoryMarshal.AsBytes(dst);

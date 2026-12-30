@@ -133,7 +133,7 @@ __global__ void flux_gelu_kernel(
 
 // =========================================================================
 // 19. AdaLN Modulation + LayerNorm: dst = ((x - mean) / std) * (1 + scale) + shift
-// 1 block of 128 threads per token
+// 1 block of 128 or 256 threads per token (Wave32/Wave64 safe, float4 vectorized)
 // =========================================================================
 __global__ void flux_adaln_kernel(
     const float* __restrict__ src,
@@ -147,25 +147,35 @@ __global__ void flux_adaln_kernel(
     if (tok >= num_tokens) return;
 
     int tid = threadIdx.x;
-    const float* s = src + tok * dim;
-    float* d = dst + tok * dim;
+    const float* s = src + (size_t)tok * dim;
+    float* d = dst + (size_t)tok * dim;
 
     float sum = 0.0f;
     float sum_sq = 0.0f;
 
-    for (int i = tid; i < dim; i += blockDim.x) {
-        float v = s[i];
-        sum += v;
-        sum_sq += v * v;
+    if ((dim & 3) == 0) {
+        int dim4 = dim >> 2;
+        const float4* s4 = (const float4*)s;
+        for (int i = tid; i < dim4; i += blockDim.x) {
+            float4 v = s4[i];
+            sum += v.x + v.y + v.z + v.w;
+            sum_sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+    } else {
+        for (int i = tid; i < dim; i += blockDim.x) {
+            float v = s[i];
+            sum += v;
+            sum_sq += v * v;
+        }
     }
 
     sum = warp_reduce_sum(sum);
     sum_sq = warp_reduce_sum(sum_sq);
 
-    __shared__ float s_sum[4];
-    __shared__ float s_sum_sq[4];
+    __shared__ float s_sum[8];
+    __shared__ float s_sum_sq[8];
 
-    if (tid < 4) {
+    if (tid < 8) {
         s_sum[tid] = 0.0f;
         s_sum_sq[tid] = 0.0f;
     }
@@ -174,21 +184,45 @@ __global__ void flux_adaln_kernel(
     int warp_id = tid / WARP_SIZE;
     int lane_id = tid % WARP_SIZE;
 
-    if (lane_id == 0) {
+    if (lane_id == 0 && warp_id < 8) {
         s_sum[warp_id] = sum;
         s_sum_sq[warp_id] = sum_sq;
     }
     __syncthreads();
 
-    float total_sum = s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3];
-    float total_sum_sq = s_sum_sq[0] + s_sum_sq[1] + s_sum_sq[2] + s_sum_sq[3];
+    float total_sum = 0.0f;
+    float total_sum_sq = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; w++) {
+        total_sum += s_sum[w];
+        total_sum_sq += s_sum_sq[w];
+    }
 
     float mean = total_sum / (float)dim;
     float var = fmaxf(0.0f, (total_sum_sq / (float)dim) - (mean * mean));
     float inv_std = rsqrtf(var + 1e-6f);
 
-    for (int i = tid; i < dim; i += blockDim.x) {
-        d[i] = ((s[i] - mean) * inv_std) * (1.0f + scale[i]) + shift[i];
+    if ((dim & 3) == 0) {
+        int dim4 = dim >> 2;
+        const float4* s4 = (const float4*)s;
+        float4* d4 = (float4*)d;
+        const float4* sh4 = (const float4*)shift;
+        const float4* sc4 = (const float4*)scale;
+        for (int i = tid; i < dim4; i += blockDim.x) {
+            float4 v = s4[i];
+            float4 sh = sh4[i];
+            float4 sc = sc4[i];
+            float4 o;
+            o.x = ((v.x - mean) * inv_std) * (1.0f + sc.x) + sh.x;
+            o.y = ((v.y - mean) * inv_std) * (1.0f + sc.y) + sh.y;
+            o.z = ((v.z - mean) * inv_std) * (1.0f + sc.z) + sh.z;
+            o.w = ((v.w - mean) * inv_std) * (1.0f + sc.w) + sh.w;
+            d4[i] = o;
+        }
+    } else {
+        for (int i = tid; i < dim; i += blockDim.x) {
+            d[i] = ((s[i] - mean) * inv_std) * (1.0f + scale[i]) + shift[i];
+        }
     }
 }
 
@@ -257,6 +291,7 @@ __global__ void layer_norm_affine_kernel(
 
 // =========================================================================
 // 20. Residual Gated Add: target[i] += gate[i % dim] * update[i]
+// Stride-safe float4 fast path when (dim & 3) == 0 && (total_elements & 3) == 0
 // =========================================================================
 __global__ void flux_residual_gated(
     float* __restrict__ target,
@@ -266,8 +301,29 @@ __global__ void flux_residual_gated(
     int dim
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total_elements) return;
+    if ((dim & 3) == 0 && (total_elements & 3) == 0) {
+        int total4 = total_elements >> 2;
+        if (idx >= total4) return;
+        int dim4 = dim >> 2;
+        int stride4 = gridDim.x * blockDim.x;
+        float4* t4 = (float4*)target;
+        const float4* u4 = (const float4*)update;
+        const float4* g4 = (const float4*)gate;
+        for (int i = idx; i < total4; i += stride4) {
+            int col4 = i % dim4;
+            float4 t = t4[i];
+            float4 u = u4[i];
+            float4 g = g4[col4];
+            t.x += g.x * u.x;
+            t.y += g.y * u.y;
+            t.z += g.z * u.z;
+            t.w += g.w * u.w;
+            t4[i] = t;
+        }
+        return;
+    }
 
+    if (idx >= total_elements) return;
     int col = idx % dim;
     target[idx] += gate[col] * update[idx];
 }
@@ -987,6 +1043,393 @@ __global__ void per_channel_rmsnorm_silu_f32(
             x[(long long)ch * n + pos] *= inv;
         }
     }
+}
+
+// =========================================================================
+// 29. LTX-2 Video VAE Upsampler3D 2x2x2 DepthToSpace + Residual + Frame-0 Drop
+// Grid: ((out_c * (2*t - 1) * (2*h) * (2*w) + 255) / 256), Block: 256
+// =========================================================================
+__global__ void vae_upsample3d_residual_f32(
+    const float* __restrict__ cy,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int out_c,
+    int in_c,
+    int t,
+    int h,
+    int w
+) {
+    int out_t = 2 * t - 1;
+    int out_h = 2 * h;
+    int out_w = 2 * w;
+    long long total = (long long)out_c * out_t * out_h * out_w;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    int ox = (int)(idx % out_w);
+    long long tmp = idx / out_w;
+    int oy = (int)(tmp % out_h);
+    tmp /= out_h;
+    int ot = (int)(tmp % out_t);
+    int oc = (int)(tmp / out_t);
+
+    int full_t = ot + 1;
+    int ti = full_t >> 1;
+    int dt = full_t & 1;
+    int yi = oy >> 1;
+    int dy = oy & 1;
+    int xi = ox >> 1;
+    int dx = ox & 1;
+
+    int res_groups = in_c >> 3;
+    int src_res_c = oc % res_groups;
+
+    int conv_ch = (((oc * 2 + dt) * 2 + dy) * 2) + dx;
+    int res_ch = (((src_res_c * 2 + dt) * 2 + dy) * 2) + dx;
+    long long in_off = ((long long)ti * h + yi) * w + xi;
+    long long in_stride = (long long)t * h * w;
+
+    out[idx] = cy[(long long)conv_ch * in_stride + in_off] + x[(long long)res_ch * in_stride + in_off];
+}
+
+// =========================================================================
+// 30. LTX-2 Video VAE Exact Unpatchify [C, T, H, W] -> RGB24 [T*pT, H*p, W*p, 3]
+// Matches diffusers permute(0, 1, 5, 2, 6, 4, 7, 3)
+// Grid: ((t * pt * h * p * w * p + 255) / 256), Block: 256
+// =========================================================================
+__global__ void vae_unpatchify_rgb24_f32(
+    const float* __restrict__ feat,
+    unsigned char* __restrict__ dst_rgb,
+    int t,
+    int h,
+    int w,
+    int p,
+    int pt
+) {
+    int out_h = h * p;
+    int out_w = w * p;
+    int out_frames = t * pt;
+    long long total_px = (long long)out_frames * out_h * out_w;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_px) return;
+
+    int ox = (int)(idx % out_w);
+    long long tmp = idx / out_w;
+    int oy = (int)(tmp % out_h);
+    int of = (int)(tmp / out_h);
+
+    int xi = ox / p;
+    int px = ox - xi * p;
+    int yi = oy / p;
+    int py = oy - yi * p;
+    int ti = of / pt;
+    int pti = of - ti * pt;
+
+    long long spatial_stride = (long long)t * h * w;
+    long long pos = ((long long)ti * h + yi) * w + xi;
+    long long dst = idx * 3;
+
+    #pragma unroll
+    for (int oc = 0; oc < 3; oc++) {
+        int src_ch = (((oc * pt) + pti) * p + px) * p + py;
+        float v = feat[(long long)src_ch * spatial_stride + pos];
+        float u = v * 0.5f + 0.5f;
+        if (u < 0.0f) u = 0.0f;
+        if (u > 1.0f) u = 1.0f;
+        int b = (int)rintf(u * 255.0f);
+        dst_rgb[dst + oc] = (unsigned char)(b < 0 ? 0 : (b > 255 ? 255 : b));
+    }
+}
+
+// =========================================================================
+// 31. LTX-2 Video VAE Frame-0 Replication for Causal Downsampler Conv
+// Input x: [in_c, t, hw], Output xp: [in_c, t + pad_t, hw]
+// =========================================================================
+__global__ void vae_replicate_first_frame_f32(
+    const float* __restrict__ x,
+    float* __restrict__ xp,
+    int in_c,
+    int t,
+    int hw,
+    int pad_t
+) {
+    int pt = t + pad_t;
+    long long total = (long long)in_c * pt * hw;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    int s = (int)(idx % hw);
+    long long tmp = idx / hw;
+    int ti = (int)(tmp % pt);
+    int ch = (int)(tmp / pt);
+
+    int src_t = ti - pad_t;
+    if (src_t < 0) src_t = 0;
+    xp[idx] = x[((long long)ch * t + src_t) * hw + s];
+}
+
+// =========================================================================
+// 32. LTX-2 Video VAE Downsampler3D SpaceToDepth + Group-Mean Residual
+// Virtually replicates frame 0 when reading x (pad_t = st - 1).
+// cx has shape [conv_c, t + st - 1, h, w].
+// =========================================================================
+__global__ void vae_downsample3d_residual_f32(
+    const float* __restrict__ cx,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    int conv_c,
+    int in_c,
+    int target_out_c,
+    int t,
+    int h,
+    int w,
+    int st,
+    int sy,
+    int sx
+) {
+    int pad_t = st - 1;
+    int pt = t + pad_t;
+    int out_t = pt / st;
+    int out_h = h / sy;
+    int out_w = w / sx;
+    long long total = (long long)target_out_c * out_t * out_h * out_w;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    int xi = (int)(idx % out_w);
+    long long tmp = idx / out_w;
+    int yi = (int)(tmp % out_h);
+    tmp /= out_h;
+    int ti = (int)(tmp % out_t);
+    int oc = (int)(tmp / out_t);
+
+    int stride_prod = st * sy * sx;
+    int group_size = (in_c * stride_prod) / target_out_c;
+
+    int conv_ic = oc / stride_prod;
+    int rem = oc - conv_ic * stride_prod;
+    int dt = rem / (sy * sx);
+    int rem2 = rem - dt * (sy * sx);
+    int dy = rem2 / sx;
+    int dx = rem2 - dy * sx;
+
+    long long pad_n = (long long)pt * h * w;
+    long long src_n = (long long)t * h * w;
+    int it = ti * st + dt;
+    int iy = yi * sy + dy;
+    int ix = xi * sx + dx;
+    float cv = (conv_ic < conv_c) ? cx[(long long)conv_ic * pad_n + ((long long)it * h + iy) * w + ix] : 0.0f;
+
+    float res_sum = 0.0f;
+    int res_start = oc * group_size;
+    for (int g = 0; g < group_size; g++) {
+        int r_idx = res_start + g;
+        int r_ic = r_idx / stride_prod;
+        int r_rem = r_idx - r_ic * stride_prod;
+        int r_dt = r_rem / (sy * sx);
+        int r_rem2 = r_rem - r_dt * (sy * sx);
+        int r_dy = r_rem2 / sx;
+        int r_dx = r_rem2 - r_dy * sx;
+
+        int src_t = (ti * st + r_dt) - pad_t;
+        if (src_t < 0) src_t = 0;
+        int src_y = yi * sy + r_dy;
+        int src_x = xi * sx + r_dx;
+        res_sum += x[(long long)r_ic * src_n + ((long long)src_t * h + src_y) * w + src_x];
+    }
+    out[idx] = cv + (res_sum / (float)group_size);
+}
+
+// =========================================================================
+// 33. Fused Full-Token RMSNorm + Head-Banded Split-Half RoPE in VRAM (LTX-2)
+// Replaces separate rms_norm_batch + rope_split_headband_in_vram kernel pair
+// Grid: num_tokens, Block: 256 (Wave32/Wave64 safe)
+// =========================================================================
+__global__ void rmsnorm_rope_split_headband_f32(
+    float* __restrict__ qk,
+    const float* __restrict__ weight,
+    const float* __restrict__ rope_cos,
+    const float* __restrict__ rope_sin,
+    int num_tokens,
+    int n_heads,
+    int head_dim,
+    float eps
+) {
+    int tok = blockIdx.x;
+    if (tok >= num_tokens) return;
+
+    int tid = threadIdx.x;
+    int dim = n_heads * head_dim;
+    size_t tok_base = (size_t)tok * dim;
+
+    float sum_sq = 0.0f;
+    for (int i = tid; i < dim; i += blockDim.x) {
+        float v = qk[tok_base + i];
+        sum_sq += v * v;
+    }
+    sum_sq = warp_reduce_sum(sum_sq);
+
+    __shared__ float s_sum[8];
+    if (tid < 8) s_sum[tid] = 0.0f;
+    __syncthreads();
+
+    int warp_id = tid / WARP_SIZE;
+    int lane_id = tid % WARP_SIZE;
+    if (lane_id == 0 && warp_id < 8) s_sum[warp_id] = sum_sq;
+    __syncthreads();
+
+    float total_sq = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; w++) total_sq += s_sum[w];
+    float inv = rsqrtf((total_sq / (float)dim) + eps);
+
+    int half_d = head_dim >> 1;
+    int total_pairs = n_heads * half_d;
+    for (int p = tid; p < total_pairs; p += blockDim.x) {
+        int h = p / half_d;
+        int i = p - h * half_d;
+        size_t base = tok_base + (size_t)h * head_dim;
+        size_t w_base = (size_t)h * head_dim;
+        size_t c_base = ((size_t)tok * n_heads + h) * half_d;
+
+        float x0 = qk[base + i] * inv * weight[w_base + i];
+        float x1 = qk[base + half_d + i] * inv * weight[w_base + half_d + i];
+        float c = rope_cos[c_base + i];
+        float s = rope_sin[c_base + i];
+
+        qk[base + i] = x0 * c - x1 * s;
+        qk[base + half_d + i] = x1 * c + x0 * s;
+    }
+}
+
+// =========================================================================
+// 34. Gemma 3 RMSNorm: dst = src * inv_rms * (1 + weight) (supports in-place)
+// Grid: rows, Block: 256 (Wave32/Wave64 safe)
+// =========================================================================
+__global__ void gemma_rmsnorm_f32(
+    const float* __restrict__ src,
+    const float* __restrict__ weight,
+    float* __restrict__ dst,
+    int rows,
+    int dim,
+    float eps
+) {
+    int r = blockIdx.x;
+    if (r >= rows) return;
+
+    int tid = threadIdx.x;
+    size_t base = (size_t)r * dim;
+    float sum_sq = 0.0f;
+    for (int i = tid; i < dim; i += blockDim.x) {
+        float v = src[base + i];
+        sum_sq += v * v;
+    }
+    sum_sq = warp_reduce_sum(sum_sq);
+
+    __shared__ float s_sum[8];
+    if (tid < 8) s_sum[tid] = 0.0f;
+    __syncthreads();
+
+    int warp_id = tid / WARP_SIZE;
+    int lane_id = tid % WARP_SIZE;
+    if (lane_id == 0 && warp_id < 8) s_sum[warp_id] = sum_sq;
+    __syncthreads();
+
+    float total_sq = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; w++) total_sq += s_sum[w];
+    float inv = rsqrtf((total_sq / (float)dim) + eps);
+
+    for (int i = tid; i < dim; i += blockDim.x) {
+        dst[base + i] = src[base + i] * inv * (1.0f + weight[i]);
+    }
+}
+
+// =========================================================================
+// 35. Gemma 3 Fused GeGLU (tanh GELU * up) in-place on gate
+// =========================================================================
+__global__ void gemma_gelu_mul_f32(
+    float* __restrict__ gate,
+    const float* __restrict__ up,
+    int count
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) return;
+    float g = gate[idx];
+    float gelu = 0.5f * g * (1.0f + tanhf(0.7978845608f * (g + 0.044715f * g * g * g)));
+    gate[idx] = gelu * up[idx];
+}
+
+// =========================================================================
+// 36. Gemma 3 Causal Left-Padded Sliding-Window GQA Attention (online softmax)
+// Grid: (n_heads_q, seq_len), Block: 128 (head_dim <= 256, Wave32/Wave64 safe)
+// =========================================================================
+__global__ void gemma_causal_gqa_attn_f32(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    const int* __restrict__ mask,
+    float* __restrict__ out,
+    int seq_len,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    float scale,
+    int window
+) {
+    int h = blockIdx.x;
+    int tq = blockIdx.y;
+    if (h >= n_heads_q || tq >= seq_len) return;
+
+    int tid = threadIdx.x;
+    int ratio = n_heads_q / n_heads_kv;
+    int kv_h = h / ratio;
+    size_t q_base = ((size_t)tq * n_heads_q + h) * head_dim;
+
+    float q0 = (tid < head_dim) ? q[q_base + tid] : 0.0f;
+    float q1 = (tid + 128 < head_dim) ? q[q_base + tid + 128] : 0.0f;
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+
+    float m = -1e30f;
+    float l = 0.0f;
+    int tk_start = tq - window + 1;
+    if (tk_start < 0) tk_start = 0;
+
+    __shared__ float s_dot[4];
+
+    for (int tk = tk_start; tk <= tq; tk++) {
+        if (mask[tk] == 0) continue;
+        size_t kv_base = ((size_t)tk * n_heads_kv + kv_h) * head_dim;
+        float dot = 0.0f;
+        if (tid < head_dim) dot += q0 * k[kv_base + tid];
+        if (tid + 128 < head_dim) dot += q1 * k[kv_base + tid + 128];
+
+        dot = warp_reduce_sum(dot);
+        if (tid < 4) s_dot[tid] = 0.0f;
+        __syncthreads();
+
+        int warp_id = tid / WARP_SIZE;
+        int lane_id = tid % WARP_SIZE;
+        if (lane_id == 0 && warp_id < 4) s_dot[warp_id] = dot;
+        __syncthreads();
+
+        float total_dot = s_dot[0] + s_dot[1] + s_dot[2] + s_dot[3];
+        float s_j = total_dot * scale;
+        float m_new = fmaxf(m, s_j);
+        float alpha = (l > 0.0f) ? expf(m - m_new) : 0.0f;
+        float w_j = expf(s_j - m_new);
+        l = l * alpha + w_j;
+        m = m_new;
+
+        if (tid < head_dim) a0 = a0 * alpha + w_j * v[kv_base + tid];
+        if (tid + 128 < head_dim) a1 = a1 * alpha + w_j * v[kv_base + tid + 128];
+        __syncthreads();
+    }
+
+    float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    if (tid < head_dim) out[q_base + tid] = a0 * inv_l;
+    if (tid + 128 < head_dim) out[q_base + tid + 128] = a1 * inv_l;
 }
 
 } // extern "C"

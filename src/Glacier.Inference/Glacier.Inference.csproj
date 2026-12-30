@@ -15,8 +15,9 @@
 
     <!-- NuGet Package Properties -->
     <PackageId>Glacier.Inference</PackageId>
-    <Version>1.19.4</Version>
-    <PackageReleaseNotes>v1.19.4: Added Wave32/Wave64-clean GPU Video VAE kernels (conv3d_im2col_f32, conv3d_scatter_ch_first_f32, per_channel_rmsnorm_silu_f32), fixed Wave64 shared-memory zero-init in flux_qk_norm_rope and flux_adaln_kernel, and rebuilt both kernels.cubin and 5-arch kernels_gfx1150.hsaco (gfx1150/gfx1100/gfx1200/gfx90a/gfx942, COV5).
+    <Version>1.19.5</Version>
+    <PackageReleaseNotes>v1.19.5: 3-platform LTX-2 acceleration kernels: added Wave32/Wave64-safe GPU Video VAE kernels (vae_upsample3d_residual_f32, vae_unpatchify_rgb24_f32, vae_replicate_first_frame_f32, vae_downsample3d_residual_f32), fused rmsnorm_rope_split_headband_f32, Gemma 3 GPU kernels (gemma_rmsnorm_f32, gemma_gelu_mul_f32, gemma_causal_gqa_attn_f32), vectorized float4 flux_adaln_kernel &amp; flux_residual_gated, rebuilt kernels.cubin and 5-arch kernels_gfx1150.hsaco (COV5), plus Apple Silicon Metal 4 async pipelined batches (EndBatchAsync/WaitAndReleaseBatch) and 64x64x32 FP16 simdgroup_matrix -&gt; FP32 accumulator LinearGemm fast path.
+v1.19.4: Added Wave32/Wave64-clean GPU Video VAE kernels (conv3d_im2col_f32, conv3d_scatter_ch_first_f32, per_channel_rmsnorm_silu_f32), fixed Wave64 shared-memory zero-init in flux_qk_norm_rope and flux_adaln_kernel, and rebuilt both kernels.cubin and 5-arch kernels_gfx1150.hsaco (gfx1150/gfx1100/gfx1200/gfx90a/gfx942, COV5).
 v1.19.3: Added Wave32/Wave64-clean tiled shared-memory FlashAttention kernels attention_bidirectional_flash_batch and attention_cross_flash_batch (Br=32, Bc=16, 4-lane sub-warp XOR butterfly dot reduce, 16 KiB static shared memory) for LTX-2/FLUX/Wan diffusion transformers.
 v1.19.2: Added head-banded split-half RoPE kernel rope_split_headband_in_vram (ops_diffusion.cuh + rebuilt kernels.cubin) matching Lightricks LTX-2 split RoPE over inner_dim where each attention head receives its own frequency slice [num_tokens, n_heads, head_dim/2].
 v1.19.1: Added in-VRAM split-half Rotary Position Embedding kernel rope_split_in_vram (ops_diffusion.cuh + rebuilt kernels.cubin) for zero-host-roundtrip LTX-2 3D video and 1D audio split RoPE (Wave32/Wave64 HIP-clean).

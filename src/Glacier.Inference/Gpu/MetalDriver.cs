@@ -538,6 +538,26 @@ public static unsafe partial class MetalDriver
         throw new PlatformNotSupportedException("Apple Metal is only supported on macOS and iOS.");
     }
 
+    internal static void CommitCommandBufferAsync(IntPtr cmdBuf, IntPtr encoder)
+    {
+        if (OperatingSystem.IsMacOS() || OperatingSystem.IsIOS())
+        {
+            CommitCommandBufferAsyncApple(cmdBuf, encoder);
+            return;
+        }
+        throw new PlatformNotSupportedException("Apple Metal is only supported on macOS and iOS.");
+    }
+
+    internal static void WaitAndCheckCommandBuffer(IntPtr cmdBuf)
+    {
+        if (OperatingSystem.IsMacOS() || OperatingSystem.IsIOS())
+        {
+            WaitAndCheckCommandBufferApple(cmdBuf);
+            return;
+        }
+        throw new PlatformNotSupportedException("Apple Metal is only supported on macOS and iOS.");
+    }
+
     internal static void DispatchComputeSync(
         IntPtr queue,
         IntPtr pso,
@@ -597,6 +617,36 @@ public static unsafe partial class MetalDriver
         {
             MsgSend_Void(enc, AppleSelectors.EndEncoding);
             MsgSend_Void(cb, AppleSelectors.Commit);
+            MsgSend_Void(cb, AppleSelectors.WaitUntilCompleted);
+            ThrowIfCommandBufferFailed(cb);
+        }
+        finally
+        {
+            AutoreleasePoolPopNative(pool);
+        }
+    }
+
+    [SupportedOSPlatform("macos"), SupportedOSPlatform("ios"), MethodImpl(MethodImplOptions.NoInlining)]
+    private static void CommitCommandBufferAsyncApple(IntPtr cb, IntPtr enc)
+    {
+        IntPtr pool = AutoreleasePoolPushNative();
+        try
+        {
+            MsgSend_Void(enc, AppleSelectors.EndEncoding);
+            MsgSend_Void(cb, AppleSelectors.Commit);
+        }
+        finally
+        {
+            AutoreleasePoolPopNative(pool);
+        }
+    }
+
+    [SupportedOSPlatform("macos"), SupportedOSPlatform("ios"), MethodImpl(MethodImplOptions.NoInlining)]
+    private static void WaitAndCheckCommandBufferApple(IntPtr cb)
+    {
+        IntPtr pool = AutoreleasePoolPushNative();
+        try
+        {
             MsgSend_Void(cb, AppleSelectors.WaitUntilCompleted);
             ThrowIfCommandBufferFailed(cb);
         }
