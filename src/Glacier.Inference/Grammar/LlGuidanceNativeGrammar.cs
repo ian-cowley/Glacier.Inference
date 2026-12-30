@@ -12,13 +12,24 @@ using System.Text;
 
 /// <summary>
 /// Optional Native AOT-safe dynamic C-ABI binding for <c>libllguidance</c> (guidance-ai LLGuidance)
-/// or native <c>glacier_strix</c> grammar engine sidecars.
+/// or native <c>glacier_strix</c> grammar engine sidecars (<c>strix_api.h</c> Pillar 25 C-ABI).
 /// Uses strictly <see cref="NativeLibrary.TryLoad(string, out IntPtr)"/> and unmanaged function pointers (zero reflection).
 /// Automatically falls back to <see cref="CleanRoomGrammarConstraint"/> when no native sidecar is installed.
 /// </summary>
 public sealed unsafe class LlGuidanceNativeGrammar : IGrammarConstraint
 {
-    // C-ABI mirror of strix_grammar_* / llguidance bridge entrypoints
+    /// <summary>Exact sentinel matching <c>STRIX_GRAMMAR_INVALID_STATE ((uint64_t)UINT64_MAX)</c> in <c>strix_api.h</c>.</summary>
+    internal const ulong InvalidNativeState = ulong.MaxValue;
+
+    // strix_grammar_backend_t
+    private const int StrixBackendAuto = 0;
+
+    // strix_grammar_err_t
+    private const int StrixErrSyntax = -2;
+    private const int StrixErrUnsupportedKeyword = -3;
+    private const int StrixErrRecursionDepth = -4;
+    private const int StrixErrCompileTimeout = -5;
+
     private readonly IntPtr _libHandle;
     private readonly bool _ownsLibrary;
     private IntPtr _nativeGrammar;
@@ -35,7 +46,7 @@ public sealed unsafe class LlGuidanceNativeGrammar : IGrammarConstraint
     private readonly delegate* unmanaged[Cdecl]<IntPtr, ulong, int> _fnIsDormant;
     private readonly delegate* unmanaged[Cdecl]<IntPtr, ulong, int> _fnIsAccepting;
     private readonly delegate* unmanaged[Cdecl]<IntPtr, ulong, uint*, int, int> _fnNextMask;
-    private readonly delegate* unmanaged[Cdecl]<IntPtr, ulong, int, ulong*, int> _fnAdvance;
+    private readonly delegate* unmanaged[Cdecl]<IntPtr, ulong, int, ulong> _fnAdvance;
 
     public string BackendName { get; }
     public int VocabSize => _vocabSize;
@@ -53,7 +64,7 @@ public sealed unsafe class LlGuidanceNativeGrammar : IGrammarConstraint
         delegate* unmanaged[Cdecl]<IntPtr, ulong, int> fnIsDormant,
         delegate* unmanaged[Cdecl]<IntPtr, ulong, int> fnIsAccepting,
         delegate* unmanaged[Cdecl]<IntPtr, ulong, uint*, int, int> fnNextMask,
-        delegate* unmanaged[Cdecl]<IntPtr, ulong, int, ulong*, int> fnAdvance)
+        delegate* unmanaged[Cdecl]<IntPtr, ulong, int, ulong> fnAdvance)
     {
         _libHandle = libHandle;
         _ownsLibrary = ownsLibrary;
@@ -70,11 +81,31 @@ public sealed unsafe class LlGuidanceNativeGrammar : IGrammarConstraint
         _fnAdvance = fnAdvance;
 
         ulong initNative = _fnInitialState(_nativeGrammar);
+        if (initNative == InvalidNativeState)
+            throw new InvalidOperationException("Native grammar returned STRIX_GRAMMAR_INVALID_STATE for initial state.");
         InitialState = RegisterNativeState(initNative);
     }
 
+    internal static int MapGrammarKindToStrix(GrammarKind kind) => kind switch
+    {
+        GrammarKind.JsonSchema => 0, // STRIX_GRAMMAR_JSON_SCHEMA
+        GrammarKind.ToolCall => 1,   // STRIX_GRAMMAR_TOOL_CALL
+        GrammarKind.Regex => 2,      // STRIX_GRAMMAR_REGEX
+        GrammarKind.Cfg => 3,        // STRIX_GRAMMAR_CFG
+        _ => 0
+    };
+
+    internal static GrammarCompileErrorCode MapStrixErrorCode(int errCode) => errCode switch
+    {
+        StrixErrSyntax => GrammarCompileErrorCode.SyntaxError,
+        StrixErrUnsupportedKeyword => GrammarCompileErrorCode.UnsupportedKeyword,
+        StrixErrRecursionDepth => GrammarCompileErrorCode.RecursionDepthExceeded,
+        StrixErrCompileTimeout => GrammarCompileErrorCode.CompileTimeoutExceeded,
+        _ => GrammarCompileErrorCode.InvalidArgument
+    };
+
     /// <summary>
-    /// Attempts to load an optional native <c>libllguidance</c> sidecar library and compile <paramref name="specUtf8"/>.
+    /// Attempts to load an optional native <c>libllguidance</c> / <c>glacier_strix</c> sidecar library and compile <paramref name="specUtf8"/>.
     /// Returns <c>false</c> cleanly if the optional native library is not installed on the host.
     /// </summary>
     public static bool TryCompile(
@@ -90,7 +121,8 @@ public sealed unsafe class LlGuidanceNativeGrammar : IGrammarConstraint
         if (!TryLoadNativeLibrary(options.NativeLlguidancePath, out IntPtr lib))
             return false;
 
-        if (!NativeLibrary.TryGetExport(lib, "strix_grammar_compile", out IntPtr pCompile) ||
+        if (!NativeLibrary.TryGetExport(lib, "strix_grammar_default_options", out IntPtr pDefaultOpts) ||
+            !NativeLibrary.TryGetExport(lib, "strix_grammar_compile", out IntPtr pCompile) ||
             !NativeLibrary.TryGetExport(lib, "strix_grammar_free", out IntPtr pFree) ||
             !NativeLibrary.TryGetExport(lib, "strix_grammar_initial_state", out IntPtr pInit) ||
             !NativeLibrary.TryGetExport(lib, "strix_grammar_is_dormant", out IntPtr pDormant) ||
@@ -102,18 +134,33 @@ public sealed unsafe class LlGuidanceNativeGrammar : IGrammarConstraint
             return false;
         }
 
-        // Exported symbols found: invoke native compile with pinned UTF-8 token table
-        var fnCompile = (delegate* unmanaged[Cdecl]<byte*, int, byte**, uint*, int*, int, byte*, NativeGrammarOptions*, IntPtr*, byte*, nuint, int>)pCompile;
+        NativeLibrary.TryGetExport(lib, "strix_grammar_backend_name", out IntPtr pBackendName);
+
+        // Exact 1:1 C-ABI signatures from Glacier.Engine/include/strix/strix_api.h
+        var fnDefaultOpts = (delegate* unmanaged[Cdecl]<NativeGrammarOptions*, void>)pDefaultOpts;
+        var fnCompile = (delegate* unmanaged[Cdecl]<byte*, nuint, byte**, uint*, int, NativeGrammarOptions*, int*, byte*, nuint, IntPtr>)pCompile;
         var fnFree = (delegate* unmanaged[Cdecl]<IntPtr, void>)pFree;
+        var fnBackendName = pBackendName != IntPtr.Zero ? (delegate* unmanaged[Cdecl]<IntPtr, byte*>)pBackendName : null;
         var fnInit = (delegate* unmanaged[Cdecl]<IntPtr, ulong>)pInit;
         var fnDormant = (delegate* unmanaged[Cdecl]<IntPtr, ulong, int>)pDormant;
         var fnAccept = (delegate* unmanaged[Cdecl]<IntPtr, ulong, int>)pAccept;
         var fnNextMask = (delegate* unmanaged[Cdecl]<IntPtr, ulong, uint*, int, int>)pNextMask;
-        var fnAdvance = (delegate* unmanaged[Cdecl]<IntPtr, ulong, int, ulong*, int>)pAdvance;
+        var fnAdvance = (delegate* unmanaged[Cdecl]<IntPtr, ulong, int, ulong>)pAdvance;
 
         byte[] tokIdUtf8 = Encoding.UTF8.GetBytes(vocab.TokenizerId + "\0");
-        byte[] specBytes = Encoding.UTF8.GetBytes(specUtf8 + "\0");
-        byte[]? armBytes = string.IsNullOrEmpty(options.ArmAfterTag) ? null : Encoding.UTF8.GetBytes(options.ArmAfterTag + "\0");
+        byte[] specBytes = Encoding.UTF8.GetBytes(specUtf8 ?? string.Empty);
+        byte[]? libPathBytes = string.IsNullOrWhiteSpace(options.NativeLlguidancePath)
+            ? null
+            : Encoding.UTF8.GetBytes(options.NativeLlguidancePath + "\0");
+        byte[]? armBytes = string.IsNullOrEmpty(options.ArmAfterTag)
+            ? null
+            : Encoding.UTF8.GetBytes(options.ArmAfterTag + "\0");
+        byte[]? thinkOpenBytes = options.IsGemmaChannel
+            ? Encoding.UTF8.GetBytes("<|channel>thought\0")
+            : null;
+        byte[]? thinkCloseBytes = options.IsGemmaChannel
+            ? Encoding.UTF8.GetBytes("<channel|>\0")
+            : null;
         byte[] errBuf = new byte[512];
 
         int v = vocab.VocabSize;
@@ -131,49 +178,68 @@ public sealed unsafe class LlGuidanceNativeGrammar : IGrammarConstraint
             }
 
             IntPtr nativeGrammar = IntPtr.Zero;
+            int outErrCode = 0;
             fixed (byte* pTokId = tokIdUtf8)
             fixed (byte* pSpec = specBytes)
+            fixed (byte* pLibPath = libPathBytes)
             fixed (byte* pArm = armBytes)
+            fixed (byte* pThinkOpen = thinkOpenBytes)
+            fixed (byte* pThinkClose = thinkCloseBytes)
             fixed (byte** ppTokens = ptrs)
             fixed (uint* pLens = lens)
-            fixed (int* pStops = vocab.StopTokenIds)
             fixed (byte* pErr = errBuf)
             {
-                var nativeOpts = new NativeGrammarOptions
-                {
-                    StructSize = (uint)sizeof(NativeGrammarOptions),
-                    Kind = (int)options.Kind,
-                    StrictMode = options.Strict ? 1 : 0,
-                    MaxRecursionDepth = options.MaxRecursionDepth,
-                    CompileTimeoutMs = options.CompileTimeoutMs,
-                    EnableThinkGate = options.EnableThinkDormancyGate ? 1 : 0,
-                    ThinkStartTokenId = options.ThinkStartTokenId,
-                    ThinkEndTokenId = options.ThinkEndTokenId,
-                    ArmAfterTag = pArm,
-                    PreferLlguidance = 1,
-                    LlguidanceLibPath = null
-                };
+                NativeGrammarOptions nativeOpts = default;
+                fnDefaultOpts(&nativeOpts);
+                nativeOpts.StructSize = (uint)sizeof(NativeGrammarOptions);
+                nativeOpts.Kind = MapGrammarKindToStrix(options.Kind);
+                nativeOpts.Backend = StrixBackendAuto;
+                nativeOpts.CompileTimeoutMs = options.CompileTimeoutMs;
+                nativeOpts.MaxRecursionDepth = options.MaxRecursionDepth;
+                nativeOpts.EnableThinkGate = options.EnableThinkDormancyGate ? 1 : 0;
+                nativeOpts.StartDormant = options.PromptStartsInThink ? 1 : 0;
+                nativeOpts.AllowWhitespaceBefore = 1;
+                nativeOpts.StrictJson = options.Strict ? 1 : 0;
+                nativeOpts.EosTokenId = vocab.StopTokenIds.Length > 0 ? vocab.StopTokenIds[0] : -1;
+                nativeOpts.TokenizerId = pTokId;
+                nativeOpts.LlguidanceLibPath = pLibPath;
+                nativeOpts.ThinkOpenTag = pThinkOpen;
+                nativeOpts.ThinkCloseTag = pThinkClose;
+                nativeOpts.TriggerOpenTag = pArm;
+                nativeOpts.TriggerCloseTag = null;
 
-                int rc = fnCompile(pTokId, v, ppTokens, pLens, pStops, vocab.StopTokenIds.Length, pSpec, &nativeOpts, &nativeGrammar, pErr, (nuint)errBuf.Length);
-                if (rc != 0 || nativeGrammar == IntPtr.Zero)
+                nativeGrammar = fnCompile(
+                    pSpec,
+                    (nuint)specBytes.Length,
+                    ppTokens,
+                    pLens,
+                    v,
+                    &nativeOpts,
+                    &outErrCode,
+                    pErr,
+                    (nuint)errBuf.Length);
+
+                if (nativeGrammar == IntPtr.Zero || outErrCode != 0)
                 {
+                    if (nativeGrammar != IntPtr.Zero) fnFree(nativeGrammar);
                     NativeLibrary.Free(lib);
-                    if (rc == -2)
+                    if (outErrCode is StrixErrUnsupportedKeyword or StrixErrRecursionDepth or StrixErrCompileTimeout or StrixErrSyntax)
                     {
                         string msg = ReadNullTerminatedUtf8(errBuf);
-                        throw new GrammarCompilationException(GrammarCompileErrorCode.UnsupportedKeyword, msg);
-                    }
-                    if (rc == -3)
-                    {
-                        string msg = ReadNullTerminatedUtf8(errBuf);
-                        throw new GrammarCompilationException(GrammarCompileErrorCode.RecursionDepthExceeded, msg);
-                    }
-                    if (rc == -4)
-                    {
-                        string msg = ReadNullTerminatedUtf8(errBuf);
-                        throw new GrammarCompilationException(GrammarCompileErrorCode.CompileTimeoutExceeded, msg);
+                        throw new GrammarCompilationException(MapStrixErrorCode(outErrCode), msg);
                     }
                     return false;
+                }
+            }
+
+            string backendName = "llguidance";
+            if (fnBackendName != null)
+            {
+                byte* pName = fnBackendName(nativeGrammar);
+                if (pName != null)
+                {
+                    string? resolved = Marshal.PtrToStringUTF8((IntPtr)pName);
+                    if (!string.IsNullOrEmpty(resolved)) backendName = resolved;
                 }
             }
 
@@ -181,7 +247,7 @@ public sealed unsafe class LlGuidanceNativeGrammar : IGrammarConstraint
                 lib,
                 ownsLibrary: true,
                 nativeGrammar,
-                "llguidance",
+                backendName,
                 v,
                 fnFree,
                 fnInit,
@@ -297,8 +363,8 @@ public sealed unsafe class LlGuidanceNativeGrammar : IGrammarConstraint
         if (!TryGetNativeState(state, out ulong ns))
             return false;
 
-        ulong nextNative = 0;
-        if (_fnAdvance(_nativeGrammar, ns, tokenId, &nextNative) != 0 || nextNative == 0)
+        ulong nextNative = _fnAdvance(_nativeGrammar, ns, tokenId);
+        if (nextNative == InvalidNativeState)
             return false;
 
         nextState = RegisterNativeState(nextNative);
@@ -327,19 +393,28 @@ public sealed unsafe class LlGuidanceNativeGrammar : IGrammarConstraint
         }
     }
 
+    /// <summary>
+    /// Exact 1:1 sequential mirror of <c>strix_grammar_options_t</c> (16 fields, 88 bytes on 64-bit)
+    /// in <c>Glacier.Engine/include/strix/strix_api.h</c>.
+    /// </summary>
     [StructLayout(LayoutKind.Sequential)]
-    private struct NativeGrammarOptions
+    internal struct NativeGrammarOptions
     {
         public uint StructSize;
         public int Kind;
-        public int StrictMode;
-        public int MaxRecursionDepth;
+        public int Backend;
         public int CompileTimeoutMs;
+        public int MaxRecursionDepth;
         public int EnableThinkGate;
-        public int ThinkStartTokenId;
-        public int ThinkEndTokenId;
-        public byte* ArmAfterTag;
-        public int PreferLlguidance;
+        public int StartDormant;
+        public int AllowWhitespaceBefore;
+        public int StrictJson;
+        public int EosTokenId;
+        public byte* TokenizerId;
         public byte* LlguidanceLibPath;
+        public byte* ThinkOpenTag;
+        public byte* ThinkCloseTag;
+        public byte* TriggerOpenTag;
+        public byte* TriggerCloseTag;
     }
 }

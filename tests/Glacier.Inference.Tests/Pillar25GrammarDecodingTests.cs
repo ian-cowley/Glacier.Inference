@@ -705,6 +705,25 @@ public sealed class Pillar25GrammarDecodingTests
         Assert.True(toolGrammar.IsTokenAllowed(tState, eosId));
     }
 
+    [Fact]
+    public unsafe void Phase0_LlGuidanceNativeGrammar_StructLayoutAndErrorMapping_MatchStrixApiExact()
+    {
+        // Exact 1:1 parity with strix_grammar_options_t (10 int32/uint32 + 6 pointers = 88 bytes on 64-bit)
+        int expectedSize = 10 * sizeof(int) + 6 * IntPtr.Size;
+        Assert.Equal(expectedSize, sizeof(LlGuidanceNativeGrammar.NativeGrammarOptions));
+        Assert.Equal(ulong.MaxValue, LlGuidanceNativeGrammar.InvalidNativeState);
+
+        Assert.Equal(0, LlGuidanceNativeGrammar.MapGrammarKindToStrix(GrammarKind.JsonSchema));
+        Assert.Equal(1, LlGuidanceNativeGrammar.MapGrammarKindToStrix(GrammarKind.ToolCall));
+        Assert.Equal(2, LlGuidanceNativeGrammar.MapGrammarKindToStrix(GrammarKind.Regex));
+        Assert.Equal(3, LlGuidanceNativeGrammar.MapGrammarKindToStrix(GrammarKind.Cfg));
+
+        Assert.Equal(GrammarCompileErrorCode.SyntaxError, LlGuidanceNativeGrammar.MapStrixErrorCode(-2));
+        Assert.Equal(GrammarCompileErrorCode.UnsupportedKeyword, LlGuidanceNativeGrammar.MapStrixErrorCode(-3));
+        Assert.Equal(GrammarCompileErrorCode.RecursionDepthExceeded, LlGuidanceNativeGrammar.MapStrixErrorCode(-4));
+        Assert.Equal(GrammarCompileErrorCode.CompileTimeoutExceeded, LlGuidanceNativeGrammar.MapStrixErrorCode(-5));
+    }
+
     private static BpeTokenizer CreateSyntheticBpeTokenizer(
         GrammarVocabulary vocab,
         Dictionary<string, int> map,

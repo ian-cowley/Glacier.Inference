@@ -246,6 +246,18 @@ internal static class JsonSchemaToDfaCompiler
                     var ws1 = nfa.EmitJsonWhitespace();
                     branches.Add(nfa.EmitConcat(nfa.EmitConcat(ws0, callObj), ws1));
                 }
+                else if (string.Equals(envelope, "qwen_xml_body", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Body after ArmAfterTag = "<tool_call>": ws {"name": ..., "arguments": ...} ws </tool_call> ws
+                    var wsA = nfa.EmitJsonWhitespace();
+                    var wsB = nfa.EmitJsonWhitespace();
+                    var close = nfa.EmitLiteralUtf8("</tool_call>");
+                    var wsC = nfa.EmitJsonWhitespace();
+                    var body = nfa.EmitConcat(
+                        nfa.EmitConcat(wsA, callObj),
+                        nfa.EmitConcat(nfa.EmitConcat(wsB, close), wsC));
+                    branches.Add(body);
+                }
                 else
                 {
                     // Default Qwen/Glacier <tool_call>\n{"name": "...", "arguments": {...}}\n</tool_call>

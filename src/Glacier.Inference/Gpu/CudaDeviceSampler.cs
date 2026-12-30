@@ -154,10 +154,32 @@ internal sealed unsafe class CudaDeviceSampler : IDisposable
             _ctx.Check(_ctx.LaunchKernel(_fnRepPenalty, (uint)((repCount + 63) / 64), 1, 1, 64, 1, 1, 0, _stream, (IntPtr)a, IntPtr.Zero), "launch(rep_penalty)");
         }
 
-        // Apply fused GPU grammar bitmask BEFORE argmax / top-k / top-p renormalization
-        if (!grammarBitmask.IsEmpty && _fnGrammarBitmask != IntPtr.Zero)
+        // Apply fused GPU grammar bitmask BEFORE argmax / top-k / top-p renormalization.
+        // If the loaded cubin does not export apply_grammar_bitmask_f32_kernel, fall back to
+        // host-masked sampling rather than silently sampling unmasked logits on GPU.
+        if (!grammarBitmask.IsEmpty)
         {
-            ApplyGrammarBitmask(dLogits, vocabSize, grammarBitmask, baseOffset: 0);
+            if (_fnGrammarBitmask != IntPtr.Zero)
+            {
+                ApplyGrammarBitmask(dLogits, vocabSize, grammarBitmask, baseOffset: 0);
+            }
+            else
+            {
+                float[] hostLogits = ArrayPool<float>.Shared.Rent(vocabSize);
+                try
+                {
+                    _ctx.Check(_ctx.StreamSynchronize(_stream), "sync(grammar_host_fallback)");
+                    fixed (float* pHost = hostLogits)
+                    {
+                        _ctx.Check(_ctx.MemcpyDtoH((IntPtr)pHost, dLogits, (nuint)((long)vocabSize * sizeof(float))), "DtoH(grammar_host_fallback)");
+                    }
+                    return fallbackSampler.Sample(hostLogits.AsSpan(0, vocabSize), options, ReadOnlySpan<int>.Empty, grammarBitmask);
+                }
+                finally
+                {
+                    ArrayPool<float>.Shared.Return(hostLogits);
+                }
+            }
         }
 
         {
@@ -253,7 +275,7 @@ internal sealed unsafe class CudaDeviceSampler : IDisposable
             {
                 _ctx.Check(_ctx.MemcpyDtoH((IntPtr)pFull, dLogits, (nuint)((long)vocabSize * sizeof(float))), "DtoH(full_logits_fallback)");
             }
-            return fallbackSampler.Sample(fullLogits.AsSpan(0, vocabSize), options, ReadOnlySpan<int>.Empty);
+            return fallbackSampler.Sample(fullLogits.AsSpan(0, vocabSize), options, ReadOnlySpan<int>.Empty, grammarBitmask);
         }
         finally
         {
