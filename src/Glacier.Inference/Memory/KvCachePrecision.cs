@@ -222,7 +222,13 @@ public enum KvTierMode
     /// Enable RAM-tiered KV paging with Quest page-level min/max key-bound pruning and MFlashKV
     /// 2-layer asynchronous lookahead prefetch (<see cref="RamTieredQsaKvPool"/>).
     /// </summary>
-    RamQuest = 1
+    RamQuest = 1,
+
+    /// <summary>
+    /// Pillar 24 HorizonKV sparse NVMe paging over 3-bit TurboQuant (<c>GLCKV2</c> 64-token write-once pages,
+    /// two-level pre-RoPE bounding-box index, pinned host RAM LRU, and double-buffered async NVMe prefetch).
+    /// </summary>
+    HorizonNvme = 2
 }
 
 /// <summary>
@@ -252,6 +258,13 @@ public static class KvTierModeExtensions
             case "mflashkv":
                 mode = KvTierMode.RamQuest;
                 return true;
+            case "horizon":
+            case "horizon-nvme":
+            case "horizon_nvme":
+            case "horizonkv":
+            case "nvme":
+                mode = KvTierMode.HorizonNvme;
+                return true;
             default:
                 mode = KvTierMode.VramOnly;
                 return false;
@@ -262,6 +275,7 @@ public static class KvTierModeExtensions
     {
         KvTierMode.VramOnly => "vram",
         KvTierMode.RamQuest => "ram-quest",
+        KvTierMode.HorizonNvme => "horizon-nvme",
         _ => mode.ToString()
     };
 }

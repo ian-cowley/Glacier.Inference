@@ -2010,4 +2010,339 @@ __global__ void paged_attention_lean_merge_kernel(
     }
 }
 
+// =========================================================================
+// 9. Pillar 24 HorizonKV Sparse NVMe Paging:
+//    (a) horizonkv_bbox_score_blocks_kernel: GPU upper-bound scorer over FP16
+//        pre-RoPE bounding boxes with optional midpoint inverse-RoPE + exact
+//        monotonic [uMin,uMax]x[vMin,vMax] interval rotation envelope (matching
+//        Metal horizonkv_bbox_score_blocks & CPU HorizonBoundingBoxIndex).
+//        Falls back to direct pre-RoPE sum_d max(q*K_min, q*K_max) when
+//        rope_dim <= 0 || rope_theta <= 0.0f.
+//    (b) horizonkv_tq3_sparse_streamk_kernel: LeanAttention Stream-K decode
+//        over resident sink + recent window + staged 64-tok cold GLCKV2 pages.
+//        Emits partials directly into paged_attention_lean_merge_kernel(..., apply_tq3_inv=1).
+// =========================================================================
+__global__ void horizonkv_bbox_score_blocks_kernel(
+    const float* __restrict__ q_in,          // [n_heads_q, head_dim] (post-RoPE if rope_dim > 0, else pre-RoPE)
+    const half* __restrict__ k_min_fp16,     // [num_boxes, n_heads_kv, head_dim]
+    const half* __restrict__ k_max_fp16,     // [num_boxes, n_heads_kv, head_dim]
+    float* __restrict__ out_scores,          // [n_heads_q, num_boxes]
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int num_boxes,
+    int box_span_tokens,                     // 64 for blocks, 1024 for superblocks
+    int rope_dim,                            // 0 = direct pre-RoPE, >0 = active RoPE dims
+    float rope_theta,                        // e.g. 1000000.0f (<=0 disables RoPE)
+    int is_neox                              // 1 = half-split NeoX pairs, 0 = interleaved pairs
+) {
+    const int box_idx = (int)blockIdx.x;
+    const int h = (int)blockIdx.y;
+    if (box_idx >= num_boxes || h >= n_heads_q || n_heads_kv <= 0 || head_dim <= 0) return;
+
+    const int lane = (int)threadIdx.x & 31;
+    const int sg = (int)threadIdx.x >> 5;
+    if (sg > 0) return; // 1 subwarp (32 lanes) per (head, box)
+
+    const int h_kv = h / (n_heads_q / n_heads_kv);
+    const size_t q_off = (size_t)h * (size_t)head_dim;
+    const size_t b_off = ((size_t)box_idx * (size_t)n_heads_kv + (size_t)h_kv) * (size_t)head_dim;
+
+    float acc = 0.0f;
+    const int eff_rope = (rope_dim > 0 && rope_theta > 0.0f) ? min(rope_dim, head_dim) : 0;
+
+    if (eff_rope <= 0) {
+        for (int d = lane; d < head_dim; d += 32) {
+            float qv = q_in[q_off + d];
+            float lo = __half2float(k_min_fp16[b_off + d]);
+            float hi = __half2float(k_max_fp16[b_off + d]);
+            acc += fmaxf(qv * lo, qv * hi);
+        }
+    } else {
+        const int span = (box_span_tokens > 0) ? box_span_tokens : 64;
+        const float half_w = 0.5f * (float)(span - 1);
+        const float mid_pos = (float)box_idx * (float)span + half_w;
+        const int half_rope = eff_rope >> 1;
+        const float kPi = 3.14159265358979323846f;
+
+        for (int i = lane; i < half_rope; i += 32) {
+            const int d0 = (is_neox != 0) ? i : (i << 1);
+            const int d1 = (is_neox != 0) ? (i + half_rope) : (d0 + 1);
+            const float inv_freq = powf(rope_theta, -2.0f * (float)i / (float)eff_rope);
+
+            // Inverse midpoint RoPE: (u, v) = R(-mid_pos) * (q0, q1)
+            const float q0 = q_in[q_off + d0];
+            const float q1 = q_in[q_off + d1];
+            float sm, cm;
+            sincosf(-mid_pos * inv_freq, &sm, &cm);
+            const float u = q0 * cm - q1 * sm;
+            const float v = q0 * sm + q1 * cm;
+
+            const float a_min = __half2float(k_min_fp16[b_off + d0]);
+            const float a_max = __half2float(k_max_fp16[b_off + d0]);
+            const float b_min = __half2float(k_min_fp16[b_off + d1]);
+            const float b_max = __half2float(k_max_fp16[b_off + d1]);
+
+            const float m0 = fmaxf(fabsf(a_min), fabsf(a_max));
+            const float m1 = fmaxf(fabsf(b_min), fabsf(b_max));
+            const float r_q = hypotf(u, v);
+            const float r_k = hypotf(m0, m1);
+            const float radial_cap = r_q * r_k;
+
+            const float phi = half_w * inv_freq;
+            if (phi >= kPi) {
+                acc += radial_cap;
+            } else if (phi <= 1e-6f) {
+                const float du = fmaxf(u * a_min, u * a_max);
+                const float dv = fmaxf(v * b_min, v * b_max);
+                acc += fminf(radial_cap, du + dv);
+            } else {
+                float sp, cp;
+                sincosf(phi, &sp, &cp);
+                const float uc = u * cp, vs = v * sp, us = u * sp, vc = v * cp;
+                const float u_plus = uc - vs, u_minus = uc + vs;
+                const float v_plus = us + vc, v_minus = vc - us;
+                const float rc = r_q * cp;
+
+                const float u_max = (u >= rc) ? r_q : fmaxf(u_plus, u_minus);
+                const float u_min = (-u >= rc) ? -r_q : fminf(u_plus, u_minus);
+                const float v_max = (v >= rc) ? r_q : fmaxf(v_plus, v_minus);
+                const float v_min = (-v >= rc) ? -r_q : fminf(v_plus, v_minus);
+
+                const float du = fmaxf(
+                    fmaxf(u_min * a_min, u_min * a_max),
+                    fmaxf(u_max * a_min, u_max * a_max));
+                const float dv = fmaxf(
+                    fmaxf(v_min * b_min, v_min * b_max),
+                    fmaxf(v_max * b_min, v_max * b_max));
+                acc += fminf(radial_cap, du + dv);
+            }
+        }
+
+        // Pass-through non-RoPE tail dimensions if eff_rope < head_dim
+        for (int d = eff_rope + lane; d < head_dim; d += 32) {
+            float qv = q_in[q_off + d];
+            float lo = __half2float(k_min_fp16[b_off + d]);
+            float hi = __half2float(k_max_fp16[b_off + d]);
+            acc += fmaxf(qv * lo, qv * hi);
+        }
+    }
+
+    float total = tq3_subwarp_sum(acc);
+    if (lane == 0) {
+        out_scores[(size_t)h * (size_t)num_boxes + (size_t)box_idx] = total;
+    }
+}
+
+__global__ void horizonkv_tq3_sparse_streamk_kernel(
+    const float* __restrict__ q,             // [n_heads_q, head_dim]
+    const uint32_t* __restrict__ k_sink,     // [sink_len, n_heads_kv, slot_words]
+    const uint32_t* __restrict__ v_sink,     // [sink_len, n_heads_kv, slot_words]
+    const uint32_t* __restrict__ k_recent,   // [recent_len, n_heads_kv, slot_words]
+    const uint32_t* __restrict__ v_recent,   // [recent_len, n_heads_kv, slot_words]
+    const uint32_t* __restrict__ k_cold,     // [num_cold_blocks * 64, n_heads_kv, slot_words]
+    const uint32_t* __restrict__ v_cold,     // [num_cold_blocks * 64, n_heads_kv, slot_words]
+    float* __restrict__ attn_out,            // [n_heads_q, head_dim]
+    const float* __restrict__ attn_sinks,    // optional [n_heads_q] logit sink
+    float* __restrict__ partial_m,           // [n_heads_q, max_splits]
+    float* __restrict__ partial_l,           // [n_heads_q, max_splits]
+    float* __restrict__ partial_o,           // [n_heads_q, max_splits, head_dim]
+    unsigned int* __restrict__ task_counts,  // [n_heads_q]
+    int sink_len,
+    int recent_len,
+    int num_cold_blocks,
+    int n_heads_q,
+    int n_heads_kv,
+    int head_dim,
+    int num_ctas,
+    int kv_tile,
+    int max_splits,
+    float attn_scale
+) {
+    if (n_heads_q <= 0 || n_heads_kv <= 0) return;
+    if (head_dim != 64 && head_dim != 128 && head_dim != 256 && head_dim != 512) return;
+
+    const int cold_tokens = (num_cold_blocks > 0) ? (num_cold_blocks * 64) : 0;
+    const int eff_sink = (sink_len > 0) ? sink_len : 0;
+    const int eff_recent = (recent_len > 0) ? recent_len : 0;
+    const int total_tokens = eff_sink + eff_recent + cold_tokens;
+    if (total_tokens <= 0) return;
+
+    const uint32_t cid = (uint32_t)blockIdx.x;
+    const uint32_t req_ctas = (uint32_t)(num_ctas > 0 ? num_ctas : 1);
+    if (cid >= req_ctas) return;
+
+    const uint32_t tile_sz = (uint32_t)(kv_tile >= 64 ? kv_tile : 64);
+    const uint32_t tiles_per_head = ((uint32_t)total_tokens + tile_sz - 1u) / tile_sz;
+    const uint64_t total_tiles = (uint64_t)(uint32_t)n_heads_q * (uint64_t)tiles_per_head;
+    const uint32_t eff_ctas = (total_tiles < (uint64_t)req_ctas) ? (uint32_t)total_tiles : req_ctas;
+    if (cid >= eff_ctas) return;
+
+    const uint64_t t0_64 = ((uint64_t)cid * total_tiles) / (uint64_t)eff_ctas;
+    const uint64_t t1_64 = ((uint64_t)(cid + 1u) * total_tiles) / (uint64_t)eff_ctas;
+    if (t0_64 >= t1_64) return;
+
+    __shared__ float s_qrot[512];
+    __shared__ float s_acc[4 * 512];
+    __shared__ float s_m[4];
+    __shared__ float s_l[4];
+    __shared__ uint32_t s_slot;
+
+    const int tid = (int)threadIdx.x;
+    const int sg = tid >> 5;
+    const int lane = tid & 31;
+    const int group_size = n_heads_q / n_heads_kv;
+    const int blocks32 = head_dim >> 5;
+    const int slot_words = 1 + 3 * blocks32;
+    const size_t row_words = (size_t)n_heads_kv * (size_t)slot_words;
+
+    const float inv_sqrt_d = rsqrtf((float)head_dim);
+    const float v0 = tq3_beta3_centroid(head_dim, 4u, inv_sqrt_d);
+    const float v1 = tq3_beta3_centroid(head_dim, 5u, inv_sqrt_d);
+    const float v2 = tq3_beta3_centroid(head_dim, 6u, inv_sqrt_d);
+    const float v3 = tq3_beta3_centroid(head_dim, 7u, inv_sqrt_d);
+
+    uint64_t cur_tile = t0_64;
+    while (cur_tile < t1_64) {
+        const uint32_t h = (uint32_t)(cur_tile / (uint64_t)tiles_per_head);
+        const uint32_t local_lo = (uint32_t)(cur_tile - (uint64_t)h * (uint64_t)tiles_per_head);
+        const uint64_t head_end = (uint64_t)(h + 1u) * (uint64_t)tiles_per_head;
+        const uint64_t run_end = (t1_64 < head_end) ? t1_64 : head_end;
+        const uint32_t local_hi = (uint32_t)(run_end - (uint64_t)h * (uint64_t)tiles_per_head);
+        const bool full_task = (local_lo == 0u && local_hi == tiles_per_head);
+
+        const int h_kv = (int)h / group_size;
+        const size_t kvh_off = (size_t)h_kv * (size_t)slot_words;
+        const int p_lo = (int)(local_lo * tile_sz);
+        const int p_hi_excl = (local_hi == tiles_per_head)
+            ? total_tokens
+            : min(total_tokens, (int)(local_hi * tile_sz));
+
+        const size_t q_off = (size_t)h * (size_t)head_dim;
+        for (int d = tid; d < head_dim; d += 128) {
+            s_qrot[d] = (q[q_off + d] * attn_scale) * tq3_rademacher((uint32_t)d, TQ3_SEED_PI);
+        }
+        __syncthreads();
+        tq3_fwht_normalized(s_qrot, head_dim, tid);
+
+        float m_val = -1e30f;
+        float l_val = 0.0f;
+
+        auto resolve_kv = [&](int idx, const uint32_t*& kp, const uint32_t*& vp) {
+            if (idx < eff_sink) {
+                size_t off = (size_t)idx * row_words + kvh_off;
+                kp = k_sink + off;
+                vp = v_sink + off;
+            } else if (idx < eff_sink + eff_recent) {
+                int r = idx - eff_sink;
+                size_t off = (size_t)r * row_words + kvh_off;
+                kp = k_recent + off;
+                vp = v_recent + off;
+            } else {
+                int c = idx - (eff_sink + eff_recent);
+                size_t off = (size_t)c * row_words + kvh_off;
+                kp = k_cold + off;
+                vp = v_cold + off;
+            }
+        };
+
+        if (blocks32 == 16) {
+            float acc16[16];
+            #pragma unroll
+            for (int b = 0; b < 16; ++b) acc16[b] = 0.0f;
+            for (int idx = p_lo + sg; idx < p_hi_excl; idx += 4) {
+                const uint32_t* kp; const uint32_t* vp;
+                resolve_kv(idx, kp, vp);
+                tq3_accum_slot<16>(kp, vp, s_qrot, lane, v0, v1, v2, v3, m_val, l_val, acc16);
+            }
+            #pragma unroll
+            for (int b = 0; b < 16; ++b) s_acc[sg * 512 + (b << 5) + lane] = acc16[b];
+        } else if (blocks32 == 8) {
+            float acc8[8];
+            #pragma unroll
+            for (int b = 0; b < 8; ++b) acc8[b] = 0.0f;
+            for (int idx = p_lo + sg; idx < p_hi_excl; idx += 4) {
+                const uint32_t* kp; const uint32_t* vp;
+                resolve_kv(idx, kp, vp);
+                tq3_accum_slot<8>(kp, vp, s_qrot, lane, v0, v1, v2, v3, m_val, l_val, acc8);
+            }
+            #pragma unroll
+            for (int b = 0; b < 8; ++b) s_acc[sg * 512 + (b << 5) + lane] = acc8[b];
+        } else if (blocks32 == 4) {
+            float acc4[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            float qrot4[4];
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) qrot4[b] = s_qrot[(b << 5) + lane];
+            for (int idx = p_lo + sg; idx < p_hi_excl; idx += 4) {
+                const uint32_t* kp; const uint32_t* vp;
+                resolve_kv(idx, kp, vp);
+                tq3_accum_slot_reg<4>(kp, vp, qrot4, lane, v0, v1, v2, v3, m_val, l_val, acc4);
+            }
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) s_acc[sg * 512 + (b << 5) + lane] = acc4[b];
+        } else {
+            float acc2[2] = { 0.0f, 0.0f };
+            float qrot2[2] = { s_qrot[lane], s_qrot[32 + lane] };
+            for (int idx = p_lo + sg; idx < p_hi_excl; idx += 4) {
+                const uint32_t* kp; const uint32_t* vp;
+                resolve_kv(idx, kp, vp);
+                tq3_accum_slot_reg<2>(kp, vp, qrot2, lane, v0, v1, v2, v3, m_val, l_val, acc2);
+            }
+            s_acc[sg * 512 + lane] = acc2[0];
+            s_acc[sg * 512 + 32 + lane] = acc2[1];
+        }
+
+        if (lane == 0) {
+            s_m[sg] = m_val;
+            s_l[sg] = l_val;
+        }
+        __syncthreads();
+
+        float g_max = (full_task && attn_sinks != nullptr) ? attn_sinks[h] : -1e30f;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            if (s_l[k] > 0.0f) g_max = fmaxf(g_max, s_m[k]);
+        }
+        float w0 = (s_l[0] > 0.0f) ? expf(s_m[0] - g_max) : 0.0f;
+        float w1 = (s_l[1] > 0.0f) ? expf(s_m[1] - g_max) : 0.0f;
+        float w2 = (s_l[2] > 0.0f) ? expf(s_m[2] - g_max) : 0.0f;
+        float w3 = (s_l[3] > 0.0f) ? expf(s_m[3] - g_max) : 0.0f;
+        float g_l = s_l[0] * w0 + s_l[1] * w1 + s_l[2] * w2 + s_l[3] * w3;
+
+        if (full_task) {
+            if (attn_sinks != nullptr) g_l += expf(attn_sinks[h] - g_max);
+            float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+            for (int d = tid; d < head_dim; d += 128) {
+                float merged = s_acc[0 * 512 + d] * w0 + s_acc[1 * 512 + d] * w1
+                             + s_acc[2 * 512 + d] * w2 + s_acc[3 * 512 + d] * w3;
+                s_qrot[d] = merged * inv_l;
+            }
+            __syncthreads();
+            tq3_fwht_normalized(s_qrot, head_dim, tid);
+            for (int d = tid; d < head_dim; d += 128) {
+                attn_out[q_off + d] = s_qrot[d] * tq3_rademacher((uint32_t)d, TQ3_SEED_PI);
+            }
+        } else {
+            if (tid == 0) {
+                s_slot = atomicAdd(&task_counts[h], 1u);
+                if (s_slot < (uint32_t)max_splits) {
+                    size_t p_idx = (size_t)h * (size_t)max_splits + s_slot;
+                    partial_m[p_idx] = g_max;
+                    partial_l[p_idx] = g_l;
+                }
+            }
+            __syncthreads();
+            if (s_slot < (uint32_t)max_splits) {
+                float* dst_p = partial_o + ((size_t)h * (size_t)max_splits + s_slot) * (size_t)head_dim;
+                for (int d = tid; d < head_dim; d += 128) {
+                    dst_p[d] = s_acc[0 * 512 + d] * w0 + s_acc[1 * 512 + d] * w1
+                             + s_acc[2 * 512 + d] * w2 + s_acc[3 * 512 + d] * w3;
+                }
+            }
+        }
+        __syncthreads();
+        cur_tile = run_end;
+    }
+}
+
 } // extern "C"
