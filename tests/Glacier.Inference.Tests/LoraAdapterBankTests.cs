@@ -130,8 +130,10 @@ public sealed unsafe class LoraAdapterBankTests
             LoraAdapterBank.ComputeCacheKey("ab", "c"),
             LoraAdapterBank.ComputeCacheKey("a", "bc"));
 
-        // Matching commit SHA succeeds
+        // Matching commit SHA (including surrounding whitespace) succeeds without false invalidation
         Assert.True(bank.TryGet("repo".AsSpan(), out _, out _, expectedRepoCommitSha: "commit-old".AsSpan()));
+        Assert.True(bank.TryGet("repo".AsSpan(), out _, out _, expectedRepoCommitSha: "  commit-old  ".AsSpan()));
+        Assert.Equal(1, bank.Count);
 
         // Mismatched commit SHA auto-invalidates stale adapter
         Assert.False(bank.TryGet("repo".AsSpan(), out _, out _, out bool stale, expectedRepoCommitSha: "commit-new".AsSpan()));

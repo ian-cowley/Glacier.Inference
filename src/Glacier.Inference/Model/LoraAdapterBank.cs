@@ -358,6 +358,7 @@ public sealed class LoraAdapterBank
         out bool wasStaleInvalidated)
     {
         wasStaleInvalidated = false;
+        expectedRepoCommitSha = expectedRepoCommitSha.Trim();
         if (adapterId.IsEmpty)
         {
             weights = null;
@@ -406,10 +407,13 @@ public sealed class LoraAdapterBank
         long t0 = Stopwatch.GetTimestamp();
         if (adapterId.IsEmpty)
         {
-            _activeWeights = null;
-            _activeAdapterId = null;
-            Interlocked.Increment(ref _swapCount);
-            Volatile.Write(ref _lastSwapTicks, Stopwatch.GetTimestamp() - t0);
+            lock (_sync)
+            {
+                _activeWeights = null;
+                _activeAdapterId = null;
+                _swapCount++;
+                _lastSwapTicks = Stopwatch.GetTimestamp() - t0;
+            }
             weights = null;
             return true;
         }
