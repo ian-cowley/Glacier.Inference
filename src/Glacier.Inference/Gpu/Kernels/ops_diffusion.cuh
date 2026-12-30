@@ -41,6 +41,12 @@ __global__ void flux_qk_norm_rope(
     __shared__ float s_q_sum[4];
     __shared__ float s_k_sum[4];
 
+    if (tid < 4) {
+        s_q_sum[tid] = 0.0f;
+        s_k_sum[tid] = 0.0f;
+    }
+    __syncthreads();
+
     int warp_id = tid / WARP_SIZE;
     int lane_id = tid % WARP_SIZE;
 
@@ -159,6 +165,12 @@ __global__ void flux_adaln_kernel(
     __shared__ float s_sum[4];
     __shared__ float s_sum_sq[4];
 
+    if (tid < 4) {
+        s_sum[tid] = 0.0f;
+        s_sum_sq[tid] = 0.0f;
+    }
+    __syncthreads();
+
     int warp_id = tid / WARP_SIZE;
     int lane_id = tid % WARP_SIZE;
 
@@ -213,6 +225,12 @@ __global__ void layer_norm_affine_kernel(
 
     __shared__ float s_sum[4];
     __shared__ float s_sum_sq[4];
+
+    if (tid < 4) {
+        s_sum[tid] = 0.0f;
+        s_sum_sq[tid] = 0.0f;
+    }
+    __syncthreads();
 
     int warp_id = tid / WARP_SIZE;
     int lane_id = tid % WARP_SIZE;
@@ -296,6 +314,12 @@ __global__ void flux_qkv_prep(
 
     __shared__ float s_q_sum[4];
     __shared__ float s_k_sum[4];
+
+    if (tid < 4) {
+        s_q_sum[tid] = 0.0f;
+        s_k_sum[tid] = 0.0f;
+    }
+    __syncthreads();
 
     int warp_id = tid / WARP_SIZE;
     int lane_id = tid % WARP_SIZE;
@@ -828,6 +852,140 @@ __global__ void rope_split_headband_in_vram(
         float s = rope_sin[c_base + i];
         qk[base + i] = x0 * c - x1 * s;
         qk[base + half + i] = x1 * c + x0 * s;
+    }
+}
+
+// =========================================================================
+// 26. GPU 3D-Convolution im2col (kernel_size=3, stride=1) for Video VAE
+// Input x:   [in_c, t, h, w]
+// Output col:[tc * h * w, in_c * 27]
+// Supports causal (it = max(0, ti + kt - 1)) vs replicate temporal padding,
+// and reflect vs zero spatial padding. Wave32/Wave64 clean.
+// =========================================================================
+__device__ __forceinline__ int glacier_reflect_idx(int idx, int size) {
+    if (size <= 1) return 0;
+    if (idx < 0) return (-idx < size - 1) ? -idx : (size - 1);
+    if (idx >= size) {
+        int r = 2 * (size - 1) - idx;
+        return (r > 0) ? r : 0;
+    }
+    return idx;
+}
+
+__global__ void conv3d_im2col_f32(
+    const float* __restrict__ x,
+    float* __restrict__ col,
+    int in_c,
+    int t,
+    int h,
+    int w,
+    int t0,
+    int tc,
+    int causal,
+    int reflect_pad
+) {
+    long long hw = (long long)h * w;
+    long long total_n = (long long)t * hw;
+    long long k_cols = (long long)in_c * 27;
+    long long n_chunk = (long long)tc * hw;
+    long long total = n_chunk * k_cols;
+
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    long long pos = idx / k_cols;
+    long long k = idx - pos * k_cols;
+
+    int lt = (int)(pos / hw);
+    long long rem = pos - (long long)lt * hw;
+    int yi = (int)(rem / w);
+    int xi = (int)(rem - (long long)yi * w);
+
+    int ic = (int)(k / 27);
+    int tap = (int)(k - (long long)ic * 27);
+    int kt = (tap / 9) - 1;
+    int rem_tap = tap % 9;
+    int ky = (rem_tap / 3) - 1;
+    int kx = (rem_tap % 3) - 1;
+
+    int ti = t0 + lt;
+    int it;
+    if (causal != 0) {
+        it = ti + kt - 1;
+        if (it < 0) it = 0;
+    } else {
+        it = ti + kt;
+        if (it < 0) it = 0;
+        if (it >= t) it = t - 1;
+    }
+
+    int iy = yi + ky;
+    int ix = xi + kx;
+    if (reflect_pad != 0) {
+        iy = glacier_reflect_idx(iy, h);
+        ix = glacier_reflect_idx(ix, w);
+        col[idx] = x[((long long)ic * total_n) + ((long long)it * hw) + ((long long)iy * w) + ix];
+    } else {
+        if (iy < 0 || iy >= h || ix < 0 || ix >= w) {
+            col[idx] = 0.0f;
+        } else {
+            col[idx] = x[((long long)ic * total_n) + ((long long)it * hw) + ((long long)iy * w) + ix];
+        }
+    }
+}
+
+// =========================================================================
+// 27. Scatter [n, out_c] GEMM output into channel-first [out_c, total_n]
+// Grid: ((n * out_c + 255) / 256), Block: 256
+// =========================================================================
+__global__ void conv3d_scatter_ch_first_f32(
+    const float* __restrict__ y_nt,
+    float* __restrict__ y_ch,
+    int out_c,
+    int total_n,
+    int out_off_t,
+    int n
+) {
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long total = (long long)n * out_c;
+    if (idx >= total) return;
+
+    long long pos = idx / out_c;
+    int oc = (int)(idx - pos * out_c);
+    y_ch[(long long)oc * total_n + out_off_t + pos] = y_nt[idx];
+}
+
+// =========================================================================
+// 28. Fused Per-Channel RMSNorm (+ optional SiLU) on [c, n]
+// 1 thread per spatial-temporal position pos (coalesced across adjacent threads!)
+// Grid: ((n + 255) / 256), Block: 256
+// =========================================================================
+__global__ void per_channel_rmsnorm_silu_f32(
+    float* __restrict__ x,
+    int c,
+    int n,
+    float eps,
+    int apply_silu
+) {
+    int pos = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    if (pos >= n) return;
+
+    float sum_sq = 0.0f;
+    for (int ch = 0; ch < c; ch++) {
+        float v = x[(long long)ch * n + pos];
+        sum_sq += v * v;
+    }
+    float inv = rsqrtf((sum_sq / (float)c) + eps);
+    if (apply_silu != 0) {
+        for (int ch = 0; ch < c; ch++) {
+            long long off = (long long)ch * n + pos;
+            float v = x[off] * inv;
+            x[off] = v / (1.0f + expf(-v));
+        }
+    } else {
+        for (int ch = 0; ch < c; ch++) {
+            x[(long long)ch * n + pos] *= inv;
+        }
     }
 }
 
