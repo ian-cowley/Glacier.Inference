@@ -14,14 +14,15 @@ internal sealed unsafe class CudaDeviceSampler : IDisposable
     private const int MaxSlots = 8;
     private const int MaxRecent = 4096;
     private const int MaxCand = 4096;
+    private const int MaxMaskWords = 16384; // Up to 524,288 vocab (64 KiB max; 4-8 KiB typical for 128K-256K)
 
     private readonly NativeGpuDriver _ctx;
     private readonly IntPtr _stream;
-    private readonly IntPtr _fnRepPenalty, _fnArgmaxOffset, _fnShortlist;
+    private readonly IntPtr _fnRepPenalty, _fnArgmaxOffset, _fnShortlist, _fnGrammarBitmask;
     private readonly List<IntPtr> _allocs = new();
     private readonly int[] _uniqueBuf = new int[MaxRecent];
-    private readonly IntPtr _dRecent, _dBestIds, _dBestVals, _dHdr, _dCandIds, _dCandVals;
-    private readonly IntPtr _hRecentPinned, _hBestIdsPinned, _hHdrPinned;
+    private readonly IntPtr _dRecent, _dBestIds, _dBestVals, _dHdr, _dCandIds, _dCandVals, _dGrammarMask;
+    private readonly IntPtr _hRecentPinned, _hBestIdsPinned, _hHdrPinned, _hGrammarMaskPinned;
     private bool _disposed;
 
     public CudaDeviceSampler(GpuContext ctx, IntPtr module, IntPtr stream)
@@ -37,6 +38,8 @@ internal sealed unsafe class CudaDeviceSampler : IDisposable
         _ctx.Check(_ctx.ModuleGetFunction(out _fnRepPenalty, module, "apply_repetition_penalty_sanitized_kernel"), "get(apply_repetition_penalty_sanitized_kernel)");
         _ctx.Check(_ctx.ModuleGetFunction(out _fnArgmaxOffset, module, "argmax_offset_kernel"), "get(argmax_offset_kernel)");
         _ctx.Check(_ctx.ModuleGetFunction(out _fnShortlist, module, "sample_shortlist_kernel"), "get(sample_shortlist_kernel)");
+        if (_ctx.ModuleGetFunction(out _fnGrammarBitmask, module, "apply_grammar_bitmask_f32_kernel") != 0)
+            _fnGrammarBitmask = IntPtr.Zero;
 
         _dRecent = Alloc(MaxRecent * sizeof(int));
         _dBestIds = Alloc(MaxSlots * sizeof(int));
@@ -44,6 +47,7 @@ internal sealed unsafe class CudaDeviceSampler : IDisposable
         _dHdr = Alloc(2 * sizeof(uint));
         _dCandIds = Alloc(MaxCand * sizeof(int));
         _dCandVals = Alloc(MaxCand * sizeof(float));
+        _dGrammarMask = Alloc(MaxMaskWords * sizeof(uint));
 
         if (_ctx.MemHostAlloc(out _hRecentPinned, (nuint)(MaxRecent * sizeof(int)), 0) != 0)
             _hRecentPinned = IntPtr.Zero;
@@ -51,6 +55,8 @@ internal sealed unsafe class CudaDeviceSampler : IDisposable
             _hBestIdsPinned = IntPtr.Zero;
         if (_ctx.MemHostAlloc(out _hHdrPinned, (nuint)(2 * sizeof(uint)), 0) != 0)
             _hHdrPinned = IntPtr.Zero;
+        if (_ctx.MemHostAlloc(out _hGrammarMaskPinned, (nuint)(MaxMaskWords * sizeof(uint)), 0) != 0)
+            _hGrammarMaskPinned = IntPtr.Zero;
     }
 
     private IntPtr Alloc(long bytes)
@@ -60,12 +66,57 @@ internal sealed unsafe class CudaDeviceSampler : IDisposable
         return p;
     }
 
+    public bool SupportsGrammarBitmask => _fnGrammarBitmask != IntPtr.Zero;
+
+    public void ApplyGrammarBitmask(IntPtr dLogits, int vocabSize, ReadOnlySpan<uint> grammarBitmask, int baseOffset = 0)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (grammarBitmask.IsEmpty || vocabSize <= 0) return;
+        if (_fnGrammarBitmask == IntPtr.Zero)
+            throw new NotSupportedException("Loaded CUDA/HIP module does not export apply_grammar_bitmask_f32_kernel.");
+
+        int wordsNeeded = (vocabSize + 31) >> 5;
+        if (wordsNeeded > MaxMaskWords || grammarBitmask.Length < wordsNeeded)
+            throw new ArgumentOutOfRangeException(nameof(grammarBitmask), $"Bitmask requires {wordsNeeded} uint32 words (max {MaxMaskWords}).");
+
+        _ctx.MakeCurrent();
+        nuint copyBytes = (nuint)(wordsNeeded * sizeof(uint));
+        if (_hGrammarMaskPinned != IntPtr.Zero)
+        {
+            grammarBitmask.Slice(0, wordsNeeded).CopyTo(new Span<uint>((uint*)_hGrammarMaskPinned, wordsNeeded));
+            _ctx.Check(_ctx.MemcpyHtoDAsync(_dGrammarMask, _hGrammarMaskPinned, copyBytes, _stream), "HtoD(grammar_mask)");
+        }
+        else
+        {
+            fixed (uint* pMask = grammarBitmask)
+            {
+                _ctx.Check(_ctx.MemcpyHtoDAsync(_dGrammarMask, (IntPtr)pMask, copyBytes, _stream), "HtoD(grammar_mask)");
+            }
+        }
+
+        IntPtr* a = stackalloc IntPtr[4];
+        IntPtr logitsP = dLogits, maskP = _dGrammarMask;
+        int vs = vocabSize, baseOff = baseOffset;
+        a[0] = (IntPtr)(&logitsP); a[1] = (IntPtr)(&maskP); a[2] = (IntPtr)(&vs); a[3] = (IntPtr)(&baseOff);
+        uint grid = (uint)((vocabSize + 255) / 256);
+        _ctx.Check(_ctx.LaunchKernel(_fnGrammarBitmask, grid, 1, 1, 256, 1, 1, 0, _stream, (IntPtr)a, IntPtr.Zero), "launch(grammar_bitmask)");
+    }
+
     public int SampleToken(
         IntPtr dLogits,
         int vocabSize,
         SamplingOptions options,
         ReadOnlySpan<int> recentTokens,
         Sampler fallbackSampler)
+        => SampleToken(dLogits, vocabSize, options, recentTokens, fallbackSampler, grammarBitmask: default);
+
+    public int SampleToken(
+        IntPtr dLogits,
+        int vocabSize,
+        SamplingOptions options,
+        ReadOnlySpan<int> recentTokens,
+        Sampler fallbackSampler,
+        ReadOnlySpan<uint> grammarBitmask)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         Sampler.ValidateOptions(options);
@@ -101,6 +152,34 @@ internal sealed unsafe class CudaDeviceSampler : IDisposable
             float pen = effectivePenalty;
             a[0] = (IntPtr)(&logitsP); a[1] = (IntPtr)(&recP); a[2] = (IntPtr)(&cnt); a[3] = (IntPtr)(&vs); a[4] = (IntPtr)(&pen);
             _ctx.Check(_ctx.LaunchKernel(_fnRepPenalty, (uint)((repCount + 63) / 64), 1, 1, 64, 1, 1, 0, _stream, (IntPtr)a, IntPtr.Zero), "launch(rep_penalty)");
+        }
+
+        // Apply fused GPU grammar bitmask BEFORE argmax / top-k / top-p renormalization.
+        // If the loaded cubin does not export apply_grammar_bitmask_f32_kernel, fall back to
+        // host-masked sampling rather than silently sampling unmasked logits on GPU.
+        if (!grammarBitmask.IsEmpty)
+        {
+            if (_fnGrammarBitmask != IntPtr.Zero)
+            {
+                ApplyGrammarBitmask(dLogits, vocabSize, grammarBitmask, baseOffset: 0);
+            }
+            else
+            {
+                float[] hostLogits = ArrayPool<float>.Shared.Rent(vocabSize);
+                try
+                {
+                    _ctx.Check(_ctx.StreamSynchronize(_stream), "sync(grammar_host_fallback)");
+                    fixed (float* pHost = hostLogits)
+                    {
+                        _ctx.Check(_ctx.MemcpyDtoH((IntPtr)pHost, dLogits, (nuint)((long)vocabSize * sizeof(float))), "DtoH(grammar_host_fallback)");
+                    }
+                    return fallbackSampler.Sample(hostLogits.AsSpan(0, vocabSize), options, ReadOnlySpan<int>.Empty, grammarBitmask);
+                }
+                finally
+                {
+                    ArrayPool<float>.Shared.Return(hostLogits);
+                }
+            }
         }
 
         {
@@ -196,7 +275,7 @@ internal sealed unsafe class CudaDeviceSampler : IDisposable
             {
                 _ctx.Check(_ctx.MemcpyDtoH((IntPtr)pFull, dLogits, (nuint)((long)vocabSize * sizeof(float))), "DtoH(full_logits_fallback)");
             }
-            return fallbackSampler.Sample(fullLogits.AsSpan(0, vocabSize), options, ReadOnlySpan<int>.Empty);
+            return fallbackSampler.Sample(fullLogits.AsSpan(0, vocabSize), options, ReadOnlySpan<int>.Empty, grammarBitmask);
         }
         finally
         {
@@ -322,6 +401,7 @@ internal sealed unsafe class CudaDeviceSampler : IDisposable
             if (_hRecentPinned != IntPtr.Zero) _ctx.MemFreeHost(_hRecentPinned);
             if (_hBestIdsPinned != IntPtr.Zero) _ctx.MemFreeHost(_hBestIdsPinned);
             if (_hHdrPinned != IntPtr.Zero) _ctx.MemFreeHost(_hHdrPinned);
+            if (_hGrammarMaskPinned != IntPtr.Zero) _ctx.MemFreeHost(_hGrammarMaskPinned);
         }
         catch
         {

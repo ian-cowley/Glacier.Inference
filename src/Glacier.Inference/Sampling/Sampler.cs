@@ -302,18 +302,75 @@ public sealed class Sampler
     }
 
     /// <summary>
+    /// Applies a packed <c>uint32[(vocab+31)/32]</c> grammar bitmask to <paramref name="logits"/> in-place.
+    /// Any token whose bit is 0 is set to <see cref="float.NegativeInfinity"/>.
+    /// Must be applied BEFORE greedy argmax, Top-K, Top-P, or Min-P renormalization to prevent zero-mass NaNs.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void ApplyGrammarBitmask(Span<float> logits, ReadOnlySpan<uint> bitmaskWords)
+    {
+        if (bitmaskWords.IsEmpty || logits.IsEmpty)
+            return;
+
+        int vocabSize = logits.Length;
+        int fullWords = Math.Min(bitmaskWords.Length, vocabSize >> 5);
+        for (int w = 0; w < fullWords; w++)
+        {
+            uint word = bitmaskWords[w];
+            if (word == uint.MaxValue)
+                continue;
+
+            int baseIdx = w << 5;
+            if (word == 0u)
+            {
+                logits.Slice(baseIdx, 32).Fill(float.NegativeInfinity);
+                continue;
+            }
+
+            uint inv = ~word;
+            while (inv != 0u)
+            {
+                int bit = System.Numerics.BitOperations.TrailingZeroCount(inv);
+                logits[baseIdx + bit] = float.NegativeInfinity;
+                inv &= inv - 1u;
+            }
+        }
+
+        int tailStart = fullWords << 5;
+        for (int id = tailStart; id < vocabSize; id++)
+        {
+            int w = id >> 5;
+            if ((uint)w >= (uint)bitmaskWords.Length || (bitmaskWords[w] & (1u << (id & 31))) == 0u)
+            {
+                logits[id] = float.NegativeInfinity;
+            }
+        }
+    }
+
+    /// <summary>
     /// Samples a next token from raw logits.
-    /// NOTE: when a repetition penalty applies, <paramref name="logits"/> is modified in place.
+    /// NOTE: when a repetition penalty or grammar bitmask applies, <paramref name="logits"/> is modified in place.
     /// A <c>TopK</c> of 0 or less disables top-K filtering.
     /// </summary>
     public int Sample(Span<float> logits, SamplingOptions options, ReadOnlySpan<int> recentTokens = default)
+        => Sample(logits, options, recentTokens, grammarBitmask: default);
+
+    /// <summary>
+    /// Samples a next token from raw logits with an optional packed grammar bitmask applied BEFORE
+    /// greedy argmax, Top-K, and Top-P renormalization.
+    /// </summary>
+    public int Sample(
+        Span<float> logits,
+        SamplingOptions options,
+        ReadOnlySpan<int> recentTokens,
+        ReadOnlySpan<uint> grammarBitmask)
     {
         ValidateOptions(options);
         if (logits.IsEmpty) throw new ArgumentException("Logits must not be empty.", nameof(logits));
 
         int vocabSize = logits.Length;
 
-        // Guard against NaN/Inf logits before top-K / greedy selection
+        // Guard against NaN/Inf logits before bitmask / top-K / greedy selection
         SanitizeLogits(logits);
 
         float effectivePenalty = options.RepetitionPenalty;
@@ -336,21 +393,39 @@ public sealed class Sampler
             ApplyRepetitionPenalty(logits, penaltyWindow, effectivePenalty);
         }
 
+        // Apply grammar bitmask BEFORE greedy argmax / Top-K / Top-P renormalization
+        if (!grammarBitmask.IsEmpty)
+        {
+            ApplyGrammarBitmask(logits, grammarBitmask);
+        }
+
         // Greedy sampling if temperature is (near) zero or TopK == 1
         if (options.Temperature <= GreedyTemperatureThreshold || options.TopK == 1)
         {
-            int bestId = 0;
+            int bestId = -1;
             float bestLogit = float.NegativeInfinity;
             for (int i = 0; i < vocabSize; i++)
             {
-                // NaN compares false, so NaN logits are never selected.
-                if (logits[i] > bestLogit)
+                float v = logits[i];
+                if (v > bestLogit)
                 {
-                    bestLogit = logits[i];
+                    bestLogit = v;
                     bestId = i;
                 }
             }
-            return bestId;
+            if (bestId >= 0)
+                return bestId;
+            // Fallback: if all unmasked logits were -Infinity, pick first unmasked token (or 0)
+            if (!grammarBitmask.IsEmpty)
+            {
+                for (int i = 0; i < vocabSize; i++)
+                {
+                    int w = i >> 5;
+                    if ((uint)w < (uint)grammarBitmask.Length && (grammarBitmask[w] & (1u << (i & 31))) != 0u)
+                        return i;
+                }
+            }
+            return 0;
         }
 
         // TopK <= 0 means "disabled": consider the full vocabulary.
@@ -364,17 +439,37 @@ public sealed class Sampler
         {
             SelectTopK(logits, k, candidates);
 
-            // Apply temperature only to top-K candidates
+            // Drop any -Infinity candidates (masked out by grammar) before softmax/Top-P renormalization
+            int validK = k;
+            while (validK > 0 && float.IsNegativeInfinity(candidates[validK - 1].Logit))
+            {
+                validK--;
+            }
+            if (validK == 0)
+            {
+                if (!grammarBitmask.IsEmpty)
+                {
+                    for (int i = 0; i < vocabSize; i++)
+                    {
+                        int w = i >> 5;
+                        if ((uint)w < (uint)grammarBitmask.Length && (grammarBitmask[w] & (1u << (i & 31))) != 0u)
+                            return i;
+                    }
+                }
+                return candidates[0].Id;
+            }
+
+            // Apply temperature only to valid top-K candidates
             float invTemp = 1.0f / options.Temperature;
-            for (int i = 0; i < k; i++)
+            for (int i = 0; i < validK; i++)
             {
                 candidates[i].Logit *= invTemp;
             }
 
-            // Softmax over top-K candidates (candidates[0] is maxLogit)
+            // Softmax over valid top-K candidates (candidates[0] is maxLogit)
             float maxLogit = candidates[0].Logit;
             float sumExp = 0f;
-            for (int i = 0; i < k; i++)
+            for (int i = 0; i < validK; i++)
             {
                 float exp = MathF.Exp(candidates[i].Logit - maxLogit);
                 candidates[i].Logit = exp;
@@ -390,7 +485,7 @@ public sealed class Sampler
             float cumProb = 0f;
             int activeCount = 0;
 
-            for (int i = 0; i < k; i++)
+            for (int i = 0; i < validK; i++)
             {
                 float prob = candidates[i].Logit * invSum;
                 candidates[i].Logit = prob;
@@ -566,13 +661,25 @@ public sealed class Sampler
     /// Computes the exact filtered categorical probability distribution over <paramref name="rawLogits"/>
     /// after NaN/Inf sanitization, periodic-loop-aware repetition penalty, temperature scaling,
     /// Top-K selection, and Top-P nucleus truncation with renormalization.
-    /// Used by Leviathan et al. speculative rejection sampling so draft/target distributions match <see cref="Sample"/>.
+    /// Used by Leviathan et al. speculative rejection sampling so draft/target distributions match <see cref="Sample(Span{float}, SamplingOptions, ReadOnlySpan{int})"/>.
     /// </summary>
     public static void ComputeFilteredDistribution(
         ReadOnlySpan<float> rawLogits,
         SamplingOptions options,
         ReadOnlySpan<int> recentTokens,
         Span<float> probsOut)
+        => ComputeFilteredDistribution(rawLogits, options, recentTokens, probsOut, grammarBitmask: default);
+
+    /// <summary>
+    /// Computes the exact filtered categorical probability distribution over <paramref name="rawLogits"/>
+    /// with an optional packed grammar bitmask applied BEFORE greedy argmax, Top-K, and Top-P renormalization.
+    /// </summary>
+    public static void ComputeFilteredDistribution(
+        ReadOnlySpan<float> rawLogits,
+        SamplingOptions options,
+        ReadOnlySpan<int> recentTokens,
+        Span<float> probsOut,
+        ReadOnlySpan<uint> grammarBitmask)
     {
         ArgumentNullException.ThrowIfNull(options);
         if (rawLogits.IsEmpty) throw new ArgumentException("Logits must not be empty.", nameof(rawLogits));
@@ -618,11 +725,16 @@ public sealed class Sampler
                 ApplyRepetitionPenalty(logits, penaltyWindow, effectivePenalty);
             }
 
+            if (!grammarBitmask.IsEmpty)
+            {
+                ApplyGrammarBitmask(logits, grammarBitmask);
+            }
+
             dst.Clear();
 
             if (options.Temperature <= GreedyTemperatureThreshold || options.TopK == 1)
             {
-                int bestId = 0;
+                int bestId = -1;
                 float bestLogit = float.NegativeInfinity;
                 for (int i = 0; i < vocabSize; i++)
                 {
@@ -630,6 +742,22 @@ public sealed class Sampler
                     {
                         bestLogit = logits[i];
                         bestId = i;
+                    }
+                }
+                if (bestId < 0)
+                {
+                    bestId = 0;
+                    if (!grammarBitmask.IsEmpty)
+                    {
+                        for (int i = 0; i < vocabSize; i++)
+                        {
+                            int w = i >> 5;
+                            if ((uint)w < (uint)grammarBitmask.Length && (grammarBitmask[w] & (1u << (i & 31))) != 0u)
+                            {
+                                bestId = i;
+                                break;
+                            }
+                        }
                     }
                 }
                 dst[bestId] = 1.0f;
@@ -643,15 +771,39 @@ public sealed class Sampler
 
             SelectTopK(logits, k, candidates);
 
+            int validK = k;
+            while (validK > 0 && float.IsNegativeInfinity(candidates[validK - 1].Logit))
+            {
+                validK--;
+            }
+            if (validK == 0)
+            {
+                int fallbackId = candidates[0].Id;
+                if (!grammarBitmask.IsEmpty)
+                {
+                    for (int i = 0; i < vocabSize; i++)
+                    {
+                        int w = i >> 5;
+                        if ((uint)w < (uint)grammarBitmask.Length && (grammarBitmask[w] & (1u << (i & 31))) != 0u)
+                        {
+                            fallbackId = i;
+                            break;
+                        }
+                    }
+                }
+                dst[fallbackId] = 1.0f;
+                return;
+            }
+
             float invTemp = 1.0f / options.Temperature;
-            for (int i = 0; i < k; i++)
+            for (int i = 0; i < validK; i++)
             {
                 candidates[i].Logit *= invTemp;
             }
 
             float maxLogit = candidates[0].Logit;
             float sumExp = 0f;
-            for (int i = 0; i < k; i++)
+            for (int i = 0; i < validK; i++)
             {
                 float exp = MathF.Exp(candidates[i].Logit - maxLogit);
                 candidates[i].Logit = exp;
@@ -667,7 +819,7 @@ public sealed class Sampler
             float invSum = 1.0f / sumExp;
             float cumProb = 0f;
             int activeCount = 0;
-            for (int i = 0; i < k; i++)
+            for (int i = 0; i < validK; i++)
             {
                 float prob = candidates[i].Logit * invSum;
                 candidates[i].Logit = prob;

@@ -3,6 +3,7 @@ namespace Glacier.Inference.Engine;
 using System;
 using System.Collections.Generic;
 using Glacier.Inference.Gguf;
+using Glacier.Inference.Grammar;
 using Glacier.Inference.Sampling;
 
 /// <summary>
@@ -146,7 +147,16 @@ public sealed class GpuMtpDraftProvider : IDraftProvider
     }
 
     public int Draft(ReadOnlySpan<int> tokens, int maxDraftTokens, Span<int> draftTokens) =>
-        DraftCore(tokens, ReadOnlySpan<int>.Empty, maxDraftTokens, sampling: null, sampler: null, targetVocabSize: 0, draftTokens, Span<float>.Empty);
+        DraftCore(tokens, ReadOnlySpan<int>.Empty, maxDraftTokens, sampling: null, sampler: null, targetVocabSize: 0, draftTokens, Span<float>.Empty, grammar: null, rootState: GrammarStateHandle.Invalid, draftStates: Span<GrammarStateHandle>.Empty);
+
+    public int DraftWithGrammar(
+        ReadOnlySpan<int> tokens,
+        int maxDraftTokens,
+        IGrammarConstraint grammar,
+        GrammarStateHandle rootState,
+        Span<int> draftTokens,
+        Span<GrammarStateHandle> draftStates) =>
+        DraftCore(tokens, ReadOnlySpan<int>.Empty, maxDraftTokens, sampling: null, sampler: null, targetVocabSize: 0, draftTokens, Span<float>.Empty, grammar, rootState, draftStates);
 
     public int DraftWithProbabilities(
         ReadOnlySpan<int> tokens,
@@ -157,7 +167,21 @@ public sealed class GpuMtpDraftProvider : IDraftProvider
         int targetVocabSize,
         Span<int> draftTokens,
         Span<float> draftProbs) =>
-        DraftCore(tokens, recentTokens, maxDraftTokens, sampling, sampler, targetVocabSize, draftTokens, draftProbs);
+        DraftCore(tokens, recentTokens, maxDraftTokens, sampling, sampler, targetVocabSize, draftTokens, draftProbs, grammar: null, rootState: GrammarStateHandle.Invalid, draftStates: Span<GrammarStateHandle>.Empty);
+
+    public int DraftWithProbabilitiesAndGrammar(
+        ReadOnlySpan<int> tokens,
+        ReadOnlySpan<int> recentTokens,
+        int maxDraftTokens,
+        SamplingOptions sampling,
+        Sampler sampler,
+        int targetVocabSize,
+        IGrammarConstraint grammar,
+        GrammarStateHandle rootState,
+        Span<int> draftTokens,
+        Span<GrammarStateHandle> draftStates,
+        Span<float> draftProbs) =>
+        DraftCore(tokens, recentTokens, maxDraftTokens, sampling, sampler, targetVocabSize, draftTokens, draftProbs, grammar, rootState, draftStates);
 
     private int DraftCore(
         ReadOnlySpan<int> tokens,
@@ -167,7 +191,10 @@ public sealed class GpuMtpDraftProvider : IDraftProvider
         Sampler? sampler,
         int targetVocabSize,
         Span<int> draftTokens,
-        Span<float> draftProbs)
+        Span<float> draftProbs,
+        IGrammarConstraint? grammar,
+        GrammarStateHandle rootState,
+        Span<GrammarStateHandle> draftStates)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (tokens.Length < 2 || maxDraftTokens <= 0 || draftTokens.IsEmpty)
@@ -176,6 +203,8 @@ public sealed class GpuMtpDraftProvider : IDraftProvider
         int pairPos = tokens.Length - 2;
         int available = _maxSeqLen - pairPos;
         int count = Math.Min(maxDraftTokens, Math.Min(draftTokens.Length, available));
+        if (grammar != null)
+            count = Math.Min(count, draftStates.Length);
         if (count <= 0)
             return 0;
 
@@ -185,6 +214,9 @@ public sealed class GpuMtpDraftProvider : IDraftProvider
 
         SyncPrefix(tokens, pairPos);
 
+        GrammarStateHandle curState = rootState;
+        int emitted = 0;
+
         // Step d = 0: fuse trunk hidden state at pairPos with committed next token tokens[pairPos + 1]
         _backend.DraftMtpStep(pairPos, tokens[pairPos + 1], usePrevDraftHidden: false, computeLogits: true);
         if (_syncedPairs == pairPos && _syncedTokens.Count == pairPos + 1)
@@ -192,18 +224,38 @@ public sealed class GpuMtpDraftProvider : IDraftProvider
             _syncedTokens.Add(tokens[pairPos + 1]);
             _syncedPairs = pairPos + 1;
         }
-        int tok0 = SampleHead(withProbs, sampling, sampler, recentTokens, targetVocabSize, draftProbs);
+
+        ReadOnlySpan<uint> mask0 = grammar != null ? grammar.GetPrecomputedMaskSpan(curState) : default;
+        int tok0 = SampleHead(withProbs, sampling, sampler, recentTokens, targetVocabSize, draftProbs, mask0);
+        if (grammar != null)
+        {
+            if (!grammar.TryAdvance(curState, tok0, out GrammarStateHandle next0))
+                return 0;
+            draftStates[0] = next0;
+            curState = next0;
+        }
         draftTokens[0] = tok0;
+        emitted = 1;
 
         // Autoregressive roll-forward at positions pairPos + 1 .. pairPos + count - 1
         for (int d = 1; d < count; d++)
         {
             _backend.DraftMtpStep(pairPos + d, draftTokens[d - 1], usePrevDraftHidden: true, computeLogits: true);
             Span<float> rowProbs = withProbs ? draftProbs.Slice(d * targetVocabSize, targetVocabSize) : Span<float>.Empty;
-            draftTokens[d] = SampleHead(withProbs, sampling, sampler, recentTokens, targetVocabSize, rowProbs);
+            ReadOnlySpan<uint> maskD = grammar != null ? grammar.GetPrecomputedMaskSpan(curState) : default;
+            int tokD = SampleHead(withProbs, sampling, sampler, recentTokens, targetVocabSize, rowProbs, maskD);
+            if (grammar != null)
+            {
+                if (!grammar.TryAdvance(curState, tokD, out GrammarStateHandle nextD))
+                    break;
+                draftStates[d] = nextD;
+                curState = nextD;
+            }
+            draftTokens[d] = tokD;
+            emitted++;
         }
 
-        return count;
+        return emitted;
     }
 
     private void SyncPrefix(ReadOnlySpan<int> tokens, int pairPos)
@@ -249,16 +301,24 @@ public sealed class GpuMtpDraftProvider : IDraftProvider
         Sampler? sampler,
         ReadOnlySpan<int> recentTokens,
         int targetVocabSize,
-        Span<float> draftProbsRow)
+        Span<float> draftProbsRow,
+        ReadOnlySpan<uint> grammarBitmask)
     {
         if (!withProbs)
-            return _backend.SampleGpuMtpGreedyToken();
+        {
+            if (grammarBitmask.IsEmpty)
+                return _backend.SampleGpuMtpGreedyToken();
+
+            _logitsScratch ??= new float[_vocabSize];
+            _backend.CopyGpuMtpLogitsToHost(_logitsScratch);
+            return new Sampler(0).Sample(_logitsScratch, SamplingOptions.Greedy, ReadOnlySpan<int>.Empty, grammarBitmask);
+        }
 
         _logitsScratch ??= new float[_vocabSize];
         _fullProbsScratch ??= new float[_vocabSize];
         _backend.CopyGpuMtpLogitsToHost(_logitsScratch);
 
-        Sampler.ComputeFilteredDistribution(_logitsScratch, sampling!, recentTokens, _fullProbsScratch);
+        Sampler.ComputeFilteredDistribution(_logitsScratch, sampling!, recentTokens, _fullProbsScratch, grammarBitmask);
         draftProbsRow.Clear();
         int copyLen = Math.Min(targetVocabSize, _vocabSize);
         _fullProbsScratch.AsSpan(0, copyLen).CopyTo(draftProbsRow);

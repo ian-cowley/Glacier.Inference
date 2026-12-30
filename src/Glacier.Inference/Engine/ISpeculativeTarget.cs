@@ -45,6 +45,29 @@ public interface ISpeculativeTarget : IDisposable
     void ResetKvCache();
     void Prefill(ReadOnlySpan<int> promptTokens);
     int SampleNextToken(SamplingOptions options, ReadOnlySpan<int> recentTokens = default);
+
+    int SampleNextTokenWithBitmask(
+        SamplingOptions options,
+        ReadOnlySpan<uint> grammarBitmask,
+        ReadOnlySpan<int> recentTokens = default,
+        Sampler? sampler = null)
+    {
+        if (grammarBitmask.IsEmpty)
+            return SampleNextToken(options, recentTokens);
+
+        int vocab = VocabSize;
+        float[] rented = System.Buffers.ArrayPool<float>.Shared.Rent(vocab);
+        try
+        {
+            Span<float> logits = rented.AsSpan(0, vocab);
+            CopyCurrentLogits(logits);
+            return (sampler ?? new Sampler(0)).Sample(logits, options, recentTokens, grammarBitmask);
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<float>.Shared.Return(rented);
+        }
+    }
     void VerifyBatch(ReadOnlySpan<int> tokens, int startPos, Span<int> predictedTokens);
     void VerifyBatch(ReadOnlySpan<int> tokens, int startPos, Span<int> predictedTokens, byte[][]? perStepSnapshots)
         => VerifyBatch(tokens, startPos, predictedTokens);
