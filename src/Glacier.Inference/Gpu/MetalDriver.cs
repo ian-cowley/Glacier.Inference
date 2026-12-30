@@ -139,6 +139,12 @@ public static unsafe partial class MetalDriver
     [SupportedOSPlatform("ios")]
     [LibraryImport(LibObjc, EntryPoint = "objc_msgSend")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial IntPtr MsgSend_IntPtr_IntPtr_NUInt_NUInt_IntPtr(IntPtr receiver, IntPtr selector, IntPtr arg1, nuint arg2, nuint arg3, IntPtr arg4);
+
+    [SupportedOSPlatform("macos")]
+    [SupportedOSPlatform("ios")]
+    [LibraryImport(LibObjc, EntryPoint = "objc_msgSend")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     private static partial IntPtr MsgSend_IntPtr_IntPtr_RefIntPtr(IntPtr receiver, IntPtr selector, IntPtr arg1, ref IntPtr arg2);
 
     [SupportedOSPlatform("macos")]
@@ -195,6 +201,8 @@ public static unsafe partial class MetalDriver
         public static readonly IntPtr SupportsFamily = SelRegisterNameNative("supportsFamily:");
         public static readonly IntPtr NewCommandQueue = SelRegisterNameNative("newCommandQueue");
         public static readonly IntPtr NewBufferWithLengthOptions = SelRegisterNameNative("newBufferWithLength:options:");
+        public static readonly IntPtr NewBufferWithBytesNoCopyLengthOptionsDeallocator = SelRegisterNameNative("newBufferWithBytesNoCopy:length:options:deallocator:");
+        public static readonly IntPtr MaxBufferLength = SelRegisterNameNative("maxBufferLength");
         public static readonly IntPtr Contents = SelRegisterNameNative("contents");
         public static readonly IntPtr NewLibraryWithSourceOptionsError = SelRegisterNameNative("newLibraryWithSource:options:error:");
         public static readonly IntPtr LocalizedDescription = SelRegisterNameNative("localizedDescription");
@@ -374,10 +382,36 @@ public static unsafe partial class MetalDriver
         throw new PlatformNotSupportedException("Apple Metal is only supported on macOS and iOS.");
     }
 
+    public static nuint GetPageSize()
+    {
+        int ps = Environment.SystemPageSize;
+        return (nuint)(ps >= 4096 ? ps : 4096);
+    }
+
+    public static ulong GetMaxBufferLength(IntPtr device)
+    {
+        if (OperatingSystem.IsMacOS() || OperatingSystem.IsIOS())
+            return GetMaxBufferLengthApple(device);
+        throw new PlatformNotSupportedException("Apple Metal is only supported on macOS and iOS.");
+    }
+
     public static IntPtr CreateSharedBuffer(IntPtr device, nuint byteLength)
     {
         if (OperatingSystem.IsMacOS() || OperatingSystem.IsIOS())
             return CreateSharedBufferApple(device, byteLength);
+        throw new PlatformNotSupportedException("Apple Metal is only supported on macOS and iOS.");
+    }
+
+    /// <summary>
+    /// Wraps an existing page-aligned host/mmap memory range as a zero-copy
+    /// <c>MTLResourceStorageModeShared</c> <c>id&lt;MTLBuffer&gt;</c> with <c>deallocator: nil</c>.
+    /// The caller must keep the backing memory alive until the returned buffer handle is released.
+    /// Returns <see cref="IntPtr.Zero"/> if the pointer/length is not page-aligned or Metal rejects the mapping.
+    /// </summary>
+    public static IntPtr CreateBufferNoCopy(IntPtr device, IntPtr pageAlignedPtr, nuint byteLength)
+    {
+        if (OperatingSystem.IsMacOS() || OperatingSystem.IsIOS())
+            return CreateBufferNoCopyApple(device, pageAlignedPtr, byteLength);
         throw new PlatformNotSupportedException("Apple Metal is only supported on macOS and iOS.");
     }
 
@@ -760,12 +794,39 @@ public static unsafe partial class MetalDriver
     }
 
     [SupportedOSPlatform("macos"), SupportedOSPlatform("ios"), MethodImpl(MethodImplOptions.NoInlining)]
+    private static ulong GetMaxBufferLengthApple(IntPtr device) =>
+        MsgSend_UInt64(device, AppleSelectors.MaxBufferLength);
+
+    [SupportedOSPlatform("macos"), SupportedOSPlatform("ios"), MethodImpl(MethodImplOptions.NoInlining)]
     private static IntPtr CreateSharedBufferApple(IntPtr device, nuint byteLength)
     {
         nuint len = byteLength < 16 ? 16 : byteLength;
         IntPtr buf = MsgSend_IntPtr_NUInt_NUInt(device, AppleSelectors.NewBufferWithLengthOptions, len, StorageModeShared);
         if (buf == IntPtr.Zero) throw new OutOfMemoryException($"Metal newBufferWithLength:{len} failed.");
         return buf;
+    }
+
+    [SupportedOSPlatform("macos"), SupportedOSPlatform("ios"), MethodImpl(MethodImplOptions.NoInlining)]
+    private static IntPtr CreateBufferNoCopyApple(IntPtr device, IntPtr pageAlignedPtr, nuint byteLength)
+    {
+        if (pageAlignedPtr == IntPtr.Zero || byteLength == 0)
+            return IntPtr.Zero;
+        nuint pageSize = GetPageSize();
+        if (((nuint)pageAlignedPtr & (pageSize - 1)) != 0 || (byteLength & (pageSize - 1)) != 0)
+            return IntPtr.Zero;
+
+        IntPtr pool = AutoreleasePoolPushNative();
+        try
+        {
+            return MsgSend_IntPtr_IntPtr_NUInt_NUInt_IntPtr(
+                device,
+                AppleSelectors.NewBufferWithBytesNoCopyLengthOptionsDeallocator,
+                pageAlignedPtr,
+                byteLength,
+                StorageModeShared,
+                IntPtr.Zero);
+        }
+        finally { AutoreleasePoolPopNative(pool); }
     }
 
     [SupportedOSPlatform("macos"), SupportedOSPlatform("ios"), MethodImpl(MethodImplOptions.NoInlining)]
