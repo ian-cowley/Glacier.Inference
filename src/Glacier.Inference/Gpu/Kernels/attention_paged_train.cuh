@@ -2493,4 +2493,129 @@ __global__ void rope_3d_in_vram(
     qk2[pair_idx] = res;
 }
 
+// =========================================================================
+// 15. Tiled Shared-Memory FlashAttention (Bidirectional & Cross)
+// 32 query tokens per block (4 lanes/token x 32 = 128 threads), Bc=16 KV tile
+// Static shared memory: 16 * 128 * 4 * 2 = 16 KiB (Wave32 + Wave64 HIP-clean)
+// Requires head_dim <= 128 (uses 4-lane sub-warp butterfly XOR reduce, 0 barriers/dot)
+// Grid: (n_heads, (num_q_tokens + 31) / 32, 1), Block: (128, 1, 1)
+// =========================================================================
+__device__ __forceinline__ void attention_flash_core(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    float* __restrict__ attn_out,
+    int n_heads,
+    int head_dim,
+    int num_q_tokens,
+    int num_kv_tokens,
+    float attn_scale
+) {
+    constexpr int BR = 32;
+    constexpr int BC = 16;
+    constexpr int MAX_HD = 128;
+
+    int h = blockIdx.x;
+    int q_tile = blockIdx.y * BR;
+    if (h >= n_heads || q_tile >= num_q_tokens) return;
+
+    int tid = threadIdx.x;          // 0..127
+    int q_local = tid >> 2;         // 0..31
+    int lane4 = tid & 3;            // 0..3
+    int q_tok = q_tile + q_local;
+    bool q_valid = (q_tok < num_q_tokens);
+
+    int hd = (head_dim <= MAX_HD) ? head_dim : MAX_HD;
+
+    __shared__ float sK[BC][MAX_HD];
+    __shared__ float sV[BC][MAX_HD];
+
+    float q_reg[32];
+    float acc[32];
+    size_t q_base = ((size_t)(q_valid ? q_tok : 0) * n_heads + h) * head_dim;
+
+    #pragma unroll
+    for (int i = 0; i < 32; i++) {
+        int d = lane4 + i * 4;
+        q_reg[i] = (q_valid && d < hd) ? q[q_base + d] : 0.0f;
+        acc[i] = 0.0f;
+    }
+
+    float m = -1e30f;
+    float l = 0.0f;
+
+    int hd_vec = (hd + 3) & ~3; // round up to multiple of 4 for loop bound
+    for (int kv_tile = 0; kv_tile < num_kv_tokens; kv_tile += BC) {
+        int tile_len = num_kv_tokens - kv_tile;
+        if (tile_len > BC) tile_len = BC;
+
+        // Cooperative load of BC x hd K/V tile into shared memory (128 threads)
+        for (int idx = tid; idx < BC * hd; idx += 128) {
+            int row = idx / hd;
+            int col = idx - row * hd;
+            if (row < tile_len) {
+                size_t kv_off = ((size_t)(kv_tile + row) * n_heads + h) * head_dim + col;
+                sK[row][col] = k[kv_off];
+                sV[row][col] = v[kv_off];
+            }
+        }
+        __syncthreads();
+
+        for (int t = 0; t < tile_len; t++) {
+            float dot = 0.0f;
+            for (int d = lane4, i = 0; d < hd_vec && i < 32; d += 4, i++) {
+                if (d < hd) dot = fmaf(q_reg[i], sK[t][d], dot);
+            }
+            dot += glacier_subwarp_shfl_xor(dot, 2, 4);
+            dot += glacier_subwarp_shfl_xor(dot, 1, 4);
+            float s_t = dot * attn_scale;
+
+            float m_new = fmaxf(m, s_t);
+            float alpha = expf(m - m_new);
+            float w_t = expf(s_t - m_new);
+
+            for (int d = lane4, i = 0; d < hd_vec && i < 32; d += 4, i++) {
+                if (d < hd) acc[i] = fmaf(w_t, sV[t][d], acc[i] * alpha);
+            }
+            l = fmaf(l, alpha, w_t);
+            m = m_new;
+        }
+        __syncthreads();
+    }
+
+    if (q_valid) {
+        float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        for (int d = lane4, i = 0; d < hd_vec && i < 32; d += 4, i++) {
+            if (d < hd) attn_out[q_base + d] = acc[i] * inv_l;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128) attention_bidirectional_flash_batch(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    float* __restrict__ attn_out,
+    int n_heads,
+    int head_dim,
+    int num_tokens,
+    float attn_scale
+) {
+    attention_flash_core(q, k, v, attn_out, n_heads, head_dim, num_tokens, num_tokens, attn_scale);
+}
+
+__global__ void __launch_bounds__(128) attention_cross_flash_batch(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    float* __restrict__ attn_out,
+    int n_heads,
+    int head_dim,
+    int num_q_tokens,
+    int num_kv_tokens,
+    float attn_scale
+) {
+    attention_flash_core(q, k, v, attn_out, n_heads, head_dim, num_q_tokens, num_kv_tokens, attn_scale);
+}
+
 } // extern "C"
