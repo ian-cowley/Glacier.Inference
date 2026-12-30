@@ -512,6 +512,16 @@ public sealed class Pillar25GrammarDecodingTests
         using var cubinStream = typeof(CudaDeviceSampler).Assembly.GetManifestResourceStream("Glacier.Inference.Gpu.Kernels.kernels.cubin");
         Assert.NotNull(cubinStream);
         Assert.True(cubinStream!.Length > 1024);
+
+        // 4. Embedded Vulkan SPIR-V resource (glslc-compiled sample_grammar_bitmask.spv) exists with valid SPIR-V magic 0x07230203
+        using var spvStream = typeof(CudaDeviceSampler).Assembly.GetManifestResourceStream("vkshader.sample_grammar_bitmask.spv");
+        Assert.NotNull(spvStream);
+        Assert.True(spvStream!.Length >= 1000, $"Expected >= 1000 bytes for vkshader.sample_grammar_bitmask.spv, got {spvStream.Length}.");
+        var header = new byte[4];
+        int read = spvStream.Read(header, 0, 4);
+        Assert.Equal(4, read);
+        uint magic = BitConverter.ToUInt32(header, 0);
+        Assert.Equal(0x07230203u, magic);
     }
 
     [Fact]
