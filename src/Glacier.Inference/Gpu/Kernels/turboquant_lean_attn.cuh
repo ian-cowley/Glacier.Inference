@@ -2012,21 +2012,29 @@ __global__ void paged_attention_lean_merge_kernel(
 
 // =========================================================================
 // 9. Pillar 24 HorizonKV Sparse NVMe Paging:
-//    (a) horizonkv_bbox_score_blocks_kernel: GPU SIMD upper-bound scorer
-//        sum_d max(q[d]*K_min[d], q[d]*K_max[d]) over FP16 bounding boxes.
+//    (a) horizonkv_bbox_score_blocks_kernel: GPU upper-bound scorer over FP16
+//        pre-RoPE bounding boxes with optional midpoint inverse-RoPE + exact
+//        monotonic [uMin,uMax]x[vMin,vMax] interval rotation envelope (matching
+//        Metal horizonkv_bbox_score_blocks & CPU HorizonBoundingBoxIndex).
+//        Falls back to direct pre-RoPE sum_d max(q*K_min, q*K_max) when
+//        rope_dim <= 0 || rope_theta <= 0.0f.
 //    (b) horizonkv_tq3_sparse_streamk_kernel: LeanAttention Stream-K decode
 //        over resident sink + recent window + staged 64-tok cold GLCKV2 pages.
 //        Emits partials directly into paged_attention_lean_merge_kernel(..., apply_tq3_inv=1).
 // =========================================================================
 __global__ void horizonkv_bbox_score_blocks_kernel(
-    const float* __restrict__ q_pre_rope,    // [n_heads_q, head_dim]
+    const float* __restrict__ q_in,          // [n_heads_q, head_dim] (post-RoPE if rope_dim > 0, else pre-RoPE)
     const half* __restrict__ k_min_fp16,     // [num_boxes, n_heads_kv, head_dim]
     const half* __restrict__ k_max_fp16,     // [num_boxes, n_heads_kv, head_dim]
     float* __restrict__ out_scores,          // [n_heads_q, num_boxes]
     int n_heads_q,
     int n_heads_kv,
     int head_dim,
-    int num_boxes
+    int num_boxes,
+    int box_span_tokens,                     // 64 for blocks, 1024 for superblocks
+    int rope_dim,                            // 0 = direct pre-RoPE, >0 = active RoPE dims
+    float rope_theta,                        // e.g. 1000000.0f (<=0 disables RoPE)
+    int is_neox                              // 1 = half-split NeoX pairs, 0 = interleaved pairs
 ) {
     const int box_idx = (int)blockIdx.x;
     const int h = (int)blockIdx.y;
@@ -2041,12 +2049,85 @@ __global__ void horizonkv_bbox_score_blocks_kernel(
     const size_t b_off = ((size_t)box_idx * (size_t)n_heads_kv + (size_t)h_kv) * (size_t)head_dim;
 
     float acc = 0.0f;
-    for (int d = lane; d < head_dim; d += 32) {
-        float qv = q_pre_rope[q_off + d];
-        float lo = __half2float(k_min_fp16[b_off + d]);
-        float hi = __half2float(k_max_fp16[b_off + d]);
-        acc += fmaxf(qv * lo, qv * hi);
+    const int eff_rope = (rope_dim > 0 && rope_theta > 0.0f) ? min(rope_dim, head_dim) : 0;
+
+    if (eff_rope <= 0) {
+        for (int d = lane; d < head_dim; d += 32) {
+            float qv = q_in[q_off + d];
+            float lo = __half2float(k_min_fp16[b_off + d]);
+            float hi = __half2float(k_max_fp16[b_off + d]);
+            acc += fmaxf(qv * lo, qv * hi);
+        }
+    } else {
+        const int span = (box_span_tokens > 0) ? box_span_tokens : 64;
+        const float half_w = 0.5f * (float)(span - 1);
+        const float mid_pos = (float)box_idx * (float)span + half_w;
+        const int half_rope = eff_rope >> 1;
+        const float kPi = 3.14159265358979323846f;
+
+        for (int i = lane; i < half_rope; i += 32) {
+            const int d0 = (is_neox != 0) ? i : (i << 1);
+            const int d1 = (is_neox != 0) ? (i + half_rope) : (d0 + 1);
+            const float inv_freq = powf(rope_theta, -2.0f * (float)i / (float)eff_rope);
+
+            // Inverse midpoint RoPE: (u, v) = R(-mid_pos) * (q0, q1)
+            const float q0 = q_in[q_off + d0];
+            const float q1 = q_in[q_off + d1];
+            float sm, cm;
+            sincosf(-mid_pos * inv_freq, &sm, &cm);
+            const float u = q0 * cm - q1 * sm;
+            const float v = q0 * sm + q1 * cm;
+
+            const float a_min = __half2float(k_min_fp16[b_off + d0]);
+            const float a_max = __half2float(k_max_fp16[b_off + d0]);
+            const float b_min = __half2float(k_min_fp16[b_off + d1]);
+            const float b_max = __half2float(k_max_fp16[b_off + d1]);
+
+            const float m0 = fmaxf(fabsf(a_min), fabsf(a_max));
+            const float m1 = fmaxf(fabsf(b_min), fabsf(b_max));
+            const float r_q = hypotf(u, v);
+            const float r_k = hypotf(m0, m1);
+            const float radial_cap = r_q * r_k;
+
+            const float phi = half_w * inv_freq;
+            if (phi >= kPi) {
+                acc += radial_cap;
+            } else if (phi <= 1e-6f) {
+                const float du = fmaxf(u * a_min, u * a_max);
+                const float dv = fmaxf(v * b_min, v * b_max);
+                acc += fminf(radial_cap, du + dv);
+            } else {
+                float sp, cp;
+                sincosf(phi, &sp, &cp);
+                const float uc = u * cp, vs = v * sp, us = u * sp, vc = v * cp;
+                const float u_plus = uc - vs, u_minus = uc + vs;
+                const float v_plus = us + vc, v_minus = vc - us;
+                const float rc = r_q * cp;
+
+                const float u_max = (u >= rc) ? r_q : fmaxf(u_plus, u_minus);
+                const float u_min = (-u >= rc) ? -r_q : fminf(u_plus, u_minus);
+                const float v_max = (v >= rc) ? r_q : fmaxf(v_plus, v_minus);
+                const float v_min = (-v >= rc) ? -r_q : fminf(v_plus, v_minus);
+
+                const float du = fmaxf(
+                    fmaxf(u_min * a_min, u_min * a_max),
+                    fmaxf(u_max * a_min, u_max * a_max));
+                const float dv = fmaxf(
+                    fmaxf(v_min * b_min, v_min * b_max),
+                    fmaxf(v_max * b_min, v_max * b_max));
+                acc += fminf(radial_cap, du + dv);
+            }
+        }
+
+        // Pass-through non-RoPE tail dimensions if eff_rope < head_dim
+        for (int d = eff_rope + lane; d < head_dim; d += 32) {
+            float qv = q_in[q_off + d];
+            float lo = __half2float(k_min_fp16[b_off + d]);
+            float hi = __half2float(k_max_fp16[b_off + d]);
+            acc += fmaxf(qv * lo, qv * hi);
+        }
     }
+
     float total = tq3_subwarp_sum(acc);
     if (lane == 0) {
         out_scores[(size_t)h * (size_t)num_boxes + (size_t)box_idx] = total;

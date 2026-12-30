@@ -422,24 +422,126 @@ public sealed class HorizonKvPillar24Tests : IDisposable
 
         float[] sbScores = new float[1000];
         // Warmup JIT
-        for (int w = 0; w < 20; w++)
+        for (int w = 0; w < 30; w++)
             index.ScanSuperblocksPreRopeDirect(0, 0, query, sbScores);
 
-        const int iters = 200;
-        var sw = Stopwatch.StartNew();
-        for (int i = 0; i < iters; i++)
+        const int runs = 25;
+        const int innerIters = 20;
+        double[] samplesUs = new double[runs];
+        var sw = new Stopwatch();
+        for (int r = 0; r < runs; r++)
         {
-            index.ScanSuperblocksPreRopeDirect(0, 0, query, sbScores);
+            sw.Restart();
+            for (int i = 0; i < innerIters; i++)
+            {
+                index.ScanSuperblocksPreRopeDirect(0, 0, query, sbScores);
+            }
+            sw.Stop();
+            samplesUs[r] = sw.Elapsed.TotalMicroseconds / innerIters;
         }
-        sw.Stop();
-        double avgUs = sw.Elapsed.TotalMicroseconds / iters;
+        Array.Sort(samplesUs);
+        double medianUs = samplesUs[runs / 2];
 
         Span<int> top32 = stackalloc int[32];
         int foundCount = index.SelectTopKBlocks(0, 0, query, 32, 0, numBlocks, top32, queryIsPostRope: false);
         Assert.Contains(needleBlock, top32.Slice(0, foundCount).ToArray());
 
-        _output.WriteLine($"Phase 1 1M-token (1,000 superblocks, d=128) SIMD superblock scan: {avgUs:F1} us (target < 100 us; needle block {needleBlock} recalled)");
-        Assert.True(avgUs < 500.0, $"Expected fast SIMD superblock scan, got {avgUs:F1} us.");
+        _output.WriteLine($"Phase 1 1M-token (1,000 superblocks, d=128) SIMD superblock scan median: {medianUs:F1} us (gate < 100 us; needle block {needleBlock} recalled)");
+        Assert.True(medianUs < 100.0, $"Expected 1M-token superblock scan median < 100 us, got {medianUs:F1} us.");
+    }
+
+    [Theory]
+    [InlineData(true, 1_000_000.0f)]
+    [InlineData(false, 1_000_000.0f)]
+    [InlineData(true, 10_000.0f)]
+    [InlineData(false, 10_000.0f)]
+    public void Phase1_PreRopeBoundingBoxIndex_StrictSoundnessAndMonotonicity_BothLayouts(bool isNeox, float ropeBase)
+    {
+        const int headDim = 128;
+        const int numBlocks = 32; // 2 superblocks (2,048 tokens)
+        var index = new HorizonBoundingBoxIndex(1, 1, headDim, ropeFreqBase: ropeBase, isNeoxRope: isNeox);
+
+        var rng = new Random((isNeox ? 1 : 2) * 100003 + (int)ropeBase);
+        var allPreK = new float[numBlocks * HorizonKvConfig.TokensPerBlock][];
+        float[] blkKeys = new float[HorizonKvConfig.TokensPerBlock * headDim];
+
+        for (int b = 0; b < numBlocks; b++)
+        {
+            for (int t = 0; t < HorizonKvConfig.TokensPerBlock; t++)
+            {
+                float[] k = new float[headDim];
+                for (int d = 0; d < headDim; d++)
+                {
+                    float v = (float)(rng.NextDouble() * 1.2 - 0.6);
+                    k[d] = v;
+                    blkKeys[t * headDim + d] = v;
+                }
+                allPreK[b * HorizonKvConfig.TokensPerBlock + t] = k;
+            }
+            index.IndexBlockPreRope(0, b, HorizonKvConfig.TokensPerBlock, blkKeys);
+        }
+
+        // Verify true_dot <= blk_ub <= sb_ub for 20 random queries across ALL 32 blocks and sampled positions
+        float[] qRot = new float[headDim];
+        float[] kRot = new float[headDim];
+        byte[] blkEnvBytes = new byte[headDim * 4];
+        float[] blkMin = new float[headDim];
+        float[] blkMax = new float[headDim];
+        float[][] sbMin = [new float[headDim], new float[headDim]];
+        float[][] sbMax = [new float[headDim], new float[headDim]];
+        for (int sb = 0; sb < 2; sb++)
+        {
+            Array.Fill(sbMin[sb], float.PositiveInfinity);
+            Array.Fill(sbMax[sb], float.NegativeInfinity);
+            for (int b = sb * 16; b < (sb + 1) * 16; b++)
+            {
+                Assert.True(index.TryExportBlockEnvelopeFp16Bytes(0, b, blkEnvBytes));
+                var hMin = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, Half>(blkEnvBytes.AsSpan(0, headDim * 2));
+                var hMax = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, Half>(blkEnvBytes.AsSpan(headDim * 2, headDim * 2));
+                for (int d = 0; d < headDim; d++)
+                {
+                    sbMin[sb][d] = MathF.Min(sbMin[sb][d], (float)hMin[d]);
+                    sbMax[sb][d] = MathF.Max(sbMax[sb][d], (float)hMax[d]);
+                }
+            }
+        }
+
+        for (int qi = 0; qi < 20; qi++)
+        {
+            for (int d = 0; d < headDim; d++) qRot[d] = (float)(rng.NextDouble() * 1.2 - 0.6);
+
+            float[] sbUb = new float[2];
+            for (int sb = 0; sb < 2; sb++)
+            {
+                float sbMid = sb * HorizonKvConfig.TokensPerSuperblock + (HorizonKvConfig.TokensPerSuperblock - 1) * 0.5f;
+                sbUb[sb] = index.ScoreBoxPreRopeAware(qRot, sbMin[sb], sbMax[sb], sbMid, (HorizonKvConfig.TokensPerSuperblock - 1) * 0.5f, queryIsPostRope: true);
+            }
+
+            for (int b = 0; b < numBlocks; b++)
+            {
+                Assert.True(index.TryExportBlockEnvelopeFp16Bytes(0, b, blkEnvBytes));
+                var hMin = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, Half>(blkEnvBytes.AsSpan(0, headDim * 2));
+                var hMax = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, Half>(blkEnvBytes.AsSpan(headDim * 2, headDim * 2));
+                for (int d = 0; d < headDim; d++) { blkMin[d] = (float)hMin[d]; blkMax[d] = (float)hMax[d]; }
+
+                float blkMid = b * HorizonKvConfig.TokensPerBlock + (HorizonKvConfig.TokensPerBlock - 1) * 0.5f;
+                float blkUb = index.ScoreBoxPreRopeAware(qRot, blkMin, blkMax, blkMid, (HorizonKvConfig.TokensPerBlock - 1) * 0.5f, queryIsPostRope: true);
+                int sb = b / 16;
+
+                Assert.True(blkUb <= sbUb[sb] + 1e-3f,
+                    $"Monotonicity violated (isNeox={isNeox}, theta={ropeBase}, q={qi}, blk={b}): blkUb={blkUb} > sbUb={sbUb[sb]}");
+
+                for (int t = 0; t < HorizonKvConfig.TokensPerBlock; t += 7)
+                {
+                    int pos = b * HorizonKvConfig.TokensPerBlock + t;
+                    index.ApplyRope(allPreK[pos], kRot, pos);
+                    float dot = 0f;
+                    for (int d = 0; d < headDim; d++) dot += qRot[d] * kRot[d];
+                    Assert.True(dot <= blkUb + 1e-3f,
+                        $"Soundness violated (isNeox={isNeox}, theta={ropeBase}, q={qi}, pos={pos}): dot={dot} > blkUb={blkUb}");
+                }
+            }
+        }
     }
 
     // =========================================================================

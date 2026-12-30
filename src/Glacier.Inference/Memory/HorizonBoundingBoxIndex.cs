@@ -360,9 +360,12 @@ public sealed class HorizonBoundingBoxIndex
     }
 
     /// <summary>
-    /// Computes a mathematically sound upper bound on <c>max_{p in [mid-halfWidth, mid+halfWidth]} &lt;q_rot, R(p) k_pre&gt;</c>
-    /// by rotating <paramref name="qRot"/> back by <paramref name="blockMidpoint"/> into pre-RoPE space and
-    /// adding the tight RoPE residual-rotation frequency envelope on rotating dimension pairs.
+    /// Computes a mathematically sound AND strictly monotonic upper bound on
+    /// <c>max_{p in [mid-halfWidth, mid+halfWidth]} &lt;q_rot, R(p) k_pre&gt;</c>
+    /// by rotating <paramref name="qRot"/> back by <paramref name="blockMidpoint"/> into pre-RoPE space
+    /// and computing the exact tight <c>[uMin, uMax] x [vMin, vMax]</c> interval rotation envelope
+    /// capped by Cauchy-Schwarz <c>rQ * rK</c>. Guarantees <c>true_dot &lt;= blk_ub &lt;= sb_ub</c>
+    /// for all queries, angles, and nested block/superblock spans (preserving exact branch-and-bound pruning).
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public float ScoreBoxPreRopeAware(
@@ -381,80 +384,69 @@ public sealed class HorizonBoundingBoxIndex
         Span<float> qTilde = stackalloc float[_headDim];
         ApplyRope(qRot, qTilde, -blockMidpoint);
 
-        // Compute fast SIMD base score on midpoint-aligned query, then adjust rotating pairs with exact frequency bounds.
         float total = 0f;
         int half = _ropeDim / 2;
 
-        if (_isNeoxRope)
+        for (int i = 0; i < half; i++)
         {
-            // Low-frequency tail where residual phase is negligible can be scored directly;
-            // compute exact tight per-pair bound over alpha in [-phi, +phi].
-            for (int i = 0; i < half; i++)
-            {
-                float phi = halfWidth * _invFreqs[i];
-                int d0 = i;
-                int d1 = i + half;
-                float q0 = qTilde[d0];
-                float q1 = qTilde[d1];
-                float m0 = MathF.Max(MathF.Abs(kMin[d0]), MathF.Abs(kMax[d0]));
-                float m1 = MathF.Max(MathF.Abs(kMin[d1]), MathF.Abs(kMax[d1]));
+            int d0 = _isNeoxRope ? i : (i * 2);
+            int d1 = _isNeoxRope ? (i + half) : (d0 + 1);
 
-                if (phi >= 1.5707963f) // >= pi/2: tight Cauchy-Schwarz radial bound (prevents RoPE smearing & never underestimates)
-                {
-                    float rQ = MathF.Sqrt(q0 * q0 + q1 * q1);
-                    float rK = MathF.Sqrt(m0 * m0 + m1 * m1);
-                    total += rQ * rK;
-                }
-                else
-                {
-                    float box0 = MathF.Max(q0 * kMin[d0], q0 * kMax[d0]);
-                    float box1 = MathF.Max(q1 * kMin[d1], q1 * kMax[d1]);
-                    float basePair = box0 + box1;
-                    if (phi > 1e-5f)
-                    {
-                        float rQ = MathF.Sqrt(q0 * q0 + q1 * q1);
-                        float rK = MathF.Sqrt(m0 * m0 + m1 * m1);
-                        float errBound = 2.0f * MathF.Sin(0.5f * phi) * rQ * rK;
-                        float radialCap = rQ * rK;
-                        total += MathF.Min(radialCap, basePair + errBound);
-                    }
-                    else
-                    {
-                        total += basePair;
-                    }
-                }
+            float u = qTilde[d0];
+            float v = qTilde[d1];
+            float aMin = kMin[d0];
+            float aMax = kMax[d0];
+            float bMin = kMin[d1];
+            float bMax = kMax[d1];
+
+            float m0 = MathF.Max(MathF.Abs(aMin), MathF.Abs(aMax));
+            float m1 = MathF.Max(MathF.Abs(bMin), MathF.Abs(bMax));
+            float rQ = MathF.Sqrt(u * u + v * v);
+            float rK = MathF.Sqrt(m0 * m0 + m1 * m1);
+            float radialCap = rQ * rK;
+
+            float phi = halfWidth * _invFreqs[i];
+            if (phi >= MathF.PI)
+            {
+                // Full-circle rotation: tight Cauchy-Schwarz radial bound.
+                total += radialCap;
             }
-        }
-        else
-        {
-            for (int i = 0; i < half; i++)
+            else if (phi <= 1e-6f)
             {
-                float phi = halfWidth * _invFreqs[i];
-                int d0 = i * 2;
-                int d1 = d0 + 1;
-                float q0 = qTilde[d0];
-                float q1 = qTilde[d1];
-                float m0 = MathF.Max(MathF.Abs(kMin[d0]), MathF.Abs(kMax[d0]));
-                float m1 = MathF.Max(MathF.Abs(kMin[d1]), MathF.Abs(kMax[d1]));
+                float du = MathF.Max(u * aMin, u * aMax);
+                float dv = MathF.Max(v * bMin, v * bMax);
+                total += MathF.Min(radialCap, du + dv);
+            }
+            else
+            {
+                // Exact tight interval [uMin, uMax] x [vMin, vMax] of R(alpha)(u, v) for alpha in [-phi, +phi].
+                // Since child block arc is a subset of parent superblock arc and child box <= parent box,
+                // both (du + dv) and radialCap are monotonically non-decreasing from block -> superblock!
+                (float s, float c) = MathF.SinCos(phi);
+                float uc = u * c;
+                float vs = v * s;
+                float us = u * s;
+                float vc = v * c;
 
-                if (phi >= 1.5707963f)
-                {
-                    total += MathF.Sqrt(q0 * q0 + q1 * q1) * MathF.Sqrt(m0 * m0 + m1 * m1);
-                }
-                else
-                {
-                    float basePair = MathF.Max(q0 * kMin[d0], q0 * kMax[d0]) + MathF.Max(q1 * kMin[d1], q1 * kMax[d1]);
-                    if (phi > 1e-5f)
-                    {
-                        float rQ = MathF.Sqrt(q0 * q0 + q1 * q1);
-                        float rK = MathF.Sqrt(m0 * m0 + m1 * m1);
-                        total += MathF.Min(rQ * rK, basePair + 2.0f * MathF.Sin(0.5f * phi) * rQ * rK);
-                    }
-                    else
-                    {
-                        total += basePair;
-                    }
-                }
+                float uPlus = uc - vs;
+                float uMinus = uc + vs;
+                float vPlus = us + vc;
+                float vMinus = vc - us;
+
+                float rc = rQ * c;
+                float uMax = u >= rc ? rQ : MathF.Max(uPlus, uMinus);
+                float uMin = -u >= rc ? -rQ : MathF.Min(uPlus, uMinus);
+                float vMax = v >= rc ? rQ : MathF.Max(vPlus, vMinus);
+                float vMin = -v >= rc ? -rQ : MathF.Min(vPlus, vMinus);
+
+                float du = MathF.Max(
+                    MathF.Max(uMin * aMin, uMin * aMax),
+                    MathF.Max(uMax * aMin, uMax * aMax));
+                float dv = MathF.Max(
+                    MathF.Max(vMin * bMin, vMin * bMax),
+                    MathF.Max(vMax * bMin, vMax * bMax));
+
+                total += MathF.Min(radialCap, du + dv);
             }
         }
 
