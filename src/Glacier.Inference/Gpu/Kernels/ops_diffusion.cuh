@@ -768,4 +768,35 @@ __global__ void wan_spatial_attention(
     if (tid + 256 < channels) attn_out[(size_t)(tid + 256) * spatial + i] = acc2 * inv_l;
 }
 
+// =========================================================================
+// 25. Split-Half Rotary Position Embedding in VRAM (LTX-2 rope_type="split")
+// Grid: blockIdx.x = tok (0..num_tokens-1), blockIdx.y = h (0..n_heads-1)
+// Block: up to head_dim/2 threads (stride loop handles arbitrary even head_dim)
+// =========================================================================
+__global__ void rope_split_in_vram(
+    float* __restrict__ qk,
+    const float* __restrict__ rope_cos,
+    const float* __restrict__ rope_sin,
+    int num_tokens,
+    int n_heads,
+    int head_dim
+) {
+    int tok = blockIdx.x;
+    int h = blockIdx.y;
+    if (tok >= num_tokens || h >= n_heads) return;
+
+    int half = head_dim >> 1;
+    size_t base = ((size_t)tok * n_heads + h) * head_dim;
+    size_t c_base = (size_t)tok * half;
+
+    for (int i = threadIdx.x; i < half; i += blockDim.x) {
+        float x0 = qk[base + i];
+        float x1 = qk[base + half + i];
+        float c = rope_cos[c_base + i];
+        float s = rope_sin[c_base + i];
+        qk[base + i] = x0 * c - x1 * s;
+        qk[base + half + i] = x1 * c + x0 * s;
+    }
+}
+
 } // extern "C"
