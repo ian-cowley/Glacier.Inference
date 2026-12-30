@@ -52,6 +52,7 @@ public sealed unsafe class MetalContext : IDisposable
     public string DeviceName { get; }
     public string ArchString { get; }
     public ulong TotalVramBytes { get; }
+    public ulong MaxBufferLength { get; }
     public int DeviceOrdinal { get; }
     public int MultiprocessorCount { get; }
     public int WarpSize => 32;
@@ -92,6 +93,7 @@ public sealed unsafe class MetalContext : IDisposable
             DeviceName = MetalDriver.GetDeviceName(_device);
             (ArchString, MultiprocessorCount) = MetalDriver.ResolveFamilyInfo(DeviceName, _device);
             TotalVramBytes = MetalDriver.GetRecommendedMaxWorkingSetSize(_device);
+            MaxBufferLength = MetalDriver.GetMaxBufferLength(_device);
             SupportsMetal4 = MetalDriver.SupportsFamily(_device, MetalGpuFamily.Metal4);
         }
         catch
@@ -139,6 +141,68 @@ public sealed unsafe class MetalContext : IDisposable
             _sortedBases.Insert(idx, contents);
         }
         return new MetalBufferSlice(mtlBuffer, 0, contents, allocLen);
+    }
+
+    /// <summary>
+    /// Wraps an existing page-aligned host or mmap pointer directly as a zero-copy
+    /// <c>MTLResourceStorageModeShared</c> <see cref="MetalBufferSlice"/> (<c>deallocator: nil</c>).
+    /// The caller must guarantee the backing memory stays mapped/alive until <see cref="FreeDevice"/>
+    /// or <see cref="Dispose"/> releases the Metal wrapper.
+    /// </summary>
+    public MetalBufferSlice CreateBufferNoCopy(IntPtr pageAlignedPtr, nuint byteLength)
+    {
+        if (TryCreateBufferNoCopy(pageAlignedPtr, byteLength, out MetalBufferSlice slice))
+            return slice;
+        nuint pageSize = MetalDriver.GetPageSize();
+        throw new InvalidOperationException(
+            $"Metal newBufferWithBytesNoCopy failed (ptr=0x{pageAlignedPtr:X}, length={byteLength}, pageSize={pageSize}). Ensure pointer and length are page-aligned and within MaxBufferLength ({MaxBufferLength}).");
+    }
+
+    /// <summary>
+    /// Attempts to wrap an existing page-aligned host or mmap pointer as a zero-copy
+    /// <c>MTLResourceStorageModeShared</c> <see cref="MetalBufferSlice"/> (<c>deallocator: nil</c>).
+    /// Returns <c>false</c> cleanly if misaligned, oversized, or rejected by Metal.
+    /// </summary>
+    public bool TryCreateBufferNoCopy(IntPtr pageAlignedPtr, nuint byteLength, out MetalBufferSlice slice)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        slice = default;
+        if (pageAlignedPtr == IntPtr.Zero || byteLength == 0 || byteLength > MaxBufferLength)
+            return false;
+
+        nuint pageSize = MetalDriver.GetPageSize();
+        if (((nuint)pageAlignedPtr & (pageSize - 1)) != 0 || (byteLength & (pageSize - 1)) != 0)
+            return false;
+
+        IntPtr mtlBuffer = MetalDriver.CreateBufferNoCopy(_device, pageAlignedPtr, byteLength);
+        if (mtlBuffer == IntPtr.Zero)
+            return false;
+
+        bool registered = false;
+        try
+        {
+            lock (_sync)
+            {
+                if (_allocations.TryAdd(pageAlignedPtr, (mtlBuffer, byteLength)))
+                {
+                    int idx = _sortedBases.BinarySearch(pageAlignedPtr, s_ptrComparer);
+                    if (idx < 0) idx = ~idx;
+                    _sortedBases.Insert(idx, pageAlignedPtr);
+                    registered = true;
+                }
+            }
+        }
+        finally
+        {
+            if (!registered)
+                MetalDriver.ReleaseObject(mtlBuffer);
+        }
+
+        if (!registered)
+            return false;
+
+        slice = new MetalBufferSlice(mtlBuffer, 0, pageAlignedPtr, byteLength);
+        return true;
     }
 
     /// <summary>

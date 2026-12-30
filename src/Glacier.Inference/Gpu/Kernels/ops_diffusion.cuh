@@ -1433,3 +1433,5 @@ __global__ void gemma_causal_gqa_attn_f32(
 }
 
 } // extern "C"
+
+#include "conv3d_implicit_gemm.cuh"

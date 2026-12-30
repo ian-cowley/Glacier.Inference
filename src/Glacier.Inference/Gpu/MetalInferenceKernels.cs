@@ -1508,18 +1508,25 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
                 uint b = kBase >> 8;
                 uint subBlk = (kBase >> 5) & 7u;
                 device const uchar* blk = W + (ulong(gn) * nb + b) * 144ul;
-                ushort2 dm = *(device const ushort2*)(blk);
-                float d = float(as_type<half>(dm.x));
-                float dmin = float(as_type<half>(dm.y));
-                uchar sc, mn;
-                get_scale_min_k4(subBlk, blk + 4u, sc, mn);
-                float dSc = d * float(sc);
-                float mSc = dmin * float(mn);
-                device const uchar* qPtr = blk + 16u + ((subBlk >> 1) << 5) + cB;
-                uint shift = (subBlk & 1u) << 2;
-                for (uint j = 0; j < 16u; ++j) {
-                    float qv = float((qPtr[j] >> shift) & 0x0Fu);
-                    Bs[(cB + j) * stride + nB] = half(fma(dSc, qv, -mSc));
+                uint4 hdr = *(device const uint4*)(blk);
+                half2 dm = as_type<half2>(hdr.x);
+                float d = float(dm.x);
+                float dmin = float(dm.y);
+                uint scA, mA, scB, mB;
+                decode_scale_min_pair_k4(subBlk >> 1, hdr.y, hdr.z, hdr.w, scA, mA, scB, mB);
+                bool hi = (subBlk & 1u) != 0u;
+                float dSc = d * float(hi ? scB : scA);
+                float mSc = -dmin * float(hi ? mB : mA);
+                uint shift = hi ? 4u : 0u;
+                uint4 qVec = *(device const uint4*)(blk + 16u + ((subBlk >> 1) << 5) + cB);
+                uint words[4] = { qVec.x, qVec.y, qVec.z, qVec.w };
+                uint baseOff = cB * stride + nB;
+                for (uint wi = 0u; wi < 4u; ++wi) {
+                    uint w = words[wi] >> shift;
+                    Bs[baseOff + (wi * 4u + 0u) * stride] = half(fma(dSc, float(w & 0x0Fu), mSc));
+                    Bs[baseOff + (wi * 4u + 1u) * stride] = half(fma(dSc, float((w >> 8) & 0x0Fu), mSc));
+                    Bs[baseOff + (wi * 4u + 2u) * stride] = half(fma(dSc, float((w >> 16) & 0x0Fu), mSc));
+                    Bs[baseOff + (wi * 4u + 3u) * stride] = half(fma(dSc, float((w >> 24) & 0x0Fu), mSc));
                 }
             }
         };
@@ -1602,18 +1609,25 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
 
             bool hasBias = (p.flags & 1u) != 0u;
             bool accum = (p.flags & 2u) != 0u;
-            threadgroup float* sgOut = &Cs[simdId * 64u];
+            // 16x16 per-simdgroup tile in Cs (4 * 256 * 4 = 4 KiB; total TG = 13.5 KiB << 32 KiB)
+            // reduces epilogue barriers from 32 -> 8 and enables coalesced global writes.
+            threadgroup float* sgOut = &Cs[simdId * 256u];
             uint lane = tidLinear & 31u;
 
-            for (uint ti = 0; ti < 4u; ++ti) {
-                for (uint tj = 0; tj < 4u; ++tj) {
-                    simdgroup_store(acc[ti][tj], sgOut, 8u);
+            for (uint qi = 0u; qi < 2u; ++qi) {
+                for (uint qj = 0u; qj < 2u; ++qj) {
+                    uint ti0 = qi * 2u;
+                    uint tj0 = qj * 2u;
+                    simdgroup_store(acc[ti0 + 0u][tj0 + 0u], sgOut + 0u * 16u + 0u, 16u);
+                    simdgroup_store(acc[ti0 + 0u][tj0 + 1u], sgOut + 0u * 16u + 8u, 16u);
+                    simdgroup_store(acc[ti0 + 1u][tj0 + 0u], sgOut + 8u * 16u + 0u, 16u);
+                    simdgroup_store(acc[ti0 + 1u][tj0 + 1u], sgOut + 8u * 16u + 8u, 16u);
                     simdgroup_barrier(mem_flags::mem_threadgroup);
-                    uint baseR = blockRow + sgRow + ti * 8u;
-                    uint baseC = blockCol + sgCol + tj * 8u;
-                    for (uint e = lane; e < 64u; e += 32u) {
-                        uint gr = baseR + (e >> 3);
-                        uint gc = baseC + (e & 7u);
+                    uint baseR = blockRow + sgRow + qi * 16u;
+                    uint baseC = blockCol + sgCol + qj * 16u;
+                    for (uint e = lane; e < 256u; e += 32u) {
+                        uint gr = baseR + (e >> 4);
+                        uint gc = baseC + (e & 15u);
                         if (gr < p.M && gc < p.rows) {
                             float val = sgOut[e] * p.scale;
                             if (hasBias) val += bias[gc];
@@ -1633,7 +1647,7 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
             constant LinearGemmParams& p [[buffer(4)]],
             uint2 tgid [[threadgroup_position_in_grid]], uint tidLinear [[thread_index_in_threadgroup]], uint simdId [[simdgroup_index_in_threadgroup]])
         {
-            threadgroup half As[64u * 40u]; threadgroup half Bs[32u * 72u]; threadgroup float Cs[4u * 64u];
+            threadgroup half As[64u * 40u]; threadgroup half Bs[32u * 72u]; threadgroup float Cs[4u * 256u];
             run_linear_gemm_nt_f16tc(LoaderF32Half{W}, X, bias, Y, p, tgid, tidLinear, simdId, As, Bs, Cs);
         }
 
@@ -1643,7 +1657,7 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
             constant LinearGemmParams& p [[buffer(4)]],
             uint2 tgid [[threadgroup_position_in_grid]], uint tidLinear [[thread_index_in_threadgroup]], uint simdId [[simdgroup_index_in_threadgroup]])
         {
-            threadgroup half As[64u * 40u]; threadgroup half Bs[32u * 72u]; threadgroup float Cs[4u * 64u];
+            threadgroup half As[64u * 40u]; threadgroup half Bs[32u * 72u]; threadgroup float Cs[4u * 256u];
             run_linear_gemm_nt_f16tc(LoaderFp16Half{W}, X, bias, Y, p, tgid, tidLinear, simdId, As, Bs, Cs);
         }
 
@@ -1653,7 +1667,7 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
             constant LinearGemmParams& p [[buffer(4)]],
             uint2 tgid [[threadgroup_position_in_grid]], uint tidLinear [[thread_index_in_threadgroup]], uint simdId [[simdgroup_index_in_threadgroup]])
         {
-            threadgroup half As[64u * 40u]; threadgroup half Bs[32u * 72u]; threadgroup float Cs[4u * 64u];
+            threadgroup half As[64u * 40u]; threadgroup half Bs[32u * 72u]; threadgroup float Cs[4u * 256u];
             run_linear_gemm_nt_f16tc(LoaderBf16Half{W}, X, bias, Y, p, tgid, tidLinear, simdId, As, Bs, Cs);
         }
 
@@ -1663,7 +1677,7 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
             constant LinearGemmParams& p [[buffer(4)]],
             uint2 tgid [[threadgroup_position_in_grid]], uint tidLinear [[thread_index_in_threadgroup]], uint simdId [[simdgroup_index_in_threadgroup]])
         {
-            threadgroup half As[64u * 40u]; threadgroup half Bs[32u * 72u]; threadgroup float Cs[4u * 64u];
+            threadgroup half As[64u * 40u]; threadgroup half Bs[32u * 72u]; threadgroup float Cs[4u * 256u];
             run_linear_gemm_nt_f16tc(LoaderQ8_0Half{W}, X, bias, Y, p, tgid, tidLinear, simdId, As, Bs, Cs);
         }
 
@@ -1673,7 +1687,7 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
             constant LinearGemmParams& p [[buffer(4)]],
             uint2 tgid [[threadgroup_position_in_grid]], uint tidLinear [[thread_index_in_threadgroup]], uint simdId [[simdgroup_index_in_threadgroup]])
         {
-            threadgroup half As[64u * 40u]; threadgroup half Bs[32u * 72u]; threadgroup float Cs[4u * 64u];
+            threadgroup half As[64u * 40u]; threadgroup half Bs[32u * 72u]; threadgroup float Cs[4u * 256u];
             run_linear_gemm_nt_f16tc(LoaderQ4_0Half{W}, X, bias, Y, p, tgid, tidLinear, simdId, As, Bs, Cs);
         }
 
@@ -1683,7 +1697,7 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
             constant LinearGemmParams& p [[buffer(4)]],
             uint2 tgid [[threadgroup_position_in_grid]], uint tidLinear [[thread_index_in_threadgroup]], uint simdId [[simdgroup_index_in_threadgroup]])
         {
-            threadgroup half As[64u * 40u]; threadgroup half Bs[32u * 72u]; threadgroup float Cs[4u * 64u];
+            threadgroup half As[64u * 40u]; threadgroup half Bs[32u * 72u]; threadgroup float Cs[4u * 256u];
             run_linear_gemm_nt_f16tc(LoaderQ4KHalf{W}, X, bias, Y, p, tgid, tidLinear, simdId, As, Bs, Cs);
         }
 
