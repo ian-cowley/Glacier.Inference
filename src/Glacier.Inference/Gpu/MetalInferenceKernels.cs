@@ -1437,6 +1437,257 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
         }
 
         // =====================================================================
+        // 12b. High-Throughput 64x64x32 FP16 simdgroup_matrix -> FP32 Accum GEMM
+        //      Uses 10.5 KiB TG memory (As 5120B + Bs 4608B + Cs 1024B << 32 KiB).
+        //      2x FP16 matrix ALU throughput & 4x arithmetic intensity vs 32x32 FP32.
+        // =====================================================================
+
+        struct LoaderF32Half {
+            device const float* W;
+            inline void load16(uint gn, uint cols, uint kBase, uint cB, threadgroup half* Bs, uint nB, uint stride) const {
+                device const float* row = W + ulong(gn) * cols + kBase + cB;
+                for (uint j = 0; j < 16u; ++j)
+                    Bs[(cB + j) * stride + nB] = half(row[j]);
+            }
+        };
+
+        struct LoaderFp16Half {
+            device const half* W;
+            inline void load16(uint gn, uint cols, uint kBase, uint cB, threadgroup half* Bs, uint nB, uint stride) const {
+                device const half* row = W + ulong(gn) * cols + kBase + cB;
+                for (uint j = 0; j < 16u; ++j)
+                    Bs[(cB + j) * stride + nB] = row[j];
+            }
+        };
+
+        struct LoaderBf16Half {
+            device const ushort* W;
+            inline void load16(uint gn, uint cols, uint kBase, uint cB, threadgroup half* Bs, uint nB, uint stride) const {
+                device const ushort* row = W + ulong(gn) * cols + kBase + cB;
+                for (uint j = 0; j < 16u; ++j)
+                    Bs[(cB + j) * stride + nB] = half(bf16_to_f32(row[j]));
+            }
+        };
+
+        struct LoaderQ8_0Half {
+            device const uchar* W;
+            inline void load16(uint gn, uint cols, uint kBase, uint cB, threadgroup half* Bs, uint nB, uint stride) const {
+                uint nb = cols >> 5;
+                uint b = kBase >> 5;
+                device const uchar* blk = W + (ulong(gn) * nb + b) * 34ul;
+                float d = read_f16_le(blk);
+                device const uchar* q = blk + 2u + cB;
+                for (uint j = 0; j < 16u; ++j)
+                    Bs[(cB + j) * stride + nB] = half(d * float(as_type<char>(q[j])));
+            }
+        };
+
+        struct LoaderQ4_0Half {
+            device const uchar* W;
+            inline void load16(uint gn, uint cols, uint kBase, uint cB, threadgroup half* Bs, uint nB, uint stride) const {
+                uint nb = cols >> 5;
+                uint b = kBase >> 5;
+                device const uchar* blk = W + (ulong(gn) * nb + b) * 18ul;
+                float d = read_f16_le(blk);
+                if (cB < 16u) {
+                    device const uchar* q = blk + 2u;
+                    for (uint j = 0; j < 16u; ++j)
+                        Bs[j * stride + nB] = half(d * float(int(q[j] & 0x0Fu) - 8));
+                } else {
+                    device const uchar* q = blk + 2u;
+                    for (uint j = 0; j < 16u; ++j)
+                        Bs[(16u + j) * stride + nB] = half(d * float(int(q[j] >> 4) - 8));
+                }
+            }
+        };
+
+        struct LoaderQ4KHalf {
+            device const uchar* W;
+            inline void load16(uint gn, uint cols, uint kBase, uint cB, threadgroup half* Bs, uint nB, uint stride) const {
+                uint nb = cols >> 8;
+                uint b = kBase >> 8;
+                uint subBlk = (kBase >> 5) & 7u;
+                device const uchar* blk = W + (ulong(gn) * nb + b) * 144ul;
+                ushort2 dm = *(device const ushort2*)(blk);
+                float d = float(as_type<half>(dm.x));
+                float dmin = float(as_type<half>(dm.y));
+                uchar sc, mn;
+                get_scale_min_k4(subBlk, blk + 4u, sc, mn);
+                float dSc = d * float(sc);
+                float mSc = dmin * float(mn);
+                device const uchar* qPtr = blk + 16u + ((subBlk >> 1) << 5) + cB;
+                uint shift = (subBlk & 1u) << 2;
+                for (uint j = 0; j < 16u; ++j) {
+                    float qv = float((qPtr[j] >> shift) & 0x0Fu);
+                    Bs[(cB + j) * stride + nB] = half(fma(dSc, qv, -mSc));
+                }
+            }
+        };
+
+        template <typename Loader>
+        inline void run_linear_gemm_nt_f16tc(
+            Loader loader,
+            device const float* X,
+            device const float* bias,
+            device float* Y,
+            constant LinearGemmParams& p,
+            uint2 tgid,
+            uint tidLinear,
+            uint simdId,
+            threadgroup half* As,
+            threadgroup half* Bs,
+            threadgroup float* Cs)
+        {
+            constexpr uint BM = 64u;
+            constexpr uint BN = 64u;
+            constexpr uint BK = 32u;
+            constexpr uint SA_STRIDE = 40u;
+            constexpr uint SB_STRIDE = 72u;
+
+            uint blockRow = tgid.y * BM;
+            uint blockCol = tgid.x * BN;
+            if (blockRow >= p.M || blockCol >= p.rows) return;
+
+            uint sgRow = (simdId >> 1) * 32u;
+            uint sgCol = (simdId & 1u) * 32u;
+
+            simdgroup_matrix<float, 8, 8> acc[4][4];
+            for (uint ti = 0; ti < 4u; ++ti)
+                for (uint tj = 0; tj < 4u; ++tj)
+                    acc[ti][tj] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+            uint rA = tidLinear >> 1;
+            uint cA = (tidLinear & 1u) << 4;
+            uint gm = blockRow + rA;
+            uint nB = rA;
+            uint cB = cA;
+            uint gn = blockCol + nB;
+
+            for (uint kBase = 0; kBase < p.cols; kBase += BK) {
+                threadgroup half* dstA = As + rA * SA_STRIDE + cA;
+                if (gm < p.M) {
+                    device const float* xPtr = X + ulong(gm) * p.cols + kBase + cA;
+                    float4 v0 = *(device const float4*)(xPtr + 0u);
+                    float4 v1 = *(device const float4*)(xPtr + 4u);
+                    float4 v2 = *(device const float4*)(xPtr + 8u);
+                    float4 v3 = *(device const float4*)(xPtr + 12u);
+                    dstA[0] = half(v0.x); dstA[1] = half(v0.y); dstA[2] = half(v0.z); dstA[3] = half(v0.w);
+                    dstA[4] = half(v1.x); dstA[5] = half(v1.y); dstA[6] = half(v1.z); dstA[7] = half(v1.w);
+                    dstA[8] = half(v2.x); dstA[9] = half(v2.y); dstA[10] = half(v2.z); dstA[11] = half(v2.w);
+                    dstA[12] = half(v3.x); dstA[13] = half(v3.y); dstA[14] = half(v3.z); dstA[15] = half(v3.w);
+                } else {
+                    for (uint j = 0; j < 16u; ++j) dstA[j] = half(0.0h);
+                }
+
+                if (gn < p.rows) {
+                    loader.load16(gn, p.cols, kBase, cB, Bs, nB, SB_STRIDE);
+                } else {
+                    for (uint j = 0; j < 16u; ++j) Bs[(cB + j) * SB_STRIDE + nB] = half(0.0h);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                for (uint kk = 0; kk < BK; kk += 8u) {
+                    simdgroup_matrix<half, 8, 8> fragA[4];
+                    simdgroup_matrix<half, 8, 8> fragB[4];
+                    for (uint ti = 0; ti < 4u; ++ti)
+                        simdgroup_load(fragA[ti], &As[(sgRow + ti * 8u) * SA_STRIDE + kk], SA_STRIDE);
+                    for (uint tj = 0; tj < 4u; ++tj)
+                        simdgroup_load(fragB[tj], &Bs[kk * SB_STRIDE + sgCol + tj * 8u], SB_STRIDE);
+                    for (uint ti = 0; ti < 4u; ++ti)
+                        for (uint tj = 0; tj < 4u; ++tj)
+                            simdgroup_multiply_accumulate(acc[ti][tj], fragA[ti], fragB[tj], acc[ti][tj]);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            bool hasBias = (p.flags & 1u) != 0u;
+            bool accum = (p.flags & 2u) != 0u;
+            threadgroup float* sgOut = &Cs[simdId * 64u];
+            uint lane = tidLinear & 31u;
+
+            for (uint ti = 0; ti < 4u; ++ti) {
+                for (uint tj = 0; tj < 4u; ++tj) {
+                    simdgroup_store(acc[ti][tj], sgOut, 8u);
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                    uint baseR = blockRow + sgRow + ti * 8u;
+                    uint baseC = blockCol + sgCol + tj * 8u;
+                    for (uint e = lane; e < 64u; e += 32u) {
+                        uint gr = baseR + (e >> 3);
+                        uint gc = baseC + (e & 7u);
+                        if (gr < p.M && gc < p.rows) {
+                            float val = sgOut[e] * p.scale;
+                            if (hasBias) val += bias[gc];
+                            ulong outIdx = ulong(gr) * p.rows + gc;
+                            if (accum) Y[outIdx] += val;
+                            else Y[outIdx] = val;
+                        }
+                    }
+                    simdgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+        }
+
+        kernel void linear_gemm_f16tc_f32(
+            device const float* W [[buffer(0)]], device const float* X [[buffer(1)]],
+            device const float* bias [[buffer(2)]], device float* Y [[buffer(3)]],
+            constant LinearGemmParams& p [[buffer(4)]],
+            uint2 tgid [[threadgroup_position_in_grid]], uint tidLinear [[thread_index_in_threadgroup]], uint simdId [[simdgroup_index_in_threadgroup]])
+        {
+            threadgroup half As[64u * 40u]; threadgroup half Bs[32u * 72u]; threadgroup float Cs[4u * 64u];
+            run_linear_gemm_nt_f16tc(LoaderF32Half{W}, X, bias, Y, p, tgid, tidLinear, simdId, As, Bs, Cs);
+        }
+
+        kernel void linear_gemm_f16tc_fp16(
+            device const half* W [[buffer(0)]], device const float* X [[buffer(1)]],
+            device const float* bias [[buffer(2)]], device float* Y [[buffer(3)]],
+            constant LinearGemmParams& p [[buffer(4)]],
+            uint2 tgid [[threadgroup_position_in_grid]], uint tidLinear [[thread_index_in_threadgroup]], uint simdId [[simdgroup_index_in_threadgroup]])
+        {
+            threadgroup half As[64u * 40u]; threadgroup half Bs[32u * 72u]; threadgroup float Cs[4u * 64u];
+            run_linear_gemm_nt_f16tc(LoaderFp16Half{W}, X, bias, Y, p, tgid, tidLinear, simdId, As, Bs, Cs);
+        }
+
+        kernel void linear_gemm_f16tc_bf16(
+            device const ushort* W [[buffer(0)]], device const float* X [[buffer(1)]],
+            device const float* bias [[buffer(2)]], device float* Y [[buffer(3)]],
+            constant LinearGemmParams& p [[buffer(4)]],
+            uint2 tgid [[threadgroup_position_in_grid]], uint tidLinear [[thread_index_in_threadgroup]], uint simdId [[simdgroup_index_in_threadgroup]])
+        {
+            threadgroup half As[64u * 40u]; threadgroup half Bs[32u * 72u]; threadgroup float Cs[4u * 64u];
+            run_linear_gemm_nt_f16tc(LoaderBf16Half{W}, X, bias, Y, p, tgid, tidLinear, simdId, As, Bs, Cs);
+        }
+
+        kernel void linear_gemm_f16tc_q8_0(
+            device const uchar* W [[buffer(0)]], device const float* X [[buffer(1)]],
+            device const float* bias [[buffer(2)]], device float* Y [[buffer(3)]],
+            constant LinearGemmParams& p [[buffer(4)]],
+            uint2 tgid [[threadgroup_position_in_grid]], uint tidLinear [[thread_index_in_threadgroup]], uint simdId [[simdgroup_index_in_threadgroup]])
+        {
+            threadgroup half As[64u * 40u]; threadgroup half Bs[32u * 72u]; threadgroup float Cs[4u * 64u];
+            run_linear_gemm_nt_f16tc(LoaderQ8_0Half{W}, X, bias, Y, p, tgid, tidLinear, simdId, As, Bs, Cs);
+        }
+
+        kernel void linear_gemm_f16tc_q4_0(
+            device const uchar* W [[buffer(0)]], device const float* X [[buffer(1)]],
+            device const float* bias [[buffer(2)]], device float* Y [[buffer(3)]],
+            constant LinearGemmParams& p [[buffer(4)]],
+            uint2 tgid [[threadgroup_position_in_grid]], uint tidLinear [[thread_index_in_threadgroup]], uint simdId [[simdgroup_index_in_threadgroup]])
+        {
+            threadgroup half As[64u * 40u]; threadgroup half Bs[32u * 72u]; threadgroup float Cs[4u * 64u];
+            run_linear_gemm_nt_f16tc(LoaderQ4_0Half{W}, X, bias, Y, p, tgid, tidLinear, simdId, As, Bs, Cs);
+        }
+
+        kernel void linear_gemm_f16tc_q4_k(
+            device const uchar* W [[buffer(0)]], device const float* X [[buffer(1)]],
+            device const float* bias [[buffer(2)]], device float* Y [[buffer(3)]],
+            constant LinearGemmParams& p [[buffer(4)]],
+            uint2 tgid [[threadgroup_position_in_grid]], uint tidLinear [[thread_index_in_threadgroup]], uint simdId [[simdgroup_index_in_threadgroup]])
+        {
+            threadgroup half As[64u * 40u]; threadgroup half Bs[32u * 72u]; threadgroup float Cs[4u * 64u];
+            run_linear_gemm_nt_f16tc(LoaderQ4KHalf{W}, X, bias, Y, p, tgid, tidLinear, simdId, As, Bs, Cs);
+        }
+
+        // =====================================================================
         // 13. Fused GQA Prep (Per-Head QK-RMSNorm + NeoX/Interleaved RoPE + FP32/FP16 KV Store)
         //     Grid: (nHeadsQ + nHeadsKv, batchSize), ThreadsPerGroup: 32 (1 simdgroup).
         // =====================================================================
@@ -2134,6 +2385,16 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
     private readonly IntPtr _psoLinearGemmQ5K;
     private readonly IntPtr _psoLinearGemmQ6K;
 
+    private readonly IntPtr _psoLinearGemmF16TcF32;
+    private readonly IntPtr _psoLinearGemmF16TcFp16;
+    private readonly IntPtr _psoLinearGemmF16TcBf16;
+    private readonly IntPtr _psoLinearGemmF16TcQ8_0;
+    private readonly IntPtr _psoLinearGemmF16TcQ4_0;
+    private readonly IntPtr _psoLinearGemmF16TcQ4K;
+
+    private static readonly bool s_forceFp32Gemm =
+        string.Equals(Environment.GetEnvironmentVariable("GLACIER_METAL_FP32_GEMM"), "1", StringComparison.Ordinal);
+
     private readonly IntPtr _psoGqaPrepF32;
     private readonly IntPtr _psoGqaPrepF16;
     private readonly IntPtr _psoGqaBatchAttnF32;
@@ -2190,6 +2451,13 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
             _psoLinearGemmQ4K = _ctx.CreatePipeline(_library, "linear_gemm_q4_k", out _, out _);
             _psoLinearGemmQ5K = _ctx.CreatePipeline(_library, "linear_gemm_q5_k", out _, out _);
             _psoLinearGemmQ6K = _ctx.CreatePipeline(_library, "linear_gemm_q6_k", out _, out _);
+
+            _psoLinearGemmF16TcF32 = _ctx.CreatePipeline(_library, "linear_gemm_f16tc_f32", out _, out _);
+            _psoLinearGemmF16TcFp16 = _ctx.CreatePipeline(_library, "linear_gemm_f16tc_fp16", out _, out _);
+            _psoLinearGemmF16TcBf16 = _ctx.CreatePipeline(_library, "linear_gemm_f16tc_bf16", out _, out _);
+            _psoLinearGemmF16TcQ8_0 = _ctx.CreatePipeline(_library, "linear_gemm_f16tc_q8_0", out _, out _);
+            _psoLinearGemmF16TcQ4_0 = _ctx.CreatePipeline(_library, "linear_gemm_f16tc_q4_0", out _, out _);
+            _psoLinearGemmF16TcQ4K = _ctx.CreatePipeline(_library, "linear_gemm_f16tc_q4_k", out _, out _);
 
             _psoGqaPrepF32 = _ctx.CreatePipeline(_library, "gqa_prep_f32", out _, out _);
             _psoGqaPrepF16 = _ctx.CreatePipeline(_library, "gqa_prep_f16", out _, out _);
@@ -2368,7 +2636,8 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
         uint cols,
         bool hasBias = false,
         bool accumulate = false,
-        float scale = 1.0f)
+        float scale = 1.0f,
+        bool useFp16TensorCore = false)
     {
         if (m == 1u)
         {
@@ -2376,11 +2645,28 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
             return;
         }
 
-        IntPtr pso = GetLinearGemmPso(type);
         uint flags = (hasBias ? 1u : 0u) | (accumulate ? 2u : 0u);
         var p = new LinearGemmParams(m, rows, cols, flags, scale);
         MetalBufferSlice biasBind = hasBias && !biasOrDummy.IsEmpty ? biasOrDummy : _ctx.DummySlice;
         Span<(IntPtr, nuint, nuint)> b = [w.Bind(0), xBatch.Bind(1), biasBind.Bind(2), yBatch.Bind(3)];
+
+        if (useFp16TensorCore && !s_forceFp32Gemm && m >= 16u && (cols & 31u) == 0u)
+        {
+            IntPtr psoTc = GetLinearGemmF16TcPso(type);
+            if (psoTc != IntPtr.Zero)
+            {
+                _ctx.DispatchCompute(
+                    psoTc,
+                    MetalSize.Create2D(Math.Max(1u, (rows + 63u) / 64u), Math.Max(1u, (m + 63u) / 64u)),
+                    MetalSize.Create1D(128),
+                    b,
+                    AsBytes(ref p),
+                    4);
+                return;
+            }
+        }
+
+        IntPtr pso = GetLinearGemmPso(type);
         _ctx.DispatchCompute(
             pso,
             MetalSize.Create2D(Math.Max(1u, (rows + 31u) / 32u), Math.Max(1u, (m + 31u) / 32u)),
@@ -2506,6 +2792,17 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
         _ => throw new NotSupportedException($"Unsupported Metal batched GEMM quantization type: {type}.")
     };
 
+    private IntPtr GetLinearGemmF16TcPso(GgufType type) => type switch
+    {
+        GgufType.F32 => _psoLinearGemmF16TcF32,
+        GgufType.F16 => _psoLinearGemmF16TcFp16,
+        GgufType.BF16 => _psoLinearGemmF16TcBf16,
+        GgufType.Q8_0 => _psoLinearGemmF16TcQ8_0,
+        GgufType.Q4_0 => _psoLinearGemmF16TcQ4_0,
+        GgufType.Q4_K => _psoLinearGemmF16TcQ4K,
+        _ => IntPtr.Zero
+    };
+
     private void DispatchMatvec(IntPtr pso, IntPtr wPtr, IntPtr xPtr, IntPtr yPtr, uint rows, uint cols)
     {
         var p = new MatvecParams(rows, cols);
@@ -2567,6 +2864,13 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
         MetalDriver.ReleaseObject(_psoLinearGemmQ4K);
         MetalDriver.ReleaseObject(_psoLinearGemmQ5K);
         MetalDriver.ReleaseObject(_psoLinearGemmQ6K);
+
+        MetalDriver.ReleaseObject(_psoLinearGemmF16TcF32);
+        MetalDriver.ReleaseObject(_psoLinearGemmF16TcFp16);
+        MetalDriver.ReleaseObject(_psoLinearGemmF16TcBf16);
+        MetalDriver.ReleaseObject(_psoLinearGemmF16TcQ8_0);
+        MetalDriver.ReleaseObject(_psoLinearGemmF16TcQ4_0);
+        MetalDriver.ReleaseObject(_psoLinearGemmF16TcQ4K);
 
         MetalDriver.ReleaseObject(_psoGqaPrepF32);
         MetalDriver.ReleaseObject(_psoGqaPrepF16);
