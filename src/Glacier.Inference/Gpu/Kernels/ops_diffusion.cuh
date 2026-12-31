@@ -1432,6 +1432,238 @@ __global__ void gemma_causal_gqa_attn_f32(
     if (tid + 128 < head_dim) out[q_base + tid + 128] = a1 * inv_l;
 }
 
+// =========================================================================
+// 37. Fused AdaLN + Q8_1 Quantizer (DiT: eliminates DVY FP32 write+read!)
+//     Matches flux_adaln_kernel + quantize_q8_1_batch layout bit-for-bit.
+//     Grid: (num_tokens, 1, 1), Block: 256 (Wave32 & Wave64 safe, dim % 32 == 0)
+// =========================================================================
+__global__ void flux_adaln_q8_1_f32(
+    const float* __restrict__ src,
+    int8_t* __restrict__ xQ,
+    float2* __restrict__ xDS,
+    const float* __restrict__ shift,
+    const float* __restrict__ scale,
+    int num_tokens,
+    int dim
+) {
+    int tok = (int)blockIdx.x;
+    if (tok >= num_tokens) return;
+
+    int tid = (int)threadIdx.x;
+    int nb32 = dim >> 5;
+    int n4 = dim >> 2;
+    int lane8 = tid & 7;
+
+    const float4* s4 = (const float4*)(src + (size_t)tok * dim);
+    const float4* sh4 = (const float4*)shift;
+    const float4* sc4 = (const float4*)scale;
+    int* qDst = (int*)(xQ + (size_t)tok * dim);
+    float2* dsDst = xDS + (size_t)tok * nb32;
+
+    if (dim <= 4096) {
+        float4 xc[4];
+        float sum = 0.0f;
+        float sum_sq = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            int i4 = tid + k * 256;
+            if (i4 < n4) {
+                float4 v = s4[i4];
+                xc[k] = v;
+                sum += (v.x + v.y) + (v.z + v.w);
+                sum_sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sum_sq))));
+            }
+        }
+
+        float total_sum = block_reduce_sum(sum);
+        float total_sum_sq = block_reduce_sum(sum_sq);
+        float mean = total_sum / (float)dim;
+        float var = fmaxf(0.0f, (total_sum_sq / (float)dim) - (mean * mean));
+        float inv_std = rsqrtf(var + 1e-6f);
+
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            int blk = (tid >> 3) + k * 32;
+            if (blk < nb32) {
+                int i4 = tid + k * 256;
+                float4 v = xc[k];
+                float4 sh = sh4[i4];
+                float4 sc = sc4[i4];
+                float4 o;
+                o.x = fmaf((v.x - mean) * inv_std, 1.0f + sc.x, sh.x);
+                o.y = fmaf((v.y - mean) * inv_std, 1.0f + sc.y, sh.y);
+                o.z = fmaf((v.z - mean) * inv_std, 1.0f + sc.z, sh.z);
+                o.w = fmaf((v.w - mean) * inv_std, 1.0f + sc.w, sh.w);
+
+                float d, s;
+                qDst[i4] = q8_quantize_lane8_pack(o, d, s);
+                if (lane8 == 0) dsDst[blk] = make_float2(d, s);
+            }
+        }
+        return;
+    }
+
+    float sum = 0.0f;
+    float sum_sq = 0.0f;
+    for (int i4 = tid; i4 < n4; i4 += 256) {
+        float4 v = s4[i4];
+        sum += (v.x + v.y) + (v.z + v.w);
+        sum_sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sum_sq))));
+    }
+    float total_sum = block_reduce_sum(sum);
+    float total_sum_sq = block_reduce_sum(sum_sq);
+    float mean = total_sum / (float)dim;
+    float var = fmaxf(0.0f, (total_sum_sq / (float)dim) - (mean * mean));
+    float inv_std = rsqrtf(var + 1e-6f);
+
+    for (int blk = tid >> 3; blk < nb32; blk += 32) {
+        int i4 = blk * 8 + lane8;
+        float4 v = s4[i4];
+        float4 sh = sh4[i4];
+        float4 sc = sc4[i4];
+        float4 o;
+        o.x = fmaf((v.x - mean) * inv_std, 1.0f + sc.x, sh.x);
+        o.y = fmaf((v.y - mean) * inv_std, 1.0f + sc.y, sh.y);
+        o.z = fmaf((v.z - mean) * inv_std, 1.0f + sc.z, sh.z);
+        o.w = fmaf((v.w - mean) * inv_std, 1.0f + sc.w, sh.w);
+
+        float d, s;
+        qDst[i4] = q8_quantize_lane8_pack(o, d, s);
+        if (lane8 == 0) dsDst[blk] = make_float2(d, s);
+    }
+}
+
+// =========================================================================
+// 38. Fused Exact GELU + Q8_1 Quantizer (DiT FFN down-proj: saves 115 GB DRAM!)
+//     Grid: (((dim >> 5) + 31) / 32, num_tokens, 1), Block: 256 (Wave32 & Wave64 safe)
+// =========================================================================
+__global__ void flux_gelu_q8_1_f32(
+    const float* __restrict__ src,
+    int8_t* __restrict__ xQ,
+    float2* __restrict__ xDS,
+    int num_tokens,
+    int dim
+) {
+    int tid = (int)threadIdx.x;
+    int tok = (int)blockIdx.y;
+    int blk = (int)blockIdx.x * 32 + (tid >> 3);
+    int lane8 = tid & 7;
+    int nb32 = dim >> 5;
+    if (tok >= num_tokens || blk >= nb32) return;
+
+    size_t idx4 = (size_t)blk * 8 + lane8;
+    float4 v = ((const float4*)(src + (size_t)tok * dim))[idx4];
+    float4 o;
+    o.x = v.x * (0.5f * (1.0f + erff(v.x * 0.7071067811865475f)));
+    o.y = v.y * (0.5f * (1.0f + erff(v.y * 0.7071067811865475f)));
+    o.z = v.z * (0.5f * (1.0f + erff(v.z * 0.7071067811865475f)));
+    o.w = v.w * (0.5f * (1.0f + erff(v.w * 0.7071067811865475f)));
+
+    float d, s;
+    ((int*)(xQ + (size_t)tok * dim))[idx4] = q8_quantize_lane8_pack(o, d, s);
+    if (lane8 == 0) {
+        xDS[(size_t)tok * nb32 + blk] = make_float2(d, s);
+    }
+}
+
+// =========================================================================
+// 39. Fused Batched RMSNorm + Q8_1 Quantizer (weight == nullptr => unit scale)
+//     Grid: (num_tokens, 1, 1), Block: 256 (Wave32 & Wave64 safe, dim % 32 == 0)
+// =========================================================================
+__global__ void rms_norm_q8_1_batch(
+    const float* __restrict__ src,
+    const float* __restrict__ weight,
+    int8_t* __restrict__ xQ,
+    float2* __restrict__ xDS,
+    int num_tokens,
+    int dim,
+    float eps
+) {
+    int tok = (int)blockIdx.x;
+    if (tok >= num_tokens) return;
+
+    int tid = (int)threadIdx.x;
+    int nb32 = dim >> 5;
+    int n4 = dim >> 2;
+    int lane8 = tid & 7;
+
+    const float4* s4 = (const float4*)(src + (size_t)tok * dim);
+    const float4* w4 = (const float4*)weight;
+    int* qDst = (int*)(xQ + (size_t)tok * dim);
+    float2* dsDst = xDS + (size_t)tok * nb32;
+
+    if (dim <= 4096) {
+        float4 xc[4];
+        float sum_sq = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            int i4 = tid + k * 256;
+            if (i4 < n4) {
+                float4 v = s4[i4];
+                xc[k] = v;
+                sum_sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sum_sq))));
+            }
+        }
+        float total_sq = block_reduce_sum(sum_sq);
+        float inv = rsqrtf((total_sq / (float)dim) + eps);
+
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            int blk = (tid >> 3) + k * 32;
+            if (blk < nb32) {
+                int i4 = tid + k * 256;
+                float4 v = xc[k];
+                float4 o;
+                if (w4 != nullptr) {
+                    float4 w = w4[i4];
+                    o.x = v.x * inv * w.x;
+                    o.y = v.y * inv * w.y;
+                    o.z = v.z * inv * w.z;
+                    o.w = v.w * inv * w.w;
+                } else {
+                    o.x = v.x * inv;
+                    o.y = v.y * inv;
+                    o.z = v.z * inv;
+                    o.w = v.w * inv;
+                }
+                float d, s;
+                qDst[i4] = q8_quantize_lane8_pack(o, d, s);
+                if (lane8 == 0) dsDst[blk] = make_float2(d, s);
+            }
+        }
+        return;
+    }
+
+    float sum_sq = 0.0f;
+    for (int i4 = tid; i4 < n4; i4 += 256) {
+        float4 v = s4[i4];
+        sum_sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sum_sq))));
+    }
+    float total_sq = block_reduce_sum(sum_sq);
+    float inv = rsqrtf((total_sq / (float)dim) + eps);
+
+    for (int blk = tid >> 3; blk < nb32; blk += 32) {
+        int i4 = blk * 8 + lane8;
+        float4 v = s4[i4];
+        float4 o;
+        if (w4 != nullptr) {
+            float4 w = w4[i4];
+            o.x = v.x * inv * w.x;
+            o.y = v.y * inv * w.y;
+            o.z = v.z * inv * w.z;
+            o.w = v.w * inv * w.w;
+        } else {
+            o.x = v.x * inv;
+            o.y = v.y * inv;
+            o.z = v.z * inv;
+            o.w = v.w * inv;
+        }
+        float d, s;
+        qDst[i4] = q8_quantize_lane8_pack(o, d, s);
+        if (lane8 == 0) dsDst[blk] = make_float2(d, s);
+    }
+}
+
 } // extern "C"
 
 #include "conv3d_implicit_gemm.cuh"

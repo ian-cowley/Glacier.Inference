@@ -103,6 +103,12 @@ public static unsafe partial class MetalDriver
     [SupportedOSPlatform("ios")]
     [LibraryImport(LibObjc, EntryPoint = "objc_msgSend")]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial void MsgSend_Void_NUInt(IntPtr receiver, IntPtr selector, nuint arg1);
+
+    [SupportedOSPlatform("macos")]
+    [SupportedOSPlatform("ios")]
+    [LibraryImport(LibObjc, EntryPoint = "objc_msgSend")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     private static partial void MsgSend_Void_IntPtr_NUInt_NUInt(IntPtr receiver, IntPtr selector, IntPtr arg1, nuint arg2, nuint arg3);
 
     [SupportedOSPlatform("macos")]
@@ -223,8 +229,16 @@ public static unsafe partial class MetalDriver
         public static readonly IntPtr Error = SelRegisterNameNative("error");
         public static readonly IntPtr StringWithUtf8String = SelRegisterNameNative("stringWithUTF8String:");
         public static readonly IntPtr Utf8String = SelRegisterNameNative("UTF8String");
+        public static readonly IntPtr Alloc = SelRegisterNameNative("alloc");
+        public static readonly IntPtr Init = SelRegisterNameNative("init");
+        public static readonly IntPtr SetLanguageVersion = SelRegisterNameNative("setLanguageVersion:");
         public static readonly IntPtr NsStringClass = ObjcGetClassNative("NSString");
+        public static readonly IntPtr MtlCompileOptionsClass = ObjcGetClassNative("MTLCompileOptions");
     }
+
+    public const nuint LanguageVersion3_2 = (3u << 16) + 2u;
+    public const nuint LanguageVersion4_0 = 4u << 16;
+    public const nuint LanguageVersion4_1 = (4u << 16) + 1u;
 
     private static readonly Lazy<bool> s_isAvailable = new(ProbeAvailability);
 
@@ -422,10 +436,10 @@ public static unsafe partial class MetalDriver
         throw new PlatformNotSupportedException("Apple Metal is only supported on macOS and iOS.");
     }
 
-    public static IntPtr CompileLibrary(IntPtr device, string mslSource, out string? errorMessage)
+    public static IntPtr CompileLibrary(IntPtr device, string mslSource, out string? errorMessage, nuint languageVersion = 0)
     {
         if (OperatingSystem.IsMacOS() || OperatingSystem.IsIOS())
-            return CompileLibraryApple(device, mslSource, out errorMessage);
+            return CompileLibraryApple(device, mslSource, languageVersion, out errorMessage);
         throw new PlatformNotSupportedException("Apple Metal is only supported on macOS and iOS.");
     }
 
@@ -834,19 +848,30 @@ public static unsafe partial class MetalDriver
         MsgSend_IntPtr(buffer, AppleSelectors.Contents);
 
     [SupportedOSPlatform("macos"), SupportedOSPlatform("ios"), MethodImpl(MethodImplOptions.NoInlining)]
-    private static IntPtr CompileLibraryApple(IntPtr device, string mslSource, out string? errorMessage)
+    private static IntPtr CompileLibraryApple(IntPtr device, string mslSource, nuint languageVersion, out string? errorMessage)
     {
         errorMessage = null;
         IntPtr pool = AutoreleasePoolPushNative();
+        IntPtr opts = IntPtr.Zero;
         try
         {
             IntPtr nsSrc = CreateNsString(mslSource);
+            if (languageVersion != 0 && AppleSelectors.MtlCompileOptionsClass != IntPtr.Zero)
+            {
+                IntPtr raw = MsgSend_IntPtr(AppleSelectors.MtlCompileOptionsClass, AppleSelectors.Alloc);
+                if (raw != IntPtr.Zero)
+                {
+                    opts = MsgSend_IntPtr(raw, AppleSelectors.Init);
+                    if (opts != IntPtr.Zero)
+                        MsgSend_Void_NUInt(opts, AppleSelectors.SetLanguageVersion, languageVersion);
+                }
+            }
             IntPtr nsErr = IntPtr.Zero;
             IntPtr lib = MsgSend_IntPtr_IntPtr_IntPtr_RefIntPtr(
                 device,
                 AppleSelectors.NewLibraryWithSourceOptionsError,
                 nsSrc,
-                IntPtr.Zero,
+                opts,
                 ref nsErr);
             if (nsErr != IntPtr.Zero)
             {
@@ -855,7 +880,11 @@ public static unsafe partial class MetalDriver
             }
             return lib;
         }
-        finally { AutoreleasePoolPopNative(pool); }
+        finally
+        {
+            if (opts != IntPtr.Zero) ObjcReleaseNative(opts);
+            AutoreleasePoolPopNative(pool);
+        }
     }
 
     [SupportedOSPlatform("macos"), SupportedOSPlatform("ios"), MethodImpl(MethodImplOptions.NoInlining)]

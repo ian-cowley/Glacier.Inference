@@ -933,8 +933,9 @@ __global__ void gemm_q8_0_mma_q8(
 
 // =========================================================================
 // 1. Hardware INT8 Matrix-Core GEMM Q4_K: Y[B, M] = Q8(X[B, K]) * W[M, K]^T (HIP / sm_75)
+//    Coalesced 8-threads/row weight loads (32B/L2-line) + L2 CTA swizzling + hoisted headers!
 // =========================================================================
-__global__ void gemm_q4_k_mma_q8(
+__global__ void __launch_bounds__(256, 2) gemm_q4_k_mma_q8(
     float* __restrict__ Y,
     const int8_t* __restrict__ xQ,
     const float2* __restrict__ xDS,
@@ -945,12 +946,27 @@ __global__ void gemm_q4_k_mma_q8(
     const float* __restrict__ bias,
     float* __restrict__ residual
 ) {
-    int tid = threadIdx.x;
+    // L2-friendly CTA swizzling (group width 8 along blockIdx.x)
+    const int GROUP_M = 8;
+    int pid_m = (int)blockIdx.x;
+    int pid_n = (int)blockIdx.y;
+    int num_pid_m = (int)gridDim.x;
+    int num_pid_n = (int)gridDim.y;
+    int linear_id = pid_n * num_pid_m + pid_m;
+    int num_pid_in_group = GROUP_M * num_pid_n;
+    int group_id = linear_id / num_pid_in_group;
+    int first_pid_m = group_id * GROUP_M;
+    int group_size_m = min(num_pid_m - first_pid_m, GROUP_M);
+    int swz_m = first_pid_m + (linear_id % group_size_m);
+    int swz_n = (linear_id % num_pid_in_group) / group_size_m;
+
+    int row_base = swz_m * 128;
+    int t_base = swz_n * 64;
+    if (t_base >= batch_size || row_base >= m_rows) return;
+
+    int tid = (int)threadIdx.x;
     int warp_id = tid / WARP_SIZE;
     int lane_id = tid % WARP_SIZE;
-    int row_base = blockIdx.x * 128;
-    int t_base = blockIdx.y * 64;
-    if (t_base >= batch_size || row_base >= m_rows) return;
 
     __shared__ uint32_t sXQ[KQ8_BUFS][64][9];
     __shared__ uint32_t sWQ[KQ8_BUFS][128][9];
@@ -961,79 +977,88 @@ __global__ void gemm_q4_k_mma_q8(
 
     int wB = warp_id & 1;
     int wN = warp_id >> 1;
-    int rLoc = tid >> 1;
-    int halfK = tid & 1;
-    int row = row_base + rLoc;
+    int grp = tid >> 3;     // 0..31 (4 rows per group)
+    int lane8 = tid & 7;    // 0..7 (32 contiguous bytes/row -> coalesced L2 cache line!)
     int nb = k_cols >> 8;
-    const uint32_t* row_w32 = (row < m_rows) ? (const uint32_t*)(W + (size_t)row * nb * 144) : nullptr;
+
+    int rowH = row_base + tid;
+    bool ownHdr = (tid < 128) && (rowH < m_rows);
+    float h_d = 0.0f, h_dmin = 0.0f;
+    uint32_t h_s0 = 0u, h_s1 = 0u, h_s2 = 0u;
+    uint32_t qv[4] = {0u, 0u, 0u, 0u};
 
     KQ8_DECLARE_ACCUMS();
 
-    auto loadSub = [&](int buf, int blkIdx, int gIdx, int hiIdx,
-                       float dVal, float dminVal, uint32_t s0, uint32_t s1, uint32_t s2,
-                       uint32_t q0, uint32_t q1, uint32_t q2, uint32_t q3) {
-        int blk32 = blkIdx * 8 + gIdx * 2 + hiIdx;
-        kq8_load_x_sub32(sXQ, sXD, sXS, buf, xQ, xDS, t_base, k_cols, batch_size, blk32, tid);
-        if (row < m_rows) {
-            if (halfK == 0) {
-                float sc, mn;
-                mma_scale_min_k4(2 * gIdx + hiIdx, s0, s1, s2, sc, mn);
-                sWD[buf][rLoc] = dVal * sc;
-                sWM[buf][rLoc] = dminVal * mn;
-            }
-            int shift = hiIdx * 4;
-            int k4 = halfK * 4;
-            sWQ[buf][rLoc][k4 + 0] = (q0 >> shift) & 0x0F0F0F0Fu;
-            sWQ[buf][rLoc][k4 + 1] = (q1 >> shift) & 0x0F0F0F0Fu;
-            sWQ[buf][rLoc][k4 + 2] = (q2 >> shift) & 0x0F0F0F0Fu;
-            sWQ[buf][rLoc][k4 + 3] = (q3 >> shift) & 0x0F0F0F0Fu;
-        } else {
-            if (halfK == 0) { sWD[buf][rLoc] = 0.0f; sWM[buf][rLoc] = 0.0f; }
-            int k4 = halfK * 4;
-            sWQ[buf][rLoc][k4 + 0] = 0u; sWQ[buf][rLoc][k4 + 1] = 0u;
-            sWQ[buf][rLoc][k4 + 2] = 0u; sWQ[buf][rLoc][k4 + 3] = 0u;
-        }
-    };
+    auto loadSub = [&](int buf, int subGlobal) {
+        int blkIdx = subGlobal >> 3;
+        int rem = subGlobal & 7;
+        int gIdx = rem >> 1;
+        int hiIdx = rem & 1;
+        kq8_load_x_sub32(sXQ, sXD, sXS, buf, xQ, xDS, t_base, k_cols, batch_size, subGlobal, tid);
 
-    for (int blk = 0; blk < nb; blk++) {
-        const uint32_t* w32 = row_w32 + (size_t)blk * 36;
-        float d = 0.0f, dmin = 0.0f;
-        uint32_t s0 = 0, s1 = 0, s2 = 0;
-        if (row < m_rows) {
-            uint32_t dm_u = w32[0];
+        if (rem == 0 && ownHdr) {
+            const uint32_t* hdr32 = (const uint32_t*)(W + ((size_t)rowH * nb + blkIdx) * 144);
+            uint32_t dm_u = hdr32[0];
             __half2 dm_h;
             memcpy(&dm_h, &dm_u, sizeof(uint32_t));
             float2 dm_f = __half22float2(dm_h);
-            d = dm_f.x; dmin = dm_f.y;
-            s0 = w32[1]; s1 = w32[2]; s2 = w32[3];
+            h_d = dm_f.x;
+            h_dmin = dm_f.y;
+            h_s0 = hdr32[1];
+            h_s1 = hdr32[2];
+            h_s2 = hdr32[3];
         }
-
-        for (int g = 0; g < 4; g++) {
-            uint32_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;
-            if (row < m_rows) {
-                const uint32_t* qp = w32 + 4 + g * 8 + halfK * 4;
-                q0 = qp[0]; q1 = qp[1]; q2 = qp[2]; q3 = qp[3];
+        if (tid < 128) {
+            if (rowH < m_rows) {
+                float sc, mn;
+                mma_scale_min_k4(rem, h_s0, h_s1, h_s2, sc, mn);
+                sWD[buf][tid] = h_d * sc;
+                sWM[buf][tid] = h_dmin * mn;
+            } else {
+                sWD[buf][tid] = 0.0f;
+                sWM[buf][tid] = 0.0f;
             }
-
-#ifdef __HIP_PLATFORM_AMD__
-            loadSub(0, blk, g, 0, d, dmin, s0, s1, s2, q0, q1, q2, q3);
-            __syncthreads();
-            KQ8_COMPUTE_SUB32_WITH_MIN(0);
-            __syncthreads();
-            loadSub(0, blk, g, 1, d, dmin, s0, s1, s2, q0, q1, q2, q3);
-            __syncthreads();
-            KQ8_COMPUTE_SUB32_WITH_MIN(0);
-            __syncthreads();
-#else
-            loadSub(0, blk, g, 0, d, dmin, s0, s1, s2, q0, q1, q2, q3);
-            __syncthreads();
-            loadSub(1, blk, g, 1, d, dmin, s0, s1, s2, q0, q1, q2, q3);
-            KQ8_COMPUTE_SUB32_WITH_MIN(0);
-            __syncthreads();
-            KQ8_COMPUTE_SUB32_WITH_MIN(1);
-            __syncthreads();
-#endif
         }
+        if (hiIdx == 0) {
+            #pragma unroll
+            for (int rPass = 0; rPass < 4; rPass++) {
+                int row = row_base + grp + rPass * 32;
+                if (row < m_rows) {
+                    const uint32_t* w32 = (const uint32_t*)(W + ((size_t)row * nb + blkIdx) * 144);
+                    qv[rPass] = w32[4 + gIdx * 8 + lane8];
+                } else {
+                    qv[rPass] = 0u;
+                }
+            }
+        }
+        int shift = hiIdx * 4;
+        #pragma unroll
+        for (int rPass = 0; rPass < 4; rPass++) {
+            sWQ[buf][grp + rPass * 32][lane8] = (qv[rPass] >> shift) & 0x0F0F0F0Fu;
+        }
+    };
+
+    int totalSub = nb * 8;
+    for (int s = 0; s < totalSub; s++) {
+#ifdef __HIP_PLATFORM_AMD__
+        loadSub(0, s);
+        __syncthreads();
+        KQ8_COMPUTE_SUB32_WITH_MIN(0);
+        __syncthreads();
+#else
+        if (s == 0) {
+            loadSub(0, 0);
+            __syncthreads();
+        }
+        int cur = s & 1;
+        if (s + 1 < totalSub) {
+            loadSub(cur ^ 1, s + 1);
+        }
+        KQ8_COMPUTE_SUB32_WITH_MIN(cur);
+        if (s + 1 < totalSub) {
+            __syncthreads();
+        }
+#endif
     }
 
     KQ8_EPILOGUE();
