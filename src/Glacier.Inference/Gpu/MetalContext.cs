@@ -444,10 +444,10 @@ public sealed unsafe class MetalContext : IDisposable
         NativeMemory.Fill((void*)dstDevice, bytes, value);
     }
 
-    public IntPtr CompileLibrary(string mslSource)
+    public IntPtr CompileLibrary(string mslSource, nuint languageVersion = 0)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        IntPtr lib = MetalDriver.CompileLibrary(_device, mslSource, out string? err);
+        IntPtr lib = MetalDriver.CompileLibrary(_device, mslSource, out string? err, languageVersion);
         if (lib == IntPtr.Zero)
             throw new InvalidOperationException($"Metal MSL compilation failed: {err ?? "unknown error"}");
         return lib;

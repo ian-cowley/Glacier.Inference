@@ -2493,13 +2493,566 @@ __global__ void rope_3d_in_vram(
     qk2[pair_idx] = res;
 }
 
+} // extern "C"
+
 // =========================================================================
-// 15. Tiled Shared-Memory FlashAttention (Bidirectional & Cross)
-// 32 query tokens per block (4 lanes/token x 32 = 128 threads), Bc=16 KV tile
-// Static shared memory: 16 * 128 * 4 * 2 = 16 KiB (Wave32 + Wave64 HIP-clean)
-// Requires head_dim <= 128 (uses 4-lane sub-warp butterfly XOR reduce, 0 barriers/dot)
+// 15. Tiled Shared-Memory & Hardware Matrix-Core FlashAttention-2 (Bidirectional & Cross)
+//   - NVIDIA sm_80+ (head_dim == 128 or 64): High-occupancy FP16->FP32 MMA FlashAttention-2
+//     (BR=32, BC=32, 4 warps, sQ+sK+sV=26.1 KiB -> 2-3 CTAs/SM, ldmatrix.trans V, 4-lane exp2f)
+//   - AMD RDNA 3 / 3.5 gfx11xx (head_dim == 128 or 64): Wave32 WMMA FP16->FP32 FlashAttention-2
+//     (BR=32, BC=32, 4 warps, __builtin_amdgcn_wmma_f32_16x16x16_f16_w32, 29.1 KiB LDS -> 2 WGs/CU)
+//   - Pre-sm_80 / CDNA / RDNA4 / general head_dim <= 128: Tiled SMEM FlashAttention (Wave32/Wave64 safe)
 // Grid: (n_heads, (num_q_tokens + 31) / 32, 1), Block: (128, 1, 1)
 // =========================================================================
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+
+union SharedFa2All {
+    struct {
+        __half sQ[32][136];
+        __half sK[32][136];
+        __half sV[32][136];
+    } kv128;
+    struct {
+        __half sQ[32][72];
+        __half sK[32][72];
+        __half sV[32][72];
+    } kv64;
+    struct {
+        float sO[2][16][128];
+        float sM[2][16];
+        float sL[2][16];
+    } merge;
+    struct {
+        float sK[16][128];
+        float sV[16][128];
+    } scalar;
+};
+
+__device__ __forceinline__ uint32_t fa2_pack_h2(float a, float b) {
+    float ca = fminf(fmaxf(a, -65504.0f), 65504.0f);
+    float cb = fminf(fmaxf(b, -65504.0f), 65504.0f);
+    __half2 h2 = __float22half2_rn(make_float2(ca, cb));
+    uint32_t u;
+    memcpy(&u, &h2, sizeof(uint32_t));
+    return u;
+}
+
+template <int HD>
+__device__ __forceinline__ void attention_flash_tc_sm80(
+    SharedFa2All& smem,
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    float* __restrict__ attn_out,
+    int n_heads,
+    int num_q_tokens,
+    int num_kv_tokens,
+    float attn_scale
+) {
+    constexpr int BR = 32;
+    constexpr int BC = 32;
+    constexpr int HD_PAD = HD + 8;
+    constexpr int D_K16 = HD / 16; // 8 for 128, 4 for 64
+    constexpr int D_N8  = HD / 8;  // 16 for 128, 8 for 64
+
+    int h = (int)blockIdx.x;
+    int q_tile = (int)blockIdx.y * BR;
+    if (h >= n_heads || q_tile >= num_q_tokens) return;
+
+    int tid = (int)threadIdx.x; // 0..127
+    int warp_id = tid >> 5;     // 0..3
+    int lane_id = tid & 31;     // 0..31
+    int wQ = warp_id >> 1;      // 0..1 -> 16 query rows
+    int wK = warp_id & 1;       // 0..1 -> 16 KV rows per BC=32 tile
+    int groupID = lane_id >> 2; // 0..7
+    int tInG = lane_id & 3;     // 0..3
+
+    __half (*sQ)[HD_PAD] = reinterpret_cast<__half (*)[HD_PAD]>(smem.kv128.sQ);
+    __half (*sK)[HD_PAD] = reinterpret_cast<__half (*)[HD_PAD]>(smem.kv128.sK);
+    __half (*sV)[HD_PAD] = reinterpret_cast<__half (*)[HD_PAD]>(smem.kv128.sV);
+
+    // 1. Cooperatively load Q[32, HD] into sQ ONCE (keeps register file lean -> 2-3 CTAs/SM!)
+    constexpr int HD4 = HD / 4;
+    for (int idx = tid; idx < BR * HD4; idx += 128) {
+        int row = idx / HD4;
+        int c4 = (idx - row * HD4) * 4;
+        int q_tok = q_tile + row;
+        if (q_tok < num_q_tokens) {
+            float4 qv = *((const float4*)(q + ((size_t)q_tok * n_heads + h) * HD + c4));
+            *((uint2*)&sQ[row][c4]) = make_uint2(fa2_pack_h2(qv.x, qv.y), fa2_pack_h2(qv.z, qv.w));
+        } else {
+            *((uint2*)&sQ[row][c4]) = make_uint2(0u, 0u);
+        }
+    }
+
+    float o_acc[D_N8][4];
+    #pragma unroll
+    for (int dn = 0; dn < D_N8; dn++) {
+        o_acc[dn][0] = 0.0f; o_acc[dn][1] = 0.0f; o_acc[dn][2] = 0.0f; o_acc[dn][3] = 0.0f;
+    }
+    float m0 = -1e30f, m1 = -1e30f;
+    float l0 = 0.0f, l1 = 0.0f;
+    float scale_log2 = attn_scale * 1.4426950408889634f;
+
+    int mat_id = lane_id >> 3;
+    int mat_k = (mat_id & 1) * 8;
+    int mat_n = (mat_id >> 1) * 8;
+
+    // 2. Main FlashAttention-2 KV loop (BC=32, 2 warps split KV 16+16 with zero intra-loop merge)
+    for (int kv_tile = 0; kv_tile < num_kv_tokens; kv_tile += BC) {
+        for (int idx = tid; idx < BC * HD4; idx += 128) {
+            int row = idx / HD4;
+            int c4 = (idx - row * HD4) * 4;
+            int kv_tok = kv_tile + row;
+            if (kv_tok < num_kv_tokens) {
+                size_t kv_off = ((size_t)kv_tok * n_heads + h) * HD + c4;
+                float4 kv = *((const float4*)(k + kv_off));
+                float4 vv = *((const float4*)(v + kv_off));
+                *((uint2*)&sK[row][c4]) = make_uint2(fa2_pack_h2(kv.x, kv.y), fa2_pack_h2(kv.z, kv.w));
+                *((uint2*)&sV[row][c4]) = make_uint2(fa2_pack_h2(vv.x, vv.y), fa2_pack_h2(vv.z, vv.w));
+            } else {
+                *((uint2*)&sK[row][c4]) = make_uint2(0u, 0u);
+                *((uint2*)&sV[row][c4]) = make_uint2(0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        int kv_w_base = kv_tile + wK * 16;
+        if (kv_w_base < num_kv_tokens) {
+            // S[16, 16] = Q[16, HD] * K[16, HD]^T
+            float s_acc[2][4];
+            s_acc[0][0] = 0.0f; s_acc[0][1] = 0.0f; s_acc[0][2] = 0.0f; s_acc[0][3] = 0.0f;
+            s_acc[1][0] = 0.0f; s_acc[1][1] = 0.0f; s_acc[1][2] = 0.0f; s_acc[1][3] = 0.0f;
+
+            #pragma unroll
+            for (int dk = 0; dk < D_K16; dk++) {
+                uint32_t q0, q1, q2, q3;
+                uint32_t addrQ = (uint32_t)__cvta_generic_to_shared(
+                    &sQ[wQ * 16 + (lane_id & 15)][dk * 16 + ((lane_id >> 4) * 8)]);
+                asm volatile(
+                    "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                    : "=r"(q0), "=r"(q1), "=r"(q2), "=r"(q3)
+                    : "r"(addrQ));
+
+                uint32_t b00, b01, b10, b11;
+                uint32_t addrK = (uint32_t)__cvta_generic_to_shared(
+                    &sK[wK * 16 + (lane_id & 7) + ((lane_id >> 4) * 8)][dk * 16 + (((lane_id >> 3) & 1) * 8)]);
+                asm volatile(
+                    "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                    : "=r"(b00), "=r"(b01), "=r"(b10), "=r"(b11)
+                    : "r"(addrK));
+
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                    : "=f"(s_acc[0][0]), "=f"(s_acc[0][1]), "=f"(s_acc[0][2]), "=f"(s_acc[0][3])
+                    : "r"(q0), "r"(q1), "r"(q2), "r"(q3),
+                      "r"(b00), "r"(b01),
+                      "f"(s_acc[0][0]), "f"(s_acc[0][1]), "f"(s_acc[0][2]), "f"(s_acc[0][3]));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                    : "=f"(s_acc[1][0]), "=f"(s_acc[1][1]), "=f"(s_acc[1][2]), "=f"(s_acc[1][3])
+                    : "r"(q0), "r"(q1), "r"(q2), "r"(q3),
+                      "r"(b10), "r"(b11),
+                      "f"(s_acc[1][0]), "f"(s_acc[1][1]), "f"(s_acc[1][2]), "f"(s_acc[1][3]));
+            }
+
+            // Scale + mask out-of-bounds KV columns + 4-lane register online softmax
+            float rm0 = -1e30f, rm1 = -1e30f;
+            #pragma unroll
+            for (int n = 0; n < 2; n++) {
+                int col0 = kv_w_base + n * 8 + tInG * 2;
+                int col1 = col0 + 1;
+                if (col0 < num_kv_tokens) {
+                    s_acc[n][0] *= scale_log2;
+                    s_acc[n][2] *= scale_log2;
+                } else {
+                    s_acc[n][0] = -1e30f;
+                    s_acc[n][2] = -1e30f;
+                }
+                if (col1 < num_kv_tokens) {
+                    s_acc[n][1] *= scale_log2;
+                    s_acc[n][3] *= scale_log2;
+                } else {
+                    s_acc[n][1] = -1e30f;
+                    s_acc[n][3] = -1e30f;
+                }
+                rm0 = fmaxf(rm0, fmaxf(s_acc[n][0], s_acc[n][1]));
+                rm1 = fmaxf(rm1, fmaxf(s_acc[n][2], s_acc[n][3]));
+            }
+            rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 1));
+            rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 2));
+            rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 1));
+            rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 2));
+
+            float m0_new = fmaxf(m0, rm0);
+            float m1_new = fmaxf(m1, rm1);
+            float alpha0 = (l0 > 0.0f) ? exp2f(m0 - m0_new) : 0.0f;
+            float alpha1 = (l1 > 0.0f) ? exp2f(m1 - m1_new) : 0.0f;
+
+            float p00 = (s_acc[0][0] > -1e29f) ? exp2f(s_acc[0][0] - m0_new) : 0.0f;
+            float p01 = (s_acc[0][1] > -1e29f) ? exp2f(s_acc[0][1] - m0_new) : 0.0f;
+            float p10 = (s_acc[0][2] > -1e29f) ? exp2f(s_acc[0][2] - m1_new) : 0.0f;
+            float p11 = (s_acc[0][3] > -1e29f) ? exp2f(s_acc[0][3] - m1_new) : 0.0f;
+
+            float q00 = (s_acc[1][0] > -1e29f) ? exp2f(s_acc[1][0] - m0_new) : 0.0f;
+            float q01 = (s_acc[1][1] > -1e29f) ? exp2f(s_acc[1][1] - m0_new) : 0.0f;
+            float q10 = (s_acc[1][2] > -1e29f) ? exp2f(s_acc[1][2] - m1_new) : 0.0f;
+            float q11 = (s_acc[1][3] > -1e29f) ? exp2f(s_acc[1][3] - m1_new) : 0.0f;
+
+            float p_sum0 = (p00 + p01) + (q00 + q01);
+            float p_sum1 = (p10 + p11) + (q10 + q11);
+
+            uint32_t pr0 = fa2_pack_h2(p00, p01);
+            uint32_t pr1 = fa2_pack_h2(p10, p11);
+            uint32_t pr2 = fa2_pack_h2(q00, q01);
+            uint32_t pr3 = fa2_pack_h2(q10, q11);
+
+            p_sum0 += __shfl_xor_sync(0xffffffffu, p_sum0, 1);
+            p_sum0 += __shfl_xor_sync(0xffffffffu, p_sum0, 2);
+            p_sum1 += __shfl_xor_sync(0xffffffffu, p_sum1, 1);
+            p_sum1 += __shfl_xor_sync(0xffffffffu, p_sum1, 2);
+
+            l0 = fmaf(l0, alpha0, p_sum0);
+            l1 = fmaf(l1, alpha1, p_sum1);
+            m0 = m0_new;
+            m1 = m1_new;
+
+            // Rescale O accumulators in registers
+            #pragma unroll
+            for (int dn = 0; dn < D_N8; dn++) {
+                o_acc[dn][0] *= alpha0;
+                o_acc[dn][1] *= alpha0;
+                o_acc[dn][2] *= alpha1;
+                o_acc[dn][3] *= alpha1;
+            }
+
+            // O[16, HD] += P[16, 16] * V[16, HD] using ldmatrix.trans on sV
+            #pragma unroll
+            for (int np = 0; np < D_K16; np++) {
+                uint32_t v0, v1, v2, v3;
+                uint32_t addrV = (uint32_t)__cvta_generic_to_shared(
+                    &sV[wK * 16 + mat_k + (lane_id & 7)][np * 16 + mat_n]);
+                asm volatile(
+                    "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                    : "=r"(v0), "=r"(v1), "=r"(v2), "=r"(v3)
+                    : "r"(addrV));
+                int dn0 = np * 2;
+                int dn1 = dn0 + 1;
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                    : "=f"(o_acc[dn0][0]), "=f"(o_acc[dn0][1]), "=f"(o_acc[dn0][2]), "=f"(o_acc[dn0][3])
+                    : "r"(pr0), "r"(pr1), "r"(pr2), "r"(pr3),
+                      "r"(v0), "r"(v1),
+                      "f"(o_acc[dn0][0]), "f"(o_acc[dn0][1]), "f"(o_acc[dn0][2]), "f"(o_acc[dn0][3]));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                    : "=f"(o_acc[dn1][0]), "=f"(o_acc[dn1][1]), "=f"(o_acc[dn1][2]), "=f"(o_acc[dn1][3])
+                    : "r"(pr0), "r"(pr1), "r"(pr2), "r"(pr3),
+                      "r"(v2), "r"(v3),
+                      "f"(o_acc[dn1][0]), "f"(o_acc[dn1][1]), "f"(o_acc[dn1][2]), "f"(o_acc[dn1][3]));
+            }
+        }
+        __syncthreads();
+    }
+
+    // 3. Single final merge of wK=1 into wK=0 via aliased SMEM + write normalized output
+    if (wK == 1) {
+        if (tInG == 0) {
+            smem.merge.sM[wQ][groupID] = m0;
+            smem.merge.sL[wQ][groupID] = l0;
+            smem.merge.sM[wQ][groupID + 8] = m1;
+            smem.merge.sL[wQ][groupID + 8] = l1;
+        }
+        #pragma unroll
+        for (int dn = 0; dn < D_N8; dn++) {
+            int d0 = dn * 8 + tInG * 2;
+            smem.merge.sO[wQ][groupID][d0] = o_acc[dn][0];
+            smem.merge.sO[wQ][groupID][d0 + 1] = o_acc[dn][1];
+            smem.merge.sO[wQ][groupID + 8][d0] = o_acc[dn][2];
+            smem.merge.sO[wQ][groupID + 8][d0 + 1] = o_acc[dn][3];
+        }
+    }
+    __syncthreads();
+
+    if (wK == 0) {
+        float mb0 = smem.merge.sM[wQ][groupID];
+        float lb0 = smem.merge.sL[wQ][groupID];
+        float mb1 = smem.merge.sM[wQ][groupID + 8];
+        float lb1 = smem.merge.sL[wQ][groupID + 8];
+
+        float mall0 = fmaxf(m0, mb0);
+        float wa0 = (l0 > 0.0f) ? exp2f(m0 - mall0) : 0.0f;
+        float wb0 = (lb0 > 0.0f) ? exp2f(mb0 - mall0) : 0.0f;
+        float lall0 = wa0 * l0 + wb0 * lb0;
+        float inv0 = (lall0 > 0.0f) ? (1.0f / lall0) : 0.0f;
+
+        float mall1 = fmaxf(m1, mb1);
+        float wa1 = (l1 > 0.0f) ? exp2f(m1 - mall1) : 0.0f;
+        float wb1 = (lb1 > 0.0f) ? exp2f(mb1 - mall1) : 0.0f;
+        float lall1 = wa1 * l1 + wb1 * lb1;
+        float inv1 = (lall1 > 0.0f) ? (1.0f / lall1) : 0.0f;
+
+        int q0 = q_tile + wQ * 16 + groupID;
+        int q1 = q0 + 8;
+        if (q0 < num_q_tokens) {
+            size_t out_base0 = ((size_t)q0 * n_heads + h) * HD;
+            #pragma unroll
+            for (int dn = 0; dn < D_N8; dn++) {
+                int d0 = dn * 8 + tInG * 2;
+                attn_out[out_base0 + d0]     = (wa0 * o_acc[dn][0] + wb0 * smem.merge.sO[wQ][groupID][d0]) * inv0;
+                attn_out[out_base0 + d0 + 1] = (wa0 * o_acc[dn][1] + wb0 * smem.merge.sO[wQ][groupID][d0 + 1]) * inv0;
+            }
+        }
+        if (q1 < num_q_tokens) {
+            size_t out_base1 = ((size_t)q1 * n_heads + h) * HD;
+            #pragma unroll
+            for (int dn = 0; dn < D_N8; dn++) {
+                int d0 = dn * 8 + tInG * 2;
+                attn_out[out_base1 + d0]     = (wa1 * o_acc[dn][2] + wb1 * smem.merge.sO[wQ][groupID + 8][d0]) * inv1;
+                attn_out[out_base1 + d0 + 1] = (wa1 * o_acc[dn][3] + wb1 * smem.merge.sO[wQ][groupID + 8][d0 + 1]) * inv1;
+            }
+        }
+    }
+}
+
+#elif defined(__HIP_PLATFORM_AMD__) && GLACIER_HIP_HAS_RDNA3_WMMA
+
+typedef _Float16 fa2_hip_half_t;
+typedef _Float16 fa2_hip_half16_t __attribute__((ext_vector_type(16)));
+typedef float fa2_hip_float8_t __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ fa2_hip_half_t fa2_hip_f2h(float v) {
+    float c = fminf(fmaxf(v, -65504.0f), 65504.0f);
+    return (fa2_hip_half_t)c;
+}
+
+union SharedFa2Hip {
+    struct {
+        fa2_hip_half_t sQ[32][136];
+        fa2_hip_half_t sK[32][136];
+        fa2_hip_half_t sV[32][136];
+        fa2_hip_half_t sP[2][2][16][24];
+    } kv128;
+    struct {
+        float sO[2][16][128];
+        float sM[2][16];
+        float sL[2][16];
+    } merge;
+    struct {
+        float sK[16][128];
+        float sV[16][128];
+    } scalar;
+};
+
+template <int HD>
+__device__ __forceinline__ void attention_flash_rdna3_wmma(
+    SharedFa2Hip& smem,
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    float* __restrict__ attn_out,
+    int n_heads,
+    int num_q_tokens,
+    int num_kv_tokens,
+    float attn_scale
+) {
+    constexpr int BR = 32;
+    constexpr int BC = 32;
+    constexpr int HD_PAD = HD + 8;
+    constexpr int D_K16 = HD / 16; // 8 for 128, 4 for 64
+    constexpr int HD4 = HD / 4;
+
+    int h = (int)blockIdx.x;
+    int q_tile = (int)blockIdx.y * BR;
+    if (h >= n_heads || q_tile >= num_q_tokens) return;
+
+    int tid = (int)threadIdx.x; // 0..127
+    int warp_id = tid >> 5;     // 0..3
+    int lane_id = tid & 31;     // 0..31
+    int wQ = warp_id >> 1;      // 0..1 -> 16 query rows
+    int wK = warp_id & 1;       // 0..1 -> 16 KV rows per BC=32 tile
+    int idx16 = lane_id & 15;   // 0..15
+    int halfW = lane_id >> 4;   // 0..1
+
+    fa2_hip_half_t (*sQ)[HD_PAD] = reinterpret_cast<fa2_hip_half_t (*)[HD_PAD]>(smem.kv128.sQ);
+    fa2_hip_half_t (*sK)[HD_PAD] = reinterpret_cast<fa2_hip_half_t (*)[HD_PAD]>(smem.kv128.sK);
+    fa2_hip_half_t (*sV)[HD_PAD] = reinterpret_cast<fa2_hip_half_t (*)[HD_PAD]>(smem.kv128.sV);
+
+    // 1. Load Q[32, HD] into LDS once
+    for (int idx = tid; idx < BR * HD4; idx += 128) {
+        int row = idx / HD4;
+        int c4 = (idx - row * HD4) * 4;
+        int q_tok = q_tile + row;
+        if (q_tok < num_q_tokens) {
+            float4 qv = *((const float4*)(q + ((size_t)q_tok * n_heads + h) * HD + c4));
+            sQ[row][c4 + 0] = fa2_hip_f2h(qv.x);
+            sQ[row][c4 + 1] = fa2_hip_f2h(qv.y);
+            sQ[row][c4 + 2] = fa2_hip_f2h(qv.z);
+            sQ[row][c4 + 3] = fa2_hip_f2h(qv.w);
+        } else {
+            sQ[row][c4 + 0] = (fa2_hip_half_t)0.0f;
+            sQ[row][c4 + 1] = (fa2_hip_half_t)0.0f;
+            sQ[row][c4 + 2] = (fa2_hip_half_t)0.0f;
+            sQ[row][c4 + 3] = (fa2_hip_half_t)0.0f;
+        }
+    }
+
+    fa2_hip_float8_t o_acc[D_K16];
+    #pragma unroll
+    for (int dn = 0; dn < D_K16; dn++) o_acc[dn] = (fa2_hip_float8_t){0};
+
+    float m[8], l[8];
+    #pragma unroll
+    for (int rr = 0; rr < 8; rr++) { m[rr] = -1e30f; l[rr] = 0.0f; }
+    float scale_log2 = attn_scale * 1.4426950408889634f;
+
+    // 2. Main WMMA FlashAttention-2 KV loop (BC=32, uniform barriers)
+    for (int kv_tile = 0; kv_tile < num_kv_tokens; kv_tile += BC) {
+        for (int idx = tid; idx < BC * HD4; idx += 128) {
+            int row = idx / HD4;
+            int c4 = (idx - row * HD4) * 4;
+            int kv_tok = kv_tile + row;
+            if (kv_tok < num_kv_tokens) {
+                size_t kv_off = ((size_t)kv_tok * n_heads + h) * HD + c4;
+                float4 kv = *((const float4*)(k + kv_off));
+                float4 vv = *((const float4*)(v + kv_off));
+                sK[row][c4 + 0] = fa2_hip_f2h(kv.x);
+                sK[row][c4 + 1] = fa2_hip_f2h(kv.y);
+                sK[row][c4 + 2] = fa2_hip_f2h(kv.z);
+                sK[row][c4 + 3] = fa2_hip_f2h(kv.w);
+                sV[row][c4 + 0] = fa2_hip_f2h(vv.x);
+                sV[row][c4 + 1] = fa2_hip_f2h(vv.y);
+                sV[row][c4 + 2] = fa2_hip_f2h(vv.z);
+                sV[row][c4 + 3] = fa2_hip_f2h(vv.w);
+            } else {
+                sK[row][c4 + 0] = (fa2_hip_half_t)0.0f;
+                sK[row][c4 + 1] = (fa2_hip_half_t)0.0f;
+                sK[row][c4 + 2] = (fa2_hip_half_t)0.0f;
+                sK[row][c4 + 3] = (fa2_hip_half_t)0.0f;
+                sV[row][c4 + 0] = (fa2_hip_half_t)0.0f;
+                sV[row][c4 + 1] = (fa2_hip_half_t)0.0f;
+                sV[row][c4 + 2] = (fa2_hip_half_t)0.0f;
+                sV[row][c4 + 3] = (fa2_hip_half_t)0.0f;
+            }
+        }
+        __syncthreads();
+
+        int kv_w_base = kv_tile + wK * 16;
+        if (kv_w_base < num_kv_tokens) {
+            // S[16, 16] = Q[16, HD] * K[16, HD]^T
+            fa2_hip_float8_t s_acc = (fa2_hip_float8_t){0};
+            #pragma unroll
+            for (int dk = 0; dk < D_K16; dk++) {
+                fa2_hip_half16_t a_q, b_k;
+                #pragma unroll
+                for (int kk = 0; kk < 16; kk++) {
+                    a_q[kk] = sQ[wQ * 16 + idx16][dk * 16 + kk];
+                    b_k[kk] = sK[wK * 16 + idx16][dk * 16 + kk];
+                }
+                s_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_q, b_k, s_acc);
+            }
+
+            // Online softmax across 16 columns (idx16 = 0..15 share halfW)
+            int kv_col = kv_w_base + idx16;
+            bool col_valid = (kv_col < num_kv_tokens);
+            #pragma unroll
+            for (int rr = 0; rr < 8; rr++) {
+                float sv = col_valid ? (s_acc[rr] * scale_log2) : -1e30f;
+                float rm = sv;
+                rm = fmaxf(rm, glacier_subwarp_shfl_xor(rm, 1, 16));
+                rm = fmaxf(rm, glacier_subwarp_shfl_xor(rm, 2, 16));
+                rm = fmaxf(rm, glacier_subwarp_shfl_xor(rm, 4, 16));
+                rm = fmaxf(rm, glacier_subwarp_shfl_xor(rm, 8, 16));
+
+                float m_new = fmaxf(m[rr], rm);
+                float alpha = (l[rr] > 0.0f) ? exp2f(m[rr] - m_new) : 0.0f;
+                float pv = (sv > -1e29f) ? exp2f(sv - m_new) : 0.0f;
+
+                float p_sum = pv;
+                p_sum += glacier_subwarp_shfl_xor(p_sum, 1, 16);
+                p_sum += glacier_subwarp_shfl_xor(p_sum, 2, 16);
+                p_sum += glacier_subwarp_shfl_xor(p_sum, 4, 16);
+                p_sum += glacier_subwarp_shfl_xor(p_sum, 8, 16);
+
+                l[rr] = fmaf(l[rr], alpha, p_sum);
+                m[rr] = m_new;
+
+                #pragma unroll
+                for (int dn = 0; dn < D_K16; dn++) {
+                    o_acc[dn][rr] *= alpha;
+                }
+                smem.kv128.sP[wQ][wK][rr * 2 + halfW][idx16] = (fa2_hip_half_t)pv;
+            }
+        }
+        __syncthreads();
+
+        if (kv_w_base < num_kv_tokens) {
+            // O[16, HD] += P[16, 16] * V[16, HD]
+            fa2_hip_half16_t a_p;
+            #pragma unroll
+            for (int kk = 0; kk < 16; kk++) {
+                a_p[kk] = smem.kv128.sP[wQ][wK][idx16][kk];
+            }
+            #pragma unroll
+            for (int dn = 0; dn < D_K16; dn++) {
+                fa2_hip_half16_t b_v;
+                #pragma unroll
+                for (int kk = 0; kk < 16; kk++) {
+                    b_v[kk] = sV[wK * 16 + kk][dn * 16 + idx16];
+                }
+                o_acc[dn] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_p, b_v, o_acc[dn]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // 3. Single final merge of wK=1 into wK=0 via aliased LDS + write normalized output
+    if (wK == 1) {
+        #pragma unroll
+        for (int rr = 0; rr < 8; rr++) {
+            int q_row = rr * 2 + halfW;
+            if (idx16 == 0) {
+                smem.merge.sM[wQ][q_row] = m[rr];
+                smem.merge.sL[wQ][q_row] = l[rr];
+            }
+            #pragma unroll
+            for (int dn = 0; dn < D_K16; dn++) {
+                smem.merge.sO[wQ][q_row][dn * 16 + idx16] = o_acc[dn][rr];
+            }
+        }
+    }
+    __syncthreads();
+
+    if (wK == 0) {
+        #pragma unroll
+        for (int rr = 0; rr < 8; rr++) {
+            int q_row = rr * 2 + halfW;
+            int q_tok = q_tile + wQ * 16 + q_row;
+            if (q_tok < num_q_tokens) {
+                float mb = smem.merge.sM[wQ][q_row];
+                float lb = smem.merge.sL[wQ][q_row];
+                float mall = fmaxf(m[rr], mb);
+                float wa = (l[rr] > 0.0f) ? exp2f(m[rr] - mall) : 0.0f;
+                float wb = (lb > 0.0f) ? exp2f(mb - mall) : 0.0f;
+                float lall = wa * l[rr] + wb * lb;
+                float inv = (lall > 0.0f) ? (1.0f / lall) : 0.0f;
+                size_t out_base = ((size_t)q_tok * n_heads + h) * HD;
+                #pragma unroll
+                for (int dn = 0; dn < D_K16; dn++) {
+                    int col = dn * 16 + idx16;
+                    attn_out[out_base + col] = (wa * o_acc[dn][rr] + wb * smem.merge.sO[wQ][q_row][col]) * inv;
+                }
+            }
+        }
+    }
+}
+
+#endif // sm_80+ FA2 / RDNA3 WMMA FA2
+
 __device__ __forceinline__ void attention_flash_core(
     const float* __restrict__ q,
     const float* __restrict__ k,
@@ -2511,6 +3064,35 @@ __device__ __forceinline__ void attention_flash_core(
     int num_kv_tokens,
     float attn_scale
 ) {
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) SharedFa2All smem;
+    if (num_kv_tokens >= 32 && head_dim == 128 && ((((uintptr_t)q | (uintptr_t)k | (uintptr_t)v) & 15u) == 0u)) {
+        attention_flash_tc_sm80<128>(smem, q, k, v, attn_out, n_heads, num_q_tokens, num_kv_tokens, attn_scale);
+        return;
+    }
+    if (num_kv_tokens >= 32 && head_dim == 64 && ((((uintptr_t)q | (uintptr_t)k | (uintptr_t)v) & 15u) == 0u)) {
+        attention_flash_tc_sm80<64>(smem, q, k, v, attn_out, n_heads, num_q_tokens, num_kv_tokens, attn_scale);
+        return;
+    }
+    float (&sK)[16][128] = smem.scalar.sK;
+    float (&sV)[16][128] = smem.scalar.sV;
+#elif defined(__HIP_PLATFORM_AMD__) && GLACIER_HIP_HAS_RDNA3_WMMA
+    __shared__ __align__(16) SharedFa2Hip smem;
+    if (num_kv_tokens >= 32 && head_dim == 128 && ((((uintptr_t)q | (uintptr_t)k | (uintptr_t)v) & 15u) == 0u)) {
+        attention_flash_rdna3_wmma<128>(smem, q, k, v, attn_out, n_heads, num_q_tokens, num_kv_tokens, attn_scale);
+        return;
+    }
+    if (num_kv_tokens >= 32 && head_dim == 64 && ((((uintptr_t)q | (uintptr_t)k | (uintptr_t)v) & 15u) == 0u)) {
+        attention_flash_rdna3_wmma<64>(smem, q, k, v, attn_out, n_heads, num_q_tokens, num_kv_tokens, attn_scale);
+        return;
+    }
+    float (&sK)[16][128] = smem.scalar.sK;
+    float (&sV)[16][128] = smem.scalar.sV;
+#else
+    __shared__ float sK[16][128];
+    __shared__ float sV[16][128];
+#endif
+
     constexpr int BR = 32;
     constexpr int BC = 16;
     constexpr int MAX_HD = 128;
@@ -2526,9 +3108,6 @@ __device__ __forceinline__ void attention_flash_core(
     bool q_valid = (q_tok < num_q_tokens);
 
     int hd = (head_dim <= MAX_HD) ? head_dim : MAX_HD;
-
-    __shared__ float sK[BC][MAX_HD];
-    __shared__ float sV[BC][MAX_HD];
 
     float q_reg[32];
     float acc[32];
@@ -2591,7 +3170,9 @@ __device__ __forceinline__ void attention_flash_core(
     }
 }
 
-__global__ void __launch_bounds__(128) attention_bidirectional_flash_batch(
+extern "C" {
+
+__global__ void __launch_bounds__(128, 2) attention_bidirectional_flash_batch(
     const float* __restrict__ q,
     const float* __restrict__ k,
     const float* __restrict__ v,
@@ -2604,7 +3185,7 @@ __global__ void __launch_bounds__(128) attention_bidirectional_flash_batch(
     attention_flash_core(q, k, v, attn_out, n_heads, head_dim, num_tokens, num_tokens, attn_scale);
 }
 
-__global__ void __launch_bounds__(128) attention_cross_flash_batch(
+__global__ void __launch_bounds__(128, 2) attention_cross_flash_batch(
     const float* __restrict__ q,
     const float* __restrict__ k,
     const float* __restrict__ v,

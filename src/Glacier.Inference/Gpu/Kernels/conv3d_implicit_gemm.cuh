@@ -212,6 +212,8 @@ __global__ void __launch_bounds__(256, 2) conv3d_k3_implicit_f16_mma(
 
     int causal = flags & 1;
     int reflect_pad = (flags >> 1) & 1;
+    int spatial_2d = (flags >> 2) & 1;
+    int num_taps = spatial_2d ? 9 : 27;
 
     int tid = (int)threadIdx.x;
     int warp_id = tid >> 5;
@@ -253,15 +255,15 @@ __global__ void __launch_bounds__(256, 2) conv3d_k3_implicit_f16_mma(
                 acc[m][n][r] = 0.0f;
 
     int k_tiles = (inC + 31) >> 5;
-    int total_steps = 27 * k_tiles;
+    int total_steps = num_taps * k_tiles;
     size_t tap_w_stride = (size_t)outC * inC;
     bool aligned16 = ((inC & 7) == 0) && ((((uintptr_t)X | (uintptr_t)W) & 15u) == 0u);
 
     if (total_steps > 0) {
         int tap = 0, kt_i = 0;
-        int kt_d = -1, ky_d = -1, kx_d = -1;
-        long long src_pos0 = c3d_tap_src_pos(pos0_valid, ti0, yi0, xi0, -1, -1, -1, T, H, W_dim, hw, causal, reflect_pad);
-        long long src_pos1 = c3d_tap_src_pos(pos1_valid, ti1, yi1, xi1, -1, -1, -1, T, H, W_dim, hw, causal, reflect_pad);
+        int kt_d = spatial_2d ? 0 : -1, ky_d = -1, kx_d = -1;
+        long long src_pos0 = c3d_tap_src_pos(pos0_valid, ti0, yi0, xi0, kt_d, -1, -1, T, H, W_dim, hw, causal, reflect_pad);
+        long long src_pos1 = c3d_tap_src_pos(pos1_valid, ti1, yi1, xi1, kt_d, -1, -1, T, H, W_dim, hw, causal, reflect_pad);
         int curStage = 0;
 
         if (aligned16) {
@@ -405,7 +407,7 @@ __global__ void __launch_bounds__(256, 2) conv3d_k3_implicit_f16_mma(
                             kt_d++;
                         }
                     }
-                    if (tap < 27) {
+                    if (tap < num_taps) {
                         src_pos0 = c3d_tap_src_pos(pos0_valid, ti0, yi0, xi0, kt_d, ky_d, kx_d, T, H, W_dim, hw, causal, reflect_pad);
                         src_pos1 = c3d_tap_src_pos(pos1_valid, ti1, yi1, xi1, kt_d, ky_d, kx_d, T, H, W_dim, hw, causal, reflect_pad);
                     }
@@ -484,6 +486,8 @@ __global__ void __launch_bounds__(256) conv3d_k3_implicit_f16_mma(
 
     int causal = flags & 1;
     int reflect_pad = (flags >> 1) & 1;
+    int spatial_2d = (flags >> 2) & 1;
+    int num_taps = spatial_2d ? 9 : 27;
 
     int tid = (int)threadIdx.x;
     int warp_id = tid >> 5;
@@ -517,8 +521,8 @@ __global__ void __launch_bounds__(256) conv3d_k3_implicit_f16_mma(
     size_t tap_w_stride = (size_t)outC * inC;
     __half z = __float2half(0.0f);
 
-    for (int tap = 0; tap < 27; tap++) {
-        int kt = (tap / 9) - 1;
+    for (int tap = 0; tap < num_taps; tap++) {
+        int kt = spatial_2d ? 0 : ((tap / 9) - 1);
         int rem_t = tap % 9;
         int ky = (rem_t / 3) - 1;
         int kx = (rem_t % 3) - 1;
@@ -619,6 +623,8 @@ __global__ void __launch_bounds__(256) conv3d_k3_implicit_f16_mma(
 
     int causal = flags & 1;
     int reflect_pad = (flags >> 1) & 1;
+    int spatial_2d = (flags >> 2) & 1;
+    int num_taps = spatial_2d ? 9 : 27;
 
     int tid = (int)threadIdx.x;
     int warp_id = tid >> 5;
@@ -651,8 +657,8 @@ __global__ void __launch_bounds__(256) conv3d_k3_implicit_f16_mma(
     size_t tap_w_stride = (size_t)outC * inC;
     int idx16 = lane_id & 15;
 
-    for (int tap = 0; tap < 27; tap++) {
-        int kt = (tap / 9) - 1;
+    for (int tap = 0; tap < num_taps; tap++) {
+        int kt = spatial_2d ? 0 : ((tap / 9) - 1);
         int rem_t = tap % 9;
         int ky = (rem_t / 3) - 1;
         int kx = (rem_t % 3) - 1;
@@ -756,6 +762,8 @@ __global__ void __launch_bounds__(256) conv3d_k3_implicit_f16_mma(
 
     int causal = flags & 1;
     int reflect_pad = (flags >> 1) & 1;
+    int spatial_2d = (flags >> 2) & 1;
+    int num_taps = spatial_2d ? 9 : 27;
 
     int tid = (int)threadIdx.x;
     int tm = tid >> 4;   // 0..15 -> 8 pixels each
@@ -786,8 +794,8 @@ __global__ void __launch_bounds__(256) conv3d_k3_implicit_f16_mma(
     size_t tap_w_stride = (size_t)outC * inC;
     __half z = __float2half(0.0f);
 
-    for (int tap = 0; tap < 27; tap++) {
-        int kt = (tap / 9) - 1;
+    for (int tap = 0; tap < num_taps; tap++) {
+        int kt = spatial_2d ? 0 : ((tap / 9) - 1);
         int rem_t = tap % 9;
         int ky = (rem_t / 3) - 1;
         int kx = (rem_t % 3) - 1;
@@ -1141,6 +1149,98 @@ __global__ void vae_downsample3d_residual_nhwc_f32(
         res_sum += x[x_pos * (long long)in_c + r_ic];
     }
     out[idx] = cv + (res_sum / (float)group_size);
+}
+
+// =========================================================================
+// 7. Fused GroupNorm (+ optional residual add + optional SiLU) in NHWC [N, C]
+//    Grid: (num_groups, 1, 1), Block: 256 (Wave32 & Wave64 safe)
+//    Used by GPU-resident Ltx2SpatialLatentUpscaler (eliminates 18 D2H/H2D round-trips!)
+// =========================================================================
+__global__ void group_norm_silu_nhwc_f32(
+    float* __restrict__ x,
+    const float* __restrict__ gamma,
+    const float* __restrict__ beta,
+    const float* __restrict__ residual,
+    int n,
+    int channels,
+    int num_groups,
+    float eps,
+    int apply_silu
+) {
+    int g = (int)blockIdx.x;
+    if (g >= num_groups) return;
+
+    int tid = (int)threadIdx.x;
+    int group_ch = channels / num_groups;
+    int c0 = g * group_ch;
+    long long total = (long long)n * group_ch;
+
+    float local_sum = 0.0f;
+    for (long long idx = tid; idx < total; idx += 256) {
+        long long pos = idx / group_ch;
+        int lc = (int)(idx - pos * group_ch);
+        local_sum += x[pos * (long long)channels + c0 + lc];
+    }
+
+    float total_sum = block_reduce_sum(local_sum);
+    float mean = total_sum / (float)total;
+
+    // Numerically stable 2-pass variance (avoids float32 E[x^2] - E[x]^2 cancellation on HD tensors!)
+    float local_var = 0.0f;
+    for (long long idx = tid; idx < total; idx += 256) {
+        long long pos = idx / group_ch;
+        int lc = (int)(idx - pos * group_ch);
+        float d = x[pos * (long long)channels + c0 + lc] - mean;
+        local_var = fmaf(d, d, local_var);
+    }
+
+    float total_var = block_reduce_sum(local_var);
+    float inv_std = rsqrtf((total_var / (float)total) + eps);
+
+    for (long long idx = tid; idx < total; idx += 256) {
+        long long pos = idx / group_ch;
+        int lc = (int)(idx - pos * group_ch);
+        int ch = c0 + lc;
+        long long off = pos * (long long)channels + ch;
+        float v = fmaf((x[off] - mean) * inv_std, gamma[ch], beta[ch]);
+        if (residual != nullptr) v += residual[off];
+        if (apply_silu != 0) v = v / (1.0f + expf(-v));
+        x[off] = v;
+    }
+}
+
+// =========================================================================
+// 8. 2x Spatial PixelShuffle in NHWC: [T, H, W, 4*outC] -> [T, 2H, 2W, outC]
+//    Grid: (((long long)T * 2*H * 2*W * outC + 255) / 256, 1, 1), Block: 256
+// =========================================================================
+__global__ void pixel_shuffle_2x_nhwc_f32(
+    const float* __restrict__ src,
+    float* __restrict__ dst,
+    int t,
+    int h,
+    int w,
+    int out_c
+) {
+    int out_h = h * 2;
+    int out_w = w * 2;
+    long long total = (long long)t * out_h * out_w * out_c;
+    long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+
+    int c = (int)(idx % out_c);
+    long long tmp = idx / out_c;
+    int ox = (int)(tmp % out_w);
+    tmp /= out_w;
+    int oy = (int)(tmp % out_h);
+    int ti = (int)(tmp / out_h);
+
+    int xi = ox >> 1;
+    int dx = ox & 1;
+    int yi = oy >> 1;
+    int dy = oy & 1;
+    int sub = (dy << 1) | dx;
+    long long src_pos = ((long long)ti * h + yi) * w + xi;
+    dst[idx] = src[src_pos * (long long)(out_c * 4) + c * 4 + sub];
 }
 
 } // extern "C"
