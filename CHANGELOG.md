@@ -5,6 +5,14 @@ All notable changes to Glacier.Inference are recorded here. Versions follow the 
 
 > **Note:** `ian-cowley/Glacier.Strix` has been renamed in-place to `ian-cowley/Glacier.Engine` (historical entries below retain the name used at release time).
 
+## [1.19.10] - 2027-01-02
+
+### Added
+- **Apple Silicon Metal Hard Memory Guardrails (`MetalDriver.cs`, `MetalContext.cs`, `MetalMemoryGuardTests.cs`):**
+  - Added `MTLDevice.currentAllocatedSize` (`MetalDriver.GetCurrentAllocatedSize`) and macOS-isolated `libSystem.B.dylib` `mach_host_self`/`host_statistics64` (104-word macOS 27.3 layout with 38-word legacy fallback, port-deallocated cleanly) + `sysctlbyname("hw.memsize")` exposing `TryGetMacOsMemoryPressure`.
+  - Added `ComputeSafeWorkingSetBudget` (default 78% recommended working set / physical RAM minus 6 GiB OS reserve; `19,936.1 MiB` on 32 GiB M6), `CurrentAllocatedBytes`, `TrackedAllocatedBytes`, `CanAllocate`, `TryAllocateSlice`, and `GetMemoryTelemetrySummary`; enforced pre-allocation guards in `AllocateSlice` (`InsufficientMemoryException`) and `TryCreateBufferNoCopy` (`false`).
+- **Metal 4 MPP `Q5_K` GEMMs (`MetalInferenceKernels.cs`):** Added `mpp_gemm_q5_k_f32x`, `mpp_gemm_q5_k_f16x`, `mpp_gemm_q5_k_f32x_epi`, and `mpp_gemm_q5_k_f16x_epi` wired into `LinearGemm` and `TryLinearGemmHalfX` (`<= 12 KiB` TG memory). Verified live on Apple M6 Metal 4 (`17/17` passed, `MPP Q5_K cos=1.000000`, `0` warnings) and Windows (`188/188` passed).
+
 ## [1.19.9] - 2027-01-02
 
 ### Added & Optimized
