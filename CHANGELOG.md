@@ -5,6 +5,14 @@ All notable changes to Glacier.Inference are recorded here. Versions follow the 
 
 > **Note:** `ian-cowley/Glacier.Strix` has been renamed in-place to `ian-cowley/Glacier.Engine` (historical entries below retain the name used at release time).
 
+## [1.19.9] - 2027-01-02
+
+### Added & Optimized
+- **`128x128x32` `cp.async` INT8 Tensor-Core GEMMs (`gemm_mma_kquants_q8.cuh`):** Added `sm_80+` `gemm_q4_k_mma_q8_128x128`, `gemm_q5_k_mma_q8_128x128` (`sQH[128][9]` SMEM), and `gemm_q8_0_mma_q8_128x128` (all `REG:128, STACK:0`, bit-exact `cos=1.000000, maxErr=0.0`, `35–38 TOPS`; `Q8_0` `1.43x` faster than FP16).
+- **`SageAttention2++`, `SpargeAttn`, Warp `PV-skip` & Fast VAE Spatial Attention (`attention_paged_train.cuh`):** Added `sage2_compute_k_mean_f16`, `sage2_quant_qk_f16_to_s8`, `attention_bidirectional_sage2_batch`, `sparge_block_means_f16`, single-pass `sScores[1024]` `sparge_build_tile_mask_f32` (`41 -> 27 ms`), warp `PV-skip` (`-8.1%`), and `wan_spatial_attention_fast` (`SelfAttn 943 -> 471–501 ms`, `~1.9–2.0x`).
+- **Fused Wan Diffusion Ops & `32x33` Coalesced Transpose (`ops_diffusion.cuh`, `conv3d_implicit_gemm.cuh`):** Added Wave32/Wave64-safe `wan_rmsnorm_rope3d_f16` (`4.39 ms`), `wan_adaln_q8_1_f16` (`3.71/5.39 ms`), and `wan_gelu_q8_1_f16` (`1.88 ms`), plus `32x33` padded coalesced SMEM transpose (`194.9–226.8 GB/s` GDDR6, no `HW <= 65535` cap).
+- **Rebuilt Dual-Vendor Kernel Bundles:** Rebuilt `kernels.cubin` (`32,663,632` B) and 5-arch COV5 `kernels_gfx1150.hsaco` (`10,509,752` B; `gfx1150`/`gfx1100`/`gfx1200`/`gfx90a`/`gfx942`).
+
 ## [1.19.8] - 2027-01-02
 
 ### Added & Changed

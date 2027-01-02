@@ -929,6 +929,489 @@ __global__ void gemm_q8_0_mma_q8(
     KQ8_64_EPILOGUE();
 }
 
+// =========================================================================
+// 5. High-Arithmetic-Intensity 128x128x32 INT8 Matrix-Core GEMMs (sm_80+)
+//    2x weight reuse vs 128x64, cp.async sXQ into 16B-aligned [12] conflict-free SMEM!
+//    Dispatch: Grid = ((m_rows + 127) / 128, (batch_size + 127) / 128, 1), Block = 256
+// =========================================================================
+__device__ __forceinline__ void kq8_128_swizzle_tile(int& row_base, int& t_base) {
+    const int GROUP_M = 8;
+    int pid_m = (int)blockIdx.x;
+    int pid_n = (int)blockIdx.y;
+    int num_pid_m = (int)gridDim.x;
+    int num_pid_n = (int)gridDim.y;
+    int linear_id = pid_n * num_pid_m + pid_m;
+    int num_pid_in_group = GROUP_M * num_pid_n;
+    int group_id = linear_id / num_pid_in_group;
+    int first_pid_m = group_id * GROUP_M;
+    int group_size_m = min(num_pid_m - first_pid_m, GROUP_M);
+    int swz_m = first_pid_m + (linear_id % group_size_m);
+    int swz_n = (linear_id % num_pid_in_group) / group_size_m;
+    row_base = swz_m * 128;
+    t_base = swz_n * 128;
+}
+
+__device__ __forceinline__ void kq8_128_cp_async_x(
+    uint32_t (*sXQ)[128][12],
+    float (*sXD)[128],
+    float (*sXS)[128],
+    int buf,
+    const int8_t* __restrict__ xQ,
+    const float2* __restrict__ xDS,
+    int t_base,
+    int k_cols,
+    int batch_size,
+    int blk32,
+    int tid
+) {
+    // 128 tokens * 32 B = 256 threads * 16 B -> 1 cp.async per thread!
+    // Stride [12] uint32 (48 B) is BOTH 16B-aligned AND 32-bank conflict-free across groupID 0..7!
+    int tokLoad = tid >> 1;      // 0..127
+    int c16 = (tid & 1) << 4;    // 0 or 16 bytes
+    int gTok = t_base + tokLoad;
+    bool valid = (gTok < batch_size);
+    const int8_t* src = valid ? (xQ + (size_t)gTok * k_cols + (size_t)blk32 * 32 + c16) : xQ;
+    int srcBytes = valid ? 16 : 0;
+    uint32_t smemAddr = (uint32_t)__cvta_generic_to_shared(&sXQ[buf][tokLoad][c16 >> 2]);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(smemAddr), "l"(src), "r"(srcBytes));
+    asm volatile("cp.async.commit_group;\n");
+
+    if (tid < 128) {
+        int nb32 = k_cols >> 5;
+        float2 ds = (t_base + tid < batch_size)
+            ? __ldg(&xDS[(size_t)(t_base + tid) * nb32 + blk32])
+            : make_float2(0.0f, 0.0f);
+        sXD[buf][tid] = ds.x;
+        sXS[buf][tid] = ds.y;
+    }
+}
+
+#define KQ8_128_COMPUTE_WITH_MIN(BUF) \
+    do { \
+        int groupID = lane_id >> 2; \
+        int tInG = lane_id & 3; \
+        _Pragma("unroll") \
+        for (int n = 0; n < 4; n++) { \
+            int rBase = wN * 32 + n * 8; \
+            int b0 = (int)sWQ[(BUF)][rBase + groupID][tInG]; \
+            int b1 = (int)sWQ[(BUF)][rBase + groupID][4 + tInG]; \
+            float wD0 = sWD[(BUF)][rBase + tInG * 2]; \
+            float wD1 = sWD[(BUF)][rBase + tInG * 2 + 1]; \
+            float wM0 = sWM[(BUF)][rBase + tInG * 2]; \
+            float wM1 = sWM[(BUF)][rBase + tInG * 2 + 1]; \
+            _Pragma("unroll") \
+            for (int m = 0; m < 4; m++) { \
+                int tokBase = wB * 64 + m * 16; \
+                int a0 = (int)sXQ[(BUF)][tokBase + groupID][tInG]; \
+                int a1 = (int)sXQ[(BUF)][tokBase + 8 + groupID][tInG]; \
+                int a2 = (int)sXQ[(BUF)][tokBase + groupID][4 + tInG]; \
+                int a3 = (int)sXQ[(BUF)][tokBase + 8 + groupID][4 + tInG]; \
+                int d0, d1, d2, d3; \
+                asm volatile( \
+                    "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 " \
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n" \
+                    : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3) \
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), \
+                      "r"(b0), "r"(b1), "r"(0), "r"(0), "r"(0), "r"(0)); \
+                float xD0 = sXD[(BUF)][tokBase + groupID]; \
+                float xD1 = sXD[(BUF)][tokBase + 8 + groupID]; \
+                float xS0 = sXS[(BUF)][tokBase + groupID]; \
+                float xS1 = sXS[(BUF)][tokBase + 8 + groupID]; \
+                acc[m][n][0] = fmaf((float)d0, xD0 * wD0, fmaf(-xS0, wM0, acc[m][n][0])); \
+                acc[m][n][1] = fmaf((float)d1, xD0 * wD1, fmaf(-xS0, wM1, acc[m][n][1])); \
+                acc[m][n][2] = fmaf((float)d2, xD1 * wD0, fmaf(-xS1, wM0, acc[m][n][2])); \
+                acc[m][n][3] = fmaf((float)d3, xD1 * wD1, fmaf(-xS1, wM1, acc[m][n][3])); \
+            } \
+        } \
+    } while (0)
+
+#define KQ8_128_COMPUTE_NOMIN(BUF) \
+    do { \
+        int groupID = lane_id >> 2; \
+        int tInG = lane_id & 3; \
+        _Pragma("unroll") \
+        for (int n = 0; n < 4; n++) { \
+            int rBase = wN * 32 + n * 8; \
+            int b0 = (int)sWQ[(BUF)][rBase + groupID][tInG]; \
+            int b1 = (int)sWQ[(BUF)][rBase + groupID][4 + tInG]; \
+            float wD0 = sWD[(BUF)][rBase + tInG * 2]; \
+            float wD1 = sWD[(BUF)][rBase + tInG * 2 + 1]; \
+            _Pragma("unroll") \
+            for (int m = 0; m < 4; m++) { \
+                int tokBase = wB * 64 + m * 16; \
+                int a0 = (int)sXQ[(BUF)][tokBase + groupID][tInG]; \
+                int a1 = (int)sXQ[(BUF)][tokBase + 8 + groupID][tInG]; \
+                int a2 = (int)sXQ[(BUF)][tokBase + groupID][4 + tInG]; \
+                int a3 = (int)sXQ[(BUF)][tokBase + 8 + groupID][4 + tInG]; \
+                int d0, d1, d2, d3; \
+                asm volatile( \
+                    "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 " \
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n" \
+                    : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3) \
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), \
+                      "r"(b0), "r"(b1), "r"(0), "r"(0), "r"(0), "r"(0)); \
+                float xD0 = sXD[(BUF)][tokBase + groupID]; \
+                float xD1 = sXD[(BUF)][tokBase + 8 + groupID]; \
+                acc[m][n][0] = fmaf((float)d0, xD0 * wD0, acc[m][n][0]); \
+                acc[m][n][1] = fmaf((float)d1, xD0 * wD1, acc[m][n][1]); \
+                acc[m][n][2] = fmaf((float)d2, xD1 * wD0, acc[m][n][2]); \
+                acc[m][n][3] = fmaf((float)d3, xD1 * wD1, acc[m][n][3]); \
+            } \
+        } \
+    } while (0)
+
+#define KQ8_128_EPILOGUE() \
+    do { \
+        int groupID = lane_id >> 2; \
+        int tInG = lane_id & 3; \
+        _Pragma("unroll") \
+        for (int n = 0; n < 4; n++) { \
+            int r0 = row_base + wN * 32 + n * 8 + tInG * 2; \
+            int r1 = r0 + 1; \
+            float b0 = (bias != nullptr && r0 < m_rows) ? bias[r0] : 0.0f; \
+            float b1 = (bias != nullptr && r1 < m_rows) ? bias[r1] : 0.0f; \
+            _Pragma("unroll") \
+            for (int m = 0; m < 4; m++) { \
+                int tok0 = t_base + wB * 64 + m * 16 + groupID; \
+                int tok1 = tok0 + 8; \
+                if (tok0 < batch_size) { \
+                    if (r0 < m_rows) { \
+                        float val = acc[m][n][0] + b0; \
+                        size_t oi = (size_t)tok0 * m_rows + r0; \
+                        if (residual != nullptr) residual[oi] += val; \
+                        if (Y != nullptr) Y[oi] = val; \
+                    } \
+                    if (r1 < m_rows) { \
+                        float val = acc[m][n][1] + b1; \
+                        size_t oi = (size_t)tok0 * m_rows + r1; \
+                        if (residual != nullptr) residual[oi] += val; \
+                        if (Y != nullptr) Y[oi] = val; \
+                    } \
+                } \
+                if (tok1 < batch_size) { \
+                    if (r0 < m_rows) { \
+                        float val = acc[m][n][2] + b0; \
+                        size_t oi = (size_t)tok1 * m_rows + r0; \
+                        if (residual != nullptr) residual[oi] += val; \
+                        if (Y != nullptr) Y[oi] = val; \
+                    } \
+                    if (r1 < m_rows) { \
+                        float val = acc[m][n][3] + b1; \
+                        size_t oi = (size_t)tok1 * m_rows + r1; \
+                        if (residual != nullptr) residual[oi] += val; \
+                        if (Y != nullptr) Y[oi] = val; \
+                    } \
+                } \
+            } \
+        } \
+    } while (0)
+
+__global__ void __launch_bounds__(256, 2) gemm_q4_k_mma_q8_128x128(
+    float* __restrict__ Y,
+    const int8_t* __restrict__ xQ,
+    const float2* __restrict__ xDS,
+    const uint8_t* __restrict__ W,
+    int k_cols,
+    int m_rows,
+    int batch_size,
+    const float* __restrict__ bias,
+    float* __restrict__ residual
+) {
+    int row_base, t_base;
+    kq8_128_swizzle_tile(row_base, t_base);
+    if (t_base >= batch_size || row_base >= m_rows) return;
+
+    int tid = (int)threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane_id = tid & 31;
+    int wB = warp_id & 1;   // 0..1 -> 64 tokens (4 x m16)
+    int wN = warp_id >> 1;  // 0..3 -> 32 rows   (4 x n8)
+
+    __shared__ __align__(16) uint32_t sXQ[2][128][12];
+    __shared__ uint32_t sWQ[2][128][9];
+    __shared__ float sXD[2][128];
+    __shared__ float sXS[2][128];
+    __shared__ float sWD[2][128];
+    __shared__ float sWM[2][128];
+
+    int grp = tid >> 3;
+    int lane8 = tid & 7;
+    int nb = k_cols >> 8;
+    int rowH = row_base + tid;
+    bool ownHdr = (tid < 128) && (rowH < m_rows);
+    float h_d = 0.0f, h_dmin = 0.0f;
+    uint32_t h_s0 = 0u, h_s1 = 0u, h_s2 = 0u;
+    uint32_t qv[4] = {0u, 0u, 0u, 0u};
+
+    float acc[4][4][4];
+    #pragma unroll
+    for (int m = 0; m < 4; m++)
+        for (int n = 0; n < 4; n++)
+            for (int r = 0; r < 4; r++)
+                acc[m][n][r] = 0.0f;
+
+    auto loadSub4 = [&](int buf, int subGlobal) {
+        int blkIdx = subGlobal >> 3;
+        int rem = subGlobal & 7;
+        int gIdx = rem >> 1;
+        int hiIdx = rem & 1;
+        kq8_128_cp_async_x(sXQ, sXD, sXS, buf, xQ, xDS, t_base, k_cols, batch_size, subGlobal, tid);
+
+        if (rem == 0 && ownHdr) {
+            uint4 hdr = __ldg((const uint4*)(W + ((size_t)rowH * nb + blkIdx) * 144));
+            __half2 dm_h;
+            memcpy(&dm_h, &hdr.x, sizeof(uint32_t));
+            float2 dm_f = __half22float2(dm_h);
+            h_d = dm_f.x; h_dmin = dm_f.y;
+            h_s0 = hdr.y; h_s1 = hdr.z; h_s2 = hdr.w;
+        }
+        if (tid < 128) {
+            if (rowH < m_rows) {
+                float sc, mn;
+                mma_scale_min_k4(rem, h_s0, h_s1, h_s2, sc, mn);
+                sWD[buf][tid] = h_d * sc;
+                sWM[buf][tid] = h_dmin * mn;
+            } else {
+                sWD[buf][tid] = 0.0f;
+                sWM[buf][tid] = 0.0f;
+            }
+        }
+        if (hiIdx == 0) {
+            #pragma unroll
+            for (int rPass = 0; rPass < 4; rPass++) {
+                int row = row_base + grp + rPass * 32;
+                if (row < m_rows) {
+                    const uint32_t* w32 = (const uint32_t*)(W + ((size_t)row * nb + blkIdx) * 144);
+                    qv[rPass] = __ldg(&w32[4 + gIdx * 8 + lane8]);
+                } else qv[rPass] = 0u;
+            }
+        }
+        int shift = hiIdx * 4;
+        #pragma unroll
+        for (int rPass = 0; rPass < 4; rPass++)
+            sWQ[buf][grp + rPass * 32][lane8] = (qv[rPass] >> shift) & 0x0F0F0F0Fu;
+    };
+
+    int totalSub = nb * 8;
+    if (totalSub > 0) {
+        loadSub4(0, 0);
+        asm volatile("cp.async.wait_group 0;\n");
+        __syncthreads();
+        int cur = 0;
+        for (int s = 0; s < totalSub; s++) {
+            if (s + 1 < totalSub) loadSub4(cur ^ 1, s + 1);
+            KQ8_128_COMPUTE_WITH_MIN(cur);
+            if (s + 1 < totalSub) {
+                asm volatile("cp.async.wait_group 0;\n");
+                __syncthreads();
+                cur ^= 1;
+            }
+        }
+    }
+    KQ8_128_EPILOGUE();
+}
+
+__global__ void __launch_bounds__(256, 2) gemm_q5_k_mma_q8_128x128(
+    float* __restrict__ Y,
+    const int8_t* __restrict__ xQ,
+    const float2* __restrict__ xDS,
+    const uint8_t* __restrict__ W,
+    int k_cols,
+    int m_rows,
+    int batch_size,
+    const float* __restrict__ bias,
+    float* __restrict__ residual
+) {
+    int row_base, t_base;
+    kq8_128_swizzle_tile(row_base, t_base);
+    if (t_base >= batch_size || row_base >= m_rows) return;
+
+    int tid = (int)threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane_id = tid & 31;
+    int wB = warp_id & 1;
+    int wN = warp_id >> 1;
+
+    __shared__ __align__(16) uint32_t sXQ[2][128][12];
+    __shared__ uint32_t sWQ[2][128][9];
+    __shared__ uint32_t sQH[128][9];
+    __shared__ float sXD[2][128];
+    __shared__ float sXS[2][128];
+    __shared__ float sWD[2][128];
+    __shared__ float sWM[2][128];
+
+    int grp = tid >> 3;
+    int lane8 = tid & 7;
+    int nb = k_cols >> 8;
+    int rowH = row_base + tid;
+    bool ownHdr = (tid < 128) && (rowH < m_rows);
+    float h_d = 0.0f, h_dmin = 0.0f;
+    uint32_t h_s0 = 0u, h_s1 = 0u, h_s2 = 0u;
+    uint32_t qv[4] = {0u, 0u, 0u, 0u};
+
+    float acc[4][4][4];
+    #pragma unroll
+    for (int m = 0; m < 4; m++)
+        for (int n = 0; n < 4; n++)
+            for (int r = 0; r < 4; r++)
+                acc[m][n][r] = 0.0f;
+
+    auto loadSub5 = [&](int buf, int subGlobal) {
+        int blkIdx = subGlobal >> 3;
+        int rem = subGlobal & 7;
+        int gIdx = rem >> 1;
+        int hiIdx = rem & 1;
+        kq8_128_cp_async_x(sXQ, sXD, sXS, buf, xQ, xDS, t_base, k_cols, batch_size, subGlobal, tid);
+
+        if (rem == 0) {
+            if (ownHdr) {
+                uint4 hdr = __ldg((const uint4*)(W + ((size_t)rowH * nb + blkIdx) * 176));
+                __half2 dm_h;
+                memcpy(&dm_h, &hdr.x, sizeof(uint32_t));
+                float2 dm_f = __half22float2(dm_h);
+                h_d = dm_f.x; h_dmin = dm_f.y;
+                h_s0 = hdr.y; h_s1 = hdr.z; h_s2 = hdr.w;
+            }
+            #pragma unroll
+            for (int rPass = 0; rPass < 4; rPass++) {
+                int rLoc = grp + rPass * 32;
+                int row = row_base + rLoc;
+                if (row < m_rows) {
+                    const uint32_t* w32 = (const uint32_t*)(W + ((size_t)row * nb + blkIdx) * 176);
+                    sQH[rLoc][lane8] = __ldg(&w32[4 + lane8]);
+                } else sQH[rLoc][lane8] = 0u;
+            }
+        }
+        if (tid < 128) {
+            if (rowH < m_rows) {
+                float sc, mn;
+                mma_scale_min_k4(rem, h_s0, h_s1, h_s2, sc, mn);
+                sWD[buf][tid] = h_d * sc;
+                sWM[buf][tid] = h_dmin * mn;
+            } else { sWD[buf][tid] = 0.0f; sWM[buf][tid] = 0.0f; }
+        }
+        if (hiIdx == 0) {
+            #pragma unroll
+            for (int rPass = 0; rPass < 4; rPass++) {
+                int row = row_base + grp + rPass * 32;
+                if (row < m_rows) {
+                    const uint32_t* w32 = (const uint32_t*)(W + ((size_t)row * nb + blkIdx) * 176);
+                    qv[rPass] = __ldg(&w32[12 + gIdx * 8 + lane8]);
+                } else qv[rPass] = 0u;
+            }
+        }
+        int shift = hiIdx * 4;
+        #pragma unroll
+        for (int rPass = 0; rPass < 4; rPass++) {
+            int rLoc = grp + rPass * 32;
+            uint32_t lo = (qv[rPass] >> shift) & 0x0F0F0F0Fu;
+            uint32_t hi = ((sQH[rLoc][lane8] >> rem) & 0x01010101u) << 4;
+            sWQ[buf][rLoc][lane8] = lo | hi;
+        }
+    };
+
+    int totalSub = nb * 8;
+    if (totalSub > 0) {
+        loadSub5(0, 0);
+        asm volatile("cp.async.wait_group 0;\n");
+        __syncthreads();
+        int cur = 0;
+        for (int s = 0; s < totalSub; s++) {
+            if (s + 1 < totalSub) loadSub5(cur ^ 1, s + 1);
+            KQ8_128_COMPUTE_WITH_MIN(cur);
+            if (s + 1 < totalSub) {
+                asm volatile("cp.async.wait_group 0;\n");
+                __syncthreads();
+                cur ^= 1;
+            }
+        }
+    }
+    KQ8_128_EPILOGUE();
+}
+
+__global__ void __launch_bounds__(256, 2) gemm_q8_0_mma_q8_128x128(
+    float* __restrict__ Y,
+    const int8_t* __restrict__ xQ,
+    const float2* __restrict__ xDS,
+    const uint8_t* __restrict__ W,
+    int k_cols,
+    int m_rows,
+    int batch_size,
+    const float* __restrict__ bias,
+    float* __restrict__ residual
+) {
+    int row_base, t_base;
+    kq8_128_swizzle_tile(row_base, t_base);
+    if (t_base >= batch_size || row_base >= m_rows) return;
+
+    int tid = (int)threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane_id = tid & 31;
+    int wB = warp_id & 1;
+    int wN = warp_id >> 1;
+
+    __shared__ __align__(16) uint32_t sXQ[2][128][12];
+    __shared__ uint32_t sWQ[2][128][9];
+    __shared__ float sXD[2][128];
+    __shared__ float sXS[2][128];
+    __shared__ float sWD[2][128];
+
+    int grp = tid >> 3;
+    int lane8 = tid & 7;
+    int nb = k_cols >> 5;
+    int rowH = row_base + tid;
+
+    float acc[4][4][4];
+    #pragma unroll
+    for (int m = 0; m < 4; m++)
+        for (int n = 0; n < 4; n++)
+            for (int r = 0; r < 4; r++)
+                acc[m][n][r] = 0.0f;
+
+    auto loadBlk8 = [&](int buf, int blkIdx) {
+        kq8_128_cp_async_x(sXQ, sXD, sXS, buf, xQ, xDS, t_base, k_cols, batch_size, blkIdx, tid);
+        if (tid < 128) {
+            if (rowH < m_rows) {
+                const uint16_t* dp = (const uint16_t*)(W + ((size_t)rowH * nb + blkIdx) * 34);
+                __half dh;
+                uint16_t raw = __ldg(dp);
+                memcpy(&dh, &raw, sizeof(uint16_t));
+                sWD[buf][tid] = __half2float(dh);
+            } else sWD[buf][tid] = 0.0f;
+        }
+        #pragma unroll
+        for (int rPass = 0; rPass < 4; rPass++) {
+            int rLoc = grp + rPass * 32;
+            int row = row_base + rLoc;
+            if (row < m_rows) {
+                const uint8_t* bo = W + ((size_t)row * nb + blkIdx) * 34;
+                sWQ[buf][rLoc][lane8] = kq8_load_u32_2b(bo + 2 + lane8 * 4);
+            } else sWQ[buf][rLoc][lane8] = 0u;
+        }
+    };
+
+    if (nb > 0) {
+        loadBlk8(0, 0);
+        asm volatile("cp.async.wait_group 0;\n");
+        __syncthreads();
+        int cur = 0;
+        for (int blk = 0; blk < nb; blk++) {
+            if (blk + 1 < nb) loadBlk8(cur ^ 1, blk + 1);
+            KQ8_128_COMPUTE_NOMIN(cur);
+            if (blk + 1 < nb) {
+                asm volatile("cp.async.wait_group 0;\n");
+                __syncthreads();
+                cur ^= 1;
+            }
+        }
+    }
+    KQ8_128_EPILOGUE();
+}
+
+#undef KQ8_128_COMPUTE_WITH_MIN
+#undef KQ8_128_COMPUTE_NOMIN
+#undef KQ8_128_EPILOGUE
+
 #else
 
 // =========================================================================
