@@ -1244,8 +1244,8 @@ __global__ void pixel_shuffle_2x_nhwc_f32(
 }
 
 // =========================================================================
-// 9. Fused NCHW FP32 -> NHWC FP16 (no HW <= 65535 gridY limit!)
-//    Grid: ((hw + 255) / 256, c, 1), Block: 256
+// 9. Coalesced 32x32 Shared-Memory NCHW FP32 -> NHWC FP16 (zero bank conflicts, no HW <= 65535 limit!)
+//    Grid: ((hw + 31) / 32, (c + 31) / 32, 1), Block: (32, 8, 1)
 // =========================================================================
 __global__ void nchw_f32_to_nhwc_f16(
     const float* __restrict__ src_nchw,
@@ -1253,16 +1253,35 @@ __global__ void nchw_f32_to_nhwc_f16(
     int c,
     int hw
 ) {
-    int s = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-    int ch = (int)blockIdx.y;
-    if (s >= hw || ch >= c) return;
-    float v = src_nchw[(size_t)ch * hw + s];
-    dst_nhwc[(size_t)s * c + ch] = c3d_f32_to_f16_clamped(v);
+    __shared__ __half tile[32][33];
+    int tx = (int)threadIdx.x;
+    int ty = (int)threadIdx.y;
+    int s0 = (int)blockIdx.x * 32;
+    int c0 = (int)blockIdx.y * 32;
+
+    int s_in = s0 + tx;
+    #pragma unroll
+    for (int i = 0; i < 32; i += 8) {
+        int ch_in = c0 + ty + i;
+        if (s_in < hw && ch_in < c) {
+            tile[ty + i][tx] = c3d_f32_to_f16_clamped(src_nchw[(size_t)ch_in * hw + s_in]);
+        }
+    }
+    __syncthreads();
+
+    int ch_out = c0 + tx;
+    #pragma unroll
+    for (int i = 0; i < 32; i += 8) {
+        int s_out = s0 + ty + i;
+        if (s_out < hw && ch_out < c) {
+            dst_nhwc[(size_t)s_out * c + ch_out] = tile[tx][ty + i];
+        }
+    }
 }
 
 // =========================================================================
-// 10. NHWC FP32 -> NCHW FP32 (no HW <= 65535 gridY limit!)
-//     Grid: ((hw + 255) / 256, c, 1), Block: 256
+// 10. Coalesced 32x32 Shared-Memory NHWC FP32 -> NCHW FP32 (zero bank conflicts, no HW <= 65535 limit!)
+//     Grid: ((hw + 31) / 32, (c + 31) / 32, 1), Block: (32, 8, 1)
 // =========================================================================
 __global__ void nhwc_f32_to_nchw_f32(
     const float* __restrict__ src_nhwc,
@@ -1270,10 +1289,30 @@ __global__ void nhwc_f32_to_nchw_f32(
     int c,
     int hw
 ) {
-    int s = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-    int ch = (int)blockIdx.y;
-    if (s >= hw || ch >= c) return;
-    dst_nchw[(size_t)ch * hw + s] = src_nhwc[(size_t)s * c + ch];
+    __shared__ float tile[32][33];
+    int tx = (int)threadIdx.x;
+    int ty = (int)threadIdx.y;
+    int s0 = (int)blockIdx.x * 32;
+    int c0 = (int)blockIdx.y * 32;
+
+    int ch_in = c0 + tx;
+    #pragma unroll
+    for (int i = 0; i < 32; i += 8) {
+        int s_in = s0 + ty + i;
+        if (s_in < hw && ch_in < c) {
+            tile[ty + i][tx] = src_nhwc[(size_t)s_in * c + ch_in];
+        }
+    }
+    __syncthreads();
+
+    int s_out = s0 + tx;
+    #pragma unroll
+    for (int i = 0; i < 32; i += 8) {
+        int ch_out = c0 + ty + i;
+        if (s_out < hw && ch_out < c) {
+            dst_nchw[(size_t)ch_out * hw + s_out] = tile[tx][ty + i];
+        }
+    }
 }
 
 } // extern "C"

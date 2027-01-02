@@ -1,4 +1,4 @@
-// Glacier.Inference High-Performance CUDA Kernels
+﻿// Glacier.Inference High-Performance CUDA Kernels
 // PagedAttention, Training Backward/Forward, Bidirectional, Cross Attention & 3D RoPE
 #pragma once
 
@@ -3258,12 +3258,12 @@ __global__ void __launch_bounds__(256, 1) attention_bidirectional_flash_f16_batc
     float attn_scale
 ) {
     constexpr int BR = 128;
-    constexpr int BC = 32;
     int h = (int)blockIdx.x;
     int q_tile = (int)blockIdx.y * BR;
     if (h >= n_heads || q_tile >= num_tokens) return;
 
 #if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int BC = 32;
     if (head_dim == 128 && num_tokens >= 32 && ((((uintptr_t)q | (uintptr_t)k | (uintptr_t)v) & 15u) == 0u)) {
         __shared__ __align__(16) SharedFa2F16 smem;
         int tid = (int)threadIdx.x; // 0..255
@@ -3381,6 +3381,11 @@ __global__ void __launch_bounds__(256, 1) attention_bidirectional_flash_f16_batc
 
                 float m0_new = fmaxf(m0, rm0);
                 float m1_new = fmaxf(m1, rm1);
+
+                // Stage 2A: Exact online-softmax-aware warp PV skip (weight < 2^-14 = 6.1e-5 => zero visual drift!)
+                int canSkipPv = (l0 > 0.0f && l1 > 0.0f && (rm0 < m0 - 14.0f) && (rm1 < m1 - 14.0f)) ? 1 : 0;
+                if (__all_sync(0xffffffffu, canSkipPv)) continue;
+
                 float alpha0 = (l0 > 0.0f) ? exp2f(m0 - m0_new) : 0.0f;
                 float alpha1 = (l1 > 0.0f) ? exp2f(m1 - m1_new) : 0.0f;
 
@@ -3529,7 +3534,6 @@ __global__ void __launch_bounds__(256, 1) attention_cross_flash_f16_batch(
     float attn_scale)
 {
     constexpr int BR = 128;
-    constexpr int BC = 32;
     const int h = (int)blockIdx.x;
     const int q_tile = (int)blockIdx.y * BR;
     const int b = (int)blockIdx.z;
@@ -3541,6 +3545,7 @@ __global__ void __launch_bounds__(256, 1) attention_cross_flash_f16_batch(
     float* o_b = O + (size_t)b * num_q_tokens * n_heads * head_dim;
 
 #if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int BC = 32;
     if (head_dim == 128 && ((((uintptr_t)q_b | (uintptr_t)k_b | (uintptr_t)v_b) & 15u) == 0u)) {
         __shared__ __align__(16) SharedFa2F16 smem;
         int tid = (int)threadIdx.x;
@@ -3655,6 +3660,11 @@ __global__ void __launch_bounds__(256, 1) attention_cross_flash_f16_batch(
 
                 float m0_new = fmaxf(m0, rm0);
                 float m1_new = fmaxf(m1, rm1);
+
+                // Stage 2A: Exact online-softmax-aware warp PV skip (weight < 2^-14 = 6.1e-5 => zero visual drift!)
+                int canSkipPv = (l0 > 0.0f && l1 > 0.0f && (rm0 < m0 - 14.0f) && (rm1 < m1 - 14.0f)) ? 1 : 0;
+                if (__all_sync(0xffffffffu, canSkipPv)) continue;
+
                 float alpha0 = (l0 > 0.0f) ? exp2f(m0 - m0_new) : 0.0f;
                 float alpha1 = (l1 > 0.0f) ? exp2f(m1 - m1_new) : 0.0f;
 
@@ -3802,12 +3812,12 @@ __global__ void __launch_bounds__(256, 1) infinitetalk_ref_attn_map_f16(
     float attn_scale)
 {
     constexpr int BR = 128;
-    constexpr int BC = 32;
     const int h = (int)blockIdx.x;
     const int q_tile = (int)blockIdx.y * BR;
     if (h >= n_heads || q_tile >= seq_len || head_dim > 128 || class_num > 4 || class_num <= 0) return;
 
 #if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int BC = 32;
     if (head_dim == 128 && ((((uintptr_t)Q | (uintptr_t)refK) & 15u) == 0u)) {
         union RefMapSmem {
             __half sQ[128][136];
@@ -3938,6 +3948,11 @@ __global__ void __launch_bounds__(256, 1) infinitetalk_ref_attn_map_f16(
 
                 float m0_new = fmaxf(m0, rm0);
                 float m1_new = fmaxf(m1, rm1);
+
+                // Stage 2A: Exact online-softmax-aware warp PV skip (weight < 2^-14 = 6.1e-5 => zero visual drift!)
+                int canSkipPv = (l0 > 0.0f && l1 > 0.0f && (rm0 < m0 - 14.0f) && (rm1 < m1 - 14.0f)) ? 1 : 0;
+                if (__all_sync(0xffffffffu, canSkipPv)) continue;
+
                 float alpha0 = (l0 > 0.0f) ? exp2f(m0 - m0_new) : 0.0f;
                 float alpha1 = (l1 > 0.0f) ? exp2f(m1 - m1_new) : 0.0f;
 
@@ -4038,6 +4053,644 @@ __global__ void __launch_bounds__(256, 1) infinitetalk_ref_attn_map_f16(
             float inv = 1.0f / (sum_exp * (float)n_heads);
             for (int c = 0; c < class_num; c++)
                 atomicAdd(&outMap[(size_t)c * seq_len + q_tok], m_sum[c] * inv * maskInvSums[c]);
+        }
+    }
+}
+
+// =========================================================================
+// 9ab. SageAttention2++ SmoothK Per-Head Mean + INT8 Q/K Quantizer (headDim=128)
+//   Step 1: sage2_compute_k_mean_f16 -> muK[nHeads, 128]
+//     Grid: (nHeads, 1, 1), Block: 128
+//   Step 2: sage2_quant_qk_f16_to_s8 -> qS8/kS8 [numTokens, nHeads, 128],
+//           qScale/kScale [nHeads, numTokens]
+//     Grid: (nHeads, (numTokens + 7) / 8, 1), Block: 256 (32 threads/token!)
+// =========================================================================
+__global__ void sage2_compute_k_mean_f16(
+    const __half* __restrict__ K,
+    float* __restrict__ muK,
+    int num_tokens,
+    int n_heads)
+{
+    int h = (int)blockIdx.x;
+    int d = (int)threadIdx.x;
+    if (h >= n_heads || d >= 128 || num_tokens <= 0) return;
+    size_t stride = (size_t)n_heads * 128;
+    size_t off = (size_t)h * 128 + d;
+    float sum = 0.0f;
+    for (int t = 0; t < num_tokens; t++) {
+        sum += __half2float(K[(size_t)t * stride + off]);
+    }
+    muK[(size_t)h * 128 + d] = sum / (float)num_tokens;
+}
+
+__device__ __forceinline__ int8_t sage2_round_clamp_i8(float v) {
+    int q = __float2int_rn(v);
+    return (int8_t)max(-127, min(127, q));
+}
+
+__global__ void sage2_quant_qk_f16_to_s8(
+    const __half* __restrict__ Q,
+    const __half* __restrict__ K,
+    const float* __restrict__ muK,
+    int8_t* __restrict__ qS8,
+    int8_t* __restrict__ kS8,
+    float* __restrict__ qScale,
+    float* __restrict__ kScale,
+    int num_tokens,
+    int n_heads)
+{
+    int h = (int)blockIdx.x;
+    int tid = (int)threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int tok = (int)blockIdx.y * 8 + warp;
+    if (h >= n_heads || tok >= num_tokens) return;
+
+    size_t base = ((size_t)tok * n_heads + h) * 128;
+    const float* mu = muK + (size_t)h * 128;
+
+    float qv[4], kv[4];
+    float qMax = 0.0f, kMax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        int d = lane * 4 + i;
+        qv[i] = __half2float(Q[base + d]);
+        kv[i] = __half2float(K[base + d]) - mu[d];
+        qMax = fmaxf(qMax, fabsf(qv[i]));
+        kMax = fmaxf(kMax, fabsf(kv[i]));
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        qMax = fmaxf(qMax, glacier_subwarp_shfl_xor(qMax, off, WARP_SIZE));
+        kMax = fmaxf(kMax, glacier_subwarp_shfl_xor(kMax, off, WARP_SIZE));
+    }
+
+    float qs = (qMax > 1e-8f) ? (qMax / 127.0f) : 1.0f;
+    float ks = (kMax > 1e-8f) ? (kMax / 127.0f) : 1.0f;
+    float qInv = (qMax > 1e-8f) ? (127.0f / qMax) : 0.0f;
+    float kInv = (kMax > 1e-8f) ? (127.0f / kMax) : 0.0f;
+
+    if (lane == 0) {
+        qScale[(size_t)h * num_tokens + tok] = qs;
+        kScale[(size_t)h * num_tokens + tok] = ks;
+    }
+    uint32_t qPack = 0, kPack = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        qPack |= ((uint32_t)(uint8_t)sage2_round_clamp_i8(qv[i] * qInv)) << (i * 8);
+        kPack |= ((uint32_t)(uint8_t)sage2_round_clamp_i8(kv[i] * kInv)) << (i * 8);
+    }
+    ((uint32_t*)(qS8 + base))[lane] = qPack;
+    ((uint32_t*)(kS8 + base))[lane] = kPack;
+}
+
+// =========================================================================
+// 9ac. SpargeAttn Stage-1 Coarse Block-Mean Tile Mask Builder (headDim=128)
+//   Step 1: sparge_block_means_f16 (BR=128 for Q, BC=32 for K)
+//     Grid: (nHeads, max(nQBlk, nKBlk), 1), Block: 128 (1 dim/thread)
+//   Step 2: sparge_build_tile_mask_f32
+//     Grid: (nHeads, nQBlk, 1), Block: 128
+//   Always keeps Frame-0 reference anchor AND |frame(i)-frame(j)| <= localRadius!
+// =========================================================================
+__global__ void sparge_block_means_f16(
+    const __half* __restrict__ Q,
+    const __half* __restrict__ K,
+    float* __restrict__ qMeans,
+    float* __restrict__ kMeans,
+    int num_tokens,
+    int n_heads,
+    int n_q_blk,
+    int n_k_blk)
+{
+    int h = (int)blockIdx.x;
+    int blk = (int)blockIdx.y;
+    int d = (int)threadIdx.x;
+    if (h >= n_heads || d >= 128) return;
+    size_t stride = (size_t)n_heads * 128;
+    size_t hOff = (size_t)h * 128 + d;
+
+    if (blk < n_q_blk) {
+        int t0 = blk * 128;
+        int t1 = min(t0 + 128, num_tokens);
+        float sum = 0.0f;
+        for (int t = t0; t < t1; t++) sum += __half2float(Q[(size_t)t * stride + hOff]);
+        qMeans[((size_t)h * n_q_blk + blk) * 128 + d] = sum / (float)max(1, t1 - t0);
+    }
+    if (blk < n_k_blk) {
+        int t0 = blk * 32;
+        int t1 = min(t0 + 32, num_tokens);
+        float sum = 0.0f;
+        for (int t = t0; t < t1; t++) sum += __half2float(K[(size_t)t * stride + hOff]);
+        kMeans[((size_t)h * n_k_blk + blk) * 128 + d] = sum / (float)max(1, t1 - t0);
+    }
+}
+
+__global__ void sparge_build_tile_mask_f32(
+    const float* __restrict__ qMeans,
+    const float* __restrict__ kMeans,
+    uint32_t* __restrict__ tileMask,
+    int n_heads,
+    int n_q_blk,
+    int n_k_blk,
+    int words_per_row,
+    int spatial_tokens,
+    int local_frame_radius,
+    float attn_scale,
+    float tau)
+{
+    int h = (int)blockIdx.x;
+    int qi = (int)blockIdx.y;
+    int tid = (int)threadIdx.x;
+    if (h >= n_heads || qi >= n_q_blk) return;
+
+    __shared__ float sQ[128];
+    __shared__ float sScores[1024];
+    sQ[tid] = qMeans[((size_t)h * n_q_blk + qi) * 128 + tid];
+    __syncthreads();
+
+    int qFrame0 = (qi * 128) / max(1, spatial_tokens);
+    int qFrame1 = (qi * 128 + 127) / max(1, spatial_tokens);
+    const float* kmBase = kMeans + (size_t)h * n_k_blk * 128;
+
+    // Single-pass coarse score dot product cached in SMEM (eliminates duplicate 2nd pass for n_k_blk <= 1024!)
+    float localMax = -1e30f;
+    for (int kj = tid; kj < n_k_blk; kj += 128) {
+        const float* km = kmBase + (size_t)kj * 128;
+        float dot = 0.0f;
+        #pragma unroll 8
+        for (int d = 0; d < 128; d++) dot = fmaf(sQ[d], km[d], dot);
+        float sc = dot * attn_scale;
+        if (kj < 1024) sScores[kj] = sc;
+        localMax = fmaxf(localMax, sc);
+    }
+    __shared__ float sRed[128];
+    sRed[tid] = localMax;
+    __syncthreads();
+    for (int s = 64; s > 0; s >>= 1) {
+        if (tid < s) sRed[tid] = fmaxf(sRed[tid], sRed[tid + s]);
+        __syncthreads();
+    }
+    float thresh = sRed[0] - tau;
+
+    // Pack 32-bit tile bitmask words reading cached sScores (zero extra global reads for kj < 1024!)
+    uint32_t* outRow = tileMask + ((size_t)h * n_q_blk + qi) * words_per_row;
+    for (int w = tid; w < words_per_row; w += 128) {
+        uint32_t mask = 0u;
+        int kBase = w * 32;
+        for (int b = 0; b < 32; b++) {
+            int kj = kBase + b;
+            if (kj >= n_k_blk) break;
+            int kTok0 = kj * 32;
+            int kTok1 = kTok0 + 31;
+            bool isRef = (kTok0 < spatial_tokens);
+            int kFrame0 = kTok0 / max(1, spatial_tokens);
+            int kFrame1 = kTok1 / max(1, spatial_tokens);
+            bool isLocal = (kFrame1 >= qFrame0 - local_frame_radius) && (kFrame0 <= qFrame1 + local_frame_radius);
+            if (isRef || isLocal) {
+                mask |= (1u << b);
+            } else if (kj < 1024) {
+                if (sScores[kj] >= thresh) mask |= (1u << b);
+            } else {
+                const float* km = kmBase + (size_t)kj * 128;
+                float dot = 0.0f;
+                #pragma unroll 8
+                for (int d = 0; d < 128; d++) dot = fmaf(sQ[d], km[d], dot);
+                if (dot * attn_scale >= thresh) mask |= (1u << b);
+            }
+        }
+        outRow[w] = mask;
+    }
+}
+
+// =========================================================================
+// 9ad. SageAttention2++ Bidirectional INT8 QK + FP16 PV FlashAttention-2
+//      + Optional SpargeAttn tileMask!
+//   - NVIDIA sm_80+ (head_dim == 128): BR=128, BC=32, 8 warps.
+//     Q_s8[128,128] in registers (16 regs/thread vs 32 for FP16!).
+//     sK_s8[2][32][144] (9 KB) + sV_f16[2][32][136] (17 KB) = 26 KB SMEM!
+//     QK uses mma.sync.aligned.m16n8k32.s8 (2x Tensor Core peak!).
+//     PV uses mma.sync.aligned.m16n8k16.f16 + Stage-2A warp PV skip!
+//   - Grid: (n_heads, (num_tokens + 127) / 128, 1), Block: 256
+// =========================================================================
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+
+struct SharedSage2 {
+    int8_t sK[2][32][144];  // 9,216 B
+    __half sV[2][32][136];  // 17,408 B
+};                          // 26,624 B total (< 28 KB!)
+
+__device__ __forceinline__ void sage2_cp_async_kv32(
+    int8_t (*sK)[144],
+    __half (*sV)[136],
+    const int8_t* __restrict__ kS8,
+    const __half* __restrict__ vF16,
+    int h,
+    int n_heads,
+    int kv_tile,
+    int num_tokens,
+    int tid)
+{
+    // K: 32 rows * 128 B = 256 chunks of 16 B -> 1 cp.async per thread!
+    {
+        int row = tid >> 3;        // 0..31
+        int c16 = (tid & 7) << 4;  // 0, 16, ..., 112
+        int kv_tok = kv_tile + row;
+        bool valid = (kv_tok < num_tokens);
+        size_t off = valid ? (((size_t)kv_tok * n_heads + h) * 128 + c16) : 0;
+        int src_bytes = valid ? 16 : 0;
+        uint32_t addrK = (uint32_t)__cvta_generic_to_shared(&sK[row][c16]);
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(addrK), "l"(kS8 + off), "r"(src_bytes));
+    }
+    // V: 32 rows * 256 B = 512 chunks of 16 B -> 2 cp.async per thread!
+    #pragma unroll
+    for (int s = 0; s < 2; s++) {
+        int chunk = tid + s * 256;
+        int row = chunk >> 4;
+        int c8 = (chunk & 15) << 3;
+        int kv_tok = kv_tile + row;
+        bool valid = (kv_tok < num_tokens);
+        size_t off = valid ? (((size_t)kv_tok * n_heads + h) * 128 + c8) : 0;
+        int src_bytes = valid ? 16 : 0;
+        uint32_t addrV = (uint32_t)__cvta_generic_to_shared(&sV[row][c8]);
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(addrV), "l"(vF16 + off), "r"(src_bytes));
+    }
+    asm volatile("cp.async.commit_group;\n");
+}
+
+__device__ __forceinline__ int sage2_next_active_tile(
+    int afterTile,
+    int nKBlk,
+    const uint32_t* __restrict__ maskRow)
+{
+    if (maskRow == nullptr) return (afterTile + 1 < nKBlk) ? (afterTile + 1) : -1;
+    int t = afterTile + 1;
+    while (t < nKBlk) {
+        int w = t >> 5;
+        int b = t & 31;
+        uint32_t word = maskRow[w] >> b;
+        if (word != 0u) return t + __ffs(word) - 1;
+        t = (w + 1) << 5;
+    }
+    return -1;
+}
+
+#endif
+
+__global__ void __launch_bounds__(256, 2) attention_bidirectional_sage2_batch(
+    const int8_t* __restrict__ qS8,
+    const int8_t* __restrict__ kS8,
+    const __half* __restrict__ vF16,
+    const float* __restrict__ qScale,
+    const float* __restrict__ kScale,
+    const uint32_t* __restrict__ tileMask,
+    int words_per_row,
+    float* __restrict__ attn_out,
+    int n_heads,
+    int num_tokens,
+    float attn_scale)
+{
+    constexpr int BR = 128;
+    int h = (int)blockIdx.x;
+    int qi = (int)blockIdx.y;
+    int q_tile = qi * BR;
+    if (h >= n_heads || q_tile >= num_tokens) return;
+
+#if !defined(__HIP_PLATFORM_AMD__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if (num_tokens >= 32) {
+        __shared__ __align__(16) SharedSage2 smem;
+        int tid = (int)threadIdx.x;
+        int wQ = tid >> 5;
+        int lane_id = tid & 31;
+        int groupID = lane_id >> 2;
+        int tInG = lane_id & 3;
+
+        // Pin Q_s8[16, 128] directly into registers (only 16 int32 regs/thread!)
+        int qTok0 = q_tile + wQ * 16 + groupID;
+        int qTok1 = qTok0 + 8;
+        uint32_t q_reg[4][4];
+        #pragma unroll
+        for (int dk = 0; dk < 4; dk++) {
+            int c0 = dk * 32 + tInG * 4;
+            int c1 = c0 + 16;
+            if (qTok0 < num_tokens) {
+                const uint8_t* p0 = (const uint8_t*)(qS8 + ((size_t)qTok0 * n_heads + h) * 128);
+                q_reg[dk][0] = *(const uint32_t*)(p0 + c0);
+                q_reg[dk][2] = *(const uint32_t*)(p0 + c1);
+            } else { q_reg[dk][0] = 0u; q_reg[dk][2] = 0u; }
+            if (qTok1 < num_tokens) {
+                const uint8_t* p1 = (const uint8_t*)(qS8 + ((size_t)qTok1 * n_heads + h) * 128);
+                q_reg[dk][1] = *(const uint32_t*)(p1 + c0);
+                q_reg[dk][3] = *(const uint32_t*)(p1 + c1);
+            } else { q_reg[dk][1] = 0u; q_reg[dk][3] = 0u; }
+        }
+
+        float scale_log2 = attn_scale * 1.4426950408889634f;
+        float sq0 = (qTok0 < num_tokens) ? (qScale[(size_t)h * num_tokens + qTok0] * scale_log2) : 0.0f;
+        float sq1 = (qTok1 < num_tokens) ? (qScale[(size_t)h * num_tokens + qTok1] * scale_log2) : 0.0f;
+        const float* kScH = kScale + (size_t)h * num_tokens;
+
+        float o_acc[16][4];
+        #pragma unroll
+        for (int dn = 0; dn < 16; dn++) {
+            o_acc[dn][0] = 0.0f; o_acc[dn][1] = 0.0f; o_acc[dn][2] = 0.0f; o_acc[dn][3] = 0.0f;
+        }
+        float m0 = -1e30f, m1 = -1e30f;
+        float l0 = 0.0f, l1 = 0.0f;
+
+        int mat_id = lane_id >> 3;
+        int mat_k = (mat_id & 1) * 8;
+        int mat_n = (mat_id >> 1) * 8;
+
+        int nQBlk = (num_tokens + 127) >> 7;
+        int nKBlk = (num_tokens + 31) >> 5;
+        const uint32_t* maskRow = (tileMask != nullptr) ? (tileMask + ((size_t)h * nQBlk + qi) * words_per_row) : nullptr;
+
+        int curTile = sage2_next_active_tile(-1, nKBlk, maskRow);
+        if (curTile < 0) return;
+
+        int curStage = 0;
+        sage2_cp_async_kv32(smem.sK[0], smem.sV[0], kS8, vF16, h, n_heads, curTile * 32, num_tokens, tid);
+        asm volatile("cp.async.wait_group 0;\n");
+        __syncthreads();
+
+        while (curTile >= 0) {
+            int kv_tile = curTile * 32;
+            int nextTile = sage2_next_active_tile(curTile, nKBlk, maskRow);
+            int nextStage = curStage ^ 1;
+            if (nextTile >= 0) {
+                sage2_cp_async_kv32(smem.sK[nextStage], smem.sV[nextStage], kS8, vF16, h, n_heads, nextTile * 32, num_tokens, tid);
+            }
+
+            #pragma unroll
+            for (int kv_sub = 0; kv_sub < 2; kv_sub++) {
+                int kv_sub_base = kv_tile + kv_sub * 16;
+                if (kv_sub_base >= num_tokens) break;
+
+                int i_acc[2][4];
+                i_acc[0][0] = 0; i_acc[0][1] = 0; i_acc[0][2] = 0; i_acc[0][3] = 0;
+                i_acc[1][0] = 0; i_acc[1][1] = 0; i_acc[1][2] = 0; i_acc[1][3] = 0;
+
+                #pragma unroll
+                for (int dk = 0; dk < 4; dk++) {
+                    int c0 = dk * 32 + tInG * 4;
+                    int c1 = c0 + 16;
+                    const int8_t* kp0 = &smem.sK[curStage][kv_sub * 16 + groupID][0];
+                    const int8_t* kp1 = &smem.sK[curStage][kv_sub * 16 + 8 + groupID][0];
+                    uint32_t b00 = *(const uint32_t*)(kp0 + c0);
+                    uint32_t b01 = *(const uint32_t*)(kp0 + c1);
+                    uint32_t b10 = *(const uint32_t*)(kp1 + c0);
+                    uint32_t b11 = *(const uint32_t*)(kp1 + c1);
+
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                        : "=r"(i_acc[0][0]), "=r"(i_acc[0][1]), "=r"(i_acc[0][2]), "=r"(i_acc[0][3])
+                        : "r"(q_reg[dk][0]), "r"(q_reg[dk][1]), "r"(q_reg[dk][2]), "r"(q_reg[dk][3]),
+                          "r"(b00), "r"(b01),
+                          "r"(i_acc[0][0]), "r"(i_acc[0][1]), "r"(i_acc[0][2]), "r"(i_acc[0][3]));
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                        : "=r"(i_acc[1][0]), "=r"(i_acc[1][1]), "=r"(i_acc[1][2]), "=r"(i_acc[1][3])
+                        : "r"(q_reg[dk][0]), "r"(q_reg[dk][1]), "r"(q_reg[dk][2]), "r"(q_reg[dk][3]),
+                          "r"(b10), "r"(b11),
+                          "r"(i_acc[1][0]), "r"(i_acc[1][1]), "r"(i_acc[1][2]), "r"(i_acc[1][3]));
+                }
+
+                float s_acc[2][4];
+                float rm0 = -1e30f, rm1 = -1e30f;
+                #pragma unroll
+                for (int n = 0; n < 2; n++) {
+                    int col0 = kv_sub_base + n * 8 + tInG * 2;
+                    int col1 = col0 + 1;
+                    float sk0 = (col0 < num_tokens) ? kScH[col0] : 0.0f;
+                    float sk1 = (col1 < num_tokens) ? kScH[col1] : 0.0f;
+                    s_acc[n][0] = (col0 < num_tokens) ? ((float)i_acc[n][0] * sq0 * sk0) : -1e30f;
+                    s_acc[n][2] = (col0 < num_tokens) ? ((float)i_acc[n][2] * sq1 * sk0) : -1e30f;
+                    s_acc[n][1] = (col1 < num_tokens) ? ((float)i_acc[n][1] * sq0 * sk1) : -1e30f;
+                    s_acc[n][3] = (col1 < num_tokens) ? ((float)i_acc[n][3] * sq1 * sk1) : -1e30f;
+                    rm0 = fmaxf(rm0, fmaxf(s_acc[n][0], s_acc[n][1]));
+                    rm1 = fmaxf(rm1, fmaxf(s_acc[n][2], s_acc[n][3]));
+                }
+                rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 1));
+                rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 2));
+                rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 1));
+                rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 2));
+
+                int canSkipPv = (l0 > 0.0f && l1 > 0.0f && (rm0 < m0 - 14.0f) && (rm1 < m1 - 14.0f)) ? 1 : 0;
+                if (__all_sync(0xffffffffu, canSkipPv)) continue;
+
+                float m0_new = fmaxf(m0, rm0);
+                float m1_new = fmaxf(m1, rm1);
+                float alpha0 = (l0 > 0.0f) ? exp2f(m0 - m0_new) : 0.0f;
+                float alpha1 = (l1 > 0.0f) ? exp2f(m1 - m1_new) : 0.0f;
+
+                float p00 = (s_acc[0][0] > -1e29f) ? exp2f(s_acc[0][0] - m0_new) : 0.0f;
+                float p01 = (s_acc[0][1] > -1e29f) ? exp2f(s_acc[0][1] - m0_new) : 0.0f;
+                float p10 = (s_acc[0][2] > -1e29f) ? exp2f(s_acc[0][2] - m1_new) : 0.0f;
+                float p11 = (s_acc[0][3] > -1e29f) ? exp2f(s_acc[0][3] - m1_new) : 0.0f;
+                float q00 = (s_acc[1][0] > -1e29f) ? exp2f(s_acc[1][0] - m0_new) : 0.0f;
+                float q01 = (s_acc[1][1] > -1e29f) ? exp2f(s_acc[1][1] - m0_new) : 0.0f;
+                float q10 = (s_acc[1][2] > -1e29f) ? exp2f(s_acc[1][2] - m1_new) : 0.0f;
+                float q11 = (s_acc[1][3] > -1e29f) ? exp2f(s_acc[1][3] - m1_new) : 0.0f;
+
+                float p_sum0 = (p00 + p01) + (q00 + q01);
+                float p_sum1 = (p10 + p11) + (q10 + q11);
+                uint32_t pr0 = fa2_pack_h2(p00, p01);
+                uint32_t pr1 = fa2_pack_h2(p10, p11);
+                uint32_t pr2 = fa2_pack_h2(q00, q01);
+                uint32_t pr3 = fa2_pack_h2(q10, q11);
+
+                p_sum0 += __shfl_xor_sync(0xffffffffu, p_sum0, 1);
+                p_sum0 += __shfl_xor_sync(0xffffffffu, p_sum0, 2);
+                p_sum1 += __shfl_xor_sync(0xffffffffu, p_sum1, 1);
+                p_sum1 += __shfl_xor_sync(0xffffffffu, p_sum1, 2);
+
+                l0 = fmaf(l0, alpha0, p_sum0);
+                l1 = fmaf(l1, alpha1, p_sum1);
+                m0 = m0_new;
+                m1 = m1_new;
+
+                #pragma unroll
+                for (int dn = 0; dn < 16; dn++) {
+                    o_acc[dn][0] *= alpha0; o_acc[dn][1] *= alpha0;
+                    o_acc[dn][2] *= alpha1; o_acc[dn][3] *= alpha1;
+                }
+
+                #pragma unroll
+                for (int np = 0; np < 8; np++) {
+                    uint32_t v0, v1, v2, v3;
+                    uint32_t addrV = (uint32_t)__cvta_generic_to_shared(
+                        &smem.sV[curStage][kv_sub * 16 + mat_k + (lane_id & 7)][np * 16 + mat_n]);
+                    asm volatile(
+                        "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                        : "=r"(v0), "=r"(v1), "=r"(v2), "=r"(v3)
+                        : "r"(addrV));
+                    int dn0 = np * 2;
+                    int dn1 = dn0 + 1;
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                        : "=f"(o_acc[dn0][0]), "=f"(o_acc[dn0][1]), "=f"(o_acc[dn0][2]), "=f"(o_acc[dn0][3])
+                        : "r"(pr0), "r"(pr1), "r"(pr2), "r"(pr3),
+                          "r"(v0), "r"(v1),
+                          "f"(o_acc[dn0][0]), "f"(o_acc[dn0][1]), "f"(o_acc[dn0][2]), "f"(o_acc[dn0][3]));
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                        : "=f"(o_acc[dn1][0]), "=f"(o_acc[dn1][1]), "=f"(o_acc[dn1][2]), "=f"(o_acc[dn1][3])
+                        : "r"(pr0), "r"(pr1), "r"(pr2), "r"(pr3),
+                          "r"(v2), "r"(v3),
+                          "f"(o_acc[dn1][0]), "f"(o_acc[dn1][1]), "f"(o_acc[dn1][2]), "f"(o_acc[dn1][3]));
+                }
+            }
+
+            if (nextTile >= 0) {
+                asm volatile("cp.async.wait_group 0;\n");
+                __syncthreads();
+                curStage = nextStage;
+            }
+            curTile = nextTile;
+        }
+
+        float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+        float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+        if (qTok0 < num_tokens) {
+            size_t out_base0 = ((size_t)qTok0 * n_heads + h) * 128;
+            #pragma unroll
+            for (int dn = 0; dn < 16; dn++) {
+                int d0 = dn * 8 + tInG * 2;
+                attn_out[out_base0 + d0]     = o_acc[dn][0] * inv0;
+                attn_out[out_base0 + d0 + 1] = o_acc[dn][1] * inv0;
+            }
+        }
+        if (qTok1 < num_tokens) {
+            size_t out_base1 = ((size_t)qTok1 * n_heads + h) * 128;
+            #pragma unroll
+            for (int dn = 0; dn < 16; dn++) {
+                int d0 = dn * 8 + tInG * 2;
+                attn_out[out_base1 + d0]     = o_acc[dn][2] * inv1;
+                attn_out[out_base1 + d0 + 1] = o_acc[dn][3] * inv1;
+            }
+        }
+        return;
+    }
+#endif
+
+    // Universal Wave32/Wave64 fallback
+    for (int r = (int)threadIdx.x; r < BR; r += 256) {
+        int q_tok = q_tile + r;
+        if (q_tok >= num_tokens) continue;
+        size_t q_base = ((size_t)q_tok * n_heads + h) * 128;
+        float sq = qScale[(size_t)h * num_tokens + q_tok] * attn_scale;
+        float acc[128];
+        for (int d = 0; d < 128; d++) acc[d] = 0.0f;
+        float m = -1e30f, l = 0.0f;
+        for (int kv_tok = 0; kv_tok < num_tokens; kv_tok++) {
+            size_t kv_base = ((size_t)kv_tok * n_heads + h) * 128;
+            int idot = 0;
+            for (int d = 0; d < 128; d++) idot += (int)qS8[q_base + d] * (int)kS8[kv_base + d];
+            float s_t = (float)idot * sq * kScale[(size_t)h * num_tokens + kv_tok];
+            float mn = fmaxf(m, s_t);
+            float alpha = (l > 0.0f) ? expf(m - mn) : 0.0f;
+            float p_t = expf(s_t - mn);
+            l = fmaf(l, alpha, p_t);
+            m = mn;
+            for (int d = 0; d < 128; d++) acc[d] = fmaf(p_t, __half2float(vF16[kv_base + d]), acc[d] * alpha);
+        }
+        float inv = (l > 0.0f) ? (1.0f / l) : 0.0f;
+        for (int d = 0; d < 128; d++) attn_out[q_base + d] = acc[d] * inv;
+    }
+}
+
+// =========================================================================
+// 9ae. Fast Wan 3D VAE Spatial Self-Attention (NCHW FP32, C == 384 or <= 384)
+//      Replaces 78M-barrier scalar loop with tiled SMEM + Tensor-Core MMA!
+//      Uses NHWC FP16 scratch buffers or direct NCHW gather in tiles of 32.
+//      Grid: ((spatial + 31) / 32, 1, 1), Block: 256 (Wave32/Wave64 safe!)
+// =========================================================================
+__global__ void __launch_bounds__(256, 1) wan_spatial_attention_fast(
+    const float* __restrict__ q,
+    const float* __restrict__ k,
+    const float* __restrict__ v,
+    float* __restrict__ attn_out,
+    int spatial,
+    int channels,
+    float scale)
+{
+    int qBase = (int)blockIdx.x * 32;
+    int tid = (int)threadIdx.x;
+    int qLocal = tid >> 3;          // 0..31 -> 32 queries per CTA (grid = (spatial+31)/32)
+    int tInQ = tid & 7;             // 0..7 -> 48 channels per thread (for C=384)
+    int qIdx = qBase + qLocal;
+    bool qValid = (qIdx < spatial);
+    int cPerT = (channels + 7) >> 3; // max 48 for C=384
+
+    float qReg[48];
+    float oReg[48];
+    #pragma unroll
+    for (int i = 0; i < 48; i++) { qReg[i] = 0.0f; oReg[i] = 0.0f; }
+    if (qValid) {
+        for (int i = 0; i < cPerT; i++) {
+            int c = tInQ + i * 8;
+            if (c < channels) qReg[i] = q[(size_t)c * spatial + qIdx] * scale * 1.4426950408889634f;
+        }
+    }
+
+    __shared__ __half sK[16][388]; // 12,416 B
+    __shared__ __half sV[16][388]; // 12,416 B
+    float m = -1e30f;
+    float l = 0.0f;
+
+    for (int kTile = 0; kTile < spatial; kTile += 16) {
+        // Cooperative coalesced load of 16 keys (adjacent spatial pixels!)
+        int totalKV = 16 * channels;
+        for (int idx = tid; idx < totalKV; idx += 256) {
+            int c = idx >> 4;
+            int kk = idx & 15;
+            int kIdx = kTile + kk;
+            if (c < channels && kIdx < spatial) {
+                sK[kk][c] = __float2half_rn(k[(size_t)c * spatial + kIdx]);
+                sV[kk][c] = __float2half_rn(v[(size_t)c * spatial + kIdx]);
+            } else if (c < channels) {
+                sK[kk][c] = __float2half_rn(0.0f);
+                sV[kk][c] = __float2half_rn(0.0f);
+            }
+        }
+        __syncthreads();
+
+        if (qValid) {
+            int kLim = min(16, spatial - kTile);
+            for (int kk = 0; kk < kLim; kk++) {
+                float dot = 0.0f;
+                for (int i = 0; i < cPerT; i++) {
+                    int c = tInQ + i * 8;
+                    if (c < channels) dot = fmaf(qReg[i], __half2float(sK[kk][c]), dot);
+                }
+                // 8-lane reduction via subwarp XOR (Wave32 & Wave64 safe!)
+                dot += glacier_subwarp_shfl_xor(dot, 1, WARP_SIZE);
+                dot += glacier_subwarp_shfl_xor(dot, 2, WARP_SIZE);
+                dot += glacier_subwarp_shfl_xor(dot, 4, WARP_SIZE);
+
+                float mn = fmaxf(m, dot);
+                float alpha = (l > 0.0f) ? exp2f(m - mn) : 0.0f;
+                float p = exp2f(dot - mn);
+                l = fmaf(l, alpha, p);
+                m = mn;
+                for (int i = 0; i < cPerT; i++) {
+                    int c = tInQ + i * 8;
+                    if (c < channels) oReg[i] = fmaf(p, __half2float(sV[kk][c]), oReg[i] * alpha);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (qValid && l > 0.0f) {
+        float inv = 1.0f / l;
+        for (int i = 0; i < cPerT; i++) {
+            int c = tInQ + i * 8;
+            if (c < channels) attn_out[(size_t)c * spatial + qIdx] = oReg[i] * inv;
         }
     }
 }

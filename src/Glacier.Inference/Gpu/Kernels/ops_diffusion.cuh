@@ -1770,6 +1770,157 @@ __global__ void rope_1d_positions_f32(
 }
 
 // =========================================================================
+// Fused Wan RMSNorm + 3D RoPE (headDim=128) + FP32->FP16 write
+// Eliminates 3 global passes (_dTmp RMW x2 + F32->F16 cast) per Q and K!
+// Grid: (numTokens, 1, 1), Block: 256 (Wave32 & Wave64 safe)
+// =========================================================================
+__global__ void wan_rmsnorm_rope3d_f16(
+    const float* __restrict__ src,
+    const float* __restrict__ normW,
+    const float* __restrict__ ropeCos,
+    const float* __restrict__ ropeSin,
+    __half* __restrict__ dstF16,
+    int numTokens,
+    int nHeads,
+    int dim,
+    float eps)
+{
+    int tok = (int)blockIdx.x;
+    if (tok >= numTokens) return;
+    int tid = (int)threadIdx.x;
+    int n4 = dim >> 2;
+    const float4* s4 = (const float4*)(src + (size_t)tok * dim);
+
+    float sum_sq = 0.0f;
+    for (int i4 = tid; i4 < n4; i4 += 256) {
+        float4 v = s4[i4];
+        sum_sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sum_sq))));
+    }
+    float total_sq = block_reduce_sum(sum_sq);
+    float inv = rsqrtf((total_sq / (float)dim) + eps);
+
+    // Adjacent-pair RoPE (headDim == 128 => 64 pairs per head)
+    const float* cPtr = ropeCos + (size_t)tok * 64;
+    const float* sPtr = ropeSin + (size_t)tok * 64;
+    __half2* d2 = (__half2*)(dstF16 + (size_t)tok * dim);
+    int nPairs = dim >> 1;
+    const float2* src2 = (const float2*)(src + (size_t)tok * dim);
+    const float2* w2 = (const float2*)normW;
+
+    for (int pi = tid; pi < nPairs; pi += 256) {
+        int p = pi & 63;
+        float2 v = src2[pi];
+        float2 w = w2[pi];
+        float x = v.x * inv * w.x;
+        float y = v.y * inv * w.y;
+        float c = cPtr[p];
+        float s = sPtr[p];
+        float rx = fmaf(x, c, -y * s);
+        float ry = fmaf(x, s,  y * c);
+        d2[pi] = __floats2half2_rn(
+            fminf(fmaxf(rx, -65504.0f), 65504.0f),
+            fminf(fmaxf(ry, -65504.0f), 65504.0f));
+    }
+}
+
+// =========================================================================
+// Fused Wan AdaLN -> Q8_1 + optional FP16 (eliminates separate Cast + Quantize!)
+// Grid: (numTokens, 1, 1), Block: 256 (Wave32 & Wave64 safe, dim % 32 == 0)
+// =========================================================================
+__global__ void wan_adaln_q8_1_f16(
+    const float* __restrict__ src,
+    int8_t* __restrict__ xQ,
+    float2* __restrict__ xDS,
+    __half* __restrict__ dstF16,
+    const float* __restrict__ shift,
+    const float* __restrict__ scale,
+    int numTokens,
+    int dim)
+{
+    int tok = (int)blockIdx.x;
+    if (tok >= numTokens) return;
+    int tid = (int)threadIdx.x;
+    int nb32 = dim >> 5;
+    int n4 = dim >> 2;
+    int lane8 = tid & 7;
+
+    const float4* s4 = (const float4*)(src + (size_t)tok * dim);
+    const float4* sh4 = (const float4*)shift;
+    const float4* sc4 = (const float4*)scale;
+    int* qDst = (int*)(xQ + (size_t)tok * dim);
+    float2* dsDst = xDS + (size_t)tok * nb32;
+    __half2* h2Dst = (dstF16 != nullptr) ? (__half2*)(dstF16 + (size_t)tok * dim) : nullptr;
+
+    float sum = 0.0f, sum_sq = 0.0f;
+    for (int i4 = tid; i4 < n4; i4 += 256) {
+        float4 v = s4[i4];
+        sum += (v.x + v.y) + (v.z + v.w);
+        sum_sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sum_sq))));
+    }
+    float total_sum = block_reduce_sum(sum);
+    float total_sq = block_reduce_sum(sum_sq);
+    float mean = total_sum / (float)dim;
+    float inv_std = rsqrtf(fmaxf(0.0f, (total_sq / (float)dim) - (mean * mean)) + 1e-6f);
+
+    for (int blk = tid >> 3; blk < nb32; blk += 32) {
+        int i4 = blk * 8 + lane8;
+        float4 v = s4[i4];
+        float4 sh = sh4[i4];
+        float4 sc = sc4[i4];
+        float4 o;
+        o.x = fmaf((v.x - mean) * inv_std, 1.0f + sc.x, sh.x);
+        o.y = fmaf((v.y - mean) * inv_std, 1.0f + sc.y, sh.y);
+        o.z = fmaf((v.z - mean) * inv_std, 1.0f + sc.z, sh.z);
+        o.w = fmaf((v.w - mean) * inv_std, 1.0f + sc.w, sh.w);
+        if (h2Dst != nullptr) {
+            h2Dst[i4 * 2]     = __floats2half2_rn(fminf(fmaxf(o.x, -65504.0f), 65504.0f), fminf(fmaxf(o.y, -65504.0f), 65504.0f));
+            h2Dst[i4 * 2 + 1] = __floats2half2_rn(fminf(fmaxf(o.z, -65504.0f), 65504.0f), fminf(fmaxf(o.w, -65504.0f), 65504.0f));
+        }
+        float d, s;
+        qDst[i4] = q8_quantize_lane8_pack(o, d, s);
+        if (lane8 == 0) dsDst[blk] = make_float2(d, s);
+    }
+}
+
+// =========================================================================
+// Fused Wan GELU -> Q8_1 + optional FP16 (eliminates 3 kernels -> 1!)
+// Grid: (((dim >> 5) + 31) / 32, numTokens, 1), Block: 256 (Wave32 & Wave64 safe)
+// =========================================================================
+__global__ void wan_gelu_q8_1_f16(
+    const float* __restrict__ src,
+    int8_t* __restrict__ xQ,
+    float2* __restrict__ xDS,
+    __half* __restrict__ dstF16,
+    int numTokens,
+    int dim)
+{
+    int tid = (int)threadIdx.x;
+    int tok = (int)blockIdx.y;
+    int blk = (int)blockIdx.x * 32 + (tid >> 3);
+    int lane8 = tid & 7;
+    int nb32 = dim >> 5;
+    if (tok >= numTokens || blk >= nb32) return;
+
+    size_t idx4 = (size_t)blk * 8 + lane8;
+    float4 v = ((const float4*)(src + (size_t)tok * dim))[idx4];
+    float4 o;
+    o.x = v.x * (0.5f * (1.0f + erff(v.x * 0.7071067811865475f)));
+    o.y = v.y * (0.5f * (1.0f + erff(v.y * 0.7071067811865475f)));
+    o.z = v.z * (0.5f * (1.0f + erff(v.z * 0.7071067811865475f)));
+    o.w = v.w * (0.5f * (1.0f + erff(v.w * 0.7071067811865475f)));
+    if (dstF16 != nullptr) {
+        __half2* h2Dst = (__half2*)(dstF16 + (size_t)tok * dim);
+        h2Dst[idx4 * 2]     = __floats2half2_rn(fminf(fmaxf(o.x, -65504.0f), 65504.0f), fminf(fmaxf(o.y, -65504.0f), 65504.0f));
+        h2Dst[idx4 * 2 + 1] = __floats2half2_rn(fminf(fmaxf(o.z, -65504.0f), 65504.0f), fminf(fmaxf(o.w, -65504.0f), 65504.0f));
+    }
+    float d, s;
+    ((int*)(xQ + (size_t)tok * dim))[idx4] = q8_quantize_lane8_pack(o, d, s);
+    if (lane8 == 0) {
+        xDS[(size_t)tok * nb32 + blk] = make_float2(d, s);
+    }
+}
+
+// =========================================================================
 // Fast async stream-ordered FP32 zero fill (replaces sync cuMemsetD8)
 // =========================================================================
 __global__ void zero_f32_buf(float* __restrict__ dst, int count)
