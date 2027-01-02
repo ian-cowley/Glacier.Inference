@@ -46,8 +46,38 @@ public enum MetalGpuFamily : long
 public static unsafe partial class MetalDriver
 {
     private const string LibObjc = "/usr/lib/libobjc.A.dylib";
+    private const string LibSystem = "/usr/lib/libSystem.B.dylib";
     private const string MetalFramework = "/System/Library/Frameworks/Metal.framework/Metal";
     private const nuint StorageModeShared = 0;
+    private const int HostVmInfo64 = 4;
+    private const uint HostVmInfo64CountMacOs27 = 104;
+    private const uint HostVmInfo64CountLegacy = 38;
+
+    // macOS Mach / Sysctl (memory pressure telemetry; never touched on non-macOS)
+    [SupportedOSPlatform("macos")]
+    [LibraryImport(LibSystem, EntryPoint = "mach_host_self")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial uint MachHostSelfNative();
+
+    [SupportedOSPlatform("macos")]
+    [LibraryImport(LibSystem, EntryPoint = "mach_task_self")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial uint MachTaskSelfNative();
+
+    [SupportedOSPlatform("macos")]
+    [LibraryImport(LibSystem, EntryPoint = "mach_port_deallocate")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial int MachPortDeallocateNative(uint task, uint name);
+
+    [SupportedOSPlatform("macos")]
+    [LibraryImport(LibSystem, EntryPoint = "host_statistics64")]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial int HostStatistics64Native(uint host, int flavor, uint* info, ref uint count);
+
+    [SupportedOSPlatform("macos")]
+    [LibraryImport(LibSystem, EntryPoint = "sysctlbyname", StringMarshalling = StringMarshalling.Utf8)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    private static partial int SysctlByNameNative(string name, out ulong oldp, ref nuint oldlenp, IntPtr newp, nuint newlen);
 
     // Objective-C Runtime
     [SupportedOSPlatform("macos")]
@@ -204,6 +234,7 @@ public static unsafe partial class MetalDriver
         public static readonly IntPtr Name = SelRegisterNameNative("name");
         public static readonly IntPtr HasUnifiedMemory = SelRegisterNameNative("hasUnifiedMemory");
         public static readonly IntPtr RecommendedMaxWorkingSetSize = SelRegisterNameNative("recommendedMaxWorkingSetSize");
+        public static readonly IntPtr CurrentAllocatedSize = SelRegisterNameNative("currentAllocatedSize");
         public static readonly IntPtr SupportsFamily = SelRegisterNameNative("supportsFamily:");
         public static readonly IntPtr NewCommandQueue = SelRegisterNameNative("newCommandQueue");
         public static readonly IntPtr NewBufferWithLengthOptions = SelRegisterNameNative("newBufferWithLength:options:");
@@ -380,6 +411,27 @@ public static unsafe partial class MetalDriver
         if (OperatingSystem.IsMacOS() || OperatingSystem.IsIOS())
             return GetRecommendedMaxWorkingSetSizeApple(device);
         throw new PlatformNotSupportedException("Apple Metal is only supported on macOS and iOS.");
+    }
+
+    public static ulong GetCurrentAllocatedSize(IntPtr device)
+    {
+        if (OperatingSystem.IsMacOS() || OperatingSystem.IsIOS())
+            return GetCurrentAllocatedSizeApple(device);
+        throw new PlatformNotSupportedException("Apple Metal is only supported on macOS and iOS.");
+    }
+
+    /// <summary>
+    /// Queries live macOS unified memory pressure via Mach <c>host_statistics64(HOST_VM_INFO64)</c>.
+    /// Returns <c>false</c> cleanly on non-macOS hosts without touching Apple dylibs.
+    /// </summary>
+    public static bool TryGetMacOsMemoryPressure(out ulong availableBytes, out ulong wiredBytes, out ulong totalPhysicalBytes)
+    {
+        availableBytes = 0;
+        wiredBytes = 0;
+        totalPhysicalBytes = 0;
+        if (!OperatingSystem.IsMacOS())
+            return false;
+        return TryGetMacOsMemoryPressureApple(out availableBytes, out wiredBytes, out totalPhysicalBytes);
     }
 
     public static bool SupportsFamily(IntPtr device, MetalGpuFamily family)
@@ -794,6 +846,63 @@ public static unsafe partial class MetalDriver
     [SupportedOSPlatform("macos"), SupportedOSPlatform("ios"), MethodImpl(MethodImplOptions.NoInlining)]
     private static ulong GetRecommendedMaxWorkingSetSizeApple(IntPtr device) =>
         MsgSend_UInt64(device, AppleSelectors.RecommendedMaxWorkingSetSize);
+
+    [SupportedOSPlatform("macos"), SupportedOSPlatform("ios"), MethodImpl(MethodImplOptions.NoInlining)]
+    private static ulong GetCurrentAllocatedSizeApple(IntPtr device) =>
+        MsgSend_UInt64(device, AppleSelectors.CurrentAllocatedSize);
+
+    [SupportedOSPlatform("macos"), MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryGetMacOsMemoryPressureApple(out ulong availableBytes, out ulong wiredBytes, out ulong totalPhysicalBytes)
+    {
+        availableBytes = 0;
+        wiredBytes = 0;
+        totalPhysicalBytes = 0;
+        uint host = 0;
+        try
+        {
+            host = MachHostSelfNative();
+            if (host == 0) return false;
+
+            // macOS 27.3+ ARM64: sizeof(vm_statistics64_data_t) == 416 (104 uint words);
+            // older macOS: 152 (38 uint words). Leading field offsets are identical:
+            // [0]=free, [1]=active, [2]=inactive, [3]=wire, [22]=purgeable, [23]=speculative.
+            uint* buf = stackalloc uint[128];
+            uint count = HostVmInfo64CountMacOs27;
+            if (HostStatistics64Native(host, HostVmInfo64, buf, ref count) != 0)
+            {
+                count = HostVmInfo64CountLegacy;
+                if (HostStatistics64Native(host, HostVmInfo64, buf, ref count) != 0)
+                    return false;
+            }
+            if (count < 24)
+                return false;
+
+            ulong pageSize = (ulong)GetPageSize();
+            ulong availPages = (ulong)buf[0] + buf[2] + buf[23] + buf[22];
+            availableBytes = availPages * pageSize;
+            wiredBytes = (ulong)buf[3] * pageSize;
+
+            nuint len = (nuint)sizeof(ulong);
+            if (SysctlByNameNative("hw.memsize", out ulong memSize, ref len, IntPtr.Zero, 0) == 0 && memSize > 0)
+                totalPhysicalBytes = memSize;
+            else
+                totalPhysicalBytes = (ulong)GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            if (host != 0)
+            {
+                try { _ = MachPortDeallocateNative(MachTaskSelfNative(), host); }
+                catch { /* Best-effort port release */ }
+            }
+        }
+    }
 
     [SupportedOSPlatform("macos"), SupportedOSPlatform("ios"), MethodImpl(MethodImplOptions.NoInlining)]
     private static bool SupportsFamilyApple(IntPtr device, MetalGpuFamily family) =>

@@ -2693,6 +2693,172 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
             run_mpp_gemm_q4_k<false, true>(W, X, bias, Y, p, tg, tid, sA, sB);
         }
 
+        template <bool FROM_F32_X, bool WITH_EPILOGUE>
+        inline void run_mpp_gemm_q5_k(
+            device const uchar* W,
+            device const void* X,
+            device const float* bias,
+            device float* Y,
+            constant LinearGemmParams& p,
+            uint2 tg,
+            uint tid,
+            threadgroup half* sA,
+            threadgroup half* sB)
+        {
+            constexpr int BM = 64;
+            constexpr int BN = 128;
+            constexpr int BK = 32;
+            constexpr uint THREADS = 128u;
+
+            uint rb = tg.y * uint(BM);
+            uint cb = tg.x * uint(BN);
+            if (rb >= p.M || cb >= p.rows) return;
+
+            constexpr auto desc = matmul2d_descriptor(BM, BN, BK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+            matmul2d<desc, execution_simdgroups<4>> op;
+
+            auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sA, dextents<int32_t, 2>(BK, BM));
+            auto tB = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(sB, dextents<int32_t, 2>(BK, BN));
+            auto tC = tensor<device float, dextents<int32_t, 2>, tensor_inline>(Y, dextents<int32_t, 2>(int(p.rows), int(p.M)));
+
+            auto cT = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+            #pragma unroll
+            for (uint16_t i = 0; i < cT.get_capacity(); ++i)
+                if (cT.is_valid_element(i)) cT[i] = 0.0f;
+
+            uint nb = p.cols >> 8;
+            uint gn = cb + tid;
+            bool validN = gn < p.rows;
+            device const uchar* wRow = W + ulong(gn) * nb * 176ul;
+
+            for (uint k0 = 0u; k0 < p.cols; k0 += uint(BK)) {
+                if constexpr (FROM_F32_X) {
+                    device const float* xf = (device const float*)X;
+                    for (uint idx = tid * 4u; idx < uint(BM * BK); idx += THREADS * 4u) {
+                        uint r = idx >> 5u;
+                        uint c = idx & 31u;
+                        uint gm = rb + r;
+                        *(threadgroup half4*)(sA + idx) = (gm < p.M)
+                            ? half4(*(device const float4*)(xf + ulong(gm) * p.cols + k0 + c))
+                            : half4(0.0h);
+                    }
+                } else {
+                    device const half* xh = (device const half*)X;
+                    for (uint idx = tid * 8u; idx < uint(BM * BK); idx += THREADS * 8u) {
+                        uint r = idx >> 5u;
+                        uint c = idx & 31u;
+                        uint gm = rb + r;
+                        *(threadgroup uint4*)(sA + idx) = (gm < p.M)
+                            ? *(device const uint4*)(xh + ulong(gm) * p.cols + k0 + c)
+                            : uint4(0u);
+                    }
+                }
+
+                threadgroup half* dst = sB + tid * uint(BK);
+                if (validN) {
+                    uint b = k0 >> 8;
+                    uint subBlk = (k0 >> 5) & 7u;
+                    uint pairIdx = subBlk >> 1;
+                    bool hi = (subBlk & 1u) != 0u;
+                    uint shift = hi ? 4u : 0u;
+                    device const uchar* blk = wRow + ulong(b) * 176ul;
+                    uint4 hdr = *(device const uint4*)(blk);
+                    half2 dm = as_type<half2>(hdr.x);
+                    uint scA, mA, scB, mB;
+                    mpp_decode_scale_min_pair_k4(pairIdx, hdr.y, hdr.z, hdr.w, scA, mA, scB, mB);
+                    half dSc = half(float(dm.x) * float(hi ? scB : scA));
+                    half mSc = half(-float(dm.y) * float(hi ? mB : mA));
+                    device const uchar* qhPtr = blk + 16u;
+                    device const uchar* qlPtr = blk + 48u + (pairIdx << 5);
+                    #pragma unroll
+                    for (uint u = 0; u < 8; ++u) {
+                        uint j = u * 4u;
+                        uint q0 = (uint(qlPtr[j + 0u]) >> shift) & 0x0Fu | (((uint(qhPtr[j + 0u]) >> subBlk) & 1u) << 4u);
+                        uint q1 = (uint(qlPtr[j + 1u]) >> shift) & 0x0Fu | (((uint(qhPtr[j + 1u]) >> subBlk) & 1u) << 4u);
+                        uint q2 = (uint(qlPtr[j + 2u]) >> shift) & 0x0Fu | (((uint(qhPtr[j + 2u]) >> subBlk) & 1u) << 4u);
+                        uint q3 = (uint(qlPtr[j + 3u]) >> shift) & 0x0Fu | (((uint(qhPtr[j + 3u]) >> subBlk) & 1u) << 4u);
+                        half4 v = half4(half(q0), half(q1), half(q2), half(q3));
+                        *(threadgroup half4*)(dst + j) = fma(v, dSc, mSc);
+                    }
+                } else {
+                    #pragma unroll
+                    for (uint u = 0; u < 8; ++u)
+                        *(threadgroup half4*)(dst + u * 4u) = half4(0.0h);
+                }
+
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                op.run(tA, tB, cT);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            if constexpr (!WITH_EPILOGUE) {
+                auto sC = tC.slice(int(cb), int(rb));
+                cT.store(sC);
+            } else {
+                bool hasBias = (p.flags & 1u) != 0u;
+                bool accum = (p.flags & 2u) != 0u;
+                #pragma unroll
+                for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+                    if (cT.is_valid_element(i)) {
+                        auto coord = cT.get_multidimensional_index(i);
+                        uint gc = cb + uint(coord[0]);
+                        uint gr = rb + uint(coord[1]);
+                        if (gr < p.M && gc < p.rows) {
+                            float val = cT[i] * p.scale;
+                            if (hasBias) val += bias[gc];
+                            ulong outIdx = ulong(gr) * p.rows + gc;
+                            if (accum) Y[outIdx] += val;
+                            else Y[outIdx] = val;
+                        }
+                    }
+                }
+            }
+        }
+
+        kernel void mpp_gemm_q5_k_f32x(
+            device const uchar* W [[buffer(0)]], device const float* X [[buffer(1)]],
+            device const float* bias [[buffer(2)]], device float* Y [[buffer(3)]],
+            constant LinearGemmParams& p [[buffer(4)]],
+            uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]])
+        {
+            threadgroup half sA[64u * 32u];
+            threadgroup half sB[128u * 32u];
+            run_mpp_gemm_q5_k<true, false>(W, X, bias, Y, p, tg, tid, sA, sB);
+        }
+
+        kernel void mpp_gemm_q5_k_f16x(
+            device const uchar* W [[buffer(0)]], device const half* X [[buffer(1)]],
+            device const float* bias [[buffer(2)]], device float* Y [[buffer(3)]],
+            constant LinearGemmParams& p [[buffer(4)]],
+            uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]])
+        {
+            threadgroup half sA[64u * 32u];
+            threadgroup half sB[128u * 32u];
+            run_mpp_gemm_q5_k<false, false>(W, X, bias, Y, p, tg, tid, sA, sB);
+        }
+
+        kernel void mpp_gemm_q5_k_f32x_epi(
+            device const uchar* W [[buffer(0)]], device const float* X [[buffer(1)]],
+            device const float* bias [[buffer(2)]], device float* Y [[buffer(3)]],
+            constant LinearGemmParams& p [[buffer(4)]],
+            uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]])
+        {
+            threadgroup half sA[64u * 32u];
+            threadgroup half sB[128u * 32u];
+            run_mpp_gemm_q5_k<true, true>(W, X, bias, Y, p, tg, tid, sA, sB);
+        }
+
+        kernel void mpp_gemm_q5_k_f16x_epi(
+            device const uchar* W [[buffer(0)]], device const half* X [[buffer(1)]],
+            device const float* bias [[buffer(2)]], device float* Y [[buffer(3)]],
+            constant LinearGemmParams& p [[buffer(4)]],
+            uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]])
+        {
+            threadgroup half sA[64u * 32u];
+            threadgroup half sB[128u * 32u];
+            run_mpp_gemm_q5_k<false, true>(W, X, bias, Y, p, tg, tid, sA, sB);
+        }
+
         kernel void mpp_gemm_q8_0_f32x(
             device const uchar* W [[buffer(0)]], device const float* X [[buffer(1)]],
             device const float* bias [[buffer(2)]], device float* Y [[buffer(3)]],
@@ -2760,6 +2926,10 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
     private readonly IntPtr _psoMppGemmQ4KF16X;
     private readonly IntPtr _psoMppGemmQ4KF32XEpi;
     private readonly IntPtr _psoMppGemmQ4KF16XEpi;
+    private readonly IntPtr _psoMppGemmQ5KF32X;
+    private readonly IntPtr _psoMppGemmQ5KF16X;
+    private readonly IntPtr _psoMppGemmQ5KF32XEpi;
+    private readonly IntPtr _psoMppGemmQ5KF16XEpi;
     private readonly IntPtr _psoMppGemmQ8_0F32X;
     private readonly IntPtr _psoMppGemmQ8_0F16X;
     private readonly IntPtr _psoMppGemmQ8_0F32XEpi;
@@ -2896,6 +3066,10 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
                     _psoMppGemmQ4KF16X = _ctx.CreatePipeline(_libraryMpp, "mpp_gemm_q4_k_f16x", out _, out _);
                     _psoMppGemmQ4KF32XEpi = _ctx.CreatePipeline(_libraryMpp, "mpp_gemm_q4_k_f32x_epi", out _, out _);
                     _psoMppGemmQ4KF16XEpi = _ctx.CreatePipeline(_libraryMpp, "mpp_gemm_q4_k_f16x_epi", out _, out _);
+                    _psoMppGemmQ5KF32X = _ctx.CreatePipeline(_libraryMpp, "mpp_gemm_q5_k_f32x", out _, out _);
+                    _psoMppGemmQ5KF16X = _ctx.CreatePipeline(_libraryMpp, "mpp_gemm_q5_k_f16x", out _, out _);
+                    _psoMppGemmQ5KF32XEpi = _ctx.CreatePipeline(_libraryMpp, "mpp_gemm_q5_k_f32x_epi", out _, out _);
+                    _psoMppGemmQ5KF16XEpi = _ctx.CreatePipeline(_libraryMpp, "mpp_gemm_q5_k_f16x_epi", out _, out _);
                     _psoMppGemmQ8_0F32X = _ctx.CreatePipeline(_libraryMpp, "mpp_gemm_q8_0_f32x", out _, out _);
                     _psoMppGemmQ8_0F16X = _ctx.CreatePipeline(_libraryMpp, "mpp_gemm_q8_0_f16x", out _, out _);
                     _psoMppGemmQ8_0F32XEpi = _ctx.CreatePipeline(_libraryMpp, "mpp_gemm_q8_0_f32x_epi", out _, out _);
@@ -2907,6 +3081,10 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
                     if (_psoMppGemmQ8_0F32XEpi != IntPtr.Zero) MetalDriver.ReleaseObject(_psoMppGemmQ8_0F32XEpi);
                     if (_psoMppGemmQ8_0F16X != IntPtr.Zero) MetalDriver.ReleaseObject(_psoMppGemmQ8_0F16X);
                     if (_psoMppGemmQ8_0F32X != IntPtr.Zero) MetalDriver.ReleaseObject(_psoMppGemmQ8_0F32X);
+                    if (_psoMppGemmQ5KF16XEpi != IntPtr.Zero) MetalDriver.ReleaseObject(_psoMppGemmQ5KF16XEpi);
+                    if (_psoMppGemmQ5KF32XEpi != IntPtr.Zero) MetalDriver.ReleaseObject(_psoMppGemmQ5KF32XEpi);
+                    if (_psoMppGemmQ5KF16X != IntPtr.Zero) MetalDriver.ReleaseObject(_psoMppGemmQ5KF16X);
+                    if (_psoMppGemmQ5KF32X != IntPtr.Zero) MetalDriver.ReleaseObject(_psoMppGemmQ5KF32X);
                     if (_psoMppGemmQ4KF16XEpi != IntPtr.Zero) MetalDriver.ReleaseObject(_psoMppGemmQ4KF16XEpi);
                     if (_psoMppGemmQ4KF32XEpi != IntPtr.Zero) MetalDriver.ReleaseObject(_psoMppGemmQ4KF32XEpi);
                     if (_psoMppGemmQ4KF16X != IntPtr.Zero) MetalDriver.ReleaseObject(_psoMppGemmQ4KF16X);
@@ -2914,7 +3092,7 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
                     if (_psoMppAddBiasV4 != IntPtr.Zero) MetalDriver.ReleaseObject(_psoMppAddBiasV4);
                     if (_psoMppF32ToF16 != IntPtr.Zero) MetalDriver.ReleaseObject(_psoMppF32ToF16);
                     if (_libraryMpp != IntPtr.Zero) MetalDriver.ReleaseObject(_libraryMpp);
-                    _psoMppF32ToF16 = _psoMppAddBiasV4 = _psoMppGemmQ4KF32X = _psoMppGemmQ4KF16X = _psoMppGemmQ4KF32XEpi = _psoMppGemmQ4KF16XEpi = _psoMppGemmQ8_0F32X = _psoMppGemmQ8_0F16X = _psoMppGemmQ8_0F32XEpi = _psoMppGemmQ8_0F16XEpi = _libraryMpp = IntPtr.Zero;
+                    _psoMppF32ToF16 = _psoMppAddBiasV4 = _psoMppGemmQ4KF32X = _psoMppGemmQ4KF16X = _psoMppGemmQ4KF32XEpi = _psoMppGemmQ4KF16XEpi = _psoMppGemmQ5KF32X = _psoMppGemmQ5KF16X = _psoMppGemmQ5KF32XEpi = _psoMppGemmQ5KF16XEpi = _psoMppGemmQ8_0F32X = _psoMppGemmQ8_0F16X = _psoMppGemmQ8_0F32XEpi = _psoMppGemmQ8_0F16XEpi = _libraryMpp = IntPtr.Zero;
                 }
             }
         }
@@ -3104,6 +3282,7 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
             IntPtr psoMpp = type switch
             {
                 GgufType.Q4_K when (cols & 255u) == 0u => fastNoEpi ? _psoMppGemmQ4KF32X : _psoMppGemmQ4KF32XEpi,
+                GgufType.Q5_K when (cols & 255u) == 0u => fastNoEpi ? _psoMppGemmQ5KF32X : _psoMppGemmQ5KF32XEpi,
                 GgufType.Q8_0 => fastNoEpi ? _psoMppGemmQ8_0F32X : _psoMppGemmQ8_0F32XEpi,
                 _ => IntPtr.Zero
             };
@@ -3183,6 +3362,7 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
         IntPtr psoMpp = type switch
         {
             GgufType.Q4_K when (cols & 255u) == 0u => fastNoEpi ? _psoMppGemmQ4KF16X : _psoMppGemmQ4KF16XEpi,
+            GgufType.Q5_K when (cols & 255u) == 0u => fastNoEpi ? _psoMppGemmQ5KF16X : _psoMppGemmQ5KF16XEpi,
             GgufType.Q8_0 => fastNoEpi ? _psoMppGemmQ8_0F16X : _psoMppGemmQ8_0F16XEpi,
             _ => IntPtr.Zero
         };
@@ -3419,6 +3599,10 @@ public sealed unsafe class MetalInferenceKernels : IDisposable
         if (_psoMppGemmQ8_0F32XEpi != IntPtr.Zero) MetalDriver.ReleaseObject(_psoMppGemmQ8_0F32XEpi);
         if (_psoMppGemmQ8_0F16X != IntPtr.Zero) MetalDriver.ReleaseObject(_psoMppGemmQ8_0F16X);
         if (_psoMppGemmQ8_0F32X != IntPtr.Zero) MetalDriver.ReleaseObject(_psoMppGemmQ8_0F32X);
+        if (_psoMppGemmQ5KF16XEpi != IntPtr.Zero) MetalDriver.ReleaseObject(_psoMppGemmQ5KF16XEpi);
+        if (_psoMppGemmQ5KF32XEpi != IntPtr.Zero) MetalDriver.ReleaseObject(_psoMppGemmQ5KF32XEpi);
+        if (_psoMppGemmQ5KF16X != IntPtr.Zero) MetalDriver.ReleaseObject(_psoMppGemmQ5KF16X);
+        if (_psoMppGemmQ5KF32X != IntPtr.Zero) MetalDriver.ReleaseObject(_psoMppGemmQ5KF32X);
         if (_psoMppGemmQ4KF16XEpi != IntPtr.Zero) MetalDriver.ReleaseObject(_psoMppGemmQ4KF16XEpi);
         if (_psoMppGemmQ4KF32XEpi != IntPtr.Zero) MetalDriver.ReleaseObject(_psoMppGemmQ4KF32XEpi);
         if (_psoMppGemmQ4KF16X != IntPtr.Zero) MetalDriver.ReleaseObject(_psoMppGemmQ4KF16X);

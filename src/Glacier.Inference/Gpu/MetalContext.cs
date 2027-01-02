@@ -44,6 +44,10 @@ public sealed unsafe class MetalContext : IDisposable
     private readonly IntPtr _commandQueue;
     private readonly IntPtr _dummyBuffer;
 
+    private readonly ulong _minSystemFreeBytes;
+    private readonly ulong _osReserveBytes;
+    private readonly bool _ignoreSystemPressure;
+
     private IntPtr _activeCommandBuffer;
     private IntPtr _activeEncoder;
     private int _batchDispatchCount;
@@ -52,6 +56,7 @@ public sealed unsafe class MetalContext : IDisposable
     public string DeviceName { get; }
     public string ArchString { get; }
     public ulong TotalVramBytes { get; }
+    public ulong SafeWorkingSetBudgetBytes { get; }
     public ulong MaxBufferLength { get; }
     public int DeviceOrdinal { get; }
     public int MultiprocessorCount { get; }
@@ -61,6 +66,43 @@ public sealed unsafe class MetalContext : IDisposable
     public IntPtr CommandQueueHandle => _commandQueue;
     public IntPtr DummyBufferHandle => _dummyBuffer;
     public MetalBufferSlice DummySlice => new(_dummyBuffer, 0, IntPtr.Zero, 16);
+
+    /// <summary>Live Metal device allocation size reported by <c>MTLDevice.currentAllocatedSize</c>.</summary>
+    public ulong CurrentAllocatedBytes => MetalDriver.GetCurrentAllocatedSize(_device);
+
+    /// <summary>Sum of active shared/no-copy slices tracked by this <see cref="MetalContext"/>.</summary>
+    public ulong TrackedAllocatedBytes
+    {
+        get
+        {
+            lock (_sync)
+            {
+                ulong used = 0;
+                foreach (var entry in _allocations.Values)
+                    used += entry.Length;
+                return used;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Computes the safe Metal UMA allocation ceiling that preserves OS/WindowServer headroom and prevents
+    /// macOS "out of application memory" hangs on unified-memory Apple Silicon hosts.
+    /// </summary>
+    public static ulong ComputeSafeWorkingSetBudget(
+        ulong recommendedMaxWorkingSet,
+        ulong physicalRam,
+        double maxFraction = 0.78,
+        ulong osReserveBytes = 6UL << 30)
+    {
+        double clampedFraction = Math.Clamp(maxFraction, 0.25, 0.90);
+        ulong fracBudget = (ulong)(recommendedMaxWorkingSet * clampedFraction);
+        ulong ramBudget = physicalRam > osReserveBytes
+            ? physicalRam - osReserveBytes
+            : recommendedMaxWorkingSet / 2UL;
+        ulong budget = Math.Min(fracBudget, ramBudget);
+        return budget > 0 ? budget : Math.Max(recommendedMaxWorkingSet / 2UL, 256UL << 20);
+    }
 
     /// <summary>
     /// True when <see cref="BeginBatch"/> is active and dispatches are being encoded into a single
@@ -95,6 +137,36 @@ public sealed unsafe class MetalContext : IDisposable
             TotalVramBytes = MetalDriver.GetRecommendedMaxWorkingSetSize(_device);
             MaxBufferLength = MetalDriver.GetMaxBufferLength(_device);
             SupportsMetal4 = MetalDriver.SupportsFamily(_device, MetalGpuFamily.Metal4);
+
+            double maxFrac = 0.78;
+            if (double.TryParse(Environment.GetEnvironmentVariable("GLACIER_METAL_MAX_WORKING_SET_FRACTION"),
+                    System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double parsedFrac))
+                maxFrac = Math.Clamp(parsedFrac, 0.25, 0.90);
+
+            ulong osReserveMiB = 6144UL;
+            if (ulong.TryParse(Environment.GetEnvironmentVariable("GLACIER_METAL_MIN_OS_RESERVE_MIB"), out ulong parsedOs))
+                osReserveMiB = parsedOs;
+            _osReserveBytes = osReserveMiB << 20;
+
+            ulong minFreeMiB = 2048UL;
+            if (ulong.TryParse(Environment.GetEnvironmentVariable("GLACIER_METAL_MIN_SYSTEM_FREE_MIB"), out ulong parsedFree))
+                minFreeMiB = parsedFree;
+            _minSystemFreeBytes = minFreeMiB << 20;
+            _ignoreSystemPressure = string.Equals(Environment.GetEnvironmentVariable("GLACIER_METAL_IGNORE_SYS_PRESSURE"), "1", StringComparison.Ordinal);
+
+            ulong physicalRam = MetalDriver.TryGetMacOsMemoryPressure(out _, out _, out ulong sysMem) && sysMem > 0
+                ? sysMem
+                : (ulong)GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+
+            if (ulong.TryParse(Environment.GetEnvironmentVariable("GLACIER_METAL_BUDGET_MIB"), out ulong explicitBudgetMiB) && explicitBudgetMiB > 0)
+            {
+                ulong explicitBytes = explicitBudgetMiB << 20;
+                SafeWorkingSetBudgetBytes = Math.Min(explicitBytes, TotalVramBytes > 0 ? TotalVramBytes : explicitBytes);
+            }
+            else
+            {
+                SafeWorkingSetBudgetBytes = ComputeSafeWorkingSetBudget(TotalVramBytes, physicalRam, maxFrac, _osReserveBytes);
+            }
         }
         catch
         {
@@ -105,32 +177,83 @@ public sealed unsafe class MetalContext : IDisposable
         }
     }
 
+    /// <summary>
+    /// Validates a requested Metal allocation against <see cref="MaxBufferLength"/>,
+    /// <see cref="SafeWorkingSetBudgetBytes"/>, and live macOS Mach VM free memory pressure.
+    /// </summary>
+    public bool CanAllocate(nuint bytes, out string? reason)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ulong req = bytes;
+        if (MaxBufferLength > 0 && req > MaxBufferLength)
+        {
+            reason = $"Requested {req / (1024.0 * 1024.0):F1} MiB exceeds MTLDevice.maxBufferLength ({MaxBufferLength / (1024.0 * 1024.0):F1} MiB).";
+            return false;
+        }
+
+        ulong used = Math.Max(TrackedAllocatedBytes, CurrentAllocatedBytes);
+        if (req > SafeWorkingSetBudgetBytes || used > SafeWorkingSetBudgetBytes - req)
+        {
+            reason = $"Requested {req / (1024.0 * 1024.0):F1} MiB would exceed safe Metal working-set budget " +
+                     $"({used / (1024.0 * 1024.0):F1} + {req / (1024.0 * 1024.0):F1} > {SafeWorkingSetBudgetBytes / (1024.0 * 1024.0):F1} MiB; " +
+                     $"osReserve={_osReserveBytes / (1024.0 * 1024.0):F0} MiB).";
+            return false;
+        }
+
+        if (!_ignoreSystemPressure && MetalDriver.TryGetMacOsMemoryPressure(out ulong avail, out ulong wired, out _))
+        {
+            if (avail <= _minSystemFreeBytes || (avail - _minSystemFreeBytes) < req)
+            {
+                reason = $"macOS memory pressure guard blocked {req / (1024.0 * 1024.0):F1} MiB " +
+                         $"(available={avail / (1024.0 * 1024.0):F1} MiB, wired={wired / (1024.0 * 1024.0):F1} MiB, " +
+                         $"minFree={_minSystemFreeBytes / (1024.0 * 1024.0):F0} MiB).";
+                return false;
+            }
+        }
+
+        reason = null;
+        return true;
+    }
+
+    public string GetMemoryTelemetrySummary()
+    {
+        double trackedMiB = TrackedAllocatedBytes / (1024.0 * 1024.0);
+        double deviceMiB = CurrentAllocatedBytes / (1024.0 * 1024.0);
+        double budgetMiB = SafeWorkingSetBudgetBytes / (1024.0 * 1024.0);
+        if (MetalDriver.TryGetMacOsMemoryPressure(out ulong avail, out ulong wired, out ulong phys))
+        {
+            return $"tracked={trackedMiB:F1} MiB, device={deviceMiB:F1} MiB, budget={budgetMiB:F1} MiB, " +
+                   $"sysAvail={avail / (1024.0 * 1024.0):F1} MiB, wired={wired / (1024.0 * 1024.0):F1} MiB, phys={phys / (1024.0 * 1024.0 * 1024.0):F1} GiB";
+        }
+        return $"tracked={trackedMiB:F1} MiB, device={deviceMiB:F1} MiB, budget={budgetMiB:F1} MiB";
+    }
+
     public (ulong FreeBytes, ulong TotalBytes) GetMemoryInfo()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        ulong used = 0;
-        lock (_sync)
-        {
-            foreach (var entry in _allocations.Values)
-                used += entry.Length;
-        }
-        ulong free = TotalVramBytes > used ? TotalVramBytes - used : 0;
-        return (free, TotalVramBytes);
+        ulong used = Math.Max(TrackedAllocatedBytes, CurrentAllocatedBytes);
+        ulong free = SafeWorkingSetBudgetBytes > used ? SafeWorkingSetBudgetBytes - used : 0;
+        return (free, SafeWorkingSetBudgetBytes);
     }
 
     /// <summary>
-    /// Allocates a zero-copy <c>MTLResourceStorageModeShared</c> buffer and returns its pre-resolved <see cref="MetalBufferSlice"/>.
+    /// Attempts to allocate a zero-copy <c>MTLResourceStorageModeShared</c> buffer without throwing on memory guard rejection.
     /// </summary>
-    public MetalBufferSlice AllocateSlice(nuint bytes)
+    public bool TryAllocateSlice(nuint bytes, out MetalBufferSlice slice, out string? reason)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        slice = default;
         nuint allocLen = bytes < 16 ? 16 : bytes;
+        if (!CanAllocate(allocLen, out reason))
+            return false;
+
         IntPtr mtlBuffer = MetalDriver.CreateSharedBuffer(_device, allocLen);
         IntPtr contents = MetalDriver.GetBufferContents(mtlBuffer);
         if (contents == IntPtr.Zero)
         {
             MetalDriver.ReleaseObject(mtlBuffer);
-            throw new InvalidOperationException("Metal shared buffer returned null contents pointer.");
+            reason = "Metal shared buffer returned null contents pointer.";
+            return false;
         }
 
         lock (_sync)
@@ -140,7 +263,22 @@ public sealed unsafe class MetalContext : IDisposable
             if (idx < 0) idx = ~idx;
             _sortedBases.Insert(idx, contents);
         }
-        return new MetalBufferSlice(mtlBuffer, 0, contents, allocLen);
+        slice = new MetalBufferSlice(mtlBuffer, 0, contents, allocLen);
+        reason = null;
+        return true;
+    }
+
+    /// <summary>
+    /// Allocates a zero-copy <c>MTLResourceStorageModeShared</c> buffer and returns its pre-resolved <see cref="MetalBufferSlice"/>.
+    /// Throws <see cref="InsufficientMemoryException"/> before wiring pages if the safe budget or OS free memory guard rejects it.
+    /// </summary>
+    public MetalBufferSlice AllocateSlice(nuint bytes)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        nuint allocLen = bytes < 16 ? 16 : bytes;
+        if (!TryAllocateSlice(allocLen, out MetalBufferSlice slice, out string? reason))
+            throw new InsufficientMemoryException($"Metal allocation denied ({GetMemoryTelemetrySummary()}): {reason}");
+        return slice;
     }
 
     /// <summary>
@@ -168,6 +306,9 @@ public sealed unsafe class MetalContext : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         slice = default;
         if (pageAlignedPtr == IntPtr.Zero || byteLength == 0 || byteLength > MaxBufferLength)
+            return false;
+
+        if (!CanAllocate(byteLength, out _))
             return false;
 
         nuint pageSize = MetalDriver.GetPageSize();
