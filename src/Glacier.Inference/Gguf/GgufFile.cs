@@ -15,7 +15,7 @@ using Glacier.Inference.Memory;
 public sealed unsafe class GgufFile : IDisposable
 {
     private const int MaxNestingDepth = 4;
-    private const int MaxDimensionsCount = 4;
+    private const int MaxDimensionsCount = 8; // Supports 5D Conv3D patch_embedding kernels in Wan 2.1 GGUFs
     private const ulong MaxStringLength = 1024 * 1024; // 1 MB limit for keys / strings
     private const ulong MaxArrayElements = 1_000_000;
 

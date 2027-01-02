@@ -81,7 +81,15 @@ public unsafe class HipKernelParityTests
                 "gemm_q4_k_mma_q8",
                 "gemm_q6_k_mma_q8",
                 "gemm_q8_0_mma_q8",
-                "gemm_ggml_q2_0_mma_q8"
+                "gemm_ggml_q2_0_mma_q8",
+                "attention_bidirectional_flash_f16_batch",
+                "attention_cross_flash_f16_batch",
+                "infinitetalk_ref_attn_map_f16",
+                "infinitetalk_lrope_pos_from_map",
+                "rope_1d_positions_f32",
+                "zero_f32_buf",
+                "nchw_f32_to_nhwc_f16",
+                "nhwc_f32_to_nchw_f32"
             ];
 
             foreach (string sym in expectedSymbols)
@@ -91,6 +99,189 @@ public unsafe class HipKernelParityTests
             }
 
             _output.WriteLine($"HIP verified on '{driver.DeviceName}' ({driver.ArchString}, Wave{driver.WarpSize}, {driver.MultiprocessorCount} CUs/WGPs, bundle={hsaco.Length} B)");
+        }
+        finally
+        {
+            driver.ModuleUnload(module);
+        }
+    }
+
+    [HipFact]
+    public void HipKernels_InfiniteTalk_LRoPE_RoPE1D_And_ZeroBuf_Parity()
+    {
+        using var driver = NativeGpuDriver.CreateHip();
+        driver.MakeCurrent();
+        byte[] hsaco = KernelCompiler.GetHipKernels(driver.ArchString);
+        driver.Check(driver.ModuleLoadData(out IntPtr module, hsaco), "hipModuleLoadData");
+
+        try
+        {
+            driver.Check(driver.ModuleGetFunction(out IntPtr fnZero, module, "zero_f32_buf"), "get(zero_f32_buf)");
+            driver.Check(driver.ModuleGetFunction(out IntPtr fnRefMap, module, "infinitetalk_ref_attn_map_f16"), "get(infinitetalk_ref_attn_map_f16)");
+            driver.Check(driver.ModuleGetFunction(out IntPtr fnPos, module, "infinitetalk_lrope_pos_from_map"), "get(infinitetalk_lrope_pos_from_map)");
+            driver.Check(driver.ModuleGetFunction(out IntPtr fnRope1D, module, "rope_1d_positions_f32"), "get(rope_1d_positions_f32)");
+
+            const int seqLen = 32;
+            const int refLen = 16;
+            const int nHeads = 2;
+            const int headDim = 64;
+            const int classNum = 3;
+            float scale = 1f / MathF.Sqrt(headDim);
+
+            var rng = new Random(123);
+            var q = new float[seqLen * nHeads * headDim];
+            var refK = new float[refLen * nHeads * headDim];
+            var q16 = new Half[q.Length];
+            var k16 = new Half[refK.Length];
+            for (int i = 0; i < q.Length; i++) { q[i] = (float)(rng.NextDouble() * 2 - 1) * 0.5f; q16[i] = (Half)q[i]; q[i] = (float)q16[i]; }
+            for (int i = 0; i < refK.Length; i++) { refK[i] = (float)(rng.NextDouble() * 2 - 1) * 0.5f; k16[i] = (Half)refK[i]; refK[i] = (float)k16[i]; }
+
+            var masks = new float[classNum * refLen];
+            for (int r = 0; r < refLen; r++)
+            {
+                if (r < 6) masks[r] = 1f;
+                else if (r >= 10) masks[refLen + r] = 1f;
+                else masks[2 * refLen + r] = 1f;
+            }
+            var invSums = new float[4] { 1f / 6f, 1f / 6f, 1f / 4f, 0f };
+
+            // CPU reference for ref attn map
+            var refMapCpu = new float[classNum * seqLen];
+            for (int h = 0; h < nHeads; h++)
+            {
+                for (int qt = 0; qt < seqLen; qt++)
+                {
+                    int qb = (qt * nHeads + h) * headDim;
+                    float m = float.NegativeInfinity, l = 0f;
+                    var ms = new float[classNum];
+                    for (int rv = 0; rv < refLen; rv++)
+                    {
+                        int kb = (rv * nHeads + h) * headDim;
+                        float dot = 0f;
+                        for (int d = 0; d < headDim; d++) dot += q[qb + d] * refK[kb + d];
+                        float s = dot * scale;
+                        float mn = MathF.Max(m, s);
+                        float alpha = l > 0f ? MathF.Exp(m - mn) : 0f;
+                        float p = MathF.Exp(s - mn);
+                        l = l * alpha + p;
+                        m = mn;
+                        for (int c = 0; c < classNum; c++) ms[c] = ms[c] * alpha + p * masks[c * refLen + rv];
+                    }
+                    float inv = 1f / (l * nHeads);
+                    for (int c = 0; c < classNum; c++) refMapCpu[c * seqLen + qt] += ms[c] * inv * invSums[c];
+                }
+            }
+
+            // CPU reference for L-RoPE positions
+            float min0 = float.MaxValue, max0 = float.MinValue, min1 = float.MaxValue, max1 = float.MinValue;
+            for (int i = 0; i < seqLen; i++)
+            {
+                min0 = MathF.Min(min0, refMapCpu[i]); max0 = MathF.Max(max0, refMapCpu[i]);
+                min1 = MathF.Min(min1, refMapCpu[seqLen + i]); max1 = MathF.Max(max1, refMapCpu[seqLen + i]);
+            }
+            var posCpu = new float[seqLen];
+            for (int i = 0; i < seqLen; i++)
+            {
+                float m0 = refMapCpu[i], m1 = refMapCpu[seqLen + i], m2 = refMapCpu[2 * seqLen + i];
+                int best = 0; float bv = m0;
+                if (m1 > bv) { best = 1; bv = m1; }
+                if (m2 > bv) best = 2;
+                posCpu[i] = best == 0 ? (m0 - min0) * (4f / (max0 - min0 + 1e-8f))
+                    : best == 1 ? (m1 - min1) * (4f / (max1 - min1 + 1e-8f)) + 20f : 12f;
+            }
+
+            // CPU reference for 1D RoPE
+            var qRopeCpu = (float[])q.Clone();
+            for (int t = 0; t < seqLen; t++)
+            {
+                float p = posCpu[t];
+                for (int h = 0; h < nHeads; h++)
+                {
+                    int b = (t * nHeads + h) * headDim;
+                    for (int j = 0; j < headDim / 2; j++)
+                    {
+                        float angle = p * MathF.Pow(10000f, -(2f * j) / headDim);
+                        float c = MathF.Cos(angle), s = MathF.Sin(angle);
+                        float x0 = qRopeCpu[b + 2 * j], x1 = qRopeCpu[b + 2 * j + 1];
+                        qRopeCpu[b + 2 * j] = x0 * c - x1 * s;
+                        qRopeCpu[b + 2 * j + 1] = x1 * c + x0 * s;
+                    }
+                }
+            }
+
+            IntPtr dQ = driver.AllocateDevice((nuint)(q.Length * sizeof(float)));
+            IntPtr dQ16 = driver.AllocateDevice((nuint)(q16.Length * sizeof(ushort)));
+            IntPtr dK16 = driver.AllocateDevice((nuint)(k16.Length * sizeof(ushort)));
+            IntPtr dMasks = driver.AllocateDevice((nuint)(masks.Length * sizeof(float)));
+            IntPtr dInv = driver.AllocateDevice(4 * sizeof(float));
+            IntPtr dOutMap = driver.AllocateDevice((nuint)(refMapCpu.Length * sizeof(float)));
+            IntPtr dOutPos = driver.AllocateDevice((nuint)(seqLen * sizeof(float)));
+
+            try
+            {
+                // Seed dOutMap with non-zero sentinel to verify zero_f32_buf
+                float[] dirty = new float[refMapCpu.Length];
+                Array.Fill(dirty, 99.5f);
+                fixed (float* pQ = q, pM = masks, pI = invSums, pD = dirty)
+                fixed (Half* pQ16 = q16, pK16 = k16)
+                {
+                    driver.CopyToDevice(dQ, (IntPtr)pQ, (nuint)(q.Length * sizeof(float)));
+                    driver.CopyToDevice(dQ16, (IntPtr)pQ16, (nuint)(q16.Length * sizeof(ushort)));
+                    driver.CopyToDevice(dK16, (IntPtr)pK16, (nuint)(k16.Length * sizeof(ushort)));
+                    driver.CopyToDevice(dMasks, (IntPtr)pM, (nuint)(masks.Length * sizeof(float)));
+                    driver.CopyToDevice(dInv, (IntPtr)pI, 4 * sizeof(float));
+                    driver.CopyToDevice(dOutMap, (IntPtr)pD, (nuint)(dirty.Length * sizeof(float)));
+                }
+
+                int cnt = refMapCpu.Length;
+                void** argsZero = stackalloc void*[2];
+                argsZero[0] = &dOutMap; argsZero[1] = &cnt;
+                uint zGrid = (uint)((cnt + 1023) / 1024);
+                driver.Check(driver.LaunchKernel(fnZero, zGrid, 1, 1, 256, 1, 1, 0, IntPtr.Zero, (IntPtr)argsZero, IntPtr.Zero), "launch(zero_f32_buf)");
+
+                int sl = seqLen, rl = refLen, nh = nHeads, hd = headDim, cn = classNum;
+                float sc = scale;
+                void** argsMap = stackalloc void*[11];
+                argsMap[0] = &dQ16; argsMap[1] = &dK16; argsMap[2] = &dMasks; argsMap[3] = &dInv; argsMap[4] = &dOutMap;
+                argsMap[5] = &sl; argsMap[6] = &rl; argsMap[7] = &nh; argsMap[8] = &hd; argsMap[9] = &cn; argsMap[10] = &sc;
+                driver.Check(driver.LaunchKernel(fnRefMap, nHeads, 1, 1, 256, 1, 1, 0, IntPtr.Zero, (IntPtr)argsMap, IntPtr.Zero), "launch(infinitetalk_ref_attn_map_f16)");
+
+                float h1Min = 0f, h1Max = 4f, h2Min = 20f, h2Max = 24f, bak = 12f;
+                void** argsPos = stackalloc void*[8];
+                argsPos[0] = &dOutMap; argsPos[1] = &dOutPos; argsPos[2] = &sl;
+                argsPos[3] = &h1Min; argsPos[4] = &h1Max; argsPos[5] = &h2Min; argsPos[6] = &h2Max; argsPos[7] = &bak;
+                driver.Check(driver.LaunchKernel(fnPos, 1, 1, 1, 256, 1, 1, 0, IntPtr.Zero, (IntPtr)argsPos, IntPtr.Zero), "launch(infinitetalk_lrope_pos_from_map)");
+
+                int pl = seqLen; float theta = 10000f;
+                void** argsRope = stackalloc void*[7];
+                argsRope[0] = &dQ; argsRope[1] = &dOutPos; argsRope[2] = &sl; argsRope[3] = &nh; argsRope[4] = &hd; argsRope[5] = &pl; argsRope[6] = &theta;
+                driver.Check(driver.LaunchKernel(fnRope1D, seqLen, nHeads, 1, headDim / 2, 1, 1, 0, IntPtr.Zero, (IntPtr)argsRope, IntPtr.Zero), "launch(rope_1d_positions_f32)");
+
+                var mapGpu = new float[refMapCpu.Length];
+                var posGpu = new float[seqLen];
+                var ropeGpu = new float[q.Length];
+                fixed (float* pM = mapGpu, pP = posGpu, pR = ropeGpu)
+                {
+                    driver.CopyToHost((IntPtr)pM, dOutMap, (nuint)(mapGpu.Length * sizeof(float)));
+                    driver.CopyToHost((IntPtr)pP, dOutPos, (nuint)(posGpu.Length * sizeof(float)));
+                    driver.CopyToHost((IntPtr)pR, dQ, (nuint)(ropeGpu.Length * sizeof(float)));
+                }
+
+                float maxMapErr = 0f, maxPosErr = 0f, maxRopeErr = 0f;
+                for (int i = 0; i < refMapCpu.Length; i++) maxMapErr = MathF.Max(maxMapErr, MathF.Abs(refMapCpu[i] - mapGpu[i]));
+                for (int i = 0; i < seqLen; i++) maxPosErr = MathF.Max(maxPosErr, MathF.Abs(posCpu[i] - posGpu[i]));
+                for (int i = 0; i < q.Length; i++) maxRopeErr = MathF.Max(maxRopeErr, MathF.Abs(qRopeCpu[i] - ropeGpu[i]));
+
+                _output.WriteLine($"HIP InfiniteTalk parity ({driver.ArchString}): maxMapErr={maxMapErr:E2}, maxPosErr={maxPosErr:E2}, maxRopeErr={maxRopeErr:E2}");
+                Assert.True(maxMapErr < 1e-4f, $"HIP RefAttnMap mismatch: {maxMapErr}");
+                Assert.True(maxPosErr < 1e-3f, $"HIP LRoPEPos mismatch: {maxPosErr}");
+                Assert.True(maxRopeErr < 1e-3f, $"HIP RoPE1D mismatch: {maxRopeErr}");
+            }
+            finally
+            {
+                driver.FreeDevice(dQ); driver.FreeDevice(dQ16); driver.FreeDevice(dK16);
+                driver.FreeDevice(dMasks); driver.FreeDevice(dInv); driver.FreeDevice(dOutMap); driver.FreeDevice(dOutPos);
+            }
         }
         finally
         {

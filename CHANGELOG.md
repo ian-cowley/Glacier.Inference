@@ -5,6 +5,65 @@ All notable changes to Glacier.Inference are recorded here. Versions follow the 
 
 > **Note:** `ian-cowley/Glacier.Strix` has been renamed in-place to `ian-cowley/Glacier.Engine` (historical entries below retain the name used at release time).
 
+## [1.19.8] - 2027-01-02
+
+### Added & Changed
+- **InfiniteTalk Tensor-Core MMA FlashAttention & L-RoPE Kernels (`attention_paged_train.cuh`, `ops_diffusion.cuh`):**
+  - Added `sm_80+` `BR=128/BC=32` Q-in-registers Tensor-Core MMA kernels `attention_bidirectional_flash_f16_batch`, batched `attention_cross_flash_f16_batch` (`numBatches=1` text/CLIP, `numBatches=N_t` per-frame audio), and single-pass online-softmax `infinitetalk_ref_attn_map_f16` (`~96x` speedup on RTX 4060 Block 0 `RefMap`), each with Wave32/Wave64-safe HIP fallbacks.
+  - Added `infinitetalk_lrope_pos_from_map` (in-VRAM min/max normalize + PyTorch argmax tie-break, zero D2H sync), `rope_1d_positions_f32` (adjacent-pair `rotate_half` 1D RoPE), and stream-ordered async `zero_f32_buf`.
+- **GridY-Safe NHWC/NCHW Conversions (`conv3d_implicit_gemm.cuh`):** Added `nchw_f32_to_nhwc_f16` and `nhwc_f32_to_nchw_f32` without `HW <= 65535` `gridY` limits for high-resolution Video VAE tensors.
+- **5D GGUF Tensor Support (`GgufFile.cs`):** Raised `MaxDimensionsCount` from `4` to `8` for 5D Conv3D `patch_embedding.weight` (`[2, 2, 1, 36, 5120]`) in `Wan2.1-I2V-14B` GGUFs.
+- **Rebuilt GPU Kernel Bundles:** Rebuilt `kernels.cubin` (`31,338,344` B) and 5-arch COV5 `kernels_gfx1150.hsaco` (`10,341,016` B; `gfx1150`/`gfx1100`/`gfx1200`/`gfx90a`/`gfx942`), plus Radeon 890M HIP runtime symbol and Wave32 parity coverage in `HipKernelParityTests.cs`.
+
+## [1.19.7] - 2026-12-31
+
+### Added & Optimized (`PR #132`)
+- **Moonshot 2A+2B Matrix-Core FA2, HIP `Q4_K`, Fused `Q8_1` & Metal 4 MPP:**
+  - Added hardware Matrix-Core FlashAttention-2 in `attention_paged_train.cuh` (`SM80+` Tensor Core `BR=32/BC=32`, `65.89x` speedup `1.90 ms` / `10.90 TFLOPS` on RTX 4060, `~10 s` off Beast RTX 3060 `DenoiseMs`; RDNA 3/3.5 Wave32 WMMA FA2 `79.64 -> 14.47 ms`, `5.50x` on Radeon 890M; gated on `num_kv_tokens >= 32` for exact FP32 tiny-KV parity).
+  - Added AMD HIP coalesced 8-threads/row `gemm_q4_k_mma_q8` (`2.67x–3.37x` FFN speedup on Radeon 890M).
+  - Added fused DiT `Q8_1` activation kernels (`flux_adaln_q8_1_f32`, `flux_gelu_q8_1_f32`, `rms_norm_q8_1_batch`, `cos=0.999986–0.999993`) and GPU-resident 2D upscaler kernels (`group_norm_silu_nhwc_f32`, `pixel_shuffle_2x_nhwc_f32`, `spatial_2d_only` Conv3D flag).
+  - Rebuilt `kernels.cubin` (`30,315,944` B) and 5-arch `kernels_gfx1150.hsaco` (`10,216,784` B).
+  - Unlocked Apple Metal 4 `mpp::tensor_ops::matmul2d` Neural Accelerators (`14.73 TF` FP16, `36.66 TOPS` INT8, `14.91–16.29 TF` fused `Q4_K`, `12 KiB` TG, `simdgroup_matrix` fallback on pre-Metal-4 Macs).
+
+## [1.19.6] - 2026-12-30
+
+### Added & Optimized (`PR #130`)
+- **Tensor Core / WMMA Implicit-GEMM Conv3D & Metal 4 NoCopy UMA:** Added `conv3d_implicit_gemm.cuh` (`11`-arg HIP 5.7+-safe `conv3d_k3_implicit_f16_mma` with `SM80+` `cp.async+ldmatrix+mma.sync` `128x128x32` `40 KiB`, `SM75` `wmma`, Wave32 RDNA3/3.5 `__builtin_amdgcn_wmma_f32_16x16x16_f16_w32` guarded by `GLACIER_HIP_HAS_RDNA3_WMMA`, and universal Wave32/Wave64 `8x8` fallback) plus fused NHWC VAE kernels (`per_channel_rmsnorm_silu_nhwc_f32_to_f16`, `vae_upsample3d_residual_nhwc_f32`, `vae_unpatchify_rgb24_nhwc_f32`, `vae_replicate_first_frame_nhwc_f32`, `vae_downsample3d_residual_nhwc_f32`).
+- Rebuilt `kernels.cubin` (`29,528,136` B) and 5-arch `kernels_gfx1150.hsaco` (`9,953,056` B, COV5).
+- Added Apple Metal 4 zero-copy `newBufferWithBytesNoCopy` UMA APIs (`GetPageSize`, `GetMaxBufferLength`, `CreateBufferNoCopy`/`TryCreateBufferNoCopy`) and vectorized `uint4` `LoaderQ4KHalf` with `16x16` simdgroup epilogue in `MetalInferenceKernels`.
+
+## [1.19.5] - 2026-12-30
+
+### Added & Optimized (`PR #128`)
+- **3-Platform LTX-2 Acceleration Kernels:** Added Wave32/Wave64-safe GPU Video VAE kernels (`vae_upsample3d_residual_f32`, `vae_unpatchify_rgb24_f32`, `vae_replicate_first_frame_f32`, `vae_downsample3d_residual_f32`), fused `rmsnorm_rope_split_headband_f32`, Gemma 3 GPU kernels (`gemma_rmsnorm_f32`, `gemma_gelu_mul_f32`, `gemma_causal_gqa_attn_f32`), vectorized `float4` `flux_adaln_kernel` and `flux_residual_gated`, rebuilt `kernels.cubin` and 5-arch `kernels_gfx1150.hsaco` (COV5), plus Apple Silicon Metal 4 async pipelined batches (`EndBatchAsync`/`WaitAndReleaseBatch`) and `64x64x32` FP16 `simdgroup_matrix -> FP32` accumulator `LinearGemm`.
+
+## [1.19.4] - 2026-12-30
+
+### Added & Fixed (`PR #126`)
+- Added Wave32/Wave64-clean GPU Video VAE kernels (`conv3d_im2col_f32`, `conv3d_scatter_ch_first_f32`, `per_channel_rmsnorm_silu_f32`), fixed Wave64 shared-memory zero-init in `flux_qk_norm_rope` and `flux_adaln_kernel`, and rebuilt `kernels.cubin` and 5-arch `kernels_gfx1150.hsaco` (COV5).
+
+## [1.19.3] - 2026-12-30
+
+### Added (`PR #124`)
+- Added Wave32/Wave64-clean tiled shared-memory FlashAttention kernels `attention_bidirectional_flash_batch` and `attention_cross_flash_batch` (`Br=32`, `Bc=16`, 4-lane sub-warp XOR butterfly dot reduce, `16 KiB` static shared memory) for LTX-2/FLUX/Wan diffusion transformers.
+
+## [1.19.2] - 2026-12-30
+
+### Added (`PR #122`)
+- Added head-banded split-half RoPE kernel `rope_split_headband_in_vram` (`ops_diffusion.cuh` + rebuilt `kernels.cubin`) matching Lightricks LTX-2 split RoPE over `inner_dim` where each head receives `[num_tokens, n_heads, head_dim/2]`.
+
+## [1.19.1] - 2026-12-30
+
+### Added (`PR #120`)
+- Added in-VRAM split-half Rotary Position Embedding kernel `rope_split_in_vram` (`ops_diffusion.cuh` + rebuilt `kernels.cubin`) for zero-host-roundtrip LTX-2 3D video and 1D audio split RoPE (Wave32/Wave64 HIP-clean).
+
+## [1.19.0] - 2026-12-30
+
+### Added (`PR #114`, `PR #116`, `PR #118`)
+- **Pillar 24 — `HorizonKV`:** 3-bit TurboQuant NVMe paging (`GLCKV2` container, Pre-RoPE bounding-box index, instant 256K resume, CUDA Stream-K sparse attention kernels, monotonic RoPE interval envelope, `< 100 us` median gate).
+- **Pillar 25 — Speculative-Safe Zero-Overhead Grammar Decoding:** `IGrammarConstraint`, clean-room byte-level BPE FSM/PDA + optional `libllguidance` C-ABI, LRU cache, `<think>` dormancy gate, `qwen_xml_body` envelope, fused pre-TopK/TopP GPU bitmask kernels across CUDA/Metal 4/D3D12/Vulkan + embedded `sample_grammar_bitmask.spv`, CoW branching & O(1) rollback in `SpeculativeEngine`/DFlash/MTP, and FlashCUA RIL CFG.
+- **Pillar 26 — Context-to-Weights:** Hot-swap zero-alloc `LoraAdapterBank`, `DocToLoraLoader`, and TTT-E2E sliding-window LoRA prototype + eval harness.
+
 ## [1.18.4] - 2026-12-28
 
 ### Added

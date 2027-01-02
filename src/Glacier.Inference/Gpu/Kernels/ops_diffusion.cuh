@@ -1664,6 +1664,128 @@ __global__ void rms_norm_q8_1_batch(
     }
 }
 
+// =========================================================================
+// InfiniteTalk L-RoPE 1D Position Map from Ref Attention Map [3, seq_len]
+// Single-block kernel (grid=(1,1,1), block=(256,1,1)) - zero D2H sync!
+// Matches MeiGen-AI/InfiniteTalk SingleStreamMutiAttention.forward.
+// =========================================================================
+__global__ void infinitetalk_lrope_pos_from_map(
+    const float* __restrict__ attnMap,
+    float* __restrict__ outPos,
+    int seqLen,
+    float h1Min,
+    float h1Max,
+    float h2Min,
+    float h2Max,
+    float bakPos)
+{
+    int tid = (int)threadIdx.x;
+    float min0 = 1e30f, max0 = -1e30f;
+    float min1 = 1e30f, max1 = -1e30f;
+
+    for (int i = tid; i < seqLen; i += 256) {
+        float v0 = attnMap[i];
+        float v1 = attnMap[seqLen + i];
+        min0 = fminf(min0, v0);
+        max0 = fmaxf(max0, v0);
+        min1 = fminf(min1, v1);
+        max1 = fmaxf(max1, v1);
+    }
+
+    __shared__ float sMin0[256], sMax0[256], sMin1[256], sMax1[256];
+    sMin0[tid] = min0;
+    sMax0[tid] = max0;
+    sMin1[tid] = min1;
+    sMax1[tid] = max1;
+    __syncthreads();
+
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            sMin0[tid] = fminf(sMin0[tid], sMin0[tid + stride]);
+            sMax0[tid] = fmaxf(sMax0[tid], sMax0[tid + stride]);
+            sMin1[tid] = fminf(sMin1[tid], sMin1[tid + stride]);
+            sMax1[tid] = fmaxf(sMax1[tid], sMax1[tid + stride]);
+        }
+        __syncthreads();
+    }
+
+    float gMin0 = sMin0[0], gMax0 = sMax0[0];
+    float gMin1 = sMin1[0], gMax1 = sMax1[0];
+    float invRange0 = (h1Max - h1Min) / (gMax0 - gMin0 + 1e-8f);
+    float invRange1 = (h2Max - h2Min) / (gMax1 - gMin1 + 1e-8f);
+
+    for (int i = tid; i < seqLen; i += 256) {
+        float m0 = attnMap[i];
+        float m1 = attnMap[seqLen + i];
+        float m2 = attnMap[2 * seqLen + i];
+
+        // PyTorch argmax tie-break: smallest index wins (strict >)
+        int best = 0;
+        float bestVal = m0;
+        if (m1 > bestVal) { best = 1; bestVal = m1; }
+        if (m2 > bestVal) { best = 2; }
+
+        if (best == 0) {
+            outPos[i] = (m0 - gMin0) * invRange0 + h1Min;
+        } else if (best == 1) {
+            outPos[i] = (m1 - gMin1) * invRange1 + h2Min;
+        } else {
+            outPos[i] = bakPos;
+        }
+    }
+}
+
+// =========================================================================
+// InfiniteTalk 1D Rotary Positional Embedding (adjacent-pair rotate_half)
+// data: [totalTokens, nHeads, headDim] in-place FP32
+// pos:  [posLen] indexed as pos[t % posLen]
+// grid=(totalTokens, nHeads, 1), block=(headDim/2, 1, 1)
+// =========================================================================
+__global__ void rope_1d_positions_f32(
+    float* __restrict__ data,
+    const float* __restrict__ pos,
+    int totalTokens,
+    int nHeads,
+    int headDim,
+    int posLen,
+    float baseTheta)
+{
+    int j = (int)threadIdx.x;
+    int t = (int)blockIdx.x;
+    int h = (int)blockIdx.y;
+    int halfDim = headDim >> 1;
+    if (t >= totalTokens || h >= nHeads || j >= halfDim || posLen <= 0) return;
+
+    float p = pos[t % posLen];
+    float invFreq = powf(baseTheta, -(float)(2 * j) / (float)headDim);
+    float angle = p * invFreq;
+    float c, s;
+    sincosf(angle, &s, &c);
+
+    size_t idx = ((size_t)t * nHeads + h) * headDim + (size_t)(2 * j);
+    float x0 = data[idx];
+    float x1 = data[idx + 1];
+    data[idx]     = fmaf(x0, c, -x1 * s);
+    data[idx + 1] = fmaf(x1, c,  x0 * s);
+}
+
+// =========================================================================
+// Fast async stream-ordered FP32 zero fill (replaces sync cuMemsetD8)
+// =========================================================================
+__global__ void zero_f32_buf(float* __restrict__ dst, int count)
+{
+    int idx4 = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    int base = idx4 * 4;
+    if (base + 3 < count && (((uintptr_t)dst) & 15u) == 0u) {
+        ((float4*)dst)[idx4] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+    for (int i = 0; i < 4; i++) {
+        int pos = base + i;
+        if (pos < count) dst[pos] = 0.0f;
+    }
+}
+
 } // extern "C"
 
 #include "conv3d_implicit_gemm.cuh"
