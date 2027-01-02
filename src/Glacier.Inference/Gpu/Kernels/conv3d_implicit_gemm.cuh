@@ -1243,4 +1243,37 @@ __global__ void pixel_shuffle_2x_nhwc_f32(
     dst[idx] = src[src_pos * (long long)(out_c * 4) + c * 4 + sub];
 }
 
+// =========================================================================
+// 9. Fused NCHW FP32 -> NHWC FP16 (no HW <= 65535 gridY limit!)
+//    Grid: ((hw + 255) / 256, c, 1), Block: 256
+// =========================================================================
+__global__ void nchw_f32_to_nhwc_f16(
+    const float* __restrict__ src_nchw,
+    __half* __restrict__ dst_nhwc,
+    int c,
+    int hw
+) {
+    int s = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    int ch = (int)blockIdx.y;
+    if (s >= hw || ch >= c) return;
+    float v = src_nchw[(size_t)ch * hw + s];
+    dst_nhwc[(size_t)s * c + ch] = c3d_f32_to_f16_clamped(v);
+}
+
+// =========================================================================
+// 10. NHWC FP32 -> NCHW FP32 (no HW <= 65535 gridY limit!)
+//     Grid: ((hw + 255) / 256, c, 1), Block: 256
+// =========================================================================
+__global__ void nhwc_f32_to_nchw_f32(
+    const float* __restrict__ src_nhwc,
+    float* __restrict__ dst_nchw,
+    int c,
+    int hw
+) {
+    int s = (int)(blockIdx.x * blockDim.x + threadIdx.x);
+    int ch = (int)blockIdx.y;
+    if (s >= hw || ch >= c) return;
+    dst_nchw[(size_t)ch * hw + s] = src_nhwc[(size_t)s * c + ch];
+}
+
 } // extern "C"
